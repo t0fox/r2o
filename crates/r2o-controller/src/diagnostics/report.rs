@@ -228,7 +228,7 @@ impl<'a> Report<'a> {
         }
         let mut space = REPORT_MAX.saturating_sub(required);
         for sample in samples.iter().rev().skip(1) {
-            let size = sample.get().len() + 1;
+            let size = serialized_size(sample)? + 1;
             if size > space {
                 break;
             }
@@ -284,7 +284,7 @@ impl<W: Write> Write for BoundedWriter<W> {
     }
 }
 
-fn serialized_size(value: &impl Serialize) -> serde_json::Result<usize> {
+pub(super) fn serialized_size(value: &impl Serialize) -> serde_json::Result<usize> {
     let mut counter = BoundedWriter {
         writer: std::io::sink(),
         size: 0,
@@ -378,9 +378,12 @@ mod tests {
         let mut current: Value = if let Some(path) = &export {
             serde_json::from_reader(File::open(path).unwrap()).unwrap()
         } else {
+            let mut fixture = super::super::StoredSample::test_default(1, 0);
+            fixture.worker_oldest_type = Box::leak("x".repeat(3000).into_boxed_str());
+            let fixture = serde_json::to_value(fixture).unwrap();
             json!({
                 "schema": 2,
-                "samples": vec![json!({"at": 1, "mono_ms": 0, "data": "x".repeat(3300)}); 114],
+                "samples": vec![fixture; 114],
                 "events": vec![json!({"reason_detail":"я".repeat(630)}); super::super::EVENT_CAPACITY],
                 "limit_transitions": [], "anomalies": [],
             })
@@ -440,7 +443,11 @@ mod tests {
             if recorder.samples.len() == SAMPLE_CAPACITY {
                 recorder.samples.pop_front();
             }
-            recorder.samples.push_back(to_raw_value(point).unwrap());
+            recorder
+                .samples
+                .push_back(super::super::StoredSample::from_test_value(
+                    point, n as u64, 0,
+                ));
             recorder.memory_history.push_back(MemoryRow {
                 at: point["at"].as_u64().unwrap(),
                 mono_s: point["mono_ms"].as_u64().unwrap() / 1000,
@@ -504,7 +511,7 @@ mod tests {
         recorder.sample_total = 1;
         recorder
             .samples
-            .push_back(serde_json::value::to_raw_value(&json!({"at": 99})).unwrap());
+            .push_back(super::super::StoredSample::test_default(99, 0));
         recorder.memory_total = 1;
         recorder.memory_history.push_back(MemoryRow::default());
         for _ in 0..super::super::EVENT_CAPACITY {
@@ -516,7 +523,7 @@ mod tests {
         }
         recorder.limits = vec![json!({"data":"x".repeat(1150)}); 32].into();
         let mut current = json!({
-            "runtime_evidence":{"meta_verification":"x".repeat(62*1024)},
+            "runtime_evidence":{"meta_verification":"x".repeat(48*1024)},
             "observation_pipeline":{
                 "families": ["x".repeat(95*1024), "y".repeat(95*1024)],
                 "firewall": "z".repeat(95*1024),

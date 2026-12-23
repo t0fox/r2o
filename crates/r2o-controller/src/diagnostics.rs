@@ -11,6 +11,7 @@ use process_memory::{Growth, Measurement, ProcCpuStat, ProcessCpu};
 use r2o_core::process_diagnostics::proc_field;
 use r2o_core::process_diagnostics::status_number;
 use report::{MemoryRow, Report};
+use serde::ser::SerializeMap;
 use serde_json::{Value, json, value::RawValue};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_long};
@@ -744,6 +745,474 @@ impl std::ops::Deref for StoredEvent {
     }
 }
 
+/// Опциональное число в компактном сэмпле: `u64::MAX` — отсутствие значения.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StoredOptionalU64(u64);
+
+impl StoredOptionalU64 {
+    const NONE: Self = Self(u64::MAX);
+
+    fn from_option(value: Option<u64>) -> Self {
+        value.map_or(Self::NONE, Self)
+    }
+
+    fn option(self) -> Option<u64> {
+        (self != Self::NONE).then_some(self.0)
+    }
+}
+
+impl serde::Serialize for StoredOptionalU64 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.option().serialize(serializer)
+    }
+}
+
+/// Компактная запись процесса внутри минутного сэмпла.
+#[derive(Clone, Debug, PartialEq)]
+struct StoredProcessCpu {
+    cpu_ticks: StoredOptionalU64,
+    cpu_pct: f64,
+    start_ticks: StoredOptionalU64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct StoredProcess {
+    name: &'static str,
+    pid: u64,
+    rss_kib: StoredOptionalU64,
+    hwm_kib: StoredOptionalU64,
+    anon_kib: StoredOptionalU64,
+    threads: StoredOptionalU64,
+    vm_data_kib: StoredOptionalU64,
+    vm_swap_kib: StoredOptionalU64,
+    cpu: Option<StoredProcessCpu>,
+    heap: Option<[StoredOptionalU64; 2]>,
+}
+
+impl StoredProcess {
+    fn from_value(name: &'static str, value: &Value) -> Self {
+        let optional =
+            |key: &str| StoredOptionalU64::from_option(value.get(key).and_then(Value::as_u64));
+        let cpu = value.get("cpu_ticks").map(|_| StoredProcessCpu {
+            cpu_ticks: optional("cpu_ticks"),
+            cpu_pct: value
+                .get("cpu_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NAN),
+            start_ticks: optional("start_ticks"),
+        });
+        let heap = (value.get("heap_live_bytes").is_some()
+            || value.get("heap_peak_bytes").is_some())
+        .then(|| [optional("heap_live_bytes"), optional("heap_peak_bytes")]);
+        Self {
+            name,
+            pid: optional("pid").option().unwrap_or(0),
+            rss_kib: optional("rss_kib"),
+            hwm_kib: optional("hwm_kib"),
+            anon_kib: optional("anon_kib"),
+            threads: optional("threads"),
+            vm_data_kib: optional("vm_data_kib"),
+            vm_swap_kib: optional("vm_swap_kib"),
+            cpu,
+            heap,
+        }
+    }
+}
+
+impl serde::Serialize for StoredProcess {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("anon_kib", &self.anon_kib)?;
+        if let Some(cpu) = &self.cpu {
+            let cpu_pct = (!cpu.cpu_pct.is_nan()).then_some(cpu.cpu_pct);
+            map.serialize_entry("cpu_pct", &cpu_pct)?;
+            map.serialize_entry("cpu_ticks", &cpu.cpu_ticks)?;
+        }
+        if let Some([live, peak]) = &self.heap {
+            map.serialize_entry("heap_live_bytes", live)?;
+            map.serialize_entry("heap_peak_bytes", peak)?;
+        }
+        map.serialize_entry("hwm_kib", &self.hwm_kib)?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("pid", &self.pid)?;
+        map.serialize_entry("rss_kib", &self.rss_kib)?;
+        if let Some(cpu) = &self.cpu {
+            map.serialize_entry("start_ticks", &cpu.start_ticks)?;
+        }
+        map.serialize_entry("threads", &self.threads)?;
+        map.serialize_entry("vm_data_kib", &self.vm_data_kib)?;
+        map.serialize_entry("vm_swap_kib", &self.vm_swap_kib)?;
+        map.end()
+    }
+}
+
+#[cfg(test)]
+impl StoredProcess {
+    fn test_empty(name: &'static str) -> Self {
+        Self {
+            name,
+            pid: 0,
+            rss_kib: StoredOptionalU64::NONE,
+            hwm_kib: StoredOptionalU64::NONE,
+            anon_kib: StoredOptionalU64::NONE,
+            threads: StoredOptionalU64::NONE,
+            vm_data_kib: StoredOptionalU64::NONE,
+            vm_swap_kib: StoredOptionalU64::NONE,
+            cpu: None,
+            heap: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl StoredSample {
+    fn test_default(at: u64, mono_ms: u64) -> Self {
+        Self {
+            at,
+            mono_ms,
+            mem_total_kib: StoredOptionalU64::NONE,
+            mem_available_kib: StoredOptionalU64::NONE,
+            system_conntrack: StoredOptionalU64::NONE,
+            datapath_flows: StoredOptionalU64::NONE,
+            datapath_packets_v4_v6: [StoredOptionalU64::NONE; 2],
+            primary_controller_discovery_signals_received: 0,
+            charged_probes: StoredOptionalU64::NONE,
+            http_records: 0,
+            http_queued: 0,
+            boxes: 0,
+            bindings: 0,
+            plans: 0,
+            observations: 0,
+            active: 0,
+            queued: 0,
+            tasks: 0,
+            snapshots: 0,
+            snapshot_bytes: 0,
+            catalog_bytes: 0,
+            workers_running: 0,
+            workers_live: 0,
+            workers_result_pending: 0,
+            workers_join_pending: 0,
+            worker_oldest_age_ms: StoredOptionalU64::NONE,
+            worker_oldest_type: "",
+            last_measurement_age_ms: StoredOptionalU64::NONE,
+            workers_started: 0,
+            workers_joined: 0,
+            worker_start_failures: 0,
+            worker_join_failures: 0,
+            http_failures: 0,
+            http_bytes: 0,
+            http_records_bytes: 0,
+            http_queue_bytes: 0,
+            http_failure_bytes: 0,
+            http_failure_limit_hits: 0,
+            http_failure_record_limit_hits: 0,
+            http_failure_alloc_failures: 0,
+            http_record_limit_hits: 0,
+            http_record_alloc_failures: 0,
+            http_queue_limit_hits: 0,
+            http_queue_alloc_failures: 0,
+            measurement_limit: 0,
+            measurement_slots: 0,
+            resources_valid: false,
+            cpu_valid: false,
+            cpu_free_pct: StoredOptionalU64::NONE,
+            cpu_usage_pct: StoredOptionalU64::NONE,
+            busiest_core_usage_pct: StoredOptionalU64::NONE,
+            scheduler_cpu_available_millicores: StoredOptionalU64::NONE,
+            discovery_queued: 0,
+            mem_valid: false,
+            scheduler_mem_avail_kib: StoredOptionalU64::NONE,
+            scheduler_mem_total_kib: StoredOptionalU64::NONE,
+            scheduler_mem_reserve_kib: StoredOptionalU64::NONE,
+            conntrack_valid: false,
+            conntrack_count: StoredOptionalU64::NONE,
+            conntrack_max: StoredOptionalU64::NONE,
+            limiter_mask: 0,
+            grow_pending: false,
+            resource_sequence: 0,
+            limit_sequence: 0,
+            limit_age_ms: StoredOptionalU64::NONE,
+            processes: std::array::from_fn(|index| {
+                StoredProcess::test_empty(PROCESS_SPECS[index].name)
+            }),
+        }
+    }
+
+    fn from_test_value(value: &Value, default_at: u64, default_mono: u64) -> Self {
+        let opt =
+            |key: &str| StoredOptionalU64::from_option(value.get(key).and_then(Value::as_u64));
+        let num = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let packets = value
+            .get("datapath_packets_v4_v6")
+            .and_then(Value::as_array);
+        let source_processes = value.get("processes").and_then(Value::as_array);
+        let worker_oldest_type = match value.get("worker_oldest_type").and_then(Value::as_str) {
+            Some(value) => Box::leak(value.to_owned().into_boxed_str()) as &'static str,
+            None => "",
+        };
+        Self {
+            at: value
+                .get("at")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_at),
+            mono_ms: value
+                .get("mono_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_mono),
+            mem_total_kib: opt("mem_total_kib"),
+            mem_available_kib: opt("mem_available_kib"),
+            system_conntrack: opt("system_conntrack"),
+            datapath_flows: opt("datapath_flows"),
+            datapath_packets_v4_v6: std::array::from_fn(|index| {
+                StoredOptionalU64::from_option(
+                    packets
+                        .and_then(|packets| packets.get(index))
+                        .and_then(Value::as_u64),
+                )
+            }),
+            primary_controller_discovery_signals_received: num(
+                "primary_controller_discovery_signals_received",
+            ),
+            charged_probes: opt("charged_probes"),
+            http_records: num("http_records"),
+            http_queued: num("http_queued"),
+            boxes: num("boxes"),
+            bindings: num("bindings"),
+            plans: num("plans"),
+            observations: num("observations"),
+            active: num("active"),
+            queued: num("queued"),
+            tasks: num("tasks"),
+            snapshots: num("snapshots"),
+            snapshot_bytes: num("snapshot_bytes"),
+            catalog_bytes: num("catalog_bytes"),
+            workers_running: num("workers_running"),
+            workers_live: num("workers_live"),
+            workers_result_pending: num("workers_result_pending"),
+            workers_join_pending: num("workers_join_pending"),
+            worker_oldest_age_ms: opt("worker_oldest_age_ms"),
+            worker_oldest_type,
+            last_measurement_age_ms: opt("last_measurement_age_ms"),
+            workers_started: num("workers_started"),
+            workers_joined: num("workers_joined"),
+            worker_start_failures: num("worker_start_failures"),
+            worker_join_failures: num("worker_join_failures"),
+            http_failures: num("http_failures"),
+            http_bytes: num("http_bytes"),
+            http_records_bytes: num("http_records_bytes"),
+            http_queue_bytes: num("http_queue_bytes"),
+            http_failure_bytes: num("http_failure_bytes"),
+            http_failure_limit_hits: num("http_failure_limit_hits"),
+            http_failure_record_limit_hits: num("http_failure_record_limit_hits"),
+            http_failure_alloc_failures: num("http_failure_alloc_failures"),
+            http_record_limit_hits: num("http_record_limit_hits"),
+            http_record_alloc_failures: num("http_record_alloc_failures"),
+            http_queue_limit_hits: num("http_queue_limit_hits"),
+            http_queue_alloc_failures: num("http_queue_alloc_failures"),
+            measurement_limit: num("measurement_limit"),
+            measurement_slots: num("measurement_slots"),
+            resources_valid: flag("resources_valid"),
+            cpu_valid: flag("cpu_valid"),
+            cpu_free_pct: opt("cpu_free_pct"),
+            cpu_usage_pct: opt("cpu_usage_pct"),
+            busiest_core_usage_pct: opt("busiest_core_usage_pct"),
+            scheduler_cpu_available_millicores: opt("scheduler_cpu_available_millicores"),
+            discovery_queued: num("discovery_queued"),
+            mem_valid: flag("mem_valid"),
+            scheduler_mem_avail_kib: opt("scheduler_mem_avail_kib"),
+            scheduler_mem_total_kib: opt("scheduler_mem_total_kib"),
+            scheduler_mem_reserve_kib: opt("scheduler_mem_reserve_kib"),
+            conntrack_valid: flag("conntrack_valid"),
+            conntrack_count: opt("conntrack_count"),
+            conntrack_max: opt("conntrack_max"),
+            limiter_mask: num("limiter_mask") as u32,
+            grow_pending: flag("grow_pending"),
+            resource_sequence: num("resource_sequence"),
+            limit_sequence: num("limit_sequence"),
+            limit_age_ms: opt("limit_age_ms"),
+            processes: std::array::from_fn(|index| {
+                source_processes
+                    .and_then(|processes| processes.get(index))
+                    .map_or_else(
+                        || StoredProcess::test_empty(PROCESS_SPECS[index].name),
+                        |process| StoredProcess::from_value(PROCESS_SPECS[index].name, process),
+                    )
+            }),
+        }
+    }
+}
+
+/// Минутный сэмпл диагностики в компактном виде. JSON собирается только
+/// при записи отчёта или экспорте панелью.
+#[derive(Clone, Debug)]
+struct StoredSample {
+    at: u64,
+    mono_ms: u64,
+    mem_total_kib: StoredOptionalU64,
+    mem_available_kib: StoredOptionalU64,
+    system_conntrack: StoredOptionalU64,
+    datapath_flows: StoredOptionalU64,
+    datapath_packets_v4_v6: [StoredOptionalU64; 2],
+    primary_controller_discovery_signals_received: u64,
+    charged_probes: StoredOptionalU64,
+    http_records: u64,
+    http_queued: u64,
+    boxes: u64,
+    bindings: u64,
+    plans: u64,
+    observations: u64,
+    active: u64,
+    queued: u64,
+    tasks: u64,
+    snapshots: u64,
+    snapshot_bytes: u64,
+    catalog_bytes: u64,
+    workers_running: u64,
+    workers_live: u64,
+    workers_result_pending: u64,
+    workers_join_pending: u64,
+    worker_oldest_age_ms: StoredOptionalU64,
+    worker_oldest_type: &'static str,
+    last_measurement_age_ms: StoredOptionalU64,
+    workers_started: u64,
+    workers_joined: u64,
+    worker_start_failures: u64,
+    worker_join_failures: u64,
+    http_failures: u64,
+    http_bytes: u64,
+    http_records_bytes: u64,
+    http_queue_bytes: u64,
+    http_failure_bytes: u64,
+    http_failure_limit_hits: u64,
+    http_failure_record_limit_hits: u64,
+    http_failure_alloc_failures: u64,
+    http_record_limit_hits: u64,
+    http_record_alloc_failures: u64,
+    http_queue_limit_hits: u64,
+    http_queue_alloc_failures: u64,
+    measurement_limit: u64,
+    measurement_slots: u64,
+    resources_valid: bool,
+    cpu_valid: bool,
+    cpu_free_pct: StoredOptionalU64,
+    cpu_usage_pct: StoredOptionalU64,
+    busiest_core_usage_pct: StoredOptionalU64,
+    scheduler_cpu_available_millicores: StoredOptionalU64,
+    discovery_queued: u64,
+    mem_valid: bool,
+    scheduler_mem_avail_kib: StoredOptionalU64,
+    scheduler_mem_total_kib: StoredOptionalU64,
+    scheduler_mem_reserve_kib: StoredOptionalU64,
+    conntrack_valid: bool,
+    conntrack_count: StoredOptionalU64,
+    conntrack_max: StoredOptionalU64,
+    limiter_mask: u32,
+    grow_pending: bool,
+    resource_sequence: u64,
+    limit_sequence: u64,
+    limit_age_ms: StoredOptionalU64,
+    processes: [StoredProcess; PROCESS_SPECS.len()],
+}
+
+impl serde::Serialize for StoredSample {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("active", &self.active)?;
+        map.serialize_entry("at", &self.at)?;
+        map.serialize_entry("bindings", &self.bindings)?;
+        map.serialize_entry("boxes", &self.boxes)?;
+        map.serialize_entry("busiest_core_usage_pct", &self.busiest_core_usage_pct)?;
+        map.serialize_entry("catalog_bytes", &self.catalog_bytes)?;
+        map.serialize_entry("charged_probes", &self.charged_probes)?;
+        map.serialize_entry("conntrack_count", &self.conntrack_count)?;
+        map.serialize_entry("conntrack_max", &self.conntrack_max)?;
+        map.serialize_entry("conntrack_valid", &self.conntrack_valid)?;
+        map.serialize_entry("cpu_free_pct", &self.cpu_free_pct)?;
+        map.serialize_entry("cpu_usage_pct", &self.cpu_usage_pct)?;
+        map.serialize_entry("cpu_valid", &self.cpu_valid)?;
+        map.serialize_entry("datapath_flows", &self.datapath_flows)?;
+        map.serialize_entry("datapath_packets_v4_v6", &self.datapath_packets_v4_v6)?;
+        map.serialize_entry("discovery_queued", &self.discovery_queued)?;
+        map.serialize_entry("grow_pending", &self.grow_pending)?;
+        map.serialize_entry("http_bytes", &self.http_bytes)?;
+        map.serialize_entry(
+            "http_failure_alloc_failures",
+            &self.http_failure_alloc_failures,
+        )?;
+        map.serialize_entry("http_failure_bytes", &self.http_failure_bytes)?;
+        map.serialize_entry("http_failure_limit_hits", &self.http_failure_limit_hits)?;
+        map.serialize_entry(
+            "http_failure_record_limit_hits",
+            &self.http_failure_record_limit_hits,
+        )?;
+        map.serialize_entry("http_failures", &self.http_failures)?;
+        map.serialize_entry("http_queue_alloc_failures", &self.http_queue_alloc_failures)?;
+        map.serialize_entry("http_queue_bytes", &self.http_queue_bytes)?;
+        map.serialize_entry("http_queue_limit_hits", &self.http_queue_limit_hits)?;
+        map.serialize_entry("http_queued", &self.http_queued)?;
+        map.serialize_entry(
+            "http_record_alloc_failures",
+            &self.http_record_alloc_failures,
+        )?;
+        map.serialize_entry("http_record_limit_hits", &self.http_record_limit_hits)?;
+        map.serialize_entry("http_records", &self.http_records)?;
+        map.serialize_entry("http_records_bytes", &self.http_records_bytes)?;
+        map.serialize_entry("last_measurement_age_ms", &self.last_measurement_age_ms)?;
+        map.serialize_entry("limit_age_ms", &self.limit_age_ms)?;
+        map.serialize_entry(
+            "limit_reason",
+            &limit_reason_values_from(self.resources_valid, self.limiter_mask),
+        )?;
+        map.serialize_entry("limit_sequence", &self.limit_sequence)?;
+        map.serialize_entry("limiter_mask", &self.limiter_mask)?;
+        map.serialize_entry("measurement_limit", &self.measurement_limit)?;
+        map.serialize_entry("measurement_slots", &self.measurement_slots)?;
+        map.serialize_entry("mem_available_kib", &self.mem_available_kib)?;
+        map.serialize_entry("mem_total_kib", &self.mem_total_kib)?;
+        map.serialize_entry("mem_valid", &self.mem_valid)?;
+        map.serialize_entry("mono_ms", &self.mono_ms)?;
+        map.serialize_entry("observations", &self.observations)?;
+        map.serialize_entry("plans", &self.plans)?;
+        map.serialize_entry(
+            "primary_controller_discovery_signals_received",
+            &self.primary_controller_discovery_signals_received,
+        )?;
+        map.serialize_entry("processes", &self.processes)?;
+        map.serialize_entry("queued", &self.queued)?;
+        map.serialize_entry("resource_sequence", &self.resource_sequence)?;
+        map.serialize_entry("resources_valid", &self.resources_valid)?;
+        map.serialize_entry(
+            "scheduler_cpu_available_millicores",
+            &self.scheduler_cpu_available_millicores,
+        )?;
+        map.serialize_entry("scheduler_cpu_reserve_pct", &self.cpu_free_pct)?;
+        map.serialize_entry("scheduler_mem_avail_kib", &self.scheduler_mem_avail_kib)?;
+        map.serialize_entry("scheduler_mem_reserve_kib", &self.scheduler_mem_reserve_kib)?;
+        map.serialize_entry("scheduler_mem_total_kib", &self.scheduler_mem_total_kib)?;
+        map.serialize_entry("snapshot_bytes", &self.snapshot_bytes)?;
+        map.serialize_entry("snapshots", &self.snapshots)?;
+        map.serialize_entry("system_conntrack", &self.system_conntrack)?;
+        map.serialize_entry(
+            "task_states",
+            &task_states_value(self.tasks, self.active, self.queued),
+        )?;
+        map.serialize_entry("tasks", &self.tasks)?;
+        map.serialize_entry("worker_join_failures", &self.worker_join_failures)?;
+        map.serialize_entry("worker_oldest_age_ms", &self.worker_oldest_age_ms)?;
+        map.serialize_entry("worker_oldest_type", &self.worker_oldest_type)?;
+        map.serialize_entry("worker_start_failures", &self.worker_start_failures)?;
+        map.serialize_entry("workers_join_pending", &self.workers_join_pending)?;
+        map.serialize_entry("workers_joined", &self.workers_joined)?;
+        map.serialize_entry("workers_live", &self.workers_live)?;
+        map.serialize_entry("workers_result_pending", &self.workers_result_pending)?;
+        map.serialize_entry("workers_running", &self.workers_running)?;
+        map.serialize_entry("workers_started", &self.workers_started)?;
+        map.end()
+    }
+}
+
 pub struct Recorder {
     dir: PathBuf,
     run_dir: PathBuf,
@@ -770,7 +1239,7 @@ pub struct Recorder {
     voice_rejection_total: u64,
     voice_rejections: VecDeque<VoiceAdmissionSample>,
     client_http: VecDeque<Value>,
-    samples: VecDeque<Box<RawValue>>,
+    samples: VecDeque<StoredSample>,
     limit_total: u64,
     limits: VecDeque<Value>,
     last_counts: Option<Counts>,
@@ -1472,82 +1941,99 @@ impl Recorder {
                 .filter_map(|((_, _, value, _, _), _)| value["flows"].as_u64())
                 .reduce(u64::saturating_add);
             let [mem_total_kib, mem_available_kib] = meminfo(&self.proc_dir);
-            let sample = json!({
-                "at": at,
-                "mono_ms": mono_ms,
-                "mem_total_kib": mem_total_kib,
-                "mem_available_kib": mem_available_kib,
-                "system_conntrack": conntrack_count,
-                "datapath_flows": datapath_flows,
-                "datapath_packets_v4_v6": datapath.each_ref().into_iter().zip(datapath_identity).map(|((_, _, value, fresh, _), identity)| {
-                    (*fresh && identity == Some(true)).then(|| value["nfqueue"]["packets"].as_u64()).flatten()
-                }).collect::<Vec<_>>(),
-                "primary_controller_discovery_signals_received": counts.discovery_signals_received,
-                "charged_probes":counts.charged_probes,
-                "http_records": counts.http_records,
-                "http_queued": counts.http_queued,
-                "boxes": counts.boxes,
-                "bindings": counts.bindings,
-                "plans": counts.plans,
-                "observations": counts.observations,
-                "active": counts.active,
-                "queued": counts.queued,
-                "tasks": counts.tasks,
-                "snapshots": counts.snapshots,
-                "snapshot_bytes": counts.snapshot_bytes,
-                "catalog_bytes": counts.catalog_bytes,
-                "workers_running": counts.workers_running,
-                "workers_live": counts.workers_live,
-                "workers_result_pending": counts.workers_result_pending,
-                "workers_join_pending": counts.workers_join_pending,
-                "worker_oldest_age_ms": counts.worker_oldest_age_ms,
-                "worker_oldest_type": counts.worker_oldest_type,
-                "last_measurement_age_ms": counts.last_measurement_age_ms,
-                "workers_started": counts.workers_started,
-                "workers_joined": counts.workers_joined,
-                "worker_start_failures": counts.worker_start_failures,
-                "worker_join_failures": counts.worker_join_failures,
-                "http_failures": counts.http_failures,
-                "http_bytes": counts.http_bytes,
-                "http_records_bytes": counts.http_records_bytes,
-                "http_queue_bytes": counts.http_queue_bytes,
-                "http_failure_bytes": counts.http_failure_bytes,
-                "http_failure_limit_hits": counts.http_failure_limit_hits,
-                "http_failure_record_limit_hits": counts.http_failure_record_limit_hits,
-                "http_failure_alloc_failures": counts.http_failure_alloc_failures,
-                "http_record_limit_hits": counts.http_record_limit_hits,
-                "http_record_alloc_failures": counts.http_record_alloc_failures,
-                "http_queue_limit_hits": counts.http_queue_limit_hits,
-                "http_queue_alloc_failures": counts.http_queue_alloc_failures,
-                "measurement_limit": counts.measurement_limit,
-                "measurement_slots": counts.measurement_slots,
-                "resources_valid": counts.resources_valid,
-                "cpu_valid": counts.cpu_valid,
-                "cpu_free_pct": counts.cpu_free_pct,
-                "cpu_usage_pct": counts.cpu_usage_pct,
-                "busiest_core_usage_pct": counts.busiest_core_usage_pct,
-                "scheduler_cpu_reserve_pct": counts.cpu_free_pct,
-                "scheduler_cpu_available_millicores": counts.scheduler_cpu_available_millicores,
-                "discovery_queued": counts.discovery_queued,
-                "mem_valid": counts.mem_valid,
-                "scheduler_mem_avail_kib": counts.mem_valid.then_some(counts.mem_avail_kb),
-                "scheduler_mem_total_kib": counts.mem_valid.then_some(counts.mem_total_kb),
-                "scheduler_mem_reserve_kib": counts.mem_valid.then_some(counts.mem_reserve_kb),
-                "conntrack_valid": counts.conntrack_valid,
-                "conntrack_count": counts.conntrack_valid.then_some(counts.conntrack_count),
-                "conntrack_max": counts.conntrack_valid.then_some(counts.conntrack_max),
-                "limiter_mask": counts.limiter_mask,
-                "grow_pending": counts.grow_pending,
-                "resource_sequence": counts.resource_sequence,
-                "limit_sequence": counts.limit_sequence,
-                "limit_age_ms": limit_age_ms,
-                "task_states": task_states_json(&counts),
-                "limit_reason": limit_reason_values(&counts),
-                "processes": processes,
+            let datapath_packets_v4_v6 = std::array::from_fn(|index| {
+                let (_, _, value, fresh, _) = &datapath[index];
+                (*fresh && datapath_identity[index] == Some(true))
+                    .then(|| value["nfqueue"]["packets"].as_u64())
+                    .flatten()
+            })
+            .map(StoredOptionalU64::from_option);
+            let sample_processes = std::array::from_fn(|index| {
+                StoredProcess::from_value(PROCESS_SPECS[index].name, &processes[index])
             });
-            let Ok(sample) = serde_json::value::to_raw_value(&sample) else {
-                self.record_write_error("serialize", 0);
-                return;
+            let sample = StoredSample {
+                at,
+                mono_ms,
+                mem_total_kib: StoredOptionalU64::from_option(mem_total_kib),
+                mem_available_kib: StoredOptionalU64::from_option(mem_available_kib),
+                system_conntrack: StoredOptionalU64::from_option(conntrack_count),
+                datapath_flows: StoredOptionalU64::from_option(datapath_flows),
+                datapath_packets_v4_v6,
+                primary_controller_discovery_signals_received: counts.discovery_signals_received,
+                charged_probes: StoredOptionalU64::from_option(counts.charged_probes),
+                http_records: counts.http_records as u64,
+                http_queued: counts.http_queued as u64,
+                boxes: counts.boxes as u64,
+                bindings: counts.bindings as u64,
+                plans: counts.plans as u64,
+                observations: counts.observations as u64,
+                active: counts.active as u64,
+                queued: counts.queued as u64,
+                tasks: counts.tasks as u64,
+                snapshots: counts.snapshots as u64,
+                snapshot_bytes: counts.snapshot_bytes,
+                catalog_bytes: counts.catalog_bytes,
+                workers_running: counts.workers_running,
+                workers_live: counts.workers_live,
+                workers_result_pending: counts.workers_result_pending,
+                workers_join_pending: counts.workers_join_pending,
+                worker_oldest_age_ms: StoredOptionalU64::from_option(counts.worker_oldest_age_ms),
+                worker_oldest_type: counts.worker_oldest_type,
+                last_measurement_age_ms: StoredOptionalU64::from_option(
+                    counts.last_measurement_age_ms,
+                ),
+                workers_started: counts.workers_started,
+                workers_joined: counts.workers_joined,
+                worker_start_failures: counts.worker_start_failures,
+                worker_join_failures: counts.worker_join_failures,
+                http_failures: counts.http_failures,
+                http_bytes: counts.http_bytes,
+                http_records_bytes: counts.http_records_bytes,
+                http_queue_bytes: counts.http_queue_bytes,
+                http_failure_bytes: counts.http_failure_bytes,
+                http_failure_limit_hits: counts.http_failure_limit_hits,
+                http_failure_record_limit_hits: counts.http_failure_record_limit_hits,
+                http_failure_alloc_failures: counts.http_failure_alloc_failures,
+                http_record_limit_hits: counts.http_record_limit_hits,
+                http_record_alloc_failures: counts.http_record_alloc_failures,
+                http_queue_limit_hits: counts.http_queue_limit_hits,
+                http_queue_alloc_failures: counts.http_queue_alloc_failures,
+                measurement_limit: counts.measurement_limit,
+                measurement_slots: counts.measurement_slots,
+                resources_valid: counts.resources_valid,
+                cpu_valid: counts.cpu_valid,
+                cpu_free_pct: StoredOptionalU64::from_option(counts.cpu_free_pct),
+                cpu_usage_pct: StoredOptionalU64::from_option(counts.cpu_usage_pct),
+                busiest_core_usage_pct: StoredOptionalU64::from_option(
+                    counts.busiest_core_usage_pct,
+                ),
+                scheduler_cpu_available_millicores: StoredOptionalU64::from_option(
+                    counts.scheduler_cpu_available_millicores,
+                ),
+                discovery_queued: counts.discovery_queued as u64,
+                mem_valid: counts.mem_valid,
+                scheduler_mem_avail_kib: StoredOptionalU64::from_option(
+                    counts.mem_valid.then_some(counts.mem_avail_kb),
+                ),
+                scheduler_mem_total_kib: StoredOptionalU64::from_option(
+                    counts.mem_valid.then_some(counts.mem_total_kb),
+                ),
+                scheduler_mem_reserve_kib: StoredOptionalU64::from_option(
+                    counts.mem_valid.then_some(counts.mem_reserve_kb),
+                ),
+                conntrack_valid: counts.conntrack_valid,
+                conntrack_count: StoredOptionalU64::from_option(
+                    counts.conntrack_valid.then_some(counts.conntrack_count),
+                ),
+                conntrack_max: StoredOptionalU64::from_option(
+                    counts.conntrack_valid.then_some(counts.conntrack_max),
+                ),
+                limiter_mask: counts.limiter_mask,
+                grow_pending: counts.grow_pending,
+                resource_sequence: counts.resource_sequence,
+                limit_sequence: counts.limit_sequence,
+                limit_age_ms: StoredOptionalU64::from_option(limit_age_ms),
+                processes: sample_processes,
             };
             if self.samples.len() == SAMPLE_CAPACITY {
                 self.samples.pop_front();
@@ -1672,7 +2158,11 @@ impl Recorder {
                 "meta_verification": state.and_then(evidence::meta_result),
                 "client_http": self.client_http,
                 "collector_storage": {
-                    "compacted_sample_bytes": self.samples.iter().map(|row| row.get().len()).sum::<usize>(),
+                    "compacted_sample_bytes": self
+                        .samples
+                        .iter()
+                        .map(|sample| report::serialized_size(sample).unwrap_or(0))
+                        .sum::<usize>(),
                     "memory_history_capacity_bytes": self.memory_history.capacity() * size_of::<MemoryRow>(),
                 },
             },
@@ -1816,30 +2306,32 @@ fn compact_count(count: u64) -> u8 {
 }
 
 fn limit_reason_values(counts: &Counts) -> Vec<&'static str> {
+    limit_reason_values_from(counts.resources_valid, counts.limiter_mask)
+}
+
+fn limit_reason_values_from(resources_valid: bool, limiter_mask: u32) -> Vec<&'static str> {
     let mut reasons = Vec::new();
-    if !counts.resources_valid {
+    if !resources_valid {
         reasons.push("resource-data-unavailable");
-    } else if counts.limiter_mask == 0 {
+    } else if limiter_mask == 0 {
         reasons.push("no-current-resource-limit");
     }
-    if counts.limiter_mask & 1 != 0 {
+    if limiter_mask & 1 != 0 {
         reasons.push("cpu");
     }
-    if counts.limiter_mask & 2 != 0 {
+    if limiter_mask & 2 != 0 {
         reasons.push("memory");
     }
-    if counts.limiter_mask & 4 != 0 {
+    if limiter_mask & 4 != 0 {
         reasons.push("conntrack");
     }
-    if counts.limiter_mask & 8 != 0 {
+    if limiter_mask & 8 != 0 {
         reasons.push("slots");
     }
-    if counts.limiter_mask & u32::from(crate::r2o_resource_limit::R2O_MEASUREMENT_LIMIT_NFQUEUE)
-        != 0
-    {
+    if limiter_mask & u32::from(crate::r2o_resource_limit::R2O_MEASUREMENT_LIMIT_NFQUEUE) != 0 {
         reasons.push("nfqueue");
     }
-    if counts.limiter_mask & u32::from(crate::r2o_resource_limit::R2O_MEASUREMENT_LIMIT_IRQ) != 0 {
+    if limiter_mask & u32::from(crate::r2o_resource_limit::R2O_MEASUREMENT_LIMIT_IRQ) != 0 {
         reasons.push("irq");
     }
     reasons
@@ -1870,20 +2362,16 @@ fn limit_event_json(at: u64, mono_ms: u64, counts: &Counts) -> Value {
     })
 }
 
-fn task_states_json(counts: &Counts) -> Value {
+fn task_states_value(tasks: u64, active: u64, queued: u64) -> Value {
     let mut states = serde_json::Map::new();
     for name in TASK_STATE_NAMES {
-        states.insert(name.to_owned(), json!(0));
+        states.insert(name.to_owned(), json!(0_u64));
     }
-    states.insert("queued".into(), json!(counts.queued));
-    states.insert("planning".into(), json!(counts.active));
+    states.insert("queued".into(), json!(queued));
+    states.insert("planning".into(), json!(active));
     states.insert(
         "free".into(),
-        json!(
-            counts
-                .tasks
-                .saturating_sub(counts.active.saturating_add(counts.queued))
-        ),
+        json!(tasks.saturating_sub(active.saturating_add(queued))),
     );
     Value::Object(states)
 }
@@ -3083,6 +3571,140 @@ mod tests {
         assert_eq!(process["pid"], 321);
         assert_eq!(process["rss_kib"], 2048);
         recorder.remove_test_dir(root);
+    }
+
+    #[test]
+    fn compact_sample_serializes_the_same_report_fields() {
+        use super::StoredSample;
+
+        let mut sample = StoredSample::test_default(123, 456_000);
+        sample.tasks = 5;
+        sample.active = 2;
+        sample.queued = 1;
+        sample.resources_valid = true;
+        sample.limiter_mask = 3;
+        sample.datapath_packets_v4_v6 = [
+            super::StoredOptionalU64::from_option(Some(7)),
+            super::StoredOptionalU64::NONE,
+        ];
+        let value = serde_json::to_value(&sample).unwrap();
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected = [
+            "active",
+            "at",
+            "bindings",
+            "boxes",
+            "busiest_core_usage_pct",
+            "catalog_bytes",
+            "charged_probes",
+            "conntrack_count",
+            "conntrack_max",
+            "conntrack_valid",
+            "cpu_free_pct",
+            "cpu_usage_pct",
+            "cpu_valid",
+            "datapath_flows",
+            "datapath_packets_v4_v6",
+            "discovery_queued",
+            "grow_pending",
+            "http_bytes",
+            "http_failure_alloc_failures",
+            "http_failure_bytes",
+            "http_failure_limit_hits",
+            "http_failure_record_limit_hits",
+            "http_failures",
+            "http_queue_alloc_failures",
+            "http_queue_bytes",
+            "http_queue_limit_hits",
+            "http_queued",
+            "http_record_alloc_failures",
+            "http_record_limit_hits",
+            "http_records",
+            "http_records_bytes",
+            "last_measurement_age_ms",
+            "limit_age_ms",
+            "limit_reason",
+            "limit_sequence",
+            "limiter_mask",
+            "measurement_limit",
+            "measurement_slots",
+            "mem_available_kib",
+            "mem_total_kib",
+            "mem_valid",
+            "mono_ms",
+            "observations",
+            "plans",
+            "primary_controller_discovery_signals_received",
+            "processes",
+            "queued",
+            "resource_sequence",
+            "resources_valid",
+            "scheduler_cpu_available_millicores",
+            "scheduler_cpu_reserve_pct",
+            "scheduler_mem_avail_kib",
+            "scheduler_mem_reserve_kib",
+            "scheduler_mem_total_kib",
+            "snapshot_bytes",
+            "snapshots",
+            "system_conntrack",
+            "task_states",
+            "tasks",
+            "worker_join_failures",
+            "worker_oldest_age_ms",
+            "worker_oldest_type",
+            "worker_start_failures",
+            "workers_join_pending",
+            "workers_joined",
+            "workers_live",
+            "workers_result_pending",
+            "workers_running",
+            "workers_started",
+        ];
+        assert_eq!(keys, expected);
+        assert_eq!(value["at"], 123);
+        assert_eq!(value["mono_ms"], 456_000);
+        assert_eq!(
+            value["datapath_packets_v4_v6"],
+            serde_json::json!([7, null])
+        );
+        assert_eq!(value["task_states"]["free"], 2);
+        assert_eq!(value["task_states"]["planning"], 2);
+        assert_eq!(value["task_states"]["queued"], 1);
+        assert_eq!(
+            value["task_states"].as_object().unwrap().len(),
+            super::TASK_STATE_NAMES.len()
+        );
+        assert_eq!(value["limit_reason"], serde_json::json!(["cpu", "memory"]));
+        assert_eq!(value["scheduler_cpu_reserve_pct"], value["cpu_free_pct"]);
+        let process = &value["processes"][0];
+        assert_eq!(
+            process
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "anon_kib",
+                "hwm_kib",
+                "name",
+                "pid",
+                "rss_kib",
+                "threads",
+                "vm_data_kib",
+                "vm_swap_kib",
+            ]
+        );
+        assert_eq!(process["name"], super::PROCESS_SPECS[0].name);
+        assert_eq!(
+            super::report::serialized_size(&sample).unwrap(),
+            serde_json::to_string(&sample).unwrap().len()
+        );
     }
 
     #[cfg(target_os = "linux")]

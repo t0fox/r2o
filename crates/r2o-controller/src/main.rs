@@ -199,7 +199,7 @@ fn install_r2o_controller_signal_handlers() -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 
 #[cfg(unix)]
 use r2o_controller::diagnostics::VoiceAdmissionRejection;
@@ -211,6 +211,45 @@ use std::sync::Arc;
 
 #[cfg(unix)]
 use std::thread::JoinHandle;
+
+/// Обёртка доступа к каталогу: для `Arc<Catalog>` изменяемая ссылка
+/// материализует COW-копию только в момент реальной записи.
+#[cfg(unix)]
+trait R2oCatalogTarget {
+    fn r2o_catalog(&self) -> &Catalog;
+    fn r2o_catalog_mut(&mut self) -> &mut Catalog;
+    fn r2o_catalog_replace(&mut self, catalog: Catalog);
+}
+
+#[cfg(unix)]
+impl R2oCatalogTarget for Catalog {
+    fn r2o_catalog(&self) -> &Catalog {
+        self
+    }
+
+    fn r2o_catalog_mut(&mut self) -> &mut Catalog {
+        self
+    }
+
+    fn r2o_catalog_replace(&mut self, catalog: Catalog) {
+        *self = catalog;
+    }
+}
+
+#[cfg(unix)]
+impl R2oCatalogTarget for Arc<Catalog> {
+    fn r2o_catalog(&self) -> &Catalog {
+        self
+    }
+
+    fn r2o_catalog_mut(&mut self) -> &mut Catalog {
+        Arc::make_mut(self)
+    }
+
+    fn r2o_catalog_replace(&mut self, catalog: Catalog) {
+        *self = Arc::new(catalog);
+    }
+}
 
 #[cfg(unix)]
 const MAX_PENDING_EVENTS: usize = 512;
@@ -2283,7 +2322,7 @@ fn apply_catalog(socket_path: PathBuf, catalog_path: PathBuf) -> Result<(), Box<
     let mut area_sequence = 0;
     let mut installed_areas = Vec::new();
     let mut cursor = CatalogSyncCursor::from_compiled_after(
-        compiled,
+        &compiled,
         &mut area_sequence,
         &mut installed_areas,
         &[],
@@ -2380,6 +2419,149 @@ fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::cata
 }
 
 #[cfg(unix)]
+struct R2oPreparedServeCatalog {
+    _serving_lock: CatalogLock,
+    catalog_path: PathBuf,
+    initial: R2oSharedInitialCatalog,
+}
+
+#[cfg(unix)]
+struct R2oInitialCatalogCompilation {
+    send_cap: usize,
+    catalog: Arc<Catalog>,
+    compiled: Arc<CompiledCatalog>,
+}
+
+#[cfg(unix)]
+struct R2oInitialCatalogState {
+    catalog: Option<Arc<Catalog>>,
+    compiled: Option<R2oInitialCatalogCompilation>,
+    remaining: usize,
+}
+
+#[cfg(unix)]
+type R2oSharedInitialCatalog = Arc<std::sync::Mutex<R2oInitialCatalogState>>;
+
+/// Освобождает место семьи в общем кэше начальной компиляции даже при
+/// ранней ошибке подключения или компиляции.
+#[cfg(unix)]
+struct R2oInitialCatalogLease {
+    initial: R2oSharedInitialCatalog,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl R2oInitialCatalogLease {
+    fn new(initial: R2oSharedInitialCatalog) -> Self {
+        Self {
+            initial,
+            armed: true,
+        }
+    }
+
+    fn finish_locked(&mut self, state: &mut R2oInitialCatalogState) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        state.remaining = state.remaining.saturating_sub(1);
+        if state.remaining == 0 {
+            state.compiled = None;
+            state.catalog = None;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for R2oInitialCatalogLease {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let initial = Arc::clone(&self.initial);
+        let mut state = initial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.finish_locked(&mut state);
+    }
+}
+
+#[cfg(unix)]
+fn r2o_prepare_serve_catalog(
+    catalog_path: &Path,
+    families: usize,
+) -> Result<R2oPreparedServeCatalog, Box<dyn Error>> {
+    install_r2o_controller_signal_handlers()?;
+    let serving_lock = saved_state::lock_for_service(catalog_path)?;
+    r2o_first_syn_zones_init(catalog_path);
+    load_exclusions(catalog_path)?;
+    // Отсутствие каталога — первый запуск, а не отказ;
+    // битый существующий файл — отказ с причиной.
+    let catalog = match load_catalog_for_service(catalog_path) {
+        Ok(catalog) => catalog,
+        Err(_error) if !catalog_path.exists() => {
+            println!(
+                "r2o-controller: каталога {} нет — начинаю с пустого",
+                catalog_path.display()
+            );
+            Catalog::default()
+        }
+        Err(error) => {
+            return Err(
+                format!("каталог {} не разобрался: {error}", catalog_path.display()).into(),
+            );
+        }
+    };
+    Ok(R2oPreparedServeCatalog {
+        _serving_lock: serving_lock,
+        catalog_path: catalog_path.to_path_buf(),
+        initial: Arc::new(std::sync::Mutex::new(R2oInitialCatalogState {
+            catalog: Some(Arc::new(catalog)),
+            compiled: None,
+            remaining: families.max(1),
+        })),
+    })
+}
+
+#[cfg(unix)]
+fn r2o_family_initial_catalog(
+    prepared: &R2oPreparedServeCatalog,
+    send_cap: usize,
+    lease: &mut R2oInitialCatalogLease,
+) -> Result<(Arc<Catalog>, Arc<CompiledCatalog>), Box<dyn Error>> {
+    let mut state = prepared
+        .initial
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (catalog, compiled) = if let Some(entry) = state
+        .compiled
+        .as_ref()
+        .filter(|entry| entry.send_cap == send_cap)
+    {
+        // Одинаковый лимит отправки позволяет семьям делить готовый снимок без перекомпиляции.
+        (Arc::clone(&entry.catalog), Arc::clone(&entry.compiled))
+    } else {
+        let Some(base) = state.catalog.as_ref().cloned() else {
+            return Err("начальный каталог уже освобождён".into());
+        };
+        let (catalog, compiled) =
+            catalog_commands_for_runtime(&prepared.catalog_path, base.as_ref(), send_cap)?;
+        let catalog = Arc::new(catalog);
+        let compiled = Arc::new(compiled);
+        if state.compiled.is_none() {
+            state.compiled = Some(R2oInitialCatalogCompilation {
+                send_cap,
+                catalog: Arc::clone(&catalog),
+                compiled: Arc::clone(&compiled),
+            });
+        }
+        (catalog, compiled)
+    };
+    lease.finish_locked(&mut state);
+    Ok((catalog, compiled))
+}
+
+#[cfg(unix)]
 fn serve_catalog(
     socket_path: PathBuf,
     catalog_path: PathBuf,
@@ -2387,8 +2569,21 @@ fn serve_catalog(
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
     ipv6: Option<bool>,
 ) -> Result<(), Box<dyn Error>> {
+    let prepared = r2o_prepare_serve_catalog(&catalog_path, 1)?;
+    serve_catalog_prepared(socket_path, &prepared, options, measurement_gate, ipv6)
+}
+
+#[cfg(unix)]
+fn serve_catalog_prepared(
+    socket_path: PathBuf,
+    prepared: &R2oPreparedServeCatalog,
+    options: ServeCliOptions,
+    measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
+    ipv6: Option<bool>,
+) -> Result<(), Box<dyn Error>> {
     use std::io::Write;
 
+    let mut initial_lease = R2oInitialCatalogLease::new(Arc::clone(&prepared.initial));
     let ServeCliOptions {
         discover,
         mark,
@@ -2396,10 +2591,7 @@ fn serve_catalog(
         live_path,
         no_diagnostics,
     } = options;
-    install_r2o_controller_signal_handlers()?;
-    let _saved_state = saved_state::lock_for_service(&catalog_path)?;
-    r2o_first_syn_zones_init(&catalog_path);
-    load_exclusions(&catalog_path)?;
+    let catalog_path = prepared.catalog_path.clone();
     let (mark, measure_mark) = r2o_serve_probe_marks(mark, measure_mark);
     let dns_endpoints = if discover {
         let ipv6 = ipv6.or_else(
@@ -2422,32 +2614,15 @@ fn serve_catalog(
     } else {
         Vec::new()
     };
-    // Отсутствие каталога — первый запуск, а не отказ;
-    // битый существующий файл — отказ с причиной.
-    let catalog = match load_catalog_for_service(&catalog_path) {
-        Ok(catalog) => catalog,
-        Err(_error) if !catalog_path.exists() => {
-            println!(
-                "r2o-controller: каталога {} нет — начинаю с пустого",
-                catalog_path.display()
-            );
-            Catalog::default()
-        }
-        Err(error) => {
-            return Err(
-                format!("каталог {} не разобрался: {error}", catalog_path.display()).into(),
-            );
-        }
-    };
     // После подключения датапат уже может прислать событие первого SYN.
     let first_syn_candidate = (discover && r2o_control_wire() == control::WireProfile::V48)
         .then(|| r2o_syn_probe_candidate(0, false))
         .flatten();
     let mut client = ControlClient::connect_serve(socket_path.clone())?;
-    let (catalog, compiled) = catalog_commands_for_runtime(
-        &catalog_path,
-        &catalog,
+    let (catalog, compiled) = r2o_family_initial_catalog(
+        prepared,
         client.send_cap.load(Ordering::Relaxed),
+        &mut initial_lease,
     )?;
     println!(
         "каталог загружен: команд {}, пропущено неподдерживаемых {}; применение идёт порциями; {}",
@@ -2464,7 +2639,7 @@ fn serve_catalog(
     r2o_install_http_plans(&mut client, &catalog_path);
     let https_cache_path = catalog_path.with_file_name("https-cache.json");
     let active_groups = HashSet::new();
-    let live_catalog = Some((catalog.clone(), catalog_path.clone()));
+    let live_catalog = Some((Arc::clone(&catalog), catalog_path.clone()));
     // Строка запуска печатается после загрузки каталога,
     // приветствия и установки сохранённых планов — перед циклом.
     println!(
@@ -2476,7 +2651,7 @@ fn serve_catalog(
     );
     std::io::stdout().flush()?;
     let result = client.watch_events(
-        discover.then_some((catalog, catalog_path.clone(), measure_mark)),
+        discover.then(|| (Arc::clone(&catalog), catalog_path.clone(), measure_mark)),
         Some(https_cache_path),
         measure_mark,
         mark,
@@ -2496,20 +2671,34 @@ fn serve_catalog(
 
 #[cfg(unix)]
 fn serve_catalog_both(options: ServeBothOptions) -> Result<(), Box<dyn Error>> {
-    let dual_stack = options.serve4.is_some() && options.serve6.is_some();
+    let ServeBothOptions {
+        serve4,
+        serve6,
+        catalog: catalog_path,
+        discover,
+        mark,
+        measure_mark,
+        live4,
+        live6,
+    } = options;
+    let dual_stack = serve4.is_some() && serve6.is_some();
+    let families = usize::from(serve4.is_some()) + usize::from(serve6.is_some());
     let gate = r2o_new_measurement_gate();
+    // Общий каталог готовится один раз до запуска семейных обработчиков:
+    // при первом изменении каждое семейство получит свою COW-копию.
+    let prepared = Arc::new(r2o_prepare_serve_catalog(&catalog_path, families)?);
     let handles: Vec<_> = [
-        ("IPv4", options.serve4, options.live4, false),
-        ("IPv6", options.serve6, options.live6, dual_stack),
+        ("IPv4", serve4, live4, false),
+        ("IPv6", serve6, live6, dual_stack),
     ]
     .into_iter()
     .filter_map(|(name, socket, live_path, no_diagnostics)| {
         let socket = socket?;
-        let catalog = options.catalog.clone();
+        let prepared = Arc::clone(&prepared);
         let opts = ServeCliOptions {
-            discover: options.discover,
-            mark: options.mark,
-            measure_mark: options.measure_mark,
+            discover,
+            mark,
+            measure_mark,
             live_path,
             no_diagnostics,
         };
@@ -2519,8 +2708,9 @@ fn serve_catalog_both(options: ServeBothOptions) -> Result<(), Box<dyn Error>> {
             gate.clone()
         };
         Some(std::thread::spawn(move || {
-            let result = serve_catalog(socket, catalog, opts, gate, Some(name == "IPv6"))
-                .map_err(|error| error.to_string());
+            let result =
+                serve_catalog_prepared(socket, &prepared, opts, gate, Some(name == "IPv6"))
+                    .map_err(|error| error.to_string());
             (name, result)
         }))
     })
@@ -2606,6 +2796,7 @@ impl R2oCatalogPersistence {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    #[cfg(test)]
     fn persist_due(
         &mut self,
         catalog: &mut Catalog,
@@ -2624,6 +2815,25 @@ impl R2oCatalogPersistence {
         Ok(true)
     }
 
+    fn persist_due_shared(
+        &mut self,
+        catalog: &mut Arc<Catalog>,
+        path: &Path,
+        now: std::time::Instant,
+        wall_now: i64,
+    ) -> Result<bool, Box<dyn Error>> {
+        if now.saturating_duration_since(self.last_save) < R2O_CATALOG_SAVE_INTERVAL {
+            return Ok(false);
+        }
+        self.last_save = now;
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.persist_shared(catalog, path, wall_now)?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
     fn persist_on_shutdown(
         &mut self,
         catalog: &mut Catalog,
@@ -2634,6 +2844,19 @@ impl R2oCatalogPersistence {
             return Ok(false);
         }
         self.persist(catalog, path, wall_now)?;
+        Ok(true)
+    }
+
+    fn persist_on_shutdown_shared(
+        &mut self,
+        catalog: &mut Arc<Catalog>,
+        path: &Path,
+        wall_now: i64,
+    ) -> Result<bool, Box<dyn Error>> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.persist_shared(catalog, path, wall_now)?;
         Ok(true)
     }
 
@@ -2652,6 +2875,31 @@ impl R2oCatalogPersistence {
         }
         *catalog = merged;
         let snapshot = Arc::new(catalog.clone());
+        self.base_catalog = Arc::clone(&snapshot);
+        *self
+            .catalog_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn persist_shared(
+        &mut self,
+        catalog: &mut Arc<Catalog>,
+        path: &Path,
+        wall_now: i64,
+    ) -> Result<(), Box<dyn Error>> {
+        let (_lock, latest) = locked_catalog(path, catalog.as_ref())?;
+        let mut merged =
+            Catalog::merge_concurrent_changes(&self.base_catalog, catalog.as_ref(), &latest)?;
+        prune_excluded(&mut merged)?;
+        merged.save_atomic(path, wall_now)?;
+        if merged != *catalog.as_ref() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        let snapshot = Arc::new(merged);
+        *catalog = Arc::clone(&snapshot);
         self.base_catalog = Arc::clone(&snapshot);
         *self
             .catalog_snapshot
@@ -2796,6 +3044,28 @@ fn persist_catalog_update(
 }
 
 #[cfg(unix)]
+fn persist_shared_catalog_update(
+    catalog: &Arc<Catalog>,
+    path: &Path,
+    now: i64,
+    persistence: Option<&mut R2oCatalogPersistence>,
+) -> Result<(), Box<dyn Error>> {
+    // C `hs_changed`: подтверждённые HTTP-планы пишутся рядом с каталогом.
+    r2o_write_http_plans(path, catalog.as_ref(), now);
+    if let Some(persistence) = persistence {
+        persistence.mark_dirty();
+        *persistence
+            .catalog_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(catalog);
+        Ok(())
+    } else {
+        catalog.save_atomic(path, now)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 fn locked_catalog_for_persistence(
     path: &Path,
     fallback: &Catalog,
@@ -2922,21 +3192,22 @@ fn r2o_discovery_record_network_whitelist(
 }
 
 #[cfg(unix)]
-fn r2o_apply_network_whitelist_update(
-    catalog: &mut Catalog,
+fn r2o_apply_network_whitelist_update<C: R2oCatalogTarget + ?Sized>(
+    catalog: &mut C,
     path: &Path,
     update: &R2oNetworkWhitelistUpdate,
     now: i64,
     persistence: Option<&mut R2oCatalogPersistence>,
 ) -> Result<(), Box<dyn Error>> {
-    let (_lock, previous) = locked_catalog_for_persistence(path, catalog, persistence.as_deref())?;
+    let (_lock, previous) =
+        locked_catalog_for_persistence(path, catalog.r2o_catalog(), persistence.as_deref())?;
     let mut updated = previous;
     let network = updated
         .network_whitelist
         .get_or_insert_with(r2o_controller::catalog::NetworkWhitelist::default);
     r2o_update_network_whitelist(network, update, now.max(1));
     persist_catalog_update(&updated, path, now.max(1), persistence)?;
-    *catalog = updated;
+    *catalog.r2o_catalog_mut() = updated;
     Ok(())
 }
 
@@ -5293,8 +5564,8 @@ fn r2o_discovery_delete_commands(
 }
 
 #[cfg(unix)]
-fn r2o_catalog_mark_flow_unfit(
-    catalog: &mut Catalog,
+fn r2o_catalog_mark_flow_unfit<C: R2oCatalogTarget + ?Sized>(
+    catalog: &mut C,
     target: &r2o_controller::discovery::DiscoveryTarget,
     plan_id: &[u8; 16],
     tcp_profile: u8,
@@ -5304,6 +5575,7 @@ fn r2o_catalog_mark_flow_unfit(
     let marked_at = now.max(1);
     let mut marked = 0;
     let mut waiting = 0;
+    let catalog = catalog.r2o_catalog_mut();
     for box_record in &mut catalog.boxes {
         for binding in &mut box_record.bindings {
             if !binding.enabled
@@ -8074,7 +8346,7 @@ impl CatalogSyncCursor {
         // Тестам и одиночным сборкам базовый [25] не нужен как отдельная
         // команда: production-путь передаёт реальный последний список.
         Self::from_compiled_after(
-            compiled,
+            &compiled,
             area_sequence,
             installed_areas,
             &[R2O_TCP_STALL_FIELD_BUDGET],
@@ -8082,7 +8354,7 @@ impl CatalogSyncCursor {
     }
 
     fn from_compiled_after(
-        compiled: CompiledCatalog,
+        compiled: &CompiledCatalog,
         area_sequence: &mut u64,
         installed_areas: &mut [InstalledCatalogArea],
         stall_budgets_sent: &[u16],
@@ -8090,7 +8362,8 @@ impl CatalogSyncCursor {
         let started_at = std::time::Instant::now();
         let groups = compiled
             .group_commands
-            .into_iter()
+            .iter()
+            .map(|(index, group)| (*index, group.clone()))
             .collect::<HashMap<_, _>>();
         let mut desired_areas = HashSet::new();
         for (index, (_, command)) in compiled.commands.iter().enumerate() {
@@ -8100,9 +8373,10 @@ impl CatalogSyncCursor {
         }
         let mut pending = VecDeque::new();
         let mut stale_deletes_queued = false;
-        for operation in compiled.install_order {
+        for operation in &compiled.install_order {
             match operation {
                 CatalogInstallOp::Command(index) => {
+                    let index = *index;
                     let (host, command) = compiled
                         .commands
                         .get(index)
@@ -8162,8 +8436,8 @@ impl CatalogSyncCursor {
                 }
                 CatalogInstallOp::CleanupName { host, command } => {
                     pending.push_back(PendingCatalogSyncCommand {
-                        host,
-                        command,
+                        host: host.clone(),
+                        command: command.clone(),
                         group: None,
                         area_action: None,
                         expected_ack: None,
@@ -11023,9 +11297,9 @@ fn r2o_ipv4_preference_applies(
 }
 
 #[cfg(unix)]
-fn r2o_early_tcp_install_probe(
+fn r2o_early_tcp_install_probe<C: R2oCatalogTarget + ?Sized>(
     client: &mut ControlClient,
-    catalog: &mut Catalog,
+    catalog: &mut C,
     catalog_path: &std::path::Path,
     persistence: Option<&mut R2oCatalogPersistence>,
     host: &str,
@@ -11087,9 +11361,9 @@ fn r2o_early_tcp_install_probe(
 }
 
 #[cfg(unix)]
-fn r2o_early_tcp_delete_probe(
+fn r2o_early_tcp_delete_probe<C: R2oCatalogTarget + ?Sized>(
     client: &mut ControlClient,
-    catalog: &mut Catalog,
+    catalog: &mut C,
     catalog_path: &std::path::Path,
     persistence: Option<&mut R2oCatalogPersistence>,
     host: &str,
@@ -11117,10 +11391,10 @@ fn r2o_early_tcp_delete_probe(
 }
 
 #[cfg(unix)]
-fn r2o_early_tcp_start(
+fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
     client: &mut ControlClient,
     event: &control::R2oEarlyTcpEvent,
-    catalog: &mut Catalog,
+    catalog: &mut C,
     catalog_path: &std::path::Path,
     mut persistence: Option<&mut R2oCatalogPersistence>,
     state: &mut R2oEarlyTcpState,
@@ -11168,7 +11442,7 @@ fn r2o_early_tcp_start(
         r2o_early_tcp_release(client, &event.key, false);
         return;
     }
-    let Some(candidate) = r2o_early_tcp_candidate(catalog, &host, server) else {
+    let Some(candidate) = r2o_early_tcp_candidate(catalog.r2o_catalog(), &host, server) else {
         r2o_early_tcp_release(client, &event.key, false);
         return;
     };
@@ -11264,9 +11538,9 @@ fn r2o_early_tcp_start(
 }
 
 #[cfg(unix)]
-fn r2o_early_tcp_install_client(
+fn r2o_early_tcp_install_client<C: R2oCatalogTarget + ?Sized>(
     client: &mut ControlClient,
-    catalog: &mut Catalog,
+    catalog: &mut C,
     catalog_path: &std::path::Path,
     mut persistence: Option<&mut R2oCatalogPersistence>,
     state: &mut R2oEarlyTcpState,
@@ -11311,9 +11585,9 @@ fn r2o_early_tcp_install_client(
 }
 
 #[cfg(unix)]
-fn r2o_early_tcp_finish(
+fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
     client: &mut ControlClient,
-    catalog: &mut Catalog,
+    catalog: &mut C,
     catalog_path: &std::path::Path,
     mut persistence: Option<&mut R2oCatalogPersistence>,
     state: &mut R2oEarlyTcpState,
@@ -15504,37 +15778,142 @@ impl Drop for R2oLateRxWorker {
 }
 
 #[cfg(unix)]
+#[derive(Default)]
+struct HttpSearchQueueState {
+    tasks: VecDeque<HttpSearchTask>,
+    live: bool,
+}
+
+#[cfg(unix)]
+struct HttpSearchQueue {
+    state: std::sync::Mutex<HttpSearchQueueState>,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(unix)]
+struct HttpSearchWorkerLife {
+    queue: Arc<HttpSearchQueue>,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl HttpSearchWorkerLife {
+    fn finish_locked(&mut self, state: &mut HttpSearchQueueState) {
+        if self.active {
+            state.live = false;
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HttpSearchWorkerLife {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.active {
+            state.live = false;
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(unix)]
 struct HttpSearchWorker {
-    jobs: Option<mpsc::Sender<HttpSearchTask>>,
+    jobs: Arc<HttpSearchQueue>,
     command_sender: SyncSender<HttpSearchCommand>,
     commands: Option<Receiver<HttpSearchCommand>>,
     outcomes: Option<Receiver<HttpSearchOutcome>>,
+    outcome_sender: SyncSender<HttpSearchOutcome>,
     pending_jobs: Arc<AtomicUsize>,
     /// C `queue_limit_hits`/`queue_alloc_failures`.
     queue_limit_hits: R2oAtomicU64,
     queue_alloc_failures: R2oAtomicU64,
     records: Arc<std::sync::Mutex<HttpSearchRecordCache>>,
     cancel: Arc<AtomicBool>,
+    measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
+    diagnostic_seq: Arc<std::sync::atomic::AtomicU64>,
+    idle_timeout: std::time::Duration,
     thread: Option<JoinHandle<()>>,
 }
 
 #[cfg(unix)]
 impl HttpSearchWorker {
     fn new(measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate) -> Self {
-        let (job_sender, job_receiver) = mpsc::channel::<HttpSearchTask>();
-        let pending_jobs = Arc::new(AtomicUsize::new(0));
-        let worker_pending_jobs = Arc::clone(&pending_jobs);
+        // Поток HTTP-поиска поднимается лениво при первой задаче и выходит по idle-таймауту.
         let (command_sender, commands) = mpsc::sync_channel::<HttpSearchCommand>(16);
-        let worker_command_sender = command_sender.clone();
         let (outcome_sender, outcomes) = mpsc::sync_channel::<HttpSearchOutcome>(16);
         let records = Arc::new(std::sync::Mutex::new(HttpSearchRecordCache::default()));
-        let worker_records = Arc::clone(&records);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
-        let worker_gate = measurement_gate.clone();
-        let thread = std::thread::spawn(move || {
-            let mut diagnostic_seq = 0_u64;
-            while let Ok(task) = job_receiver.recv() {
+        Self {
+            jobs: Arc::new(HttpSearchQueue {
+                state: std::sync::Mutex::new(HttpSearchQueueState::default()),
+                wake: std::sync::Condvar::new(),
+            }),
+            command_sender,
+            commands: Some(commands),
+            outcomes: Some(outcomes),
+            outcome_sender,
+            pending_jobs: Arc::new(AtomicUsize::new(0)),
+            queue_limit_hits: R2oAtomicU64::new(0),
+            queue_alloc_failures: R2oAtomicU64::new(0),
+            records,
+            cancel: Arc::new(AtomicBool::new(false)),
+            measurement_gate,
+            diagnostic_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            idle_timeout: R2O_ON_DEMAND_WORKER_IDLE,
+            thread: None,
+        }
+    }
+
+    fn r2o_spawn_worker(&mut self) -> std::io::Result<JoinHandle<()>> {
+        let worker_pending_jobs = Arc::clone(&self.pending_jobs);
+        let worker_command_sender = self.command_sender.clone();
+        let worker_outcome_sender = self.outcome_sender.clone();
+        let worker_records = Arc::clone(&self.records);
+        let worker_cancel = Arc::clone(&self.cancel);
+        let worker_gate = self.measurement_gate.clone();
+        let worker_jobs = Arc::clone(&self.jobs);
+        let worker_diagnostic_seq = Arc::clone(&self.diagnostic_seq);
+        let worker_idle = self.idle_timeout;
+        r2o_spawn_worker_thread("r2o-http-search", move || {
+            let mut life = HttpSearchWorkerLife {
+                queue: Arc::clone(&worker_jobs),
+                active: true,
+            };
+            loop {
+                let task = {
+                    let mut state = worker_jobs
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            life.finish_locked(&mut state);
+                            return;
+                        }
+                        if let Some(task) = state.tasks.pop_front() {
+                            break Some(task);
+                        }
+                        let (next, wait) = worker_jobs
+                            .wake
+                            .wait_timeout(state, worker_idle)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state = next;
+                        if wait.timed_out() && state.tasks.is_empty() {
+                            life.finish_locked(&mut state);
+                            break None;
+                        }
+                    }
+                };
+                let Some(task) = task else {
+                    break;
+                };
                 worker_pending_jobs.fetch_sub(1, Ordering::Relaxed);
                 if worker_cancel.load(Ordering::Relaxed) {
                     break;
@@ -15543,7 +15922,7 @@ impl HttpSearchWorker {
                 let Some(_permit) = worker_gate.r2o_acquire_tcp(&worker_cancel) else {
                     break;
                 };
-                diagnostic_seq = diagnostic_seq.wrapping_add(1);
+                let diagnostic_seq = worker_diagnostic_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let diagnostic_started = std::time::Instant::now();
                 let (result, disposition, terminal, creates_record, revoke_owned_binding, evidence) = {
                     match run_http_search_task(
@@ -15588,7 +15967,7 @@ impl HttpSearchWorker {
                     )
                 });
                 drop(_permit);
-                if outcome_sender
+                if worker_outcome_sender
                     .send(HttpSearchOutcome {
                         target,
                         result,
@@ -15602,41 +15981,86 @@ impl HttpSearchWorker {
                     break;
                 }
             }
-        });
-        Self {
-            jobs: Some(job_sender),
-            command_sender,
-            commands: Some(commands),
-            outcomes: Some(outcomes),
-            pending_jobs,
-            queue_limit_hits: R2oAtomicU64::new(0),
-            queue_alloc_failures: R2oAtomicU64::new(0),
-            records,
-            cancel,
-            thread: Some(thread),
+        })
+    }
+
+    fn r2o_ensure_live(&mut self) -> bool {
+        let live = self
+            .jobs
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live;
+        if live {
+            return true;
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        {
+            let mut state = self
+                .jobs
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.live {
+                return true;
+            }
+            state.live = true;
+        }
+        match self.r2o_spawn_worker() {
+            Ok(thread) => {
+                self.thread = Some(thread);
+                true
+            }
+            Err(error) => {
+                eprintln!("HTTP-поиск: worker не запустился: {error}");
+                let mut state = self
+                    .jobs
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.live = false;
+                false
+            }
         }
     }
 
-    fn queue(&self, task: HttpSearchTask) -> bool {
+    fn queue(&mut self, task: HttpSearchTask) -> bool {
         if task.target.is_excluded() {
             return false;
         }
-        let Some(jobs) = self.jobs.as_ref() else {
-            self.queue_alloc_failures.fetch_add(1, Ordering::Relaxed);
-            return false;
-        };
         if self.pending_jobs.fetch_add(1, Ordering::Relaxed) >= R2O_HTTP_QUEUE_MAX_ITEMS {
             self.pending_jobs.fetch_sub(1, Ordering::Relaxed);
             self.queue_limit_hits.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if jobs.send(task).is_ok() {
-            true
-        } else {
+        if !self.r2o_ensure_live() {
             self.pending_jobs.fetch_sub(1, Ordering::Relaxed);
             self.queue_alloc_failures.fetch_add(1, Ordering::Relaxed);
-            false
+            return false;
         }
+        let mut state = self
+            .jobs
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.live {
+            drop(state);
+            if !self.r2o_ensure_live() {
+                self.pending_jobs.fetch_sub(1, Ordering::Relaxed);
+                self.queue_alloc_failures.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            state = self
+                .jobs
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.tasks.push_back(task);
+        self.jobs.wake.notify_one();
+        true
     }
 
     fn queued_jobs(&self) -> usize {
@@ -15825,7 +16249,7 @@ impl HttpSearchWorker {
 impl Drop for HttpSearchWorker {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.jobs.take();
+        self.jobs.wake.notify_all();
         self.commands.take();
         self.outcomes.take();
         if let Some(thread) = self.thread.take() {
@@ -15877,11 +16301,68 @@ struct R2oQuicActiveSnapshot {
 }
 
 #[cfg(unix)]
+#[derive(Default)]
+struct R2oQuicDiscoveryQueueState {
+    jobs: VecDeque<R2oNetworkDiscoveryJob>,
+    live: usize,
+    busy: usize,
+}
+
+#[cfg(unix)]
+struct R2oQuicDiscoveryQueue {
+    state: std::sync::Mutex<R2oQuicDiscoveryQueueState>,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(unix)]
+struct R2oQuicDiscoveryWorkerLife {
+    queue: Arc<R2oQuicDiscoveryQueue>,
+    live: bool,
+    busy: bool,
+}
+
+#[cfg(unix)]
+impl R2oQuicDiscoveryWorkerLife {
+    fn finish_busy_locked(&mut self, state: &mut R2oQuicDiscoveryQueueState) {
+        if self.busy {
+            state.busy = state.busy.saturating_sub(1);
+            self.busy = false;
+        }
+    }
+
+    fn finish_live_locked(&mut self, state: &mut R2oQuicDiscoveryQueueState) {
+        if self.live {
+            state.live = state.live.saturating_sub(1);
+            self.live = false;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for R2oQuicDiscoveryWorkerLife {
+    fn drop(&mut self) {
+        if !self.live && !self.busy {
+            return;
+        }
+        let queue = Arc::clone(&self.queue);
+        let mut state = queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.finish_busy_locked(&mut state);
+        self.finish_live_locked(&mut state);
+    }
+}
+
+#[cfg(unix)]
 struct R2oQuicDiscoveryWorker {
-    jobs: Option<SyncSender<R2oNetworkDiscoveryJob>>,
+    queue: Arc<R2oQuicDiscoveryQueue>,
+    command_sender: SyncSender<HttpSearchCommand>,
     commands: Option<Receiver<HttpSearchCommand>>,
     outcomes: Receiver<R2oQuicDiscoveryOutcome>,
+    outcome_sender: SyncSender<R2oQuicDiscoveryOutcome>,
     address_outcomes: Receiver<AddressDiscoveryOutcome>,
+    address_sender: SyncSender<AddressDiscoveryOutcome>,
     cancel: Arc<AtomicBool>,
     active: HashMap<std::net::SocketAddr, R2oQuicActiveSnapshot>,
     stun_active: HashSet<std::net::SocketAddr>,
@@ -15889,6 +16370,8 @@ struct R2oQuicDiscoveryWorker {
     stun_cooldowns: HashMap<std::net::SocketAddr, std::time::Instant>,
     trial_cooldowns: HashMap<R2oQuicCooldownKey, std::time::Instant>,
     pending_snapshots: Arc<std::sync::Mutex<HashMap<std::net::SocketAddr, (Vec<u8>, String)>>>,
+    runner: Arc<R2oQuicDiscoveryRunner>,
+    idle_timeout: std::time::Duration,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -15935,9 +16418,6 @@ impl R2oQuicDiscoveryWorker {
     }
 
     fn r2o_new_with_runner(runner: Arc<R2oQuicDiscoveryRunner>) -> Self {
-        let (jobs, job_receiver) =
-            mpsc::sync_channel::<R2oNetworkDiscoveryJob>(R2O_QUIC_DISCOVERY_WORKER_COUNT);
-        let job_receiver = Arc::new(std::sync::Mutex::new(job_receiver));
         let (command_sender, commands) = mpsc::sync_channel::<HttpSearchCommand>(16);
         let (outcome_sender, outcomes) =
             mpsc::sync_channel::<R2oQuicDiscoveryOutcome>(R2O_QUIC_DISCOVERY_WORKER_COUNT);
@@ -15945,126 +16425,18 @@ impl R2oQuicDiscoveryWorker {
             mpsc::sync_channel::<AddressDiscoveryOutcome>(R2O_QUIC_DISCOVERY_WORKER_COUNT);
         let cancel = Arc::new(AtomicBool::new(false));
         let pending_snapshots = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let mut threads = Vec::with_capacity(R2O_QUIC_DISCOVERY_WORKER_COUNT);
-        for _ in 0..R2O_QUIC_DISCOVERY_WORKER_COUNT {
-            let worker_jobs = Arc::clone(&job_receiver);
-            let worker_commands = command_sender.clone();
-            let worker_outcomes = outcome_sender.clone();
-            let address_sender = address_sender.clone();
-            let worker_cancel = Arc::clone(&cancel);
-            let worker_snapshots = Arc::clone(&pending_snapshots);
-            let worker_runner = Arc::clone(&runner);
-            threads.push(std::thread::spawn(move || {
-                loop {
-                    let job = worker_jobs
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .recv();
-                    let Ok(job) = job else {
-                        break;
-                    };
-                    if worker_cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let mut job = match job {
-                        R2oNetworkDiscoveryJob::Quic(job) => job,
-                        R2oNetworkDiscoveryJob::Stun(mut job) => {
-                            let result = run_address_stun_discovery(
-                                &mut job,
-                                &worker_commands,
-                                &worker_cancel,
-                            )
-                            .map_err(|error| error.to_string());
-                            if address_sender
-                                .send(AddressDiscoveryOutcome::Stun(StunDiscoveryOutcome {
-                                    client: job.client,
-                                    server: job.server,
-                                    result,
-                                }))
-                                .is_err()
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                        R2oNetworkDiscoveryJob::PlainDns(mut job) => {
-                            let result =
-                                run_plain_dns_discovery(&mut job, &worker_commands, &worker_cancel)
-                                    .map_err(|error| error.to_string());
-                            if address_sender
-                                .send(AddressDiscoveryOutcome::PlainDns(
-                                    job.server,
-                                    job.transport,
-                                    result,
-                                ))
-                                .is_err()
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    let server = job.task.server;
-                    let deny_recheck = job.task.deny_recheck;
-                    let mut result = worker_runner(
-                        &mut job.task,
-                        worker_commands.clone(),
-                        Arc::clone(&worker_cancel),
-                    );
-                    let replacement = {
-                        let mut snapshots = worker_snapshots
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let replacement = if job.task.dns.is_none()
-                            && !worker_cancel.load(Ordering::Relaxed)
-                            && !job.remeasured.load(Ordering::Relaxed)
-                        {
-                            snapshots.remove(&server)
-                        } else {
-                            snapshots.remove(&server);
-                            None
-                        };
-                        job.remeasured.store(true, Ordering::Relaxed);
-                        replacement
-                    };
-                    if let Some((snapshot, probe_path)) = replacement {
-                        job.task.snapshot = snapshot;
-                        job.task.probe_path = probe_path;
-                        job.task.stall_cut = false;
-                        result = worker_runner(
-                            &mut job.task,
-                            worker_commands.clone(),
-                            Arc::clone(&worker_cancel),
-                        );
-                    }
-                    worker_snapshots
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&server);
-                    if worker_outcomes
-                        .send(R2oQuicDiscoveryOutcome {
-                            server,
-                            snapshot: job.task.snapshot.clone(),
-                            host: r2o_quic_snapshot_server_name(&job.task.snapshot, server)
-                                .unwrap_or_else(|| server.ip().to_string()),
-                            probe_path: job.task.probe_path.clone(),
-                            deny_recheck,
-                            stall_cut: job.task.stall_cut,
-                            dns: job.task.dns,
-                            result,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
-        }
+        // Пул из двух потоков поднимается лениво при первой задаче и выходит по idle-таймауту.
         Self {
-            jobs: Some(jobs),
+            queue: Arc::new(R2oQuicDiscoveryQueue {
+                state: std::sync::Mutex::new(R2oQuicDiscoveryQueueState::default()),
+                wake: std::sync::Condvar::new(),
+            }),
+            command_sender,
             commands: Some(commands),
             outcomes,
+            outcome_sender,
             address_outcomes,
+            address_sender,
             cancel,
             active: HashMap::new(),
             stun_active: HashSet::new(),
@@ -16072,8 +16444,202 @@ impl R2oQuicDiscoveryWorker {
             stun_cooldowns: HashMap::new(),
             trial_cooldowns: HashMap::new(),
             pending_snapshots,
-            threads,
+            runner,
+            idle_timeout: R2O_ON_DEMAND_WORKER_IDLE,
+            threads: Vec::new(),
         }
+    }
+
+    fn r2o_reap_threads(&mut self) {
+        let mut index = 0;
+        while index < self.threads.len() {
+            if self.threads[index].is_finished() {
+                let thread = self.threads.swap_remove(index);
+                let _ = thread.join();
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn r2o_spawn_worker(&mut self) -> std::io::Result<JoinHandle<()>> {
+        let worker_queue = Arc::clone(&self.queue);
+        let worker_commands = self.command_sender.clone();
+        let worker_outcomes = self.outcome_sender.clone();
+        let worker_addresses = self.address_sender.clone();
+        let worker_cancel = Arc::clone(&self.cancel);
+        let worker_snapshots = Arc::clone(&self.pending_snapshots);
+        let worker_runner = Arc::clone(&self.runner);
+        let worker_idle = self.idle_timeout;
+        r2o_spawn_worker_thread("r2o-quic-discovery", move || {
+            let mut life = R2oQuicDiscoveryWorkerLife {
+                queue: Arc::clone(&worker_queue),
+                live: true,
+                busy: false,
+            };
+            loop {
+                let job = {
+                    let mut state = worker_queue
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            state.jobs.clear();
+                            life.finish_live_locked(&mut state);
+                            break None;
+                        }
+                        if let Some(job) = state.jobs.pop_front() {
+                            state.busy += 1;
+                            life.busy = true;
+                            break Some(job);
+                        }
+                        let (next, wait) = worker_queue
+                            .wake
+                            .wait_timeout(state, worker_idle)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state = next;
+                        if wait.timed_out() && state.jobs.is_empty() {
+                            // Постановка новой задачи увидит завершение под тем же mutex.
+                            life.finish_live_locked(&mut state);
+                            break None;
+                        }
+                    }
+                };
+                let Some(job) = job else {
+                    break;
+                };
+                let keep_running = match job {
+                    R2oNetworkDiscoveryJob::Stun(mut job) => {
+                        let result =
+                            run_address_stun_discovery(&mut job, &worker_commands, &worker_cancel)
+                                .map_err(|error| error.to_string());
+                        worker_addresses
+                            .send(AddressDiscoveryOutcome::Stun(StunDiscoveryOutcome {
+                                client: job.client,
+                                server: job.server,
+                                result,
+                            }))
+                            .is_ok()
+                    }
+                    R2oNetworkDiscoveryJob::PlainDns(mut job) => {
+                        let result =
+                            run_plain_dns_discovery(&mut job, &worker_commands, &worker_cancel)
+                                .map_err(|error| error.to_string());
+                        worker_addresses
+                            .send(AddressDiscoveryOutcome::PlainDns(
+                                job.server,
+                                job.transport,
+                                result,
+                            ))
+                            .is_ok()
+                    }
+                    R2oNetworkDiscoveryJob::Quic(mut job) => {
+                        let server = job.task.server;
+                        let deny_recheck = job.task.deny_recheck;
+                        let mut result = worker_runner(
+                            &mut job.task,
+                            worker_commands.clone(),
+                            Arc::clone(&worker_cancel),
+                        );
+                        let replacement = {
+                            let mut snapshots = worker_snapshots
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let replacement = if job.task.dns.is_none()
+                                && !worker_cancel.load(Ordering::Relaxed)
+                                && !job.remeasured.load(Ordering::Relaxed)
+                            {
+                                snapshots.remove(&server)
+                            } else {
+                                snapshots.remove(&server);
+                                None
+                            };
+                            job.remeasured.store(true, Ordering::Relaxed);
+                            replacement
+                        };
+                        if let Some((snapshot, probe_path)) = replacement {
+                            job.task.snapshot = snapshot;
+                            job.task.probe_path = probe_path;
+                            job.task.stall_cut = false;
+                            result = worker_runner(
+                                &mut job.task,
+                                worker_commands.clone(),
+                                Arc::clone(&worker_cancel),
+                            );
+                        }
+                        worker_snapshots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&server);
+                        worker_outcomes
+                            .send(R2oQuicDiscoveryOutcome {
+                                server,
+                                snapshot: job.task.snapshot.clone(),
+                                host: r2o_quic_snapshot_server_name(&job.task.snapshot, server)
+                                    .unwrap_or_else(|| server.ip().to_string()),
+                                probe_path: job.task.probe_path.clone(),
+                                deny_recheck,
+                                stall_cut: job.task.stall_cut,
+                                dns: job.task.dns,
+                                result,
+                            })
+                            .is_ok()
+                    }
+                };
+                {
+                    let mut state = worker_queue
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    life.finish_busy_locked(&mut state);
+                }
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn r2o_enqueue_job(&mut self, job: R2oNetworkDiscoveryJob) -> bool {
+        self.r2o_reap_threads();
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancel.load(Ordering::Relaxed)
+            || state.jobs.len() >= R2O_QUIC_DISCOVERY_WORKER_COUNT
+        {
+            return false;
+        }
+        state.jobs.push_back(job);
+        let needed = (state.busy + state.jobs.len()).min(R2O_QUIC_DISCOVERY_WORKER_COUNT);
+        let mut spawn = needed.saturating_sub(state.live);
+        state.live += spawn;
+        drop(state);
+        let mut removed = false;
+        while spawn > 0 {
+            spawn -= 1;
+            match self.r2o_spawn_worker() {
+                Ok(thread) => self.threads.push(thread),
+                Err(error) => {
+                    eprintln!("QUIC Discovery: worker не запустился: {error}");
+                    let mut state = self
+                        .queue
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.live = state.live.saturating_sub(1);
+                    if state.live == 0 {
+                        state.jobs.pop_back();
+                        removed = true;
+                    }
+                }
+            }
+        }
+        self.queue.wake.notify_all();
+        !removed
     }
 
     fn queue(&mut self, mut task: R2oQuicDiscoveryTask) -> bool {
@@ -16106,17 +16672,11 @@ impl R2oQuicDiscoveryWorker {
         {
             return false;
         }
-        let Some(jobs) = self.jobs.as_ref() else {
-            return false;
-        };
         let remeasured = Arc::new(AtomicBool::new(false));
-        if jobs
-            .try_send(R2oNetworkDiscoveryJob::Quic(R2oQuicDiscoveryJob {
-                task,
-                remeasured: Arc::clone(&remeasured),
-            }))
-            .is_err()
-        {
+        if !self.r2o_enqueue_job(R2oNetworkDiscoveryJob::Quic(R2oQuicDiscoveryJob {
+            task,
+            remeasured: Arc::clone(&remeasured),
+        })) {
             return false;
         }
         self.active.insert(
@@ -16210,10 +16770,7 @@ impl R2oQuicDiscoveryWorker {
         if self.plain_dns_active || !self.has_capacity() {
             return false;
         }
-        self.plain_dns_active = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.try_send(R2oNetworkDiscoveryJob::PlainDns(job)).is_ok());
+        self.plain_dns_active = self.r2o_enqueue_job(R2oNetworkDiscoveryJob::PlainDns(job));
         self.plain_dns_active
     }
 
@@ -16231,11 +16788,7 @@ impl R2oQuicDiscoveryWorker {
         {
             return false;
         }
-        if !self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.try_send(R2oNetworkDiscoveryJob::Stun(job)).is_ok())
-        {
+        if !self.r2o_enqueue_job(R2oNetworkDiscoveryJob::Stun(job)) {
             return false;
         }
         self.stun_active.insert(server);
@@ -16289,7 +16842,14 @@ impl R2oQuicDiscoveryWorker {
 
     fn r2o_begin_shutdown(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.jobs.take();
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.jobs.clear();
+        self.queue.wake.notify_all();
+        drop(state);
         self.pending_snapshots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -16611,10 +17171,10 @@ fn r2o_syn_probe_candidate_text(index: usize, google: bool) -> Option<String> {
 /// именную привязку с endpoint. После перезапуска первый SYN этого
 /// адреса сразу получает рабочий план, не проходя лестницу заново.
 #[cfg(unix)]
-fn r2o_save_syn_probe_binding(
+fn r2o_save_syn_probe_binding<C: R2oCatalogTarget + ?Sized>(
     probe: &R2oSynProbe,
     hello_cache: &R2oTcpHelloCache,
-    catalog: &mut Catalog,
+    catalog: &mut C,
     persistence: Option<&mut R2oCatalogPersistence>,
     now: i64,
 ) {
@@ -16639,6 +17199,7 @@ fn r2o_save_syn_probe_binding(
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let plan_text = catalog
+        .r2o_catalog()
         .boxes
         .iter()
         .flat_map(|record| &record.plans)
@@ -16649,7 +17210,11 @@ fn r2o_save_syn_probe_binding(
         return;
     };
     if r2o_controller::discovery::add_measured_binding_with_input(
-        catalog, &target, &plan_text, now, 2,
+        catalog.r2o_catalog_mut(),
+        &target,
+        &plan_text,
+        now,
+        2,
     )
     .is_err()
     {
@@ -22869,15 +23434,65 @@ impl R2oVoiceDiscoverySeen {
 }
 
 #[cfg(unix)]
+#[derive(Default)]
+struct R2oVoiceDiscoveryQueueState {
+    jobs: VecDeque<R2oVoiceDiscoveryJob>,
+    live: usize,
+}
+
+#[cfg(unix)]
+struct R2oVoiceDiscoveryQueue {
+    state: std::sync::Mutex<R2oVoiceDiscoveryQueueState>,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(unix)]
+struct R2oVoiceDiscoveryWorkerLife {
+    queue: Arc<R2oVoiceDiscoveryQueue>,
+    live: bool,
+}
+
+#[cfg(unix)]
+impl R2oVoiceDiscoveryWorkerLife {
+    fn finish_live_locked(&mut self, state: &mut R2oVoiceDiscoveryQueueState) {
+        if self.live {
+            state.live = state.live.saturating_sub(1);
+            self.live = false;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for R2oVoiceDiscoveryWorkerLife {
+    fn drop(&mut self) {
+        if !self.live {
+            return;
+        }
+        let queue = Arc::clone(&self.queue);
+        let mut state = queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.finish_live_locked(&mut state);
+    }
+}
+
+#[cfg(unix)]
 struct R2oVoiceDiscoveryWorker {
-    jobs: Option<SyncSender<R2oVoiceDiscoveryJob>>,
+    queue: Arc<R2oVoiceDiscoveryQueue>,
     outcomes: Receiver<R2oVoiceDiscoveryOutcome>,
+    outcome_sender: SyncSender<R2oVoiceDiscoveryOutcome>,
     expired: Receiver<R2oVoiceDiscoveryJob>,
+    expired_sender: mpsc::Sender<R2oVoiceDiscoveryJob>,
     cancel: Arc<AtomicBool>,
     job_cancel: Arc<AtomicBool>,
     searches: Arc<std::sync::Mutex<R2oDiscoverySearches>>,
     r2o_seen: R2oVoiceDiscoverySeen,
     schedule: R2oVoiceLatestQueue,
+    mark: Option<u32>,
+    measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
+    wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
+    idle_timeout: std::time::Duration,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -22889,17 +23504,77 @@ impl R2oVoiceDiscoveryWorker {
         searches: Arc<std::sync::Mutex<R2oDiscoverySearches>>,
         wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     ) -> Self {
-        let (r2o_job_sender, r2o_job_receiver) = mpsc::sync_channel::<R2oVoiceDiscoveryJob>(1);
-        let (r2o_outcome_sender, r2o_outcomes) = mpsc::sync_channel(8);
-        let (r2o_expired_sender, r2o_expired) = mpsc::channel();
-        let r2o_cancel = Arc::new(AtomicBool::new(false));
-        let r2o_worker_cancel = Arc::clone(&r2o_cancel);
-        let job_cancel = Arc::new(AtomicBool::new(false));
-        let worker_job_cancel = Arc::clone(&job_cancel);
-        let r2o_worker_gate = measurement_gate.clone();
-        let r2o_worker_searches = Arc::clone(&searches);
-        let r2o_thread = std::thread::spawn(move || {
-            while let Ok(r2o_job) = r2o_job_receiver.recv() {
+        let (outcome_sender, outcomes) = mpsc::sync_channel(8);
+        let (expired_sender, expired) = mpsc::channel();
+        // Поток поиска Discord Discovery поднимается лениво при первой задаче.
+        Self {
+            queue: Arc::new(R2oVoiceDiscoveryQueue {
+                state: std::sync::Mutex::new(R2oVoiceDiscoveryQueueState::default()),
+                wake: std::sync::Condvar::new(),
+            }),
+            outcomes,
+            outcome_sender,
+            expired,
+            expired_sender,
+            cancel: Arc::new(AtomicBool::new(false)),
+            job_cancel: Arc::new(AtomicBool::new(false)),
+            searches,
+            r2o_seen: R2oVoiceDiscoverySeen::default(),
+            schedule: R2oVoiceLatestQueue::default(),
+            mark,
+            measurement_gate,
+            wake,
+            idle_timeout: R2O_ON_DEMAND_WORKER_IDLE,
+            thread: None,
+        }
+    }
+
+    fn r2o_spawn_worker(&mut self) -> std::io::Result<JoinHandle<()>> {
+        let r2o_worker_queue = Arc::clone(&self.queue);
+        let r2o_outcome_sender = self.outcome_sender.clone();
+        let r2o_expired_sender = self.expired_sender.clone();
+        let r2o_worker_cancel = Arc::clone(&self.cancel);
+        let worker_job_cancel = Arc::clone(&self.job_cancel);
+        let r2o_worker_gate = self.measurement_gate.clone();
+        let r2o_worker_searches = Arc::clone(&self.searches);
+        let r2o_wake = self.wake.clone();
+        let r2o_mark = self.mark;
+        let r2o_idle = self.idle_timeout;
+        r2o_spawn_worker_thread("r2o-voice-discovery", move || {
+            let mut life = R2oVoiceDiscoveryWorkerLife {
+                queue: Arc::clone(&r2o_worker_queue),
+                live: true,
+            };
+            loop {
+                let r2o_job = {
+                    let mut state = r2o_worker_queue
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if r2o_worker_cancel.load(Ordering::Relaxed) {
+                            state.jobs.clear();
+                            life.finish_live_locked(&mut state);
+                            break None;
+                        }
+                        if let Some(job) = state.jobs.pop_front() {
+                            break Some(job);
+                        }
+                        let (next, wait) = r2o_worker_queue
+                            .wake
+                            .wait_timeout(state, r2o_idle)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state = next;
+                        if wait.timed_out() && state.jobs.is_empty() {
+                            // Постановка новой задачи увидит завершение под тем же mutex.
+                            life.finish_live_locked(&mut state);
+                            break None;
+                        }
+                    }
+                };
+                let Some(r2o_job) = r2o_job else {
+                    break;
+                };
                 if r2o_worker_cancel.load(Ordering::Relaxed) {
                     break;
                 }
@@ -22915,7 +23590,7 @@ impl R2oVoiceDiscoveryWorker {
                         if r2o_expired_sender.send(r2o_job).is_err() {
                             break;
                         }
-                        notify_discovery_controller(wake.as_deref());
+                        notify_discovery_controller(r2o_wake.as_deref());
                         continue;
                     };
                     let r2o_measure_started_at = std::time::Instant::now();
@@ -22933,7 +23608,7 @@ impl R2oVoiceDiscoveryWorker {
                             r2o_job.target.server,
                             r2o_job.known_prefix,
                             discovery_wait,
-                            mark,
+                            r2o_mark,
                             &worker_job_cancel,
                         );
                     if r2o_control_wire() == control::WireProfile::V48
@@ -22947,7 +23622,7 @@ impl R2oVoiceDiscoveryWorker {
                         r2o_controller::voice_discovery::r2o_check_initially_silent_discovery(
                             &mut r2o_result,
                             r2o_job.target.server,
-                            mark,
+                            r2o_mark,
                             &worker_job_cancel,
                         );
                     }
@@ -22962,7 +23637,7 @@ impl R2oVoiceDiscoveryWorker {
                                     .into(),
                                 conntrack_path: None,
                                 wait: std::time::Duration::from_secs(3),
-                                mark,
+                                mark: r2o_mark,
                                 discovery: false,
                             };
                             r2o_controller::voice_measure::r2o_measure_voice_for_flow_cancelable(
@@ -23005,20 +23680,9 @@ impl R2oVoiceDiscoveryWorker {
                 {
                     break;
                 }
-                notify_discovery_controller(wake.as_deref());
+                notify_discovery_controller(r2o_wake.as_deref());
             }
-        });
-        Self {
-            jobs: Some(r2o_job_sender),
-            outcomes: r2o_outcomes,
-            expired: r2o_expired,
-            cancel: r2o_cancel,
-            job_cancel,
-            searches,
-            r2o_seen: R2oVoiceDiscoverySeen::default(),
-            schedule: R2oVoiceLatestQueue::default(),
-            thread: Some(r2o_thread),
-        }
+        })
     }
 
     fn queue_after_new_session_with_flow(
@@ -23112,23 +23776,54 @@ impl R2oVoiceDiscoveryWorker {
         r2o_job: R2oVoiceDiscoveryJob,
     ) -> Result<bool, VoiceAdmissionRejection> {
         self.job_cancel.store(false, Ordering::Relaxed);
-        match self
-            .jobs
-            .as_ref()
-            .expect("живой поток поиска Discord Discovery")
-            .try_send(r2o_job)
-        {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(r2o_job)) => {
-                self.schedule.complete(&r2o_job.target);
-                self.schedule.pending = Some(r2o_job);
-                Ok(false)
-            }
-            Err(TrySendError::Disconnected(r2o_job)) => {
-                self.schedule.complete(&r2o_job.target);
-                Err(VoiceAdmissionRejection::WorkerUnavailable)
-            }
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancel.load(Ordering::Relaxed) {
+            drop(state);
+            self.schedule.complete(&r2o_job.target);
+            return Err(VoiceAdmissionRejection::WorkerUnavailable);
         }
+        if !state.jobs.is_empty() {
+            drop(state);
+            self.schedule.complete(&r2o_job.target);
+            self.schedule.pending = Some(r2o_job);
+            return Ok(false);
+        }
+        state.jobs.push_back(r2o_job);
+        let spawn_worker = state.live == 0;
+        if spawn_worker {
+            state.live = 1;
+        }
+        drop(state);
+        if spawn_worker {
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            match self.r2o_spawn_worker() {
+                Ok(thread) => self.thread = Some(thread),
+                Err(error) => {
+                    eprintln!("Discord Discovery: worker не запустился: {error}");
+                    let mut state = self
+                        .queue
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.live = 0;
+                    let job = state.jobs.pop_back();
+                    drop(state);
+                    if let Some(job) = job {
+                        self.schedule.complete(&job.target);
+                    }
+                    return Err(VoiceAdmissionRejection::WorkerUnavailable);
+                }
+            }
+        } else {
+            self.queue.wake.notify_all();
+        }
+        Ok(true)
     }
 
     fn release_pending(&mut self, trials: &HashMap<[u8; 16], R2oVoiceTrialContext>) -> bool {
@@ -23420,7 +24115,14 @@ impl Drop for R2oVoiceDiscoveryWorker {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.job_cancel.store(true, Ordering::Relaxed);
-        self.jobs.take();
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.jobs.clear();
+        self.queue.wake.notify_all();
+        drop(state);
         if let Some(r2o_thread) = self.thread.take() {
             let _ = r2o_thread.join();
         }
@@ -33828,11 +34530,11 @@ impl ControlClient {
         self.write_command(&delete)
     }
 
-    fn confirm_r2o_voice_trial(
+    fn confirm_r2o_voice_trial<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         trial: R2oVoiceTrialContext,
         proof: &r2o_core::control::R2oVoiceProofEvent,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -33872,8 +34574,11 @@ impl ControlClient {
                 );
             }
         };
-        let (_lock, previous) =
-            locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+        let (_lock, previous) = locked_catalog_for_persistence(
+            catalog_path,
+            catalog.r2o_catalog(),
+            persistence.as_deref(),
+        )?;
         let mut updated = previous.clone();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -33936,7 +34641,7 @@ impl ControlClient {
                 .into()),
             };
         }
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         if !rtc_wildcard && let Err(error) = self.send_r2o_voice_trial_removal(&trial) {
             eprintln!("временный voice-план доживёт до конца аренды: {error}");
         }
@@ -33976,10 +34681,10 @@ impl ControlClient {
         Err("датапат не подтвердил точную STUN-пробу исходного клиента".into())
     }
 
-    fn confirm_stun_endpoint(
+    fn confirm_stun_endpoint<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         server: std::net::SocketAddr,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         path: &Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -33988,9 +34693,9 @@ impl ControlClient {
         };
 
         let (_lock, previous) =
-            locked_catalog_for_persistence(path, catalog, persistence.as_deref())?;
+            locked_catalog_for_persistence(path, catalog.r2o_catalog(), persistence.as_deref())?;
         if has_confirmed_voice_endpoint(&previous, server) {
-            *catalog = previous;
+            catalog.r2o_catalog_replace(previous);
             return Ok(());
         }
         let now = std::time::SystemTime::now()
@@ -34033,7 +34738,7 @@ impl ControlClient {
             }
             return Err(error);
         }
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         println!(
             "STUN {server}: сохранён адресный план {id} после Binding Response исходного клиента"
         );
@@ -34094,16 +34799,16 @@ impl ControlClient {
         )
     }
 
-    fn confirm_plain_dns_route(
+    fn confirm_plain_dns_route<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         endpoint: PlainDnsEndpoint,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         path: &Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<PlainDnsRoute, Box<dyn Error>> {
         use r2o_controller::discovery::{add_confirmed_dns_endpoint, confirmed_dns_endpoint};
         let (lock, mut updated) =
-            locked_catalog_for_persistence(path, catalog, persistence.as_deref())?;
+            locked_catalog_for_persistence(path, catalog.r2o_catalog(), persistence.as_deref())?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
@@ -34120,21 +34825,21 @@ impl ControlClient {
             }
             return Err(error);
         }
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         Ok(route)
     }
 
-    fn retire_plain_dns_route(
+    fn retire_plain_dns_route<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         endpoint: PlainDnsEndpoint,
         route: PlainDnsRoute,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         path: &Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
         use r2o_controller::discovery::dns_endpoint_binding;
         let (lock, mut updated) =
-            locked_catalog_for_persistence(path, catalog, persistence.as_deref())?;
+            locked_catalog_for_persistence(path, catalog.r2o_catalog(), persistence.as_deref())?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
@@ -34153,22 +34858,22 @@ impl ControlClient {
             }
         }
         persist_dns_route_change(lock, &mut updated, path, now, persistence)?;
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         self.remove_plain_dns_route(endpoint)
     }
 
     fn watch_events(
         &mut self,
-        discovery: Option<(Catalog, PathBuf, Option<u32>)>,
+        discovery: Option<(Arc<Catalog>, PathBuf, Option<u32>)>,
         https_cache_path: Option<PathBuf>,
         https_probe_mark: Option<u32>,
         // CLI `--mark`: метка verifier-зондов (C `s->mark`). Не путать с
         // measurement-меткой из `discovery.2`.
         confirm_mark: Option<u32>,
-        mut live_catalog: Option<(Catalog, PathBuf)>,
+        mut live_catalog: Option<(Arc<Catalog>, PathBuf)>,
         explicit_live_path: Option<PathBuf>,
         mut active_groups: HashSet<r2o_controller::live::LiveGroupKey>,
-        initial_catalog_sync: Option<CompiledCatalog>,
+        initial_catalog_sync: Option<Arc<CompiledCatalog>>,
         no_diagnostics: bool,
         measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
         plain_dns_endpoints: Vec<PlainDnsEndpoint>,
@@ -34236,7 +34941,7 @@ impl ControlClient {
         }
         let mut dns_services_refresh =
             std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let http_search = discovery.as_ref().map(|(catalog, _, _)| {
+        let mut http_search = discovery.as_ref().map(|(catalog, _, _)| {
             let worker = HttpSearchWorker::new(measurement_gate.clone());
             worker.seed_records(catalog);
             worker
@@ -34245,7 +34950,7 @@ impl ControlClient {
         let network_whitelist_updates = Arc::new(std::sync::Mutex::new(VecDeque::new()));
         let catalog_snapshot = discovery
             .as_ref()
-            .map(|(catalog, _, _)| Arc::new(std::sync::Mutex::new(Arc::new(catalog.clone()))));
+            .map(|(catalog, _, _)| Arc::new(std::sync::Mutex::new(Arc::clone(catalog))));
         let mut catalog_persistence =
             discovery
                 .as_ref()
@@ -34282,11 +34987,11 @@ impl ControlClient {
         };
         let mut early_tcp_catalog = discovery
             .as_ref()
-            .map(|(catalog, path, _)| (catalog.clone(), path.clone()))
+            .map(|(catalog, path, _)| (Arc::clone(catalog), path.clone()))
             .or_else(|| {
                 live_catalog
                     .as_ref()
-                    .map(|(catalog, path)| (catalog.clone(), path.clone()))
+                    .map(|(catalog, path)| (Arc::clone(catalog), path.clone()))
             });
         let mut discovery = discovery.map(|(catalog, path, mark)| {
             let mut worker = DiscoveryWorker::new_with_confirmation(
@@ -34495,7 +35200,7 @@ impl ControlClient {
         let mut catalog_sync = initial_catalog_sync
             .map(|compiled| {
                 CatalogSyncCursor::from_compiled_after(
-                    compiled,
+                    compiled.as_ref(),
                     &mut catalog_area_sequence,
                     &mut installed_areas,
                     &[],
@@ -34704,6 +35409,7 @@ impl ControlClient {
                 if groups_expire_due {
                     groups_expired_at = Some(std::time::Instant::now());
                     if let Some((_, catalog, _, _)) = &mut discovery {
+                        let catalog = catalog.r2o_catalog_mut();
                         let dropped = catalog
                             .domain_state
                             .as_mut()
@@ -34986,7 +35692,7 @@ impl ControlClient {
                             http_queue_alloc_failures: http_search
                                 .as_ref()
                                 .map_or(0, HttpSearchWorker::queue_alloc_failures),
-                            catalog_bytes: catalog.map_or(0, Catalog::memory_bytes),
+                            catalog_bytes: catalog.map_or(0, |catalog| catalog.memory_bytes()),
                             snapshot_bytes: snapshot_payload_bytes,
                             cpu_usage_pct: measurements.cpu_usage_pct,
                             busiest_core_usage_pct: measurements.busiest_core_usage_pct,
@@ -35056,9 +35762,12 @@ impl ControlClient {
                     let compiled = if let Some((prepared, _)) = prepared {
                         Some(prepared)
                     } else if let Some((_, catalog, path, _)) = discovery.as_mut() {
-                        let compiled = catalog_commands_with_send_cap(catalog, send_cap, wall_now)?;
+                        let compiled = {
+                            let catalog = catalog.r2o_catalog_mut();
+                            catalog_commands_with_send_cap(catalog, send_cap, wall_now)?
+                        };
                         if compiled.preparation.catalog_changed {
-                            persist_catalog_update(
+                            persist_shared_catalog_update(
                                 catalog,
                                 path,
                                 wall_now,
@@ -35067,7 +35776,10 @@ impl ControlClient {
                         }
                         Some(compiled)
                     } else if let Some((catalog, path)) = live_catalog.as_mut() {
-                        let compiled = catalog_commands_with_send_cap(catalog, send_cap, wall_now)?;
+                        let compiled = {
+                            let catalog = catalog.r2o_catalog_mut();
+                            catalog_commands_with_send_cap(catalog, send_cap, wall_now)?
+                        };
                         if compiled.preparation.catalog_changed {
                             catalog.save_atomic(path, wall_now.max(1))?;
                         }
@@ -35087,7 +35799,7 @@ impl ControlClient {
                     catalog_sync = compiled
                         .map(|compiled| {
                             CatalogSyncCursor::from_compiled_after(
-                                compiled,
+                                &compiled,
                                 &mut catalog_area_sequence,
                                 &mut installed_areas,
                                 &stall_budgets_sent,
@@ -35322,7 +36034,7 @@ impl ControlClient {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs() as i64;
-                    match persistence.persist_due(catalog, path, r2o_now, wall_now) {
+                    match persistence.persist_due_shared(catalog, path, r2o_now, wall_now) {
                         Ok(true) => println!("каталог сохранён после изменения"),
                         Ok(false) => {}
                         Err(error) => eprintln!("каталог не сохранён: {error}"),
@@ -35339,21 +36051,29 @@ impl ControlClient {
                     r2o_now.saturating_duration_since(last) >= std::time::Duration::from_secs(2)
                 }) {
                     if r2o_controller::discovery::refresh_ru(&mut ru_revision) {
-                        if let Some((_, catalog, path, _)) = discovery.as_mut()
-                            && prune_excluded(catalog)? != 0
-                        {
-                            persist_catalog_update(
-                                catalog,
-                                path,
-                                dns_wall_now.max(1),
-                                catalog_persistence.as_mut(),
-                            )?;
-                            pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
+                        if let Some((_, catalog, path, _)) = discovery.as_mut() {
+                            let pruned = {
+                                let catalog = catalog.r2o_catalog_mut();
+                                prune_excluded(catalog)?
+                            };
+                            if pruned != 0 {
+                                persist_shared_catalog_update(
+                                    catalog,
+                                    path,
+                                    dns_wall_now.max(1),
+                                    catalog_persistence.as_mut(),
+                                )?;
+                                pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
+                            }
                         }
-                        if let Some((catalog, _)) = live_catalog.as_mut()
-                            && prune_excluded(catalog)? != 0
-                        {
-                            pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
+                        if let Some((catalog, _)) = live_catalog.as_mut() {
+                            let pruned = {
+                                let catalog = catalog.r2o_catalog_mut();
+                                prune_excluded(catalog)?
+                            };
+                            if pruned != 0 {
+                                pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
+                            }
                         }
                     }
                     let catalog_snapshot = discovery
@@ -35547,7 +36267,7 @@ impl ControlClient {
                             == HttpSearchHttpsAction::Queue
                         {
                             if let (Some(search_worker), Some((_, catalog, _, _))) =
-                                (http_search.as_ref(), discovery.as_ref())
+                                (http_search.as_mut(), discovery.as_ref())
                             {
                                 let queued = self.enqueue_http_search(
                                     search_worker,
@@ -35600,6 +36320,7 @@ impl ControlClient {
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs() as i64;
+                        let catalog = catalog.r2o_catalog_mut();
                         for shape in [1_u8, 2, 6, 8, 9, 10, 11, 12, 13] {
                             let mut item = target.clone();
                             item.shape = shape;
@@ -37463,18 +38184,18 @@ impl ControlClient {
                                 0,
                             );
                         }
-                        if let Some((_, catalog, path, _)) = discovery.as_mut()
-                            && let Err(error) = self.confirm_stun_endpoint(
+                        if let Some((_, catalog, path, _)) = discovery.as_mut() {
+                            if let Err(error) = self.confirm_stun_endpoint(
                                 trial.server,
                                 catalog,
                                 path,
                                 catalog_persistence.as_mut(),
-                            )
-                        {
-                            eprintln!(
-                                "STUN {}: постоянная привязка не установлена: {error}",
-                                trial.server
-                            );
+                            ) {
+                                eprintln!(
+                                    "STUN {}: постоянная привязка не установлена: {error}",
+                                    trial.server
+                                );
+                            }
                         }
                         if let Err(error) =
                             self.send_command(&trial.delete()?, COMMAND_DEL_ADDR_PROBE)
@@ -38418,7 +39139,9 @@ impl ControlClient {
                                 if r2o_late_rx_is_covered_by_catalog(
                                     &input,
                                     event.planned,
-                                    discovery.as_ref().map(|(_, catalog, _, _)| catalog),
+                                    discovery
+                                        .as_ref()
+                                        .map(|(_, catalog, _, _)| catalog.as_ref()),
                                 ) =>
                             {
                                 println!(
@@ -38515,7 +39238,9 @@ impl ControlClient {
                                 if r2o_late_rx_is_covered_by_catalog(
                                     &input,
                                     event.planned,
-                                    discovery.as_ref().map(|(_, catalog, _, _)| catalog),
+                                    discovery
+                                        .as_ref()
+                                        .map(|(_, catalog, _, _)| catalog.as_ref()),
                                 ) =>
                             {
                                 println!(
@@ -38619,7 +39344,9 @@ impl ControlClient {
                                 if r2o_late_rx_is_covered_by_catalog(
                                     &input,
                                     event.planned,
-                                    discovery.as_ref().map(|(_, catalog, _, _)| catalog),
+                                    discovery
+                                        .as_ref()
+                                        .map(|(_, catalog, _, _)| catalog.as_ref()),
                                 ) =>
                             {
                                 println!(
@@ -38831,7 +39558,7 @@ impl ControlClient {
                                     }
                                     HttpSearchHttpsAction::Suppress => {}
                                     HttpSearchHttpsAction::Queue => {
-                                        let queued = http_search.as_ref().is_some_and(|worker| {
+                                        let queued = http_search.as_mut().is_some_and(|worker| {
                                             self.enqueue_http_search(
                                                 worker,
                                                 &target,
@@ -39185,7 +39912,7 @@ impl ControlClient {
                                 wall,
                                 catalog_persistence.as_mut(),
                             )?;
-                            *catalog = updated;
+                            *catalog = Arc::new(updated);
                             Ok(())
                         })();
                         match saved {
@@ -39987,7 +40714,9 @@ impl ControlClient {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs() as i64;
-                if let Err(error) = persistence.persist_on_shutdown(&mut catalog, &path, wall_now) {
+                if let Err(error) =
+                    persistence.persist_on_shutdown_shared(&mut catalog, &path, wall_now)
+                {
                     eprintln!("каталог не сохранён на выходе: {error}");
                 }
             }
@@ -40007,12 +40736,12 @@ impl ControlClient {
         }
     }
 
-    fn r2o_stop_family_recovery(
+    fn r2o_stop_family_recovery<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         worker: &mut R2oFamilyRecoveryWorker,
         http_worker: Option<&HttpSearchWorker>,
         quic_worker: Option<&R2oQuicDiscoveryWorker>,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -40044,10 +40773,10 @@ impl ControlClient {
         }
     }
 
-    fn r2o_stop_quic_discovery(
+    fn r2o_stop_quic_discovery<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         worker: &mut R2oQuicDiscoveryWorker,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -40127,7 +40856,7 @@ impl ControlClient {
 
     fn enqueue_http_search(
         &mut self,
-        worker: &HttpSearchWorker,
+        worker: &mut HttpSearchWorker,
         target: &r2o_controller::discovery::DiscoveryTarget,
         request_path: &[u8],
         expected_baseline: r2o_controller::http_search::Answer,
@@ -40658,11 +41387,11 @@ impl ControlClient {
         })
     }
 
-    fn r2o_install_syn_probe(
+    fn r2o_install_syn_probe<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         event: &r2o_core::control::R2oTcpSynEvent,
         hello_cache: &R2oTcpHelloCache,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
         pending: &mut Vec<R2oSynProbe>,
@@ -40670,6 +41399,7 @@ impl ControlClient {
         candidates: &mut [Option<PreparedCandidate>],
     ) -> bool {
         let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
+        let catalog_view = catalog.r2o_catalog();
         for slot in candidates.iter_mut() {
             *slot = None;
         }
@@ -40681,18 +41411,18 @@ impl ControlClient {
         let now = std::time::Instant::now();
         let cached_target = hello_cache
             .target_for_endpoint(server, now)
-            .or_else(|| Self::r2o_stored_endpoint_target(catalog, server));
+            .or_else(|| Self::r2o_stored_endpoint_target(catalog_view, server));
         let google = r2o_first_syn_google(server.ip());
         let video_neighbor_candidate = (google || r2o_ru_ip(server.ip()))
-            .then(|| r2o_video_neighbor_syn_candidate(catalog, server))
+            .then(|| r2o_video_neighbor_syn_candidate(catalog_view, server))
             .flatten();
         let video_cdn_candidate = cached_target
             .as_ref()
             .filter(|target| r2o_cdn_node_cluster(&target.host).is_some())
-            .and_then(|target| r2o_video_cdn_syn_candidate(catalog, target));
+            .and_then(|target| r2o_video_cdn_syn_candidate(catalog_view, target));
         let video_network_candidate =
             (google && video_neighbor_candidate.is_none() && video_cdn_candidate.is_none())
-                .then(|| r2o_video_network_syn_candidate(catalog, server))
+                .then(|| r2o_video_network_syn_candidate(catalog_view, server))
                 .flatten();
         let ru_video_bypass = r2o_ru_ip(server.ip())
             && (video_neighbor_candidate.is_some() || video_network_candidate.is_some());
@@ -40736,11 +41466,11 @@ impl ControlClient {
         }
         // Scoped tcpord-план уже привязан к этому адресу: SYN-проба
         // перехватила бы поток до выбора именованного плана.
-        if Self::r2o_catalog_has_scoped_plan_for(catalog, server) {
+        if Self::r2o_catalog_has_scoped_plan_for(catalog_view, server) {
             println!("SYN {server}: scoped-план уже есть, временная endpoint-проба не ставится");
             return false;
         }
-        if Self::r2o_catalog_has_addr_plan_for(catalog, server) {
+        if Self::r2o_catalog_has_addr_plan_for(catalog_view, server) {
             println!(
                 "SYN {server}: адресная привязка уже есть, временная endpoint-проба не ставится"
             );
@@ -40754,7 +41484,7 @@ impl ControlClient {
             .then(|| {
                 cached_target
                     .as_ref()
-                    .and_then(|target| Self::r2o_exact_name_syn_candidate(catalog, target))
+                    .and_then(|target| Self::r2o_exact_name_syn_candidate(catalog_view, target))
             })
             .flatten();
         let exact_selected = exact_candidate.is_some();
@@ -40770,7 +41500,7 @@ impl ControlClient {
             .then(|| {
                 cached_target
                     .as_ref()
-                    .and_then(|target| r2o_sibling_syn_candidate(catalog, target))
+                    .and_then(|target| r2o_sibling_syn_candidate(catalog_view, target))
             })
             .flatten();
         let group_candidate = (!google)
@@ -40779,14 +41509,14 @@ impl ControlClient {
                     .then(|| {
                         cached_target
                             .as_ref()
-                            .and_then(|target| r2o_group_syn_candidate(catalog, target))
+                            .and_then(|target| r2o_group_syn_candidate(catalog_view, target))
                     })
                     .flatten()
             })
             .flatten();
         let rtc_media_candidate =
             (!exact_selected && sibling_candidate.is_none() && group_candidate.is_none())
-                .then(|| r2o_rtc_media_syn_candidate(catalog, event.key[0], server.port()))
+                .then(|| r2o_rtc_media_syn_candidate(catalog_view, event.key[0], server.port()))
                 .flatten()
                 .filter(|_| {
                     video_neighbor_candidate.is_none()
@@ -40948,10 +41678,10 @@ impl ControlClient {
         true
     }
 
-    fn service_http_search_command(
+    fn service_http_search_command<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         command: HttpSearchCommand,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -41241,7 +41971,7 @@ impl ControlClient {
                     .install_http_candidate(
                         &target,
                         &key,
-                        catalog,
+                        catalog.r2o_catalog_mut(),
                         catalog_path,
                         persistence.as_deref_mut(),
                     )
@@ -41479,7 +42209,7 @@ impl ControlClient {
     fn r2o_handle_legacy_suspect(
         &mut self,
         event: &r2o_core::control::LegacySuspectEvent,
-        discovery: &mut Option<(DiscoveryWorker, Catalog, PathBuf, Option<u32>)>,
+        discovery: &mut Option<(DiscoveryWorker, Arc<Catalog>, PathBuf, Option<u32>)>,
         tcp_hello_names: &R2oTcpHelloCache,
         clean_handshakes: &R2oCleanHandshakeCache,
         https_probe: &mut HttpsProbeWorker,
@@ -41714,7 +42444,7 @@ impl ControlClient {
         &self,
         event: &r2o_core::control::LegacyExchangeEvent,
         recent_tcp_names: &R2oRecentTcpNameCache,
-        discovery: &mut Option<(DiscoveryWorker, Catalog, PathBuf, Option<u32>)>,
+        discovery: &mut Option<(DiscoveryWorker, Arc<Catalog>, PathBuf, Option<u32>)>,
         clean_handshakes: &mut R2oCleanHandshakeCache,
     ) {
         let now = std::time::Instant::now();
@@ -43661,13 +44391,13 @@ impl ControlClient {
         Ok(Some((plan_text, candidate_name, proof)))
     }
 
-    fn r2o_install_quic_deny(
+    fn r2o_install_quic_deny<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         host: &str,
         family: u8,
         server: std::net::SocketAddr,
         snapshot: &[u8],
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         cache: &mut R2oQuicDenyCache,
         mut persistence: Option<&mut R2oCatalogPersistence>,
@@ -43679,8 +44409,11 @@ impl ControlClient {
             println!("по {host} (QUIC) запрет не установлен: кольцо из 16 записей занято");
             return Ok(None);
         };
-        let (_lock, previous) =
-            locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+        let (_lock, previous) = locked_catalog_for_persistence(
+            catalog_path,
+            catalog.r2o_catalog(),
+            persistence.as_deref(),
+        )?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
@@ -43743,7 +44476,7 @@ impl ControlClient {
                         snapshot,
                         std::time::Instant::now(),
                     );
-                    *catalog = updated;
+                    catalog.r2o_catalog_replace(updated);
                     Err(format!(
                         "каталог не сохранил отметку QUIC-перепроверки ({save_error}); не удалось снять временный запрет ({delete_error}); запрет оставлен в памяти для перепроверки через {} мин",
                         retry_delay.unwrap_or(delay).as_secs() / 60
@@ -43759,7 +44492,7 @@ impl ControlClient {
             self.send_command(&delete, control::COMMAND_DEL_NAME)?;
             return Err("кольцо временных запретов QUIC изменилось во время установки".into());
         };
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         println!(
             "по {host} (QUIC) прямой HTTP/3-запрос подтвердил обрыв после рукопожатия; QUIC закрыт на {} мин, собственная перепроверка начнётся после срока{}",
             actual_delay.as_secs() / 60,
@@ -43777,7 +44510,7 @@ impl ControlClient {
         self.send_command(&command, control::COMMAND_DEL_NAME)
     }
 
-    fn r2o_install_quic_candidate(
+    fn r2o_install_quic_candidate<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         server: std::net::SocketAddr,
         host: &str,
@@ -43786,7 +44519,7 @@ impl ControlClient {
         plan_text: &str,
         candidate_name: &str,
         proof: R2oQuicConfirmProof,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -43847,8 +44580,11 @@ impl ControlClient {
         {
             return Err("адресная QUIC-привязка требует снимок того же endpoint без SNI".into());
         }
-        let (_lock, previous) =
-            locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+        let (_lock, previous) = locked_catalog_for_persistence(
+            catalog_path,
+            catalog.r2o_catalog(),
+            persistence.as_deref(),
+        )?;
         let already_confirmed = if endpoint_binding {
             r2o_controller::discovery::has_usable_quic_endpoint_binding(&previous, server)
         } else {
@@ -43859,7 +44595,7 @@ impl ControlClient {
                 )
         };
         if already_confirmed {
-            *catalog = previous;
+            catalog.r2o_catalog_replace(previous);
             println!("QUIC-план не заменён: адресная привязка уже подтверждена");
             return Ok(());
         }
@@ -43934,7 +44670,7 @@ impl ControlClient {
                 .into()),
             };
         }
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         println!(
             "Прикладной ответ и точный APPLIED подтверждены кандидатом «{candidate_name}»; QUIC-план {saved_plan_id} сохранён для {}{}",
             if endpoint_binding {
@@ -43979,16 +44715,19 @@ impl ControlClient {
         }
     }
 
-    fn revoke_http_search_owner(
+    fn revoke_http_search_owner<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
         owner: HttpSearchOwnedBinding,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<bool, Box<dyn Error>> {
-        let (_lock, previous) =
-            locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+        let (_lock, previous) = locked_catalog_for_persistence(
+            catalog_path,
+            catalog.r2o_catalog(),
+            persistence.as_deref(),
+        )?;
         let mut updated = previous.clone();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -44006,10 +44745,10 @@ impl ControlClient {
             return Ok(false);
         }
         persist_catalog_update(&updated, catalog_path, now, persistence.as_deref_mut())?;
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         if let Some(persistence) = persistence.as_deref_mut() {
             drop(_lock);
-            persistence.persist(catalog, catalog_path, now)?;
+            persistence.persist(catalog.r2o_catalog_mut(), catalog_path, now)?;
         }
 
         let key = (normalize(&target.host)?, target.family);
@@ -44083,16 +44822,19 @@ impl ControlClient {
         Ok(true)
     }
 
-    fn revoke_http_binding(
+    fn revoke_http_binding<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         response: &r2o_core::control::HttpResponseEvent,
         target: &r2o_controller::discovery::DiscoveryTarget,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<bool, Box<dyn Error>> {
-        let (_lock, previous) =
-            locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+        let (_lock, previous) = locked_catalog_for_persistence(
+            catalog_path,
+            catalog.r2o_catalog(),
+            persistence.as_deref(),
+        )?;
         let mut updated = previous.clone();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -44114,7 +44856,7 @@ impl ControlClient {
             self.http_acknowledged_bindings.remove(&key);
         }
         persist_catalog_update(&updated, catalog_path, now, persistence.as_deref_mut())?;
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         match encode_delete_name_bound(&target.host, 6, response.binding) {
             Ok(command) => {
                 if let Err(error) = self.write_command(&command) {
@@ -44138,11 +44880,11 @@ impl ControlClient {
         Ok(true)
     }
 
-    fn install_http_candidate(
+    fn install_http_candidate<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
         key: &str,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -44152,8 +44894,11 @@ impl ControlClient {
         let stable = stable_id(key);
         let text = candidate_text(key, Some(&stable))
             .ok_or_else(|| format!("неизвестный HTTP-кандидат: {key}"))?;
-        let (_lock, previous) =
-            locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+        let (_lock, previous) = locked_catalog_for_persistence(
+            catalog_path,
+            catalog.r2o_catalog(),
+            persistence.as_deref(),
+        )?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
@@ -44205,10 +44950,10 @@ impl ControlClient {
                 .into()),
             };
         }
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         if let Some(persistence) = persistence.as_deref_mut() {
             drop(_lock);
-            persistence.persist(catalog, catalog_path, now)?;
+            persistence.persist(catalog.r2o_catalog_mut(), catalog_path, now)?;
         }
         println!(
             "HTTP обход найден: «{key}»; план {plan_id} отправлен датапату и сохранён, подтверждение установки ожидается"
@@ -44247,10 +44992,10 @@ impl ControlClient {
         )
     }
 
-    fn apply_family_recovery_candidate(
+    fn apply_family_recovery_candidate<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         outcome: &R2oFamilyRecoveryOutcome,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
@@ -44290,7 +45035,7 @@ impl ControlClient {
         // Пометка конкурирующих привязок ниже меняет каталог до проверки
         // покрытия. Если сохранение всё же не состоится, возвращаем каталог
         // без пометок, чтобы не снять рабочий план без замены.
-        let backup = catalog.clone();
+        let backup = catalog.r2o_catalog().clone();
         let result = self.apply_confirmed_discovery_outcome(
             DiscoveryOutcome {
                 target: target.clone(),
@@ -44328,15 +45073,15 @@ impl ControlClient {
             true,
         );
         if matches!(result, Ok(None)) {
-            *catalog = backup;
+            catalog.r2o_catalog_replace(backup);
         }
         result
     }
 
-    fn apply_discovery_outcome_with_input_and_persistence(
+    fn apply_discovery_outcome_with_input_and_persistence<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         mut outcome: DiscoveryOutcome,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         input: u8,
         has_timestamp: Option<bool>,
@@ -44353,8 +45098,11 @@ impl ControlClient {
         }
         if let Some(pending) = r2o_budget_cut_pending_take(&outcome.target) {
             let plan_id = pending.plan_id.clone();
-            let (_lock, previous) =
-                locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+            let (_lock, previous) = locked_catalog_for_persistence(
+                catalog_path,
+                catalog.r2o_catalog(),
+                persistence.as_deref(),
+            )?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs() as i64;
@@ -44419,7 +45167,7 @@ impl ControlClient {
                     outcome.target.host
                 );
             }
-            *catalog = updated;
+            catalog.r2o_catalog_replace(updated);
         }
         self.apply_confirmed_discovery_outcome(
             outcome,
@@ -44435,10 +45183,10 @@ impl ControlClient {
         )
     }
 
-    fn apply_confirmed_discovery_outcome(
+    fn apply_confirmed_discovery_outcome<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         outcome: DiscoveryOutcome,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &Path,
         input: u8,
         has_timestamp: Option<bool>,
@@ -44486,7 +45234,7 @@ impl ControlClient {
         let keep_plan_id = r2o_catalog_plan_id(&source_text);
         if replace_conflicting {
             let marked = r2o_mark_conflicting_name_bindings(
-                catalog,
+                catalog.r2o_catalog_mut(),
                 &binding_target,
                 keep_plan_id.as_deref(),
                 now,
@@ -44505,7 +45253,7 @@ impl ControlClient {
         // а не по базовой форме.
         if !replace_conflicting
             && r2o_discovery_existing_binding_blocks_outcome(
-                catalog,
+                catalog.r2o_catalog(),
                 &binding_target,
                 input,
                 outcome.volume_recovery || outcome.volume_box_id.is_some(),
@@ -44518,8 +45266,11 @@ impl ControlClient {
             return Ok(None);
         }
 
-        let (_lock, mut previous) =
-            locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+        let (_lock, mut previous) = locked_catalog_for_persistence(
+            catalog_path,
+            catalog.r2o_catalog(),
+            persistence.as_deref(),
+        )?;
         if replace_conflicting {
             let marked = r2o_mark_conflicting_name_bindings(
                 &mut previous,
@@ -44543,7 +45294,7 @@ impl ControlClient {
                 outcome.volume_recovery || outcome.volume_box_id.is_some(),
             )
         {
-            *catalog = previous;
+            catalog.r2o_catalog_replace(previous);
             println!(
                 "автопоиск пропущен: другой контроллер уже сохранил план для {}",
                 outcome.target.host
@@ -44618,7 +45369,7 @@ impl ControlClient {
         )?;
 
         persist_catalog_update(&updated, catalog_path, now, persistence)?;
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
         *confirmed = true;
         compiled.confirmation = Some(CatalogConfirmation {
             target: binding_target,
@@ -44734,9 +45485,9 @@ impl ControlClient {
         Ok(())
     }
 
-    fn r2o_apply_quic_direct_clears(
+    fn r2o_apply_quic_direct_clears<C: R2oCatalogTarget + ?Sized>(
         &mut self,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<bool, Box<dyn Error>> {
@@ -44761,15 +45512,18 @@ impl ControlClient {
         Ok(true)
     }
 
-    fn apply_discovery_direct_clear(
+    fn apply_discovery_direct_clear<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
-        catalog: &mut Catalog,
+        catalog: &mut C,
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
-        let (_lock, previous) =
-            locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
+        let (_lock, previous) = locked_catalog_for_persistence(
+            catalog_path,
+            catalog.r2o_catalog(),
+            persistence.as_deref(),
+        )?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
@@ -44801,7 +45555,7 @@ impl ControlClient {
             false
         };
         if result.marked == 0 && result.removed == 0 && !group_recorded {
-            *catalog = previous;
+            catalog.r2o_catalog_replace(previous);
             if result.waiting != 0 {
                 println!(
                     "{} напрямую проходит; привязка ждёт отдельной перепроверки",
@@ -44823,7 +45577,7 @@ impl ControlClient {
                 r2o_discovery_delete_commands(target, transport, &result)?
             {
                 if let Err(delete_error) = self.send_command(&command, command_kind) {
-                    *catalog = updated;
+                    catalog.r2o_catalog_replace(updated);
                     return Err(format!(
                         "прямая проверка {} сохранила пометку перепроверки, но runtime не подтвердил снятие привязки; каталог не восстановлен, чтобы не установить эту привязку повторно: {delete_error}",
                         target.host
@@ -44832,7 +45586,7 @@ impl ControlClient {
                 }
             }
         }
-        *catalog = updated;
+        catalog.r2o_catalog_replace(updated);
 
         if result.marked != 0 {
             println!(
@@ -54727,10 +55481,78 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn voice_worker_starts_lazily_and_restarts_after_idle() {
+        use super::{R2oDiscoverySearches, R2oVoiceDiscoveryWorker};
+        use r2o_controller::{
+            r2o_resource_limit::R2oMeasurementGate,
+            voice_discovery::{R2oDiscoveryVerdict, R2oVoiceTarget},
+        };
+        use std::{
+            sync::Mutex,
+            time::{Duration, Instant},
+        };
+
+        let mut worker = R2oVoiceDiscoveryWorker::new_with_searches(
+            None,
+            R2oMeasurementGate::new(1),
+            Arc::new(Mutex::new(R2oDiscoverySearches::default())),
+            None,
+        );
+        worker.idle_timeout = Duration::from_millis(30);
+        assert!(worker.thread.is_none());
+        assert_eq!(worker.queue.state.lock().unwrap().live, 0);
+        let target = R2oVoiceTarget {
+            client: std::net::Ipv4Addr::LOCALHOST,
+            server: "127.0.0.1:0".parse().unwrap(),
+        };
+        worker
+            .queue_after_new_session_with_flow(target, None, None, true, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (outcome, cancelled) = loop {
+            if let Some(outcome) = worker.try_outcome() {
+                break outcome;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(!cancelled);
+        assert_eq!(outcome.target, target);
+        assert_eq!(outcome.result.verdict, R2oDiscoveryVerdict::Unmeasured);
+        while {
+            let state = worker.queue.state.lock().unwrap();
+            state.live != 0
+                || !worker
+                    .thread
+                    .as_ref()
+                    .is_some_and(std::thread::JoinHandle::is_finished)
+        } {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(worker.thread.as_ref().unwrap().is_finished());
+        worker
+            .queue_after_new_session_with_flow(target, None, None, true, None)
+            .unwrap();
+        let (outcome, cancelled) = loop {
+            if let Some(outcome) = worker.try_outcome() {
+                break outcome;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(!cancelled);
+        assert_eq!(outcome.target, target);
+        assert_eq!(outcome.result.verdict, R2oDiscoveryVerdict::Unmeasured);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn client_voice_reply_cancels_only_its_unshared_generation() {
         use super::{
-            R2oDiscoverySearches, R2oVoiceDiscoveryOutcome, R2oVoiceDiscoveryWorker,
-            R2oVoiceLatestQueue, VoiceAdmissionRejection,
+            R2oDiscoverySearches, R2oVoiceDiscoveryOutcome, R2oVoiceDiscoveryQueue,
+            R2oVoiceDiscoveryQueueState, R2oVoiceDiscoveryWorker, R2oVoiceLatestQueue,
+            VoiceAdmissionRejection,
         };
         use r2o_controller::voice_discovery::{
             R2oDiscoverySearchResult, R2oDiscoveryTrace, R2oDiscoveryVerdict,
@@ -54738,8 +55560,9 @@ mod tests {
         };
         use r2o_core::control::{R2oVoiceDiscoveryObservation, R2oVoiceSuspectEvent};
         use std::{
+            collections::VecDeque,
             net::Ipv4Addr,
-            sync::{Mutex, atomic::AtomicBool, mpsc},
+            sync::{Condvar, Mutex, atomic::AtomicBool, mpsc},
             time::Instant,
         };
 
@@ -54765,19 +55588,40 @@ mod tests {
         let first = observation(51_001, 41, false);
         let sibling = observation(51_002, 42, false);
         let target = r2o_voice_target_from_event(&first.flow).unwrap();
-        let (jobs, queued) = mpsc::sync_channel(1);
         let (outcome_sender, outcomes) = mpsc::sync_channel(1);
-        let (_expired_sender, expired) = mpsc::channel();
+        let (expired_sender, expired) = mpsc::channel();
+        let queued = Arc::new(R2oVoiceDiscoveryQueue {
+            state: Mutex::new(R2oVoiceDiscoveryQueueState {
+                jobs: VecDeque::new(),
+                live: 1,
+            }),
+            wake: Condvar::new(),
+        });
         let mut worker = R2oVoiceDiscoveryWorker {
-            jobs: Some(jobs),
+            queue: Arc::clone(&queued),
             outcomes,
+            outcome_sender,
             expired,
+            expired_sender,
             cancel: Arc::new(AtomicBool::new(false)),
             job_cancel: Arc::new(AtomicBool::new(false)),
             searches: Arc::new(Mutex::new(R2oDiscoverySearches::default())),
             r2o_seen: Default::default(),
             schedule: R2oVoiceLatestQueue::default(),
+            mark: None,
+            measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1),
+            wake: None,
+            idle_timeout: super::R2O_ON_DEMAND_WORKER_IDLE,
             thread: None,
+        };
+        let take_queued = || {
+            queued
+                .state
+                .lock()
+                .unwrap()
+                .jobs
+                .pop_front()
+                .expect("ожидалась поставленная голосовая задача")
         };
         let queue = |worker: &mut R2oVoiceDiscoveryWorker, start: &R2oVoiceDiscoveryObservation| {
             worker.queue_after_new_session_with_flow(
@@ -54790,7 +55634,7 @@ mod tests {
         };
 
         queue(&mut worker, &first).unwrap();
-        queued.try_recv().unwrap();
+        take_queued();
         let reply = observation(51_001, 41, true);
         assert!(
             worker
@@ -54811,14 +55655,15 @@ mod tests {
 
         let next = observation(51_001, 43, false);
         queue(&mut worker, &next).unwrap();
-        let job = queued.try_recv().unwrap();
+        let job = take_queued();
         assert!(worker.cancel_for_client_reply(&reply).is_none());
         let next_reply = observation(51_001, 43, true);
         assert!(worker.cancel_for_client_reply(&next_reply).is_some());
         assert!(worker.cancel_for_client_reply(&next_reply).is_none());
         queue(&mut worker, &sibling).unwrap();
-        assert!(queued.try_recv().is_err());
-        outcome_sender
+        assert!(queued.state.lock().unwrap().jobs.is_empty());
+        worker
+            .outcome_sender
             .send(R2oVoiceDiscoveryOutcome {
                 target,
                 flow: None,
@@ -54843,7 +55688,7 @@ mod tests {
         assert!(worker.try_outcome().unwrap().1);
         assert!(!worker.r2o_seen.r2o_contains(&target, Instant::now()));
         assert!(worker.release_pending(&Default::default()));
-        assert_eq!(queued.try_recv().unwrap().observation, Some(sibling));
+        assert_eq!(take_queued().observation, Some(sibling));
         assert!(worker.cancel_for_client_reply(&next_reply).is_none());
     }
 
@@ -56052,7 +56897,7 @@ mod tests {
             .insert(super::r2o_discovery_task_key(&target));
         let mut discovery = Some((
             worker,
-            catalog,
+            Arc::new(catalog),
             std::path::PathBuf::from("/tmp/catalog.json"),
             None,
         ));
@@ -56098,7 +56943,12 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::time::{Duration, Instant};
 
-        type DiscoveryState = Option<(DiscoveryWorker, Catalog, std::path::PathBuf, Option<u32>)>;
+        type DiscoveryState = Option<(
+            DiscoveryWorker,
+            Arc<Catalog>,
+            std::path::PathBuf,
+            Option<u32>,
+        )>;
 
         fn client_hello(host: &str) -> Vec<u8> {
             let host = host.as_bytes();
@@ -56279,9 +57129,9 @@ mod tests {
                     .insert(super::r2o_discovery_task_key(&target));
             }
             let initial_catalog = if spec.prequeue || !spec.catalog {
-                Catalog::default()
+                Arc::new(Catalog::default())
             } else {
-                catalog()
+                Arc::new(catalog())
             };
             let mut discovery: DiscoveryState = Some((
                 worker,
@@ -56297,9 +57147,9 @@ mod tests {
                 let _ = dispatch(&first, &mut discovery, &hellos, &clean, false);
             }
             discovery.as_mut().unwrap().1 = if spec.catalog {
-                catalog()
+                Arc::new(catalog())
             } else {
-                Catalog::default()
+                Arc::new(Catalog::default())
             };
             {
                 let worker = &mut discovery.as_mut().unwrap().0;
@@ -73979,6 +74829,76 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
+    fn r2o_quic_worker_запускается_лениво_и_перезапускается_после_idle() {
+        use super::{R2oQuicDiscoveryTask, R2oQuicDiscoveryWorker};
+        use std::sync::Arc;
+
+        let mut worker = R2oQuicDiscoveryWorker::r2o_new_with_runner(Arc::new(|_, _, _| Ok(None)));
+        worker.idle_timeout = std::time::Duration::from_millis(30);
+        assert!(worker.threads.is_empty());
+        assert_eq!(worker.queue.state.lock().unwrap().live, 0);
+        let first_gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
+        let first_server = "198.51.100.10:443".parse().unwrap();
+        assert!(worker.queue(R2oQuicDiscoveryTask {
+            server: first_server,
+            snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
+            probe_path: "/".into(),
+            r2o_mark: None,
+            permit: first_gate.r2o_try_acquire().unwrap(),
+            started_at: std::time::Instant::now(),
+            deny_recheck: false,
+            stall_cut: false,
+            cooldown_key: None,
+            dns: None,
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let outcome = loop {
+            if let Some(outcome) = worker.try_outcome() {
+                break outcome;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(outcome.server, first_server);
+        assert!(matches!(outcome.result, Ok(None)));
+        while {
+            let state = worker.queue.state.lock().unwrap();
+            state.live != 0 || worker.threads.iter().any(|thread| !thread.is_finished())
+        } {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        worker.r2o_reap_threads();
+        assert!(worker.threads.is_empty());
+        let second_gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
+        let second_server = "198.51.100.20:443".parse().unwrap();
+        assert!(worker.queue(R2oQuicDiscoveryTask {
+            server: second_server,
+            snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
+            probe_path: "/".into(),
+            r2o_mark: None,
+            permit: second_gate.r2o_try_acquire().unwrap(),
+            started_at: std::time::Instant::now(),
+            deny_recheck: false,
+            stall_cut: false,
+            cooldown_key: None,
+            dns: None,
+        }));
+        let outcome = loop {
+            if let Some(outcome) = worker.try_outcome() {
+                break outcome;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(outcome.server, second_server);
+        assert!(matches!(outcome.result, Ok(None)));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn r2o_quic_worker_передает_выбранный_путь_в_исполнитель() {
         use super::{R2oQuicDiscoveryTask, R2oQuicDiscoveryWorker};
         use std::sync::{Arc, mpsc};
@@ -74543,7 +75463,7 @@ group_block_proven: false,
         let mut area_sequence = 0;
         let mut installed_areas = Vec::new();
         let same = super::CatalogSyncCursor::from_compiled_after(
-            compiled(),
+            &compiled(),
             &mut area_sequence,
             &mut installed_areas,
             &[25, 32],
@@ -74557,7 +75477,7 @@ group_block_proven: false,
             "при совпадении с отправленным списком команда не ставится"
         );
         let changed = super::CatalogSyncCursor::from_compiled_after(
-            compiled(),
+            &compiled(),
             &mut area_sequence,
             &mut installed_areas,
             &[25],
@@ -74727,6 +75647,50 @@ group_block_proven: false,
         if let Ok(path) = std::env::var("R2O_ON_SUSPECT_LATE_DIFF_OUTPUT") {
             std::fs::write(path, output).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_два_семейства_делят_начальный_arc_каталога_до_первой_записи() {
+        use r2o_controller::catalog::{Binding, BoxRecord};
+
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "shared".into(),
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: "example.com".into(),
+                    plan_id: "plan".into(),
+                    transport: 6,
+                    family: 4,
+                    enabled: true,
+                    ..Binding::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let shared = Arc::new(catalog);
+        let mut ipv4 = Arc::clone(&shared);
+        let ipv6 = Arc::clone(&shared);
+        assert!(Arc::ptr_eq(&ipv4, &ipv6));
+        assert!(Arc::ptr_eq(&ipv4, &shared));
+
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            tcp_profile: 0,
+            host: "example.com".into(),
+            endpoint: String::new(),
+            family: 4,
+            shape: 0,
+        };
+        let (marked, waiting) =
+            super::r2o_catalog_mark_flow_unfit(&mut ipv4, &target, &[0; 16], 0, 123);
+        assert_eq!((marked, waiting), (1, 0));
+        assert!(!Arc::ptr_eq(&ipv4, &ipv6));
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(ipv4.boxes[0].bindings[0].recheck_since, Some(123));
+        assert_eq!(ipv6.boxes[0].bindings[0].recheck_since, None);
+        assert_eq!(ipv6.boxes[0].updated, 0);
     }
 
     #[cfg(unix)]
@@ -75868,7 +76832,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn http_search_worker_runs_queued_jobs_outside_the_control_loop() {
-        let worker = HttpSearchWorker::new(
+        let mut worker = HttpSearchWorker::new(
             r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(4),
         );
         let target = r2o_controller::discovery::DiscoveryTarget {
@@ -75900,11 +76864,72 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
+    fn http_search_worker_starts_lazily_and_restarts_after_idle() {
+        let mut worker = HttpSearchWorker::new(
+            r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(4),
+        );
+        worker.idle_timeout = std::time::Duration::from_millis(30);
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            tcp_profile: 0,
+            host: "example.com".into(),
+            endpoint: "invalid-endpoint".into(),
+            family: 4,
+            shape: r2o_core::control::SHAPE_HTTP,
+        };
+        let task = || HttpSearchTask {
+            target: target.clone(),
+            request_path: b"/".to_vec(),
+            expected_baseline: r2o_controller::http_search::Answer::Injected,
+            candidates: Vec::new(),
+            live_failures: HttpLiveFailures::default(),
+            mark: None,
+            owned_binding: None,
+        };
+        assert!(worker.thread.is_none());
+        assert!(!worker.jobs.state.lock().unwrap().live);
+        assert!(worker.queue(task()));
+        let outcome = worker
+            .outcomes
+            .as_ref()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(outcome.target, target);
+        assert!(outcome.result.is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while worker.jobs.state.lock().unwrap().live
+            || !worker
+                .thread
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            worker
+                .thread
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        );
+        assert!(worker.queue(task()));
+        let outcome = worker
+            .outcomes
+            .as_ref()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(outcome.target, target);
+        assert!(outcome.result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn http_search_queue_matches_the_unbounded_donor_queue() {
         let fixture = include_str!("../tests/fixtures/http_queue.tsv");
         let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
         let held = gate.r2o_try_acquire().unwrap();
-        let worker = HttpSearchWorker::new(gate.clone());
+        let mut worker = HttpSearchWorker::new(gate.clone());
         let mut tasks = 0usize;
         for line in fixture
             .lines()
@@ -81273,7 +82298,7 @@ group_block_proven: false,
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         client
             .watch_events(
-                Some((catalog, path.clone(), None)),
+                Some((Arc::new(catalog), path.clone(), None)),
                 None,
                 None,
                 None,
@@ -81384,7 +82409,7 @@ group_block_proven: false,
                 None,
                 None,
                 std::collections::HashSet::new(),
-                Some(compiled),
+                Some(Arc::new(compiled)),
                 true,
                 super::r2o_new_measurement_gate(),
                 Vec::new(),
@@ -84633,9 +85658,10 @@ group_block_proven: false,
     #[test]
     fn новая_voice_сессия_снимает_cooldown_и_ставится_за_текущей_проверкой() {
         use super::{
-            R2oVoiceDiscoveryOutcome, R2oVoiceDiscoveryWorker, R2oVoiceLatestQueue,
-            R2oVoiceTrialContext,
+            R2oVoiceDiscoveryOutcome, R2oVoiceDiscoveryQueue, R2oVoiceDiscoveryQueueState,
+            R2oVoiceDiscoveryWorker, R2oVoiceLatestQueue, R2oVoiceTrialContext,
         };
+        use std::collections::VecDeque;
         use std::net::{Ipv4Addr, SocketAddrV4};
         use std::sync::mpsc;
         use std::time::Instant;
@@ -84644,13 +85670,21 @@ group_block_proven: false,
             client: Ipv4Addr::new(192, 0, 2, 10),
             server: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 50_004),
         };
-        let (_outcome_sender, outcomes) = mpsc::sync_channel::<R2oVoiceDiscoveryOutcome>(1);
-        let (_expired_sender, expired) = mpsc::channel();
-        let (jobs, queued) = mpsc::sync_channel(1);
+        let (outcome_sender, outcomes) = mpsc::sync_channel::<R2oVoiceDiscoveryOutcome>(1);
+        let (expired_sender, expired) = mpsc::channel();
+        let queued = std::sync::Arc::new(R2oVoiceDiscoveryQueue {
+            state: std::sync::Mutex::new(R2oVoiceDiscoveryQueueState {
+                jobs: VecDeque::new(),
+                live: 1,
+            }),
+            wake: std::sync::Condvar::new(),
+        });
         let mut worker = R2oVoiceDiscoveryWorker {
-            jobs: Some(jobs),
+            queue: std::sync::Arc::clone(&queued),
             outcomes,
+            outcome_sender,
             expired,
+            expired_sender,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             job_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             searches: std::sync::Arc::new(std::sync::Mutex::new(
@@ -84658,7 +85692,20 @@ group_block_proven: false,
             )),
             r2o_seen: super::R2oVoiceDiscoverySeen::default(),
             schedule: R2oVoiceLatestQueue::default(),
+            mark: None,
+            measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1),
+            wake: None,
+            idle_timeout: super::R2O_ON_DEMAND_WORKER_IDLE,
             thread: None,
+        };
+        let take_queued = || {
+            queued
+                .state
+                .lock()
+                .unwrap()
+                .jobs
+                .pop_front()
+                .expect("ожидалась поставленная голосовая задача")
         };
         let now = Instant::now();
         let flow = |client_port| {
@@ -84719,7 +85766,7 @@ group_block_proven: false,
 
         trials.get_mut(&trial_id).unwrap().response_confirmed = true;
         assert!(worker.release_pending(&trials));
-        let dispatched = queued.try_recv().unwrap();
+        let dispatched = take_queued();
         assert_eq!(dispatched.target, target);
         assert_eq!(dispatched.flow.unwrap().client_port, 51_001);
         assert!(trials.contains_key(&trial_id));
@@ -84765,26 +85812,34 @@ group_block_proven: false,
             worker.queue_after_new_session_with_flow(unrelated, None, None, true, None),
             Err(super::VoiceAdmissionRejection::WorkerBusy)
         );
-        assert!(queued.try_recv().is_err());
+        assert!(queued.state.lock().unwrap().jobs.is_empty());
         assert!(worker.schedule.complete(&target));
         assert!(worker.release_pending(&Default::default()));
-        let other_job = queued.try_recv().unwrap();
+        let other_job = take_queued();
         assert_eq!(other_job.target, other);
         assert_eq!(other_job.observation, Some(observation));
 
         assert!(worker.schedule.complete(&other));
-        worker.jobs.as_ref().unwrap().try_send(dispatched).unwrap();
+        worker
+            .queue
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .push_back(dispatched);
         assert_eq!(
             worker.queue_after_new_session_with_flow(target, None, flow(51_004), true, None),
             Ok(())
         );
         assert!(worker.schedule.current.is_none());
-        assert_eq!(queued.try_recv().unwrap().flow.unwrap().client_port, 51_001);
+        assert_eq!(take_queued().flow.unwrap().client_port, 51_001);
         assert!(worker.release_pending(&trials));
-        assert_eq!(queued.try_recv().unwrap().flow.unwrap().client_port, 51_004);
+        assert_eq!(take_queued().flow.unwrap().client_port, 51_004);
 
         assert!(worker.schedule.complete(&target));
-        drop(queued);
+        worker
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
             worker.queue_after_new_session_with_flow(target, None, flow(51_005), true, None),
             Err(super::VoiceAdmissionRejection::WorkerUnavailable)
