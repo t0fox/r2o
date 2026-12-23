@@ -5971,11 +5971,14 @@ mod tests {
         let ack_b = plans.handle(&set_name_with_records("b.example", SHAPE_MODERN, 4, &first));
         assert!(ack_a.ok, "reason={}", ack_a.reason);
         assert!(ack_b.ok, "reason={}", ack_b.reason);
-        let binding_a = ack_a.binding_context.expect("контекст a");
-        let binding_b = ack_b.binding_context.expect("контекст b");
-        assert_eq!(binding_a.shape, SHAPE_MODERN);
-        assert_eq!(binding_b.shape, SHAPE_MODERN);
-        assert_ne!(binding_a.generation, binding_b.generation);
+        assert_eq!(ack_a.command, COMMAND_SET_NAME);
+        assert_eq!(ack_a.reason, control::ACK_OK);
+        assert!(ack_a.trial_id.is_none());
+        assert!(ack_a.area_id.is_none());
+        assert!(ack_a.binding_context.is_none());
+        assert_eq!(ack_b.command, COMMAND_SET_NAME);
+        assert_eq!(ack_b.reason, control::ACK_OK);
+        assert!(ack_b.binding_context.is_none());
         assert_eq!(plans.plan_defs.len(), 1);
 
         let key_a = NamePlanKey {
@@ -5988,6 +5991,9 @@ mod tests {
             family: 4,
             shape: SHAPE_MODERN,
         };
+        let generation_a = plans.plans[&key_a].generation;
+        let generation_b = plans.plans[&key_b].generation;
+        assert_ne!(generation_a, generation_b);
         assert!(Arc::ptr_eq(
             &plans.plans[&key_a].plan,
             &plans.plans[&key_b].plan
@@ -6000,8 +6006,8 @@ mod tests {
         let event_b = plans.applied_event_for_packet(&packet_b, 102).unwrap();
         assert_eq!(event_a.plan_id, id);
         assert_eq!(event_b.plan_id, id);
-        assert_eq!(event_a.binding.generation, binding_a.generation);
-        assert_eq!(event_b.binding.generation, binding_b.generation);
+        assert_eq!(event_a.binding.generation, generation_a);
+        assert_eq!(event_b.binding.generation, generation_b);
         assert_eq!(event_a.binding.shape, SHAPE_MODERN);
         assert_eq!(event_b.binding.shape, SHAPE_MODERN);
         assert_eq!(
@@ -6077,14 +6083,14 @@ mod tests {
             vec![0x22]
         );
 
-        // ACK-формат не изменился: команда, успех и контекст привязки на месте.
+        // ACK-формат не изменился: команда, успех и пустой контекст привязки на месте.
         let wire = control::encode_ack_with_identifiers(
             ack_b.command,
             ack_b.ok,
             ack_b.reason,
             ack_b.trial_id,
             ack_b.area_id,
-            Some(binding_b),
+            ack_b.binding_context,
         )
         .unwrap();
         let decoded =
@@ -6092,7 +6098,8 @@ mod tests {
                 .unwrap();
         assert_eq!(decoded.command, COMMAND_SET_NAME);
         assert!(decoded.ok);
-        assert_eq!(decoded.binding_context, Some(binding_b));
+        assert_eq!(decoded.reason, control::ACK_OK);
+        assert_eq!(decoded.binding_context, None);
 
         assert!(
             plans
