@@ -159,9 +159,10 @@ impl Followups {
                 && origin.target.tcp_profile
                     == r2o_core::control::tcp_profile_from_has_timestamp(hello.tcp_has_timestamp)
                 && port(&origin.target) == Some(server.port())
-                && hello.host.as_deref().is_some_and(|name| {
-                    name.eq_ignore_ascii_case(origin.target.host.as_bytes())
-                })
+                && hello
+                    .host
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(origin.target.host.as_bytes()))
         }) else {
             return;
         };
@@ -417,6 +418,9 @@ mod tests {
         recycled.id = 12;
         assert_eq!(flow.observe(recycled, 16384), Verdict::Lost);
         assert_eq!(flow.observe(sample(19, 2, 6000), 16384), Verdict::Lost);
-        assert_eq!(flow.observe(sample(19, 17, 20000), 16384), Verdict::Progress);
+        assert_eq!(
+            flow.observe(sample(19, 17, 20000), 16384),
+            Verdict::Progress
+        );
     }
 }
