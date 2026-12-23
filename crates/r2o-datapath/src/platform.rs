@@ -737,17 +737,27 @@ impl Platform {
         }
         live &= match self.backend {
             Backend::Nft => nft::leases_live(&leases, ipv6)?,
-            Backend::Iptables => iptables::leases_live(&leases, ipv6)?,
+            Backend::Iptables => {
+                iptables::with_retry(self.kind, || iptables::leases_live(&leases, ipv6))?
+            }
         };
         let retry_ppe =
             self.ppe_ports.is_some() && self.run.join("platform.offload-error").is_file();
         if start || desired != exclusions || !live || retry_ppe || self.status(ipv6).is_err() {
-            self.install(ipv6, &leases, &desired)?;
+            if start && self.backend == Backend::Iptables {
+                iptables::with_retry(self.kind, || self.install(ipv6, &leases, &desired))?;
+            } else {
+                self.install(ipv6, &leases, &desired)?;
+            }
             if desired != exclusions {
                 atomic(&exclusions_path, &desired)?;
             }
         }
-        self.status(ipv6)?;
+        if start && self.backend == Backend::Iptables {
+            iptables::with_retry(self.kind, || self.status(ipv6))?;
+        } else {
+            self.status(ipv6)?;
+        }
         if start {
             atomic(&active_path, "1\n")?;
         }
@@ -841,7 +851,7 @@ impl Platform {
         remove(&self.run.join(ACTIVE))?;
         let rules = match self.backend {
             Backend::Nft => nft::down("r2o"),
-            Backend::Iptables => iptables::down(self),
+            Backend::Iptables => iptables::with_retry(self.kind, || iptables::down(self)),
         };
         let offload = if self.kind == Kind::OpenWrt && self.backend == Backend::Nft {
             nft::offload(true).map(drop)

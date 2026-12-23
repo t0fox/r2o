@@ -143,6 +143,7 @@ struct SynAnchor {
     syn_seen: Instant,
     rtt: Option<Duration>,
     server_sequence: Option<u32>,
+    syn_ack_window: Option<u16>,
     attempted: bool,
     saw_hello: bool,
     unassembled_reported: bool,
@@ -557,11 +558,13 @@ impl HoldTable {
                 && tcp.acknowledgment == self.syns[anchor_index].sequence.wrapping_add(1)
             {
                 self.syns[anchor_index].server_sequence = Some(tcp.sequence);
+                // SYN-ACK carries an unscaled window, even when both peers offered WS.
+                self.syns[anchor_index].syn_ack_window = Some(tcp.window);
                 self.syns[anchor_index].rtt =
                     now.checked_duration_since(self.syns[anchor_index].syn_seen);
             }
         }
-        let slot_index = self.slot_index(&key);
+        let mut slot_index = self.slot_index(&key);
         if let Some(index) = slot_index {
             let opposite_side = source != self.slots[index].client;
             if tcp.flags & 0x07 != 0 || (opposite_side && !tcp.payload.is_empty()) {
@@ -793,6 +796,21 @@ impl HoldTable {
             };
         }
 
+        // The sender needs an ACK before it can finish this record. Keep the
+        // passive parser running without holding the prefix in the queue.
+        if offset == 0
+            && allow_tls
+            && incomplete_tls_head(payload)
+            && let Some(window) = anchor.syn_ack_window
+            && (window < 5
+                || (payload.len() >= 5
+                    && u16::from_be_bytes([payload[3], payload[4]]) > window - 5))
+        {
+            self.syns[anchor_index].attempted = true;
+            if let Some(index) = slot_index.take() {
+                released.extend(self.remove_slot(index));
+            }
+        }
         if observe_tls
             && (!allow_tls || !incomplete_tls_head(payload))
             && !anchor.attempted
@@ -1023,6 +1041,16 @@ impl HoldTable {
                 !anchor.controller_probe,
             ),
         };
+        // A split header can reveal the record length only after joining.
+        if matches!(capture, CaptureResult::Incomplete)
+            && let Some(window) = anchor.syn_ack_window
+            && let Some((_, Some(size))) =
+                self.capture.r2o_incomplete_summary(key, anchor.generation)
+            && size > usize::from(window)
+        {
+            self.syns[anchor_index].attempted = true;
+            released.extend(self.remove_slot(index));
+        }
         match capture {
             CaptureResult::Complete { sequence, bytes } => {
                 if self.slots[index].kind == HoldKind::Http
@@ -1284,6 +1312,7 @@ impl HoldTable {
             syn_seen: now,
             rtt: None,
             server_sequence: None,
+            syn_ack_window: None,
             attempted: false,
             saw_hello: false,
             unassembled_reported: false,
@@ -2102,6 +2131,35 @@ mod tests {
         hold.feed(6, &[], second_seen + SYN_TRACK_TTL, 0, true, false);
         assert!(hold.syns.is_empty());
         assert!(hold.next_syn_expiry.is_none());
+    }
+
+    #[test]
+    fn small_syn_ack_window_releases_tls_prefix_only_for_a_matching_syn() {
+        let now = Instant::now();
+        let cases = [
+            (1001, 0, true),
+            (1001, 8, true),
+            (1001, 9, false),
+            (1001, 10, false),
+            (9, 8, false),
+        ];
+        for (ack, window, pass) in cases {
+            let mut hold = HoldTable::default();
+            let syn = tcp_packet(1000, 0x02, &[]);
+            hold.feed(1, &syn, now, 0, true, false);
+            let mut reply = tcp_packet(2999, 0x12, &[]);
+            reply[12..16].copy_from_slice(&syn[16..20]);
+            reply[16..20].copy_from_slice(&syn[12..16]);
+            reply[20..22].copy_from_slice(&syn[22..24]);
+            reply[22..24].copy_from_slice(&syn[20..22]);
+            reply[28..32].copy_from_slice(&u32::to_be_bytes(ack));
+            reply[34..36].copy_from_slice(&u16::to_be_bytes(window));
+            hold.feed(2, &reply, now, 0, true, false);
+            let head = tcp_packet(1001, 0x18, &hello()[..5]);
+            let result = hold.feed(3, &head, now, 0, true, false);
+            assert_eq!(result.outcome == HoldOutcome::Pass, pass);
+            assert_eq!(hold.r2o_hold_stats().pending == 0, pass);
+        }
     }
 
     #[test]

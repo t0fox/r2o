@@ -103,6 +103,8 @@ struct FlowState {
     #[cfg(target_os = "linux")]
     conntrack_mark: Option<Box<R2oConntrackBaseline>>,
     #[cfg(target_os = "linux")]
+    last_retry: Option<Instant>,
+    #[cfg(target_os = "linux")]
     quic_stall_excluded: bool,
     last_seen: Instant,
     forward_after_initial: u32,
@@ -641,6 +643,8 @@ impl R2oQuicSessions {
                 #[cfg(target_os = "linux")]
                 conntrack_mark: None,
                 #[cfg(target_os = "linux")]
+                last_retry: None,
+                #[cfg(target_os = "linux")]
                 quic_stall_excluded: false,
                 last_seen: now,
                 forward_after_initial: 0,
@@ -856,6 +860,7 @@ impl R2oQuicSessions {
         }
         let Some(sample) = observation else {
             flow.conntrack_mark = None;
+            flow.last_retry = None;
             return None;
         };
         let info = sample.info;
@@ -867,6 +872,9 @@ impl R2oQuicSessions {
             .as_ref()
             .map(|m| m.last_original_packets);
         let reconciled = R2oConntrackBaseline::reconcile(&mut flow.conntrack_mark, sample, now);
+        if reconciled.is_none() {
+            flow.last_retry = None;
+        }
         // Ответы могли прийти только в conntrack и не попасть в NFQUEUE.
         // Свежий счётчик сначала закрывает ложное «Initial молчит», а
         // отдельный детектор зависания продолжает следить за потоком.
@@ -892,18 +900,24 @@ impl R2oQuicSessions {
             return None;
         }
         let mark = reconciled?;
-        if flow.last_reverse.is_none()
-            || info.original_packets < mark.original_packets
-            || info.original_packets - mark.original_packets < 3
-        {
-            return None;
-        }
+        flow.last_reverse?;
         let pto = flow
             .first_response_rtt
             .unwrap_or_default()
             .saturating_mul(3)
             .max(QUIC_STALL_MIN);
-        if now.saturating_duration_since(mark.at) < pto {
+        // Only consecutive active samples count. An idle client may resume
+        // with a single burst after the old response timer has expired.
+        let prior = flow.last_retry.replace(now);
+        if prior.is_none_or(|t| now.saturating_duration_since(t) > pto.saturating_mul(3)) {
+            let baseline = flow.conntrack_mark.as_mut()?;
+            baseline.original_packets = previous?;
+            baseline.at = now;
+            return None;
+        }
+        if info.original_packets.saturating_sub(mark.original_packets) < 3
+            || now.saturating_duration_since(mark.at) < pto
+        {
             return None;
         }
         Some(R2oQuicSuspectEvent {
@@ -1560,23 +1574,15 @@ mod tests {
         assert!(poll(100, 2).is_none());
         assert!(poll(200, 5).is_none());
         assert!(poll(3000, 5).is_none());
+        assert!(poll(4000, 6).is_none());
+        assert!(poll(5000, 7).is_none());
+        assert!(poll(5500, 1).is_none());
+        assert!(poll(7000, 5).is_none());
+        assert!(poll(8100, 6).is_some());
         assert!(
             sessions
-                .sweep(start + Duration::from_secs(3), true)
+                .sweep(start + Duration::from_secs(9), true)
                 .is_empty()
-        );
-        assert!(
-            sessions
-                .update_r2o_quic_stall(
-                    start + Duration::from_secs(4),
-                    &key,
-                    R2oConntrackInfo {
-                        original_packets: 6,
-                        reply_packets: 2,
-                        tcp_state: None
-                    }
-                )
-                .is_some()
         );
     }
 
@@ -1631,7 +1637,7 @@ mod tests {
         );
         let event = sessions
             .update_r2o_quic_stall(
-                start + Duration::from_millis(3500),
+                start + Duration::from_millis(4000),
                 &probe.key,
                 R2oConntrackInfo {
                     original_packets: 14,
@@ -1685,18 +1691,19 @@ mod tests {
                 .sweep(start + Duration::from_secs(3), true)
                 .is_empty()
         );
-        let event = sessions
-            .update_r2o_quic_stall(
-                start + Duration::from_secs(5),
+        let mut poll = |seconds, original_packets| {
+            sessions.update_r2o_quic_stall(
+                start + Duration::from_secs(seconds),
                 &probe.key,
                 R2oConntrackInfo {
-                    original_packets: 14,
+                    original_packets,
                     reply_packets: 14,
                     ..info
                 },
             )
-            .unwrap();
-        assert_eq!(event.key, probe.key);
+        };
+        assert!(poll(5, 14).is_none());
+        assert_eq!(poll(8, 15).unwrap().key, probe.key);
     }
 
     #[cfg(target_os = "linux")]

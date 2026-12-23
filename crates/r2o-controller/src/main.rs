@@ -8,6 +8,8 @@ mod dns_recovery;
 mod initial_https_recovery;
 #[cfg(unix)]
 mod meta_protection;
+#[cfg(target_os = "linux")]
+mod rx_followup;
 #[cfg(unix)]
 mod saved_state;
 use r2o_controller::ask::{
@@ -34378,6 +34380,8 @@ impl ControlClient {
             .as_ref()
             .map(|_| R2oLateRxWorker::new(measurement_gate.clone()));
         let mut r2o_late_rx_hellos = R2oLateRxCache::default();
+        #[cfg(target_os = "linux")]
+        let mut followups = rx_followup::Followups::default();
         let mut https_probe = HttpsProbeWorker::new(https_probe_mark);
         let mut pending_http_searches = HashMap::<String, PendingHttpSearchAfterHttps>::new();
         let mut r2o_voice_trials = HashMap::<[u8; 16], R2oVoiceTrialContext>::new();
@@ -36697,6 +36701,18 @@ impl ControlClient {
                     std::io::stdout().flush()?;
                     continue;
                 }
+                #[cfg(target_os = "linux")]
+                if let Some((discovery_worker, catalog, _, mark)) = discovery.as_mut()
+                    && let Some(worker) = r2o_late_rx.as_mut()
+                    && let Some(mut input) = followups.poll(std::time::Instant::now(), *mark)
+                {
+                    discovery_worker.prepare_late_rx_resource_paths(&mut input, catalog);
+                    let peer = input.options.ip.unwrap_or(input.client);
+                    let name = input.options.name.clone();
+                    if worker.queue(input, std::time::Instant::now(), Some(discovery_worker)) {
+                        println!("RX {name} {peer}: проверяю повторную остановку загрузки");
+                    }
+                }
                 if let Some(outcome) = r2o_late_rx.as_mut().and_then(R2oLateRxWorker::try_outcome) {
                     let key = &outcome.key;
                     let route = key.route.and_then(|_| {
@@ -36706,6 +36722,8 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     };
+                    #[cfg(target_os = "linux")]
+                    followups.arm(&outcome, std::time::Instant::now());
                     let host = outcome.input.options.name.clone();
                     let discovery_target = outcome.input.discovery_target.as_ref();
                     if let Some(evidence) = outcome.result.evidence.as_ref() {
@@ -39326,6 +39344,8 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_EXCHANGE {
                     let event = decode_r2o_tcp_exchange(&frame)
                         .map_err(|error| format!("событие TCP-обмена: {error}"))?;
+                    #[cfg(target_os = "linux")]
+                    followups.exchange(&event);
                     if r2o_early_tcp_enabled {
                         early_tcp_state.note_exchange(&event);
                     }
@@ -39491,7 +39511,14 @@ impl ControlClient {
                     }
                 }
                 if r2o_late_rx.is_some() {
-                    r2o_late_rx_hellos.capture(&hello, std::time::Instant::now());
+                    let now = std::time::Instant::now();
+                    if r2o_late_rx_hellos.capture(&hello, now) {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let mark = discovery.as_ref().and_then(|(_, _, _, mark)| *mark);
+                            followups.hello(&hello, mark, now);
+                        }
+                    }
                 }
                 if hello.key[37] == 6 {
                     let now = std::time::Instant::now();

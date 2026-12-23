@@ -31,6 +31,7 @@ const CTA_PROTO_NUM: u16 = 1;
 const CTA_PROTO_SRC_PORT: u16 = 2;
 const CTA_PROTO_DST_PORT: u16 = 3;
 const CTA_COUNTERS_PACKETS: u16 = 1;
+const CTA_COUNTERS_BYTES: u16 = 2;
 const CTA_COUNTERS32_PACKETS: u16 = 3;
 const CTA_PROTOINFO_TCP: u16 = 1;
 const CTA_PROTOINFO_TCP_STATE: u16 = 1;
@@ -64,6 +65,7 @@ pub struct R2oConntrackEntry {
     pub info: Option<R2oConntrackInfo>,
     pub nat_source: Option<R2oConntrackNatSource>,
     original: Option<R2oConntrackTuple>,
+    reply_bytes: Option<u64>,
     pub reply: Option<R2oConntrackTuple>,
     pub reply_window_scale: Option<u8>,
 }
@@ -392,6 +394,9 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
             info,
             nat_source,
             original,
+            reply_bytes: reply_counter
+                .and_then(|attrs| find_attribute(attrs, CTA_COUNTERS_BYTES).ok()?)
+                .and_then(|value| Some(u64::from_be_bytes(value.try_into().ok()?))),
             reply,
             reply_window_scale,
         });
@@ -666,6 +671,16 @@ impl R2oConntrackClient {
                 reply,
             },
         }))
+    }
+
+    /// One nonblocking read. Never join samples without a stable connection ID.
+    pub fn tcp_download(&mut self, tuple: &R2oConntrackTuple) -> Option<(u32, u64, u64)> {
+        let entry = self.query_entry(tuple).ok()??;
+        let info = entry.info?;
+        if tuple.protocol != 6 || entry.original != Some(*tuple) || !info.is_established() {
+            return None;
+        }
+        Some((entry.id?, info.original_packets, entry.reply_bytes?))
     }
 
     pub fn query_entry(
@@ -1027,6 +1042,7 @@ mod tests {
     #[test]
     fn разбирает_счётчики_и_состояние_tcp_из_conntrack() {
         let message = ответ_conntrack(7, 22, 25, Some(3));
+        assert_eq!(decode_entry(&message, 7).unwrap().reply_bytes, Some(123456));
         assert_eq!(
             decode_info(&message, 7),
             Some(R2oConntrackInfo {
@@ -1516,6 +1532,8 @@ mod tests {
             CTA_COUNTERS_PACKETS,
             &reply.to_be_bytes(),
         );
+        let bytes = 123456_u64.to_be_bytes();
+        атрибут(&mut reply_counter, super::CTA_COUNTERS_BYTES, &bytes);
         атрибут(&mut body, 9 | 0x8000, &original_counter);
         атрибут(&mut body, 10 | 0x8000, &reply_counter);
         let mut reply_ip = Vec::new();

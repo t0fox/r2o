@@ -1218,6 +1218,32 @@ fn diagnostic_counters_count_owned_hooks_and_queue_rules() {
     );
 }
 
+// Retry a complete reconciliation against a fresh listing, never the same
+// --noflush script. NDM may have changed the table while it owned the lock.
+fn xtables_busy(err: &io::Error) -> bool {
+    let message = err.to_string();
+    message.contains("tables")
+        && (message.contains("xtables lock")
+            || message.contains("Resource temporarily unavailable")
+            || message.contains("exit status: 4:"))
+}
+
+pub(super) fn with_retry<T>(kind: Kind, mut apply: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut delays = [150, 450, 900].into_iter();
+    loop {
+        match apply() {
+            Err(err) if kind == Kind::Keenetic && xtables_busy(&err) => {
+                let Some(ms) = delays.next() else {
+                    return Err(err);
+                };
+                eprintln!("r2o-platform: xtables занят, повтор через {ms} мс: {err}");
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) fn install(
     platform: &Platform,
     ipv6: bool,
@@ -1299,6 +1325,9 @@ pub(super) fn install(
                 result = backend.apply(&render(&before, &fallback));
             }
             if let Err(err) = result {
+                if platform.kind == Kind::Keenetic && xtables_busy(&err) {
+                    return Err(err);
+                }
                 let optional_ppe = desired
                     .hooks
                     .values()
@@ -1523,6 +1552,27 @@ mod tests {
         user_returns(&mut rules, &nets, Some(&name));
         assert_eq!(used_set(&rules, 4), Some(name.as_str()));
         assert!(rules.chains["R2O_IN"][0].ends_with(" src -j RETURN"));
+    }
+
+    #[test]
+    fn only_transient_keenetic_failures_repeat() {
+        let busy = "iptables-restore --noflush: exit status: 4: xtables lock";
+        for (kind, message, expected) in [
+            (Kind::Keenetic, busy, 2),
+            (Kind::OpenWrt, busy, 1),
+            (Kind::Keenetic, "iptables-restore: invalid rule", 1),
+        ] {
+            let mut attempts = 0;
+            let result = with_retry(kind, || {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(error(message));
+                }
+                Ok(())
+            });
+            assert_eq!(attempts, expected);
+            assert_eq!(result.is_ok(), expected == 2);
+        }
     }
 
     #[test]
