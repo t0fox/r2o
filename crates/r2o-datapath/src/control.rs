@@ -23,8 +23,9 @@ use r2o_core::plan::PLAN_MAGIC;
 use r2o_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan, PlanError};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
+use std::collections::{BinaryHeap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
@@ -508,10 +509,15 @@ pub struct NamePlans {
     tls_probe_ports: R2oMap<(u8, u16), u32>,
     tls_probe_generic_ports: R2oMap<(u8, u16), u32>,
     tls_probe_endpoint_ports: R2oMap<(u8, u16, SocketAddr), u32>,
+    /// Индексы кандидатов `tls_record_split` по точному endpoint и порту
+    /// источника, чтобы не обходить все планы и пробы на каждом пакете.
+    tls_record_plans: R2oMap<SocketAddr, u32>,
+    tls_record_probes: R2oMap<(u16, SocketAddr), u32>,
     addr_presence: R2oMap<Address, u32>,
     addr_tls_shapes: R2oMap<Address, u16>,
     https_names: Vec<HttpsNameSlot>,
     exact_capacity: usize,
+    exact_lru: BinaryHeap<ExactLruEntry>,
     plan_clock: Cell<u64>,
     /// C `next_binding`: монотонный номер привязки, не зависящий от revision.
     binding_generation: Cell<u64>,
@@ -718,10 +724,44 @@ pub(crate) struct PlanBinding {
     temporary: bool,
 }
 
+#[derive(Clone)]
 enum ExactVictim {
     Name(NamePlanKey),
     Addr(AddrPlanKey),
     Probe(NameProbeKey),
+}
+
+/// Запись индекса вытеснения: минимальная по `used` находится на вершине
+/// двоичной кучи. Устаревшие записи (после touch, удаления или замены
+/// поколения) отбрасываются лениво при извлечении.
+struct ExactLruEntry {
+    used: u64,
+    generation: u64,
+    victim: ExactVictim,
+}
+
+impl PartialEq for ExactLruEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.used == other.used && self.generation == other.generation
+    }
+}
+
+impl Eq for ExactLruEntry {}
+
+impl PartialOrd for ExactLruEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExactLruEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Двоичная куча извлекает максимум, поэтому обращаем порядок.
+        other
+            .used
+            .cmp(&self.used)
+            .then_with(|| other.generation.cmp(&self.generation))
+    }
 }
 
 /// Последние два ярлыка имени. Для `rr1---sn-aj5go5-5i.c.youtube.com`
@@ -783,10 +823,13 @@ impl NamePlans {
             tls_probe_ports: r2o_map(),
             tls_probe_generic_ports: r2o_map(),
             tls_probe_endpoint_ports: r2o_map(),
+            tls_record_plans: r2o_map(),
+            tls_record_probes: r2o_map(),
             addr_presence: r2o_map(),
             addr_tls_shapes: r2o_map(),
             https_names: vec![HttpsNameSlot::default(); MAX_HTTPS_NAMES],
             exact_capacity: exact_capacity.max(1),
+            exact_lru: BinaryHeap::new(),
             plan_clock: Cell::new(0),
             binding_generation: Cell::new(0),
             shape_misses: Cell::new(0),
@@ -848,7 +891,48 @@ impl NamePlans {
         key.name.shape != SHAPE_HTTP && probe.plan.stream_input()
     }
 
+    fn tls_record_endpoint(plan: &Plan) -> Option<SocketAddr> {
+        plan.tls_record_split.as_ref().map(|record| record.endpoint)
+    }
+
+    fn push_exact_lru(&mut self, used: u64, generation: u64, victim: ExactVictim) {
+        // Если порог превышен, rebuild уже включил текущую запись в кучу:
+        // она к этому моменту присутствует в соответствующей таблице.
+        if self.exact_lru.len() > self.exact_usage().saturating_mul(4).saturating_add(256) {
+            self.rebuild_exact_lru();
+            return;
+        }
+        self.exact_lru.push(ExactLruEntry {
+            used,
+            generation,
+            victim,
+        });
+    }
+
+    fn rebuild_exact_lru(&mut self) {
+        let mut entries = BinaryHeap::with_capacity(self.exact_usage());
+        entries.extend(self.plans.iter().map(|(key, entry)| ExactLruEntry {
+            used: entry.last_used.get(),
+            generation: entry.generation,
+            victim: ExactVictim::Name(key.clone()),
+        }));
+        entries.extend(self.addr_plans.iter().map(|(key, entry)| ExactLruEntry {
+            used: entry.last_used.get(),
+            generation: entry.generation,
+            victim: ExactVictim::Addr(*key),
+        }));
+        entries.extend(self.probes.iter().map(|(key, entry)| ExactLruEntry {
+            used: entry.last_used.get(),
+            generation: entry.generation,
+            victim: ExactVictim::Probe(key.clone()),
+        }));
+        self.exact_lru = entries;
+    }
+
     fn index_plan_remove(&mut self, key: &NamePlanKey, entry: &InstalledPlan) {
+        if let Some(endpoint) = Self::tls_record_endpoint(&entry.plan) {
+            count_sub(&mut self.tls_record_plans, endpoint);
+        }
         let Some(slot) = Self::family_slot(key.family) else {
             return;
         };
@@ -933,6 +1017,9 @@ impl NamePlans {
     }
 
     fn index_probe_insert(&mut self, key: &NameProbeKey, probe: &ProbePlan) {
+        if let Some(endpoint) = Self::tls_record_endpoint(&probe.plan) {
+            count_add(&mut self.tls_record_probes, (key.source_port, endpoint));
+        }
         if key.name.shape == SHAPE_HTTP {
             count_add(
                 &mut self.http_probe_ports,
@@ -966,6 +1053,9 @@ impl NamePlans {
     }
 
     fn index_probe_remove(&mut self, key: &NameProbeKey, probe: &ProbePlan) {
+        if let Some(endpoint) = Self::tls_record_endpoint(&probe.plan) {
+            count_sub(&mut self.tls_record_probes, (key.source_port, endpoint));
+        }
         if key.name.shape == SHAPE_HTTP {
             count_sub(
                 &mut self.http_probe_ports,
@@ -1002,6 +1092,9 @@ impl NamePlans {
         let new_tls = Self::tls_plan_candidate(&key, &entry);
         let new_http = key.shape == SHAPE_HTTP;
         let new_quic = key.shape == SHAPE_QUIC;
+        let new_record = Self::tls_record_endpoint(&entry.plan);
+        let used = entry.last_used.get();
+        let generation = entry.generation;
         if let Some(old) = self.plans.insert(key.clone(), entry) {
             self.index_plan_remove(&key, &old);
             self.release_plan_ref(&old.plan);
@@ -1017,6 +1110,10 @@ impl NamePlans {
                 self.quic_candidate_total[slot] += 1;
             }
         }
+        if let Some(endpoint) = new_record {
+            count_add(&mut self.tls_record_plans, endpoint);
+        }
+        self.push_exact_lru(used, generation, ExactVictim::Name(key));
     }
 
     fn remove_plan_key(&mut self, key: &NamePlanKey) -> Option<InstalledPlan> {
@@ -1058,6 +1155,14 @@ impl NamePlans {
                 return false;
             }
         }
+        if let Some(endpoint) = Self::tls_record_endpoint(plan) {
+            let record_key = (key.source_port, endpoint);
+            if !self.tls_record_probes.contains_key(&record_key)
+                && !r2o_try_reserve(&mut self.tls_record_probes, 1)
+            {
+                return false;
+            }
+        }
         if key.name.shape != SHAPE_HTTP && plan.stream_input() && key.source_port != 0 {
             let port_key = (key.name.family, key.source_port);
             if !self.tls_probe_ports.contains_key(&port_key)
@@ -1090,12 +1195,15 @@ impl NamePlans {
         let family = key.address.family();
         let tls = Self::tls_addr_candidate(key.shape, &entry.plan);
         let quic = key.shape == SHAPE_QUIC;
+        let used = entry.last_used.get();
+        let generation = entry.generation;
         let old = self.addr_plans.insert(key, entry);
         if let Some(old) = old {
             self.index_addr_remove(&key, &old);
             self.release_plan_ref(&old.plan);
         }
         self.index_addr_insert_flags(key, family, tls, quic);
+        self.push_exact_lru(used, generation, ExactVictim::Addr(key));
     }
 
     fn remove_addr_key(&mut self, key: &AddrPlanKey) -> Option<InstalledPlan> {
@@ -1111,7 +1219,10 @@ impl NamePlans {
             self.release_plan_ref(&old.plan);
         }
         self.index_probe_insert(&key, &entry);
-        self.probes.insert(key, entry);
+        let used = entry.last_used.get();
+        let generation = entry.generation;
+        self.probes.insert(key.clone(), entry);
+        self.push_exact_lru(used, generation, ExactVictim::Probe(key));
     }
 
     fn remove_probe_key(&mut self, key: &NameProbeKey) -> Option<ProbePlan> {
@@ -1205,27 +1316,45 @@ impl NamePlans {
         entry.last_used.set(clock);
     }
 
-    fn exact_victim(&self) -> Option<ExactVictim> {
-        let mut oldest: Option<(u64, ExactVictim)> = None;
-        for (key, entry) in &self.plans {
-            let used = entry.last_used.get();
-            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
-                oldest = Some((used, ExactVictim::Name(key.clone())));
+    fn exact_victim(&mut self) -> Option<ExactVictim> {
+        if self.exact_lru.len() > self.exact_usage().saturating_mul(4).saturating_add(256) {
+            self.rebuild_exact_lru();
+        }
+        loop {
+            let front = self.exact_lru.peek()?;
+            let current = match &front.victim {
+                ExactVictim::Name(key) => self
+                    .plans
+                    .get(key)
+                    .map(|entry| (entry.last_used.get(), entry.generation)),
+                ExactVictim::Addr(key) => self
+                    .addr_plans
+                    .get(key)
+                    .map(|entry| (entry.last_used.get(), entry.generation)),
+                ExactVictim::Probe(key) => self
+                    .probes
+                    .get(key)
+                    .map(|entry| (entry.last_used.get(), entry.generation)),
+            };
+            match current {
+                Some((used, generation)) if generation == front.generation => {
+                    let entry = self.exact_lru.pop().expect("вершина кучи существует");
+                    if used == entry.used {
+                        return Some(entry.victim);
+                    }
+                    // Запись обновлялась без смены поколения (touch): возвращаем
+                    // её в кучу с актуальным временем.
+                    self.exact_lru.push(ExactLruEntry {
+                        used,
+                        generation,
+                        victim: entry.victim,
+                    });
+                }
+                _ => {
+                    self.exact_lru.pop();
+                }
             }
         }
-        for (key, entry) in &self.addr_plans {
-            let used = entry.last_used.get();
-            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
-                oldest = Some((used, ExactVictim::Addr(*key)));
-            }
-        }
-        for (key, entry) in &self.probes {
-            let used = entry.last_used.get();
-            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
-                oldest = Some((used, ExactVictim::Probe(key.clone())));
-            }
-        }
-        oldest.map(|(_, victim)| victim)
     }
 
     fn make_room_exact(&mut self) -> bool {
@@ -1280,24 +1409,16 @@ impl NamePlans {
             return false;
         }
         if probe {
-            return !self.probes.is_empty()
-                && self.probes.iter().any(|(key, entry)| {
-                    key.source_port == source_port
-                        && entry
-                            .plan
-                            .tls_record_split
-                            .as_ref()
-                            .is_some_and(|record| record.endpoint == endpoint)
-                });
+            return self
+                .tls_record_probes
+                .get(&(source_port, endpoint))
+                .is_some_and(|count| *count != 0);
         }
         self.has_tcp_order
-            && self.plans.values().any(|entry| {
-                entry
-                    .plan
-                    .tls_record_split
-                    .as_ref()
-                    .is_some_and(|record| record.endpoint == endpoint)
-            })
+            && self
+                .tls_record_plans
+                .get(&endpoint)
+                .is_some_and(|count| *count != 0)
     }
 
     pub fn handle(&mut self, frame: &Frame) -> Ack {
@@ -1412,6 +1533,9 @@ impl NamePlans {
                     self.tls_probe_ports.clear();
                     self.tls_probe_generic_ports.clear();
                     self.tls_probe_endpoint_ports.clear();
+                    self.tls_record_plans.clear();
+                    self.tls_record_probes.clear();
+                    self.exact_lru.clear();
                     self.addr_presence.clear();
                     self.addr_tls_shapes.clear();
                     for slot in &mut self.https_names {
@@ -2763,6 +2887,13 @@ impl NamePlans {
             && let Some(existing) = self.find_name_skip(&key.host, key.family, true)
             && existing.shape != SHAPE_GRANDFATHER
         {
+            if let Some(endpoint) = Self::tls_record_endpoint(&plan)
+                && !self.tls_record_plans.contains_key(&endpoint)
+                && !r2o_try_reserve(&mut self.tls_record_plans, 1)
+            {
+                self.release_plan_ref(&plan);
+                return (false, control::ACK_NO_ROOM);
+            }
             let clock = self.next_plan_clock();
             let generation = self.next_generation();
             let Some(installed) = self.plans.get_mut(&existing) else {
@@ -2773,6 +2904,8 @@ impl NamePlans {
             let new_tls = existing.shape != SHAPE_HTTP
                 && !existing.host.starts_with('@')
                 && plan.stream_input();
+            let old_record = Self::tls_record_endpoint(&installed.plan);
+            let new_record = Self::tls_record_endpoint(&plan);
             let old_plan = std::mem::replace(&mut installed.plan, plan);
             installed.last_used.set(clock);
             installed.generation = generation;
@@ -2786,9 +2919,25 @@ impl NamePlans {
                         self.tls_candidate_total[slot].saturating_sub(1);
                 }
             }
+            if old_record != new_record {
+                if let Some(endpoint) = old_record {
+                    count_sub(&mut self.tls_record_plans, endpoint);
+                }
+                if let Some(endpoint) = new_record {
+                    count_add(&mut self.tls_record_plans, endpoint);
+                }
+            }
+            self.push_exact_lru(clock, generation, ExactVictim::Name(existing));
             self.release_plan_ref(&old_plan);
             self.revision = self.revision.wrapping_add(1);
             return (true, control::ACK_OK);
+        }
+        if let Some(endpoint) = Self::tls_record_endpoint(&plan)
+            && !self.tls_record_plans.contains_key(&endpoint)
+            && !r2o_try_reserve(&mut self.tls_record_plans, 1)
+        {
+            self.release_plan_ref(&plan);
+            return (false, control::ACK_NO_ROOM);
         }
         if !self.plans.contains_key(&key) {
             if !r2o_try_reserve(&mut self.plans, 1) {
@@ -13318,5 +13467,113 @@ mod tests {
         r2o_set_name(&mut legacy_plans, "example.com", SHAPE_LEGACY, [0x33; 16]);
         assert!(legacy_plans.select(&legacy).is_none());
         assert_eq!(legacy_plans.r2o_observed_tcp_shape(&legacy, false), Some(0));
+    }
+
+    fn inst(plan: Arc<Plan>, generation: u64, clock: u64) -> InstalledPlan {
+        InstalledPlan {
+            dns_query_len: 0,
+            plan,
+            generation,
+            last_used: std::cell::Cell::new(clock),
+        }
+    }
+
+    #[test]
+    fn индекс_exact_lru_сохраняет_вытеснение_после_touch_удалений_и_перестройки() {
+        let mut plans = NamePlans::with_capacity(2);
+        let simple = || Arc::new(Plan::default());
+        let key = |host: &str| NamePlanKey {
+            host: host.into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        plans.insert_plan_entry(key("a.example"), inst(simple(), 1, 1));
+        plans.insert_plan_entry(key("b.example"), inst(simple(), 2, 2));
+        if let Some(entry) = plans.plans.get_mut(&key("a.example")) {
+            super::NamePlans::touch(entry, 10);
+        }
+        assert!(matches!(
+            plans.exact_victim(),
+            Some(super::ExactVictim::Name(ref victim)) if victim.host == "b.example"
+        ));
+        // Удаляем не-жертву и добавляем новую запись: устаревшие записи кучи
+        // не должны выбираться жертвами.
+        plans.remove_plan_key(&key("b.example"));
+        plans.insert_plan_entry(key("c.example"), inst(simple(), 3, 20));
+        for index in 0..300_u64 {
+            let name = format!("tmp-{index}.example");
+            let temporary = key(&name);
+            plans.insert_plan_entry(temporary.clone(), inst(simple(), 100 + index, 100 + index));
+            plans.remove_plan_key(&temporary);
+        }
+        plans.insert_plan_entry(key("d.example"), inst(simple(), 900, 900));
+        let victim = plans.exact_victim().expect("жертва существует");
+        let victim_host = match victim {
+            super::ExactVictim::Name(victim) => victim.host.to_string(),
+            _ => panic!("ожидалась именная запись"),
+        };
+        assert_eq!(
+            victim_host, "a.example",
+            "самая старая запись должна быть жертвой"
+        );
+        assert!(plans.exact_lru.len() <= plans.exact_usage() * 4 + 256 + 16);
+    }
+
+    #[test]
+    fn индексы_tls_record_candidate_обновляются_при_замене_и_удалении() {
+        let endpoint: SocketAddr = "198.51.100.7:443".parse().unwrap();
+        let other: SocketAddr = "198.51.100.8:443".parse().unwrap();
+        let mut plans = NamePlans::default();
+        plans.set_tls_record_available(true);
+        plans.has_tcp_order = true;
+        let mut plan = stream_input_tls_plan();
+        plan.tls_record_split = Some(Box::new(r2o_core::plan::TlsRecordSplit {
+            tail: 64,
+            endpoint,
+            host: "scope.example".into(),
+        }));
+        let key = NamePlanKey {
+            host: "scope.example".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        plans.insert_plan_entry(key.clone(), inst(Arc::new(plan.clone()), 1, 1));
+        assert!(plans.has_tls_record_candidate(endpoint, 0, false));
+        assert!(!plans.has_tls_record_candidate(other, 0, false));
+        assert!(!plans.has_tls_record_candidate(endpoint, 0, true));
+
+        plan.tls_record_split = Some(Box::new(r2o_core::plan::TlsRecordSplit {
+            tail: 64,
+            endpoint: other,
+            host: "scope.example".into(),
+        }));
+        plans.insert_plan_entry(key.clone(), inst(Arc::new(plan.clone()), 2, 2));
+        assert!(!plans.has_tls_record_candidate(endpoint, 0, false));
+        assert!(plans.has_tls_record_candidate(other, 0, false));
+
+        let probe_key = NameProbeKey {
+            name: NamePlanKey {
+                host: "198.51.100.8:443".into(),
+                family: 4,
+                shape: SHAPE_MODERN,
+            },
+            source_port: 44_444,
+        };
+        plans.insert_probe_entry(
+            probe_key.clone(),
+            ProbePlan {
+                plan: Arc::new(plan),
+                trial_id: [1; 16],
+                generation: 3,
+                last_used: std::cell::Cell::new(3),
+            },
+        );
+        assert!(plans.has_tls_record_candidate(other, 44_444, true));
+        assert!(!plans.has_tls_record_candidate(other, 44_445, true));
+        assert!(!plans.has_tls_record_candidate(endpoint, 44_444, true));
+        plans.remove_probe_key(&probe_key);
+        assert!(!plans.has_tls_record_candidate(other, 44_444, true));
+        plans.remove_plan_key(&key);
+        assert!(!plans.has_tls_record_candidate(other, 0, false));
     }
 }
