@@ -1,3 +1,6 @@
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -848,7 +851,7 @@ fn text_response(status: u16, body: &str) -> Response {
         body.as_bytes().to_vec(),
     )
 }
-fn json_response(status: u16, value: &Value) -> Response {
+fn json_response<T: Serialize>(status: u16, value: &T) -> Response {
     Response::new(
         status,
         "application/json; charset=utf-8",
@@ -1067,23 +1070,6 @@ fn diagnostics_control(dir: &Path, action: &str) -> std::io::Result<()> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct LiveFileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
-}
-
-#[derive(Clone)]
-struct CachedLiveJson {
-    stamp: LiveFileStamp,
-    value: Arc<Value>,
-}
-
-fn live_json_cache() -> &'static Mutex<HashMap<PathBuf, CachedLiveJson>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedLiveJson>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn live_split_catalog_path(path: &Path) -> PathBuf {
     path.with_extension("catalog.json")
 }
@@ -1092,119 +1078,581 @@ fn live_split_status_path(path: &Path) -> PathBuf {
     path.with_extension("status.json")
 }
 
-fn read_live_json(path: &Path) -> Option<(LiveFileStamp, Arc<Value>)> {
-    let (bytes, metadata) = read_regular_file_with_metadata(path, LIVE_STATUS_MAX).ok()?;
-    let stamp = LiveFileStamp {
-        modified: metadata.modified().ok(),
-        len: metadata.len(),
+const LIVE_FNV_OFFSET: u64 = 14_695_981_039_346_656_037;
+const LIVE_FNV_PRIME: u64 = 1_099_511_628_211;
+
+fn live_fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+    }
+    hash
+}
+
+fn live_revision_after_boxes(boxes: &[u8]) -> u64 {
+    let mut hash = LIVE_FNV_OFFSET;
+    hash ^= 1;
+    hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+    hash ^= boxes.len() as u64;
+    hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+    live_fnv_update(hash, boxes)
+}
+
+fn live_revision_with_groups(boxes_state: u64, groups: &[u8]) -> String {
+    let mut hash = boxes_state;
+    hash ^= 2;
+    hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+    hash ^= groups.len() as u64;
+    hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+    hash = live_fnv_update(hash, groups);
+    format!("{hash:016x}")
+}
+
+fn parse_simple_u64(raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    for &byte in raw {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
+fn parse_live_revision_string(raw: &[u8]) -> Option<String> {
+    let inner = raw.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    if inner.is_empty()
+        || inner.len() > 64
+        || !inner
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() && *byte != b'"' && *byte != b'\\')
+    {
+        return None;
+    }
+    // Все байты выше проверены как ASCII graphic, поэтому UTF-8 заведомо корректен.
+    Some(unsafe { String::from_utf8_unchecked(inner.to_vec()) })
+}
+
+fn is_hex16_revision(revision: &str) -> bool {
+    revision.len() == 16 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn metadata_fingerprint(metadata: Option<&fs::Metadata>) -> u64 {
+    let Some(metadata) = metadata else {
+        return 0;
     };
+    let mut value = metadata.len().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mix = |value: &mut u64, part: u64| {
+        *value = value.rotate_left(13) ^ part.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    };
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
     {
-        let cache = live_json_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.get(path)
-            && cached.stamp == stamp
+        mix(&mut value, duration.as_secs());
+        mix(&mut value, u64::from(duration.subsec_nanos()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        mix(&mut value, metadata.dev());
+        mix(&mut value, metadata.ino());
+        mix(&mut value, metadata.ctime() as u64);
+        mix(&mut value, metadata.ctime_nsec() as u64);
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(created) = metadata.created()
+            && let Ok(duration) = created.duration_since(UNIX_EPOCH)
         {
-            return Some((stamp, Arc::clone(&cached.value)));
+            mix(&mut value, duration.as_secs());
+            mix(&mut value, u64::from(duration.subsec_nanos()));
         }
     }
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    if !value.is_object() {
-        return None;
-    }
-    let value = Arc::new(value);
-    let mut cache = live_json_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() >= 96 {
-        cache.clear();
-    }
-    cache.insert(
-        path.to_path_buf(),
-        CachedLiveJson {
-            stamp: stamp.clone(),
-            value: Arc::clone(&value),
-        },
-    );
-    Some((stamp, value))
+    value.max(1)
 }
 
-fn load_split_boxes(path: &Path, expected: Option<&str>) -> Option<Vec<Value>> {
-    let (_, catalog) = read_live_json(&live_split_catalog_path(path))?;
-    if expected.is_some() && catalog.get("boxes_revision").and_then(Value::as_str) != expected {
-        return None;
-    }
-    Some(catalog.get("boxes")?.as_array()?.clone())
+fn live_path_stamp(path: &Path) -> u64 {
+    let fingerprint = |file: &Path| {
+        metadata_fingerprint(
+            open_regular_file(file, LIVE_STATUS_MAX)
+                .ok()
+                .map(|(_, metadata)| metadata)
+                .as_ref(),
+        )
+    };
+    fingerprint(path).rotate_left(17)
+        ^ fingerprint(&live_split_catalog_path(path)).rotate_left(7)
+        ^ fingerprint(&live_split_status_path(path))
 }
 
-struct LoadedLive {
+struct SplitCatalog {
+    revision: String,
+    boxes_revision: String,
+    boxes: Arc<RawValue>,
+    boxes_state: u64,
+    targets: u64,
+}
+
+struct SplitStatus {
     value: Value,
-    revision: Option<String>,
-    boxes_revision: Option<String>,
-    mtime: Option<u64>,
-    split: bool,
+    revision: String,
+    boxes_revision: String,
+    targets: u64,
+    groups_raw: Vec<u8>,
 }
 
-fn load_live_snapshot(path: &Path) -> Option<LoadedLive> {
-    let status_path = live_split_status_path(path);
-    let catalog_path = live_split_catalog_path(path);
-    if catalog_path.is_file()
-        && let Some((stamp, status)) = read_live_json(&status_path)
-        && let Some(revision) = status
-            .get("revision")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+struct LegacyLive {
+    value: Value,
+    boxes: Option<Value>,
+    revision: Option<String>,
+}
+
+#[derive(Clone)]
+enum BoxesFragment {
+    Raw(Arc<RawValue>),
+    Owned(Arc<Value>),
+    Null,
+}
+
+impl Serialize for BoxesFragment {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
     {
-        let legacy_mtime = fs::metadata(path)
-            .ok()
-            .and_then(|metadata| metadata.modified().ok());
-        let split_is_current = match (legacy_mtime, stamp.modified) {
-            (Some(legacy), Some(split)) => split >= legacy,
-            _ => true,
-        };
-        if split_is_current {
-            let boxes_revision = status
-                .get("boxes_revision")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let mut value = (*status).clone();
-            if let Some(object) = value.as_object_mut() {
-                for key in ["schema", "revision", "boxes_revision"] {
-                    object.remove(key);
-                }
-                object.entry("boxes").or_insert(Value::Null);
-            }
-            let mtime = stamp
-                .modified
-                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs());
-            return Some(LoadedLive {
-                value,
-                revision: Some(revision),
-                boxes_revision,
-                mtime,
-                split: true,
-            });
+        match self {
+            Self::Raw(raw) => raw.serialize(serializer),
+            Self::Owned(value) => value.serialize(serializer),
+            Self::Null => serializer.serialize_unit(),
         }
     }
-    let bytes = read_regular_file(path, LIVE_STATUS_MAX).ok()?;
-    let revision = catalog_revision(&bytes);
-    let mtime = fs::metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs());
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    if !value.is_object() {
+}
+
+struct LiveSnapshot {
+    dynamic: Arc<Value>,
+    boxes: BoxesFragment,
+    include_boxes: bool,
+    revision: Option<String>,
+    modified: Option<SystemTime>,
+    weight: usize,
+}
+
+struct CachedLivePath {
+    stamp: u64,
+    snapshot: Option<Arc<LiveSnapshot>>,
+    last_good: Option<Arc<LiveSnapshot>>,
+    weight: usize,
+    tick: u64,
+}
+
+// Кэш ограничен и по числу путей, и по оценочному объёму памяти; старые
+// записи вытесняются по LRU, а не очищаются все сразу.
+const LIVE_CACHE_MAX_WEIGHT: usize = 8 * 1024 * 1024;
+const LIVE_CACHE_MAX_ENTRIES: usize = 48;
+
+#[derive(Default)]
+struct LiveCache {
+    paths: HashMap<PathBuf, CachedLivePath>,
+    weight: usize,
+    tick: u64,
+}
+
+impl LiveCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn remove_path(&mut self, path: &Path) {
+        if let Some(entry) = self.paths.remove(path) {
+            self.weight = self.weight.saturating_sub(entry.weight);
+        }
+    }
+
+    fn insert_path(&mut self, path: PathBuf, entry: CachedLivePath) {
+        let weight = entry.weight;
+        if let Some(previous) = self.paths.insert(path, entry) {
+            self.weight = self.weight.saturating_sub(previous.weight);
+        }
+        self.weight = self.weight.saturating_add(weight);
+        while self.paths.len() > LIVE_CACHE_MAX_ENTRIES || self.weight > LIVE_CACHE_MAX_WEIGHT {
+            let Some(oldest) = self
+                .paths
+                .iter()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            self.remove_path(&oldest);
+        }
+    }
+}
+
+fn live_cache() -> &'static Mutex<LiveCache> {
+    static CACHE: OnceLock<Mutex<LiveCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LiveCache::default()))
+}
+
+fn parse_split_catalog(raw: &[u8]) -> Option<SplitCatalog> {
+    if parse_simple_u64(top_level_raw_value(raw, "schema")?)? != 1 {
         return None;
     }
-    Some(LoadedLive {
+    let revision = parse_live_revision_string(top_level_raw_value(raw, "revision")?)?;
+    let boxes_revision = parse_live_revision_string(top_level_raw_value(raw, "boxes_revision")?)?;
+    let targets = parse_simple_u64(top_level_raw_value(raw, "targets")?)?;
+    let boxes_raw = top_level_raw_value(raw, "boxes")?;
+    // Сырой фрагмент проверяем структурным сканером и сохраняем как RawValue,
+    // не строя дерево serde_json::Value для всего статического каталога.
+    if boxes_raw.first() != Some(&b'[') || scan_json_value(boxes_raw, 0) != Some(boxes_raw.len()) {
+        return None;
+    }
+    let boxes_json = std::str::from_utf8(boxes_raw).ok()?.to_owned();
+    let boxes_text: Arc<str> = Arc::from(boxes_json);
+    // SAFETY: RawValue — прозрачная обёртка над str; структура массива
+    // проверена сканером, а файл сформирован атомарной записью контроллера.
+    let boxes = unsafe { std::mem::transmute::<Arc<str>, Arc<RawValue>>(boxes_text) };
+    let boxes_state = live_revision_after_boxes(boxes.get().as_bytes());
+    Some(SplitCatalog {
+        revision,
+        boxes_revision,
+        boxes,
+        boxes_state,
+        targets,
+    })
+}
+
+fn parse_split_status(raw: &[u8]) -> Option<SplitStatus> {
+    if parse_simple_u64(top_level_raw_value(raw, "schema")?)? != 1 {
+        return None;
+    }
+    let revision = parse_live_revision_string(top_level_raw_value(raw, "revision")?)?;
+    let boxes_revision = parse_live_revision_string(top_level_raw_value(raw, "boxes_revision")?)?;
+    let targets = parse_simple_u64(top_level_raw_value(raw, "targets")?)?;
+    let groups_raw = top_level_raw_value(raw, "groups")?.to_vec();
+    let mut value: Value = serde_json::from_slice(raw).ok()?;
+    if !value
+        .as_object()?
+        .get("groups")
+        .is_some_and(Value::is_array)
+    {
+        return None;
+    }
+    normalize_dns_profiles(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        for key in ["schema", "revision", "boxes_revision", "boxes"] {
+            object.remove(key);
+        }
+    }
+    Some(SplitStatus {
         value,
         revision,
-        boxes_revision: None,
-        mtime,
-        split: false,
+        boxes_revision,
+        targets,
+        groups_raw,
     })
+}
+
+fn parse_legacy_live(raw: &[u8]) -> Option<LegacyLive> {
+    let mut value: Value = serde_json::from_slice(raw).ok()?;
+    let object = value.as_object_mut()?;
+    let boxes = object.remove("boxes");
+    if boxes.as_ref().is_some_and(|boxes| !boxes.is_array()) {
+        return None;
+    }
+    let revision = if boxes.is_some() && object.get("groups").is_some_and(Value::is_array) {
+        catalog_revision(raw)
+    } else {
+        None
+    };
+    normalize_dns_profiles(&mut value);
+    Some(LegacyLive {
+        value,
+        boxes,
+        revision,
+    })
+}
+
+fn live_mtime(modified: Option<SystemTime>) -> Option<u64> {
+    modified
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+}
+
+fn try_load_split_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
+    let catalog_path = live_split_catalog_path(path);
+    let status_path = live_split_status_path(path);
+    for attempt in 0..2 {
+        let Ok((status_bytes, status_metadata, _)) = read_open_file(&status_path, LIVE_STATUS_MAX)
+        else {
+            return None;
+        };
+        let catalog_bytes = read_regular_file(&catalog_path, LIVE_STATUS_MAX).ok()?;
+        let (Some(catalog), Some(status)) = (
+            parse_split_catalog(&catalog_bytes),
+            parse_split_status(&status_bytes),
+        ) else {
+            return None;
+        };
+        let consistent = catalog.revision == status.revision
+            && catalog.boxes_revision == status.boxes_revision
+            && catalog.targets == status.targets
+            && (!is_hex16_revision(&status.revision)
+                || !is_hex16_revision(&status.boxes_revision)
+                || live_revision_with_groups(catalog.boxes_state, &status.groups_raw)
+                    == status.revision);
+        if consistent {
+            let weight = catalog_bytes
+                .len()
+                .saturating_add(status_bytes.len().saturating_mul(2))
+                .saturating_add(512);
+            return Some(Arc::new(LiveSnapshot {
+                dynamic: Arc::new(status.value),
+                boxes: BoxesFragment::Raw(catalog.boxes),
+                include_boxes: true,
+                revision: Some(status.revision),
+                modified: status_metadata.modified().ok(),
+                weight,
+            }));
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    None
+}
+
+fn try_load_legacy_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
+    let (raw, metadata, _) = read_open_file(path, LIVE_STATUS_MAX).ok()?;
+    let legacy = parse_legacy_live(&raw)?;
+    let (boxes, include_boxes) = match legacy.boxes {
+        Some(boxes) => (BoxesFragment::Owned(Arc::new(boxes)), true),
+        None => (BoxesFragment::Null, false),
+    };
+    let weight = raw.len().saturating_mul(2).saturating_add(512);
+    Some(Arc::new(LiveSnapshot {
+        dynamic: Arc::new(legacy.value),
+        boxes,
+        include_boxes,
+        revision: legacy.revision,
+        modified: metadata.modified().ok(),
+        weight,
+    }))
+}
+
+fn load_live_snapshot_uncached(
+    path: &Path,
+    last_good: Option<Arc<LiveSnapshot>>,
+) -> (Option<Arc<LiveSnapshot>>, Option<Arc<LiveSnapshot>>) {
+    let legacy_modified = fs::metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok());
+    let split = try_load_split_snapshot(path);
+    if let Some(snapshot) = &split {
+        let legacy_newer = matches!(
+            (legacy_modified, snapshot.modified),
+            (Some(legacy), Some(status)) if legacy > status
+        );
+        if !legacy_newer {
+            return (Some(Arc::clone(snapshot)), Some(Arc::clone(snapshot)));
+        }
+    }
+    if let Some(legacy) = try_load_legacy_snapshot(path) {
+        return (Some(legacy), split.or(last_good));
+    }
+    if let Some(snapshot) = split {
+        return (Some(Arc::clone(&snapshot)), Some(snapshot));
+    }
+    (last_good.clone(), last_good)
+}
+
+fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
+    let stamp = live_path_stamp(path);
+    let last_good = {
+        let mut cache = live_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tick = cache.next_tick();
+        if let Some(entry) = cache.paths.get_mut(path)
+            && entry.stamp == stamp
+        {
+            entry.tick = tick;
+            return entry.snapshot.clone();
+        }
+        cache
+            .paths
+            .get(path)
+            .and_then(|entry| entry.last_good.clone())
+    };
+    let (snapshot, last_good) = load_live_snapshot_uncached(path, last_good);
+    let weight = snapshot.as_ref().map_or(0, |value| value.weight)
+        + last_good.as_ref().map_or(0, |value| value.weight);
+    let mut cache = live_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tick = cache.next_tick();
+    cache.insert_path(
+        path.to_path_buf(),
+        CachedLivePath {
+            stamp,
+            snapshot: snapshot.clone(),
+            last_good,
+            weight,
+            tick,
+        },
+    );
+    snapshot
+}
+
+fn extra_is_fresh(mtime: Option<u64>, now: u64, engine_pid: Option<(u32, u64)>) -> bool {
+    mtime.is_some_and(|modified| {
+        let within_window = if modified > now {
+            modified - now <= 5
+        } else {
+            now - modified <= 15
+        };
+        let after_engine = engine_pid.is_none_or(|(_, started)| modified >= started);
+        within_window && after_engine
+    })
+}
+
+fn prepare_live(
+    config: &Config,
+    now: u64,
+    engine_pid: Option<(u32, u64)>,
+) -> Option<Arc<LiveSnapshot>> {
+    let primary = load_live_snapshot(&config.live_path)?;
+    let mut extras = Vec::new();
+    for path in &config.live_extra_paths {
+        let Some(extra) = load_live_snapshot(path) else {
+            continue;
+        };
+        if extra_is_fresh(live_mtime(extra.modified), now, engine_pid)
+            && extra.dynamic.get("linked").and_then(Value::as_bool) == Some(true)
+        {
+            extras.push(extra);
+        }
+    }
+    if extras.is_empty() {
+        return Some(primary);
+    }
+    let mut dynamic = (*primary.dynamic).clone();
+    let mut boxes = primary.boxes.clone();
+    let mut include_boxes = primary.include_boxes;
+    let mut revision = primary.revision.clone();
+    for extra in extras {
+        let extra_dynamic = extra.dynamic.as_ref();
+        let use_extra_catalog = extra_dynamic["confirms"].as_u64().unwrap_or(0)
+            > dynamic["confirms"].as_u64().unwrap_or(0)
+            || extra_dynamic["targets"].as_u64().unwrap_or(0)
+                > dynamic["targets"].as_u64().unwrap_or(0);
+        if use_extra_catalog {
+            let has_catalog =
+                extra.include_boxes && extra_dynamic.get("groups").is_some_and(Value::is_array);
+            if has_catalog {
+                boxes = extra.boxes.clone();
+                include_boxes = true;
+                revision = extra.revision.clone();
+            } else {
+                revision = None;
+            }
+        }
+        merge_live_dynamic(&mut dynamic, extra_dynamic, use_extra_catalog);
+    }
+    Some(Arc::new(LiveSnapshot {
+        dynamic: Arc::new(dynamic),
+        boxes,
+        include_boxes,
+        revision,
+        modified: primary.modified,
+        weight: primary.weight,
+    }))
+}
+
+struct KnowledgeBorrowed<'a> {
+    dynamic: &'a Value,
+    linked: bool,
+    boxes: &'a BoxesFragment,
+    include_boxes: bool,
+    null_groups: bool,
+}
+
+impl Serialize for KnowledgeBorrowed<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let Some(object) = self.dynamic.as_object() else {
+            return Err(serde::ser::Error::custom("live knowledge is not an object"));
+        };
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in object {
+            if key == "boxes" {
+                continue;
+            }
+            if key == "linked" {
+                map.serialize_entry("linked", &self.linked)?;
+                continue;
+            }
+            if self.null_groups && key == "groups" {
+                map.serialize_entry("groups", &Option::<()>::None)?;
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        if self.include_boxes {
+            if self.null_groups {
+                map.serialize_entry("boxes", &Option::<()>::None)?;
+            } else {
+                map.serialize_entry("boxes", self.boxes)?;
+            }
+        }
+        map.end()
+    }
+}
+
+enum KnowledgeResponse<'a> {
+    Borrowed(KnowledgeBorrowed<'a>),
+    Owned(Value),
+}
+
+impl Serialize for KnowledgeResponse<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Borrowed(knowledge) => knowledge.serialize(serializer),
+            Self::Owned(value) => value.serialize(serializer),
+        }
+    }
+}
+
+struct StatusResponse<'a> {
+    snapshot: &'a Value,
+    knowledge: KnowledgeResponse<'a>,
+    catalog_revision: Option<&'a str>,
+    catalog_unchanged: Option<bool>,
+}
+
+impl Serialize for StatusResponse<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("snapshot", self.snapshot)?;
+        map.serialize_entry("knowledge", &self.knowledge)?;
+        if let Some(revision) = self.catalog_revision {
+            map.serialize_entry("catalog_revision", revision)?;
+            if let Some(unchanged) = self.catalog_unchanged {
+                map.serialize_entry("catalog_unchanged", &unchanged)?;
+            }
+        }
+        map.end()
+    }
 }
 
 fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
@@ -1224,144 +1672,51 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
             .and_then(pid_path_running)
             .is_some();
 
-    let primary = load_live_snapshot(&config.live_path);
-    let primary_split = primary.as_ref().is_some_and(|loaded| loaded.split);
-    let primary_mtime = primary.as_ref().and_then(|loaded| loaded.mtime);
-    let primary_boxes_revision = primary
-        .as_ref()
-        .and_then(|loaded| loaded.boxes_revision.clone());
-    let mut live_revision = primary.as_ref().and_then(|loaded| loaded.revision.clone());
-    let mut live = primary.map(|loaded| {
-        let mut value = loaded.value;
-        normalize_dns_profiles(&mut value);
-        value
+    let prepared = prepare_live(config, now, engine_pid);
+    let primary_mtime = prepared.as_ref().and_then(|live| live_mtime(live.modified));
+    let live_fresh = extra_is_fresh(primary_mtime, now, engine_pid);
+    let have_catalog = prepared.as_ref().is_some_and(|live| {
+        live.dynamic
+            .get("catalog_at")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
     });
-
-    for path in &config.live_extra_paths {
-        let Some(extra) = load_live_snapshot(path) else {
-            continue;
-        };
-        let extra_split = extra.split;
-        let extra_revision = extra.revision;
-        let extra_boxes_revision = extra.boxes_revision;
-        let extra_mtime = extra.mtime;
-        let extra_fresh = extra_mtime.is_some_and(|modified| {
-            let within_window = if modified > now {
-                modified - now <= 5
-            } else {
-                now - modified <= 15
-            };
-            let after_engine = engine_pid.is_none_or(|(_, started)| modified >= started);
-            within_window && after_engine
-        });
-        if !extra_fresh {
-            continue;
-        }
-        let mut extra_value = extra.value;
-        if extra_value.get("linked").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        if let Some(live) = &mut live {
-            let use_extra_catalog = extra_value["confirms"].as_u64().unwrap_or(0)
-                > live["confirms"].as_u64().unwrap_or(0)
-                || extra_value["targets"].as_u64().unwrap_or(0)
-                    > live["targets"].as_u64().unwrap_or(0);
-            if use_extra_catalog {
-                let has_catalog = extra_split
-                    || (extra_value.get("boxes").is_some() && extra_value.get("groups").is_some());
-                if has_catalog {
-                    live_revision = extra_revision;
-                    if extra_split && extra_value.get("boxes").is_none_or(Value::is_null) {
-                        if let Some(boxes) = load_split_boxes(path, extra_boxes_revision.as_deref())
-                        {
-                            extra_value["boxes"] = Value::Array(boxes);
-                        } else {
-                            live_revision = None;
-                        }
-                    }
-                } else {
-                    live_revision = None;
-                }
-            }
-            normalize_dns_profiles(&mut extra_value);
-            merge_live_snapshot(live, &mut extra_value, use_extra_catalog);
-        }
-    }
-
-    let live_fresh = primary_mtime.is_some_and(|modified| {
-        let within_window = if modified > now {
-            modified - now <= 5
-        } else {
-            now - modified <= 15
-        };
-        let after_engine = engine_pid.is_none_or(|(_, started)| modified >= started);
-        within_window && after_engine
-    });
-    let have_catalog = live
+    let raw_linked = prepared
         .as_ref()
-        .and_then(|value| value.get("catalog_at"))
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.is_empty());
-    let linked = live
-        .as_ref()
-        .and_then(|value| value.get("linked"))
+        .and_then(|live| live.dynamic.get("linked"))
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-        && live_fresh
-        && engine_pid.is_some()
-        && controller_running;
-    let (mut knowledge, revision, unchanged) = match live {
-        Some(mut value) => {
-            let revision = live_revision;
-            let unchanged = revision.as_ref().is_some_and(|revision| {
-                query.strip_prefix("catalog_revision=") == Some(revision.as_str())
-            });
-            if let Some(object) = value.as_object_mut() {
-                if object.contains_key("linked") {
-                    object.insert("linked".into(), Value::Bool(linked));
-                }
-                if !monitor
-                    && !unchanged
-                    && primary_split
-                    && object.get("boxes").is_none_or(Value::is_null)
-                    && let Some(boxes) =
-                        load_split_boxes(&config.live_path, primary_boxes_revision.as_deref())
-                {
-                    object.insert("boxes".into(), Value::Array(boxes));
-                }
-                if unchanged {
-                    for key in ["boxes", "groups"] {
-                        if object.contains_key(key) {
-                            object.insert(key.into(), Value::Null);
-                        }
-                    }
-                }
-                (value, revision, unchanged)
-            } else {
-                unavailable_knowledge()
-            }
-        }
-        None => unavailable_knowledge(),
-    };
+        .unwrap_or(false);
+    let linked = raw_linked && live_fresh && engine_pid.is_some() && controller_running;
+    let revision = prepared.as_ref().and_then(|live| live.revision.clone());
+    let unchanged = revision
+        .as_ref()
+        .is_some_and(|revision| query.strip_prefix("catalog_revision=") == Some(revision.as_str()));
 
-    // Build the overview from counters, not a redacted copy of a live report.
+    // Build the overview from counters, not from a redacted copy of a live report.
     // Unknown fields, host names, configuration and per-process IDs stay private.
     let mut snapshot = snapshot(config, linked, have_catalog, monitor);
     if !monitor {
-        let meta_searches: Vec<_> = knowledge["searches"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|search| {
-                let product = r2o_core::meta::product(search["target"].as_str()?)?;
-                Some(json!({
+        let mut meta_searches = Vec::new();
+        if let Some(live) = prepared.as_ref()
+            && let Some(searches) = live.dynamic["searches"].as_array()
+        {
+            for search in searches {
+                let Some(target) = search["target"].as_str() else {
+                    continue;
+                };
+                let Some(product) = r2o_core::meta::product(target) else {
+                    continue;
+                };
+                meta_searches.push(json!({
                     "product":product,"host":search["target"],"phase":search["phase"],
                     "plan":search["plan"],"last_result":search["last_result"],
                     "application":search["application"],"transport":search["transport"],
-                }))
-            })
-            .take(20)
-            .collect();
+                }));
+                if meta_searches.len() >= 20 {
+                    break;
+                }
+            }
+        }
         snapshot["meta_protection"]["searches"] = Value::Array(meta_searches);
     }
     snapshot["version"] = Value::String(config.version.clone());
@@ -1392,7 +1747,18 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
                 }
             }
         }
-        let active = knowledge["searches"]
+    }
+
+    let knowledge = if monitor {
+        let fallback;
+        let dynamic = match prepared.as_ref() {
+            Some(live) => live.dynamic.as_ref(),
+            None => {
+                fallback = unavailable_knowledge();
+                &fallback
+            }
+        };
+        let active = dynamic["searches"]
             .as_array()
             .into_iter()
             .flatten()
@@ -1401,11 +1767,11 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
                     && row["phase"] != "подтверждено, смотрим живой трафик"
             })
             .count();
-        let mut counters = numeric_fields(&knowledge, &["confirms", "probes_used", "client_unfit"]);
+        let mut counters = numeric_fields(dynamic, &["confirms", "probes_used", "client_unfit"]);
         counters["linked"] = Value::Bool(linked);
         counters["active_searches"] = active.into();
         counters["measurements"] = numeric_fields(
-            &knowledge["measurements"],
+            &dynamic["measurements"],
             &[
                 "limit",
                 "active",
@@ -1417,16 +1783,35 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
                 "worker_threads_finishing",
             ],
         );
-        knowledge = counters;
-    }
-    let mut result = serde_json::Map::new();
-    result.insert("snapshot".into(), snapshot);
-    result.insert("knowledge".into(), knowledge);
-    if !monitor && let Some(revision) = revision {
-        result.insert("catalog_revision".into(), Value::String(revision));
-        result.insert("catalog_unchanged".into(), Value::Bool(unchanged));
-    }
-    json_response(200, &Value::Object(result))
+        KnowledgeResponse::Owned(counters)
+    } else if let Some(live) = prepared.as_ref() {
+        KnowledgeResponse::Borrowed(KnowledgeBorrowed {
+            dynamic: live.dynamic.as_ref(),
+            linked,
+            boxes: &live.boxes,
+            include_boxes: live.include_boxes,
+            null_groups: unchanged,
+        })
+    } else {
+        KnowledgeResponse::Owned(unavailable_knowledge())
+    };
+    let (catalog_revision, catalog_unchanged) = if !monitor {
+        match revision.as_deref() {
+            Some(revision) => (Some(revision), Some(unchanged)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    json_response(
+        200,
+        &StatusResponse {
+            snapshot: &snapshot,
+            knowledge,
+            catalog_revision,
+            catalog_unchanged,
+        },
+    )
 }
 
 fn numeric_fields(source: &Value, names: &[&str]) -> Value {
@@ -1439,7 +1824,8 @@ fn numeric_fields(source: &Value, names: &[&str]) -> Value {
     Value::Object(fields)
 }
 
-fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog: bool) {
+fn merge_live_dynamic(primary: &mut Value, extra: &Value, use_extra_catalog: bool) {
+    let extra_measurements = &extra["measurements"];
     let primary_has_searches = primary
         .get("searches")
         .and_then(Value::as_array)
@@ -1447,9 +1833,10 @@ fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog
     let extra_searches = extra.get("searches").and_then(Value::as_array);
     let extra_has_searches = extra_searches.is_some_and(|searches| !searches.is_empty());
     let primary_events = primary["autopick"]["datapath_events"].as_u64().unwrap_or(0);
-    let extra_events = extra["autopick"]["datapath_events"].as_u64().unwrap_or(0);
+    let extra_autopick = &extra["autopick"];
+    let extra_events = extra_autopick["datapath_events"].as_u64().unwrap_or(0);
     let primary_suspects = primary["autopick"]["suspect_events"].as_u64().unwrap_or(0);
-    let extra_suspects = extra["autopick"]["suspect_events"].as_u64().unwrap_or(0);
+    let extra_suspects = extra_autopick["suspect_events"].as_u64().unwrap_or(0);
     let take_extra_autopick = extra_has_searches && !primary_has_searches
         || (extra_has_searches == primary_has_searches && extra_events > primary_events);
 
@@ -1480,7 +1867,7 @@ fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog
                 .get(key)
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
-                .saturating_add(extra["autopick"][key].as_u64().unwrap_or(0));
+                .saturating_add(extra_autopick[key].as_u64().unwrap_or(0));
             primary_autopick.insert(key.into(), Value::from(sum));
         }
     }
@@ -1503,9 +1890,9 @@ fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog
         .and_then(Value::as_object_mut)
     {
         let shared = primary_measurements.get("shared").and_then(Value::as_bool) == Some(true)
-            && extra["measurements"]["shared"].as_bool() == Some(true);
+            && extra_measurements["shared"].as_bool() == Some(true);
         for key in ["discovery_queued", "worker_threads_finishing"] {
-            if let Some(extra_count) = extra["measurements"][key].as_u64() {
+            if let Some(extra_count) = extra_measurements[key].as_u64() {
                 let count = primary_measurements
                     .get(key)
                     .and_then(Value::as_u64)
@@ -1521,30 +1908,37 @@ fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog
                     .get(key)
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
-                    .saturating_add(extra["measurements"][key].as_u64().unwrap_or(0));
+                    .saturating_add(extra_measurements[key].as_u64().unwrap_or(0));
                 primary_measurements.insert(key.into(), Value::from(sum));
             }
-            merge_live_min(primary_measurements, extra, "free_pct");
-            merge_live_min(
+            merge_live_u64(primary_measurements, extra_measurements, "free_pct", true);
+            merge_live_u64(
                 primary_measurements,
-                extra,
+                extra_measurements,
                 "scheduler_cpu_available_millicores",
+                true,
             );
-            merge_live_min(
+            merge_live_u64(
                 primary_measurements,
-                extra,
+                extra_measurements,
                 "scheduler_cpu_headroom_millicores",
+                true,
             );
-            merge_live_max(primary_measurements, extra, "discovery_cost_millicores");
+            merge_live_u64(
+                primary_measurements,
+                extra_measurements,
+                "discovery_cost_millicores",
+                false,
+            );
             if primary_measurements
                 .get("cpu_cores")
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty)
-                && let Some(cores) = extra["measurements"]["cpu_cores"].as_array()
+                && let Some(cores) = extra_measurements["cpu_cores"].as_array()
             {
                 primary_measurements.insert("cpu_cores".into(), Value::Array(cores.clone()));
             }
-            if let Some(queues) = extra["measurements"]["nfqueue"].as_array()
+            if let Some(queues) = extra_measurements["nfqueue"].as_array()
                 && let Some(current) = primary_measurements
                     .entry("nfqueue")
                     .or_insert_with(|| Value::Array(Vec::new()))
@@ -1556,7 +1950,12 @@ fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog
                     }
                 }
             }
-            merge_live_min(primary_measurements, extra, "scheduler_cpu_reserve_pct");
+            merge_live_u64(
+                primary_measurements,
+                extra_measurements,
+                "scheduler_cpu_reserve_pct",
+                true,
+            );
             if let Some(explicit) = primary_measurements
                 .get("scheduler_cpu_reserve_pct")
                 .and_then(Value::as_u64)
@@ -1572,30 +1971,47 @@ fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog
                     .get(key)
                     .and_then(Value::as_u64)
                     .is_none()
-                    && let Some(value) = extra["measurements"][key].as_u64()
+                    && let Some(value) = extra_measurements[key].as_u64()
                 {
                     primary_measurements.insert(key.into(), Value::from(value));
                 }
             }
-            merge_live_min(primary_measurements, extra, "mem_avail_mb");
-            merge_live_max(primary_measurements, extra, "cores");
-            merge_live_max(primary_measurements, extra, "mem_total_mb");
-            merge_live_max(primary_measurements, extra, "conntrack_pct");
+            merge_live_u64(
+                primary_measurements,
+                extra_measurements,
+                "mem_avail_mb",
+                true,
+            );
+            merge_live_u64(primary_measurements, extra_measurements, "cores", false);
+            merge_live_u64(
+                primary_measurements,
+                extra_measurements,
+                "mem_total_mb",
+                false,
+            );
+            merge_live_u64(
+                primary_measurements,
+                extra_measurements,
+                "conntrack_pct",
+                false,
+            );
             if primary_measurements
                 .get("limited_by")
                 .and_then(Value::as_str)
                 .is_none_or(str::is_empty)
-                && let Some(value) = extra["measurements"].get("limited_by")
+                && let Some(value) = extra_measurements.get("limited_by")
             {
                 primary_measurements.insert("limited_by".into(), value.clone());
             }
         }
     }
 
-    if use_extra_catalog && let Some(object) = extra.as_object_mut() {
-        for key in ["boxes", "groups", "targets"] {
-            if let Some(value) = object.remove(key) {
-                primary[key] = value;
+    if use_extra_catalog && let Some(object) = extra.as_object() {
+        // boxes переносится отдельно как RawValue/Arc, чтобы не строить
+        // дерево serde_json::Value для всего статического каталога.
+        for key in ["groups", "targets"] {
+            if let Some(value) = object.get(key) {
+                primary[key] = value.clone();
             }
         }
     }
@@ -1669,6 +2085,7 @@ fn normalize_dns_profiles(snapshot: &mut Value) {
     *rows = profiles;
 }
 
+#[inline(never)]
 fn merge_live_dns(primary: &mut Value, extra: &Value) {
     let configured = |status| matches!(status, Some("known" | "activity_unknown"));
     if !configured(primary["dns_source_status"].as_str())
@@ -1723,6 +2140,7 @@ fn merge_live_dns(primary: &mut Value, extra: &Value) {
 const PANEL_RECIPES_MAX: usize = 16;
 const PANEL_HISTORY_MAX: usize = 64;
 
+#[inline(never)]
 fn merge_live_recipes(primary: &mut Value, extra: &Value) {
     let Some(extra_recipes) = extra.get("recipes").filter(|value| value.is_object()) else {
         return;
@@ -1801,29 +2219,20 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
     }
     history_rows.truncate(PANEL_HISTORY_MAX);
 
-    let history = primary_recipes
-        .get("history_records")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .saturating_add(
-            extra_recipes
-                .get("history_records")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
-    let known = merge_recipe_count(primary_recipes, extra_recipes, "known_plan_records", true);
-    let orphans = merge_recipe_count(primary_recipes, extra_recipes, "orphan_records", true);
-    let modeled = merge_recipe_count(primary_recipes, extra_recipes, "modeled_records", true);
+    let history = merge_recipe_count(primary_recipes, extra_recipes, "history_records", true);
+    let count_fields = [
+        ("known_plan_records", true),
+        ("orphan_records", true),
+        ("modeled_records", true),
+        ("saved_bindings", false),
+        ("active_bindings", false),
+        ("ech_bindings", false),
+        ("supported_plans", false),
+        ("supported_history", true),
+    ];
+    let counts = count_fields
+        .map(|(field, sum)| merge_recipe_count(primary_recipes, extra_recipes, field, sum));
     let saved_plans = merge_recipe_count(primary_recipes, extra_recipes, "saved_plans", false);
-    let saved_bindings =
-        merge_recipe_count(primary_recipes, extra_recipes, "saved_bindings", false);
-    let active_bindings =
-        merge_recipe_count(primary_recipes, extra_recipes, "active_bindings", false);
-    let ech_bindings = merge_recipe_count(primary_recipes, extra_recipes, "ech_bindings", false);
-    let supported_plans =
-        merge_recipe_count(primary_recipes, extra_recipes, "supported_plans", false);
-    let supported_history =
-        merge_recipe_count(primary_recipes, extra_recipes, "supported_history", true);
     let unique = rows
         .iter()
         .filter_map(|row| row["id"].as_str())
@@ -1842,15 +2251,10 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
     };
     primary_recipes.insert("state".into(), Value::from(state));
     primary_recipes.insert("history_records".into(), Value::from(history));
-    primary_recipes.insert("known_plan_records".into(), Value::from(known));
-    primary_recipes.insert("orphan_records".into(), Value::from(orphans));
-    primary_recipes.insert("modeled_records".into(), Value::from(modeled));
+    for ((field, _), value) in count_fields.into_iter().zip(counts) {
+        primary_recipes.insert(field.into(), Value::from(value));
+    }
     primary_recipes.insert("saved_plans".into(), Value::from(saved_plans));
-    primary_recipes.insert("saved_bindings".into(), Value::from(saved_bindings));
-    primary_recipes.insert("active_bindings".into(), Value::from(active_bindings));
-    primary_recipes.insert("ech_bindings".into(), Value::from(ech_bindings));
-    primary_recipes.insert("supported_plans".into(), Value::from(supported_plans));
-    primary_recipes.insert("supported_history".into(), Value::from(supported_history));
     primary_recipes.insert("recipe_rows".into(), Value::from(rows.len()));
     primary_recipes.insert("unique_recipes".into(), Value::from(unique));
     primary_recipes.insert("fresh_recipes".into(), Value::from(fresh));
@@ -1893,6 +2297,7 @@ fn merge_recipe_count(
     }
 }
 
+#[inline(never)]
 fn merge_recipe_families(
     primary: &mut serde_json::Map<String, Value>,
     extra: &serde_json::Map<String, Value>,
@@ -2016,6 +2421,7 @@ fn recipe_row_key(row: &Value) -> [&Value; 6] {
     ]
 }
 
+#[inline(never)]
 fn merge_live_recipe_diagnostics(
     current: &mut serde_json::Map<String, Value>,
     incoming: &serde_json::Map<String, Value>,
@@ -2099,6 +2505,7 @@ fn merge_live_recipe_diagnostics(
     }
 }
 
+#[inline(never)]
 fn merge_dns_connections(profile: &mut Value, extra: &Value) {
     let (Some(current), Some(incoming)) = (
         profile["connections"].as_array_mut(),
@@ -2139,26 +2546,25 @@ fn add_live_counter(primary: &mut Value, extra: &Value, key: &str) {
     primary[key] = Value::from(sum);
 }
 
-fn merge_live_min(primary: &mut serde_json::Map<String, Value>, extra: &Value, key: &str) {
-    if let Some(value) = extra["measurements"][key].as_u64() {
+fn merge_live_u64(
+    primary: &mut serde_json::Map<String, Value>,
+    measurements: &Value,
+    key: &str,
+    take_min: bool,
+) {
+    if let Some(value) = measurements[key].as_u64() {
         let current = primary.get(key).and_then(Value::as_u64).unwrap_or(value);
-        primary.insert(key.into(), Value::from(current.min(value)));
+        let merged = if take_min {
+            current.min(value)
+        } else {
+            current.max(value)
+        };
+        primary.insert(key.into(), Value::from(merged));
     }
 }
 
-fn merge_live_max(primary: &mut serde_json::Map<String, Value>, extra: &Value, key: &str) {
-    if let Some(value) = extra["measurements"][key].as_u64() {
-        let current = primary.get(key).and_then(Value::as_u64).unwrap_or(value);
-        primary.insert(key.into(), Value::from(current.max(value)));
-    }
-}
-
-fn unavailable_knowledge() -> (Value, Option<String>, bool) {
-    (
-        json!({"linked":false,"link_note":"движок не отдаёт состояние","catalog_at":"","boxes":[],"searches":[],"targets":0,"confirms":0,"probes_used":0,"client_unfit":0}),
-        None,
-        false,
-    )
+fn unavailable_knowledge() -> Value {
+    json!({"linked":false,"link_note":"движок не отдаёт состояние","catalog_at":"","boxes":[],"searches":[],"targets":0,"confirms":0,"probes_used":0,"client_unfit":0})
 }
 
 fn snapshot(config: &Config, linked: bool, have_catalog: bool, monitor: bool) -> Value {
@@ -3460,7 +3866,7 @@ fn read_regular_file_with_metadata(
     read_open_file(path, limit).map(|(bytes, metadata, _)| (bytes, metadata))
 }
 
-fn read_open_file(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, fs::Metadata, File)> {
+fn open_regular_file(path: &Path, limit: usize) -> std::io::Result<(File, fs::Metadata)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -3476,6 +3882,11 @@ fn read_open_file(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, fs::Me
             "not a bounded regular file",
         ));
     }
+    Ok((file, metadata))
+}
+
+fn read_open_file(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, fs::Metadata, File)> {
+    let (file, metadata) = open_regular_file(path, limit)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     (&file).take((limit + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
@@ -5098,6 +5509,368 @@ mod http_tests {
         assert!(data.get("catalog_revision").is_some());
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn split_revision_for(boxes: &Value, groups: &Value) -> String {
+        let boxes_raw = serde_json::to_vec(boxes).unwrap();
+        let groups_raw = serde_json::to_vec(groups).unwrap();
+        let mut hash = LIVE_FNV_OFFSET;
+        hash ^= 1;
+        hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+        hash ^= boxes_raw.len() as u64;
+        hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+        hash = live_fnv_update(hash, &boxes_raw);
+        hash ^= 2;
+        hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+        hash ^= groups_raw.len() as u64;
+        hash = hash.wrapping_mul(LIVE_FNV_PRIME);
+        hash = live_fnv_update(hash, &groups_raw);
+        format!("{hash:016x}")
+    }
+
+    fn split_catalog_body(boxes: &Value, revision: &str, boxes_revision: &str) -> String {
+        json!({
+            "schema": 1,
+            "revision": revision,
+            "boxes_revision": boxes_revision,
+            "linked": true,
+            "link_note": "",
+            "catalog_at": "catalog.json",
+            "boxes": boxes,
+            "targets": 1,
+        })
+        .to_string()
+    }
+
+    fn split_status_body(
+        groups: &Value,
+        revision: &str,
+        boxes_revision: &str,
+        searches: &Value,
+    ) -> String {
+        json!({
+            "schema": 1,
+            "revision": revision,
+            "boxes_revision": boxes_revision,
+            "linked": true,
+            "link_note": "",
+            "catalog_at": "catalog.json",
+            "groups": groups,
+            "searches": searches,
+            "measurements": {"active": 0},
+            "autopick": {"datapath_events": 4},
+            "targets": 1,
+            "confirms": 3,
+            "probes_used": 1,
+            "client_unfit": 0,
+            "dns_services": [],
+            "recipes": {"state": "disabled"},
+            "dns_source_status": "unknown",
+        })
+        .to_string()
+    }
+
+    fn write_consistent_split(live: &Path, boxes: &Value, searches: &Value) -> String {
+        let groups = json!([]);
+        let revision = split_revision_for(boxes, &groups);
+        let boxes_revision = format!(
+            "{:016x}",
+            live_fnv_update(LIVE_FNV_OFFSET, &serde_json::to_vec(boxes).unwrap())
+        );
+        fs::write(
+            live_split_catalog_path(live),
+            split_catalog_body(boxes, &revision, &boxes_revision),
+        )
+        .unwrap();
+        fs::write(
+            live_split_status_path(live),
+            split_status_body(&groups, &revision, &boxes_revision, searches),
+        )
+        .unwrap();
+        revision
+    }
+
+    fn panel_config(root: &Path, live: PathBuf) -> Config {
+        Config {
+            live_path: live,
+            config_path: root.join("config"),
+            state_dir: root.join("state"),
+            manager_root: root.to_path_buf(),
+            ..Config::default()
+        }
+    }
+
+    fn status_json(config: &Config, query: &str) -> Value {
+        let response = super::api_status(config, query, false);
+        assert_eq!(response.status, 200);
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    #[test]
+    fn split_live_snapshot_recovers_from_partial_and_corrupt_updates() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("r2o-race-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let config = panel_config(&root, live.clone());
+
+        let boxes1 = json!([{"id": "box-1", "bindings": [{"target": "one.example"}]}]);
+        let boxes2 = json!([{"id": "box-2", "bindings": [{"target": "two.example"}]}]);
+        let boxes3 = json!([{"id": "box-3", "bindings": [{"target": "three.example"}]}]);
+        let searches = json!([{"target": "active.example"}]);
+        let rev1 = write_consistent_split(&live, &boxes1, &searches);
+        let full = status_json(&config, "");
+        assert_eq!(full["catalog_revision"], rev1);
+        assert_eq!(full["catalog_unchanged"], false);
+        assert_eq!(full["knowledge"]["boxes"][0]["id"], "box-1");
+        let unchanged = status_json(&config, &format!("catalog_revision={rev1}"));
+        assert_eq!(unchanged["catalog_unchanged"], true);
+        assert_eq!(unchanged["knowledge"]["boxes"], Value::Null);
+
+        // Частичное обновление: новый статический каталог уже записан, статус
+        // ещё от прошлого поколения. Не отдаём пустой каталог с его ревизией.
+        let groups = json!([]);
+        let rev2 = split_revision_for(&boxes2, &groups);
+        let boxes_rev2 = format!(
+            "{:016x}",
+            live_fnv_update(LIVE_FNV_OFFSET, &serde_json::to_vec(&boxes2).unwrap())
+        );
+        fs::write(
+            live_split_catalog_path(&live),
+            split_catalog_body(&boxes2, &rev2, &boxes_rev2),
+        )
+        .unwrap();
+        let partial = status_json(&config, "");
+        assert_eq!(partial["catalog_revision"], rev1);
+        assert_eq!(partial["knowledge"]["boxes"][0]["id"], "box-1");
+        let cached = status_json(&config, &format!("catalog_revision={rev1}"));
+        assert_eq!(cached["catalog_unchanged"], true);
+        assert_eq!(cached["knowledge"]["boxes"], Value::Null);
+
+        // Обратный порядок: статус следующего поколения раньше каталога.
+        let rev1 = write_consistent_split(&live, &boxes1, &searches);
+        let status_path = live_split_status_path(&live);
+        fs::write(
+            &status_path,
+            split_status_body(&groups, &rev2, &boxes_rev2, &searches),
+        )
+        .unwrap();
+        let out_of_order = status_json(&config, "");
+        assert_eq!(out_of_order["catalog_revision"], rev1);
+        assert_eq!(out_of_order["knowledge"]["boxes"][0]["id"], "box-1");
+        fs::write(
+            live_split_catalog_path(&live),
+            split_catalog_body(&boxes2, &rev2, &boxes_rev2),
+        )
+        .unwrap();
+        let recovered = status_json(&config, "");
+        assert_eq!(recovered["catalog_revision"], rev2);
+        assert_eq!(recovered["knowledge"]["boxes"][0]["id"], "box-2");
+
+        // Повреждённый JSON каталога: используется последний корректный снимок.
+        let rev3 = split_revision_for(&boxes3, &groups);
+        let boxes_rev3 = format!(
+            "{:016x}",
+            live_fnv_update(LIVE_FNV_OFFSET, &serde_json::to_vec(&boxes3).unwrap())
+        );
+        fs::write(
+            live_split_catalog_path(&live),
+            split_catalog_body(&boxes3, &rev3, &boxes_rev3),
+        )
+        .unwrap();
+        fs::write(
+            &status_path,
+            split_status_body(&groups, &rev3, &boxes_rev3, &searches),
+        )
+        .unwrap();
+        assert_eq!(status_json(&config, "")["catalog_revision"], rev3);
+        fs::write(live_split_catalog_path(&live), b"{broken").unwrap();
+        let held = status_json(&config, "");
+        assert_eq!(held["catalog_revision"], rev3);
+        assert_eq!(held["knowledge"]["boxes"][0]["id"], "box-3");
+
+        // После восстановления файлов панель сама возвращает актуальный каталог.
+        let boxes4 = json!([{"id": "box-4", "bindings": [{"target": "four.example"}]}]);
+        let rev4 = write_consistent_split(&live, &boxes4, &searches);
+        let recovered = status_json(&config, &format!("catalog_revision={rev3}"));
+        assert_eq!(recovered["catalog_revision"], rev4);
+        assert_eq!(recovered["catalog_unchanged"], false);
+        assert_eq!(recovered["knowledge"]["boxes"][0]["id"], "box-4");
+
+        // Откат на старый live.json при отсутствии разделённых файлов.
+        fs::remove_file(live_split_catalog_path(&live)).unwrap();
+        fs::remove_file(&status_path).unwrap();
+        let legacy = json!({
+            "linked": true,
+            "boxes": [{"id": "legacy"}],
+            "groups": [],
+            "searches": [],
+            "targets": 1,
+        });
+        let legacy_raw = legacy.to_string();
+        fs::write(&live, &legacy_raw).unwrap();
+        let fallback = status_json(&config, "");
+        assert_eq!(fallback["knowledge"]["boxes"][0]["id"], "legacy");
+        assert_eq!(
+            fallback["catalog_revision"],
+            super::catalog_revision(legacy_raw.as_bytes()).unwrap()
+        );
+
+        // Если ни split-файлы, ни legacy не читаются, остаётся последний
+        // согласованный снимок, а не пустой каталог с выдуманной ревизией.
+        fs::remove_file(&live).unwrap();
+        fs::write(live_split_catalog_path(&live), b"{broken").unwrap();
+        fs::write(&status_path, b"{broken").unwrap();
+        let last_good = status_json(&config, "");
+        assert_eq!(last_good["catalog_revision"], rev4);
+        assert_eq!(last_good["knowledge"]["boxes"][0]["id"], "box-4");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_live_snapshot_without_good_state_does_not_confirm_revision() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("r2o-bad-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let config = panel_config(&root, live.clone());
+        let boxes = json!([{"id": "only-status"}]);
+        let groups = json!([]);
+        let revision = split_revision_for(&boxes, &groups);
+        let boxes_revision = format!("{:016x}", live_fnv_update(LIVE_FNV_OFFSET, b"x"));
+        fs::write(
+            live_split_status_path(&live),
+            split_status_body(&groups, &revision, &boxes_revision, &json!([])),
+        )
+        .unwrap();
+        fs::write(&live, b"{broken legacy").unwrap();
+        let missing = status_json(&config, &format!("catalog_revision={revision}"));
+        assert!(missing.get("catalog_revision").is_none());
+        assert!(missing.get("catalog_unchanged").is_none());
+        assert_ne!(
+            missing["knowledge"]["boxes"],
+            json!([{"id": "only-status"}])
+        );
+
+        let legacy = json!({"linked": true, "boxes": [{"id": "legacy"}], "groups": []});
+        fs::write(&live, legacy.to_string()).unwrap();
+        let fallback = status_json(&config, &format!("catalog_revision={revision}"));
+        assert_eq!(fallback["knowledge"]["boxes"][0]["id"], "legacy");
+        assert_eq!(fallback["catalog_unchanged"], false);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_live_snapshot_detects_atomic_replacement_with_same_size_and_mtime() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("r2o-stamp-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let config = panel_config(&root, live.clone());
+        let groups = json!([]);
+        let boxes_a = json!([{"id": "box-a"}]);
+        let boxes_b = json!([{"id": "box-b"}]);
+        let searches_a = json!([{"target": "aaaa"}]);
+        let searches_b = json!([{"target": "bbbb"}]);
+        let rev_a = split_revision_for(&boxes_a, &groups);
+        let rev_b = split_revision_for(&boxes_b, &groups);
+        let boxes_rev_a = format!("{:016x}", live_fnv_update(LIVE_FNV_OFFSET, b"a"));
+        let boxes_rev_b = format!("{:016x}", live_fnv_update(LIVE_FNV_OFFSET, b"b"));
+        let catalog_path = live_split_catalog_path(&live);
+        let status_path = live_split_status_path(&live);
+        let old_catalog = split_catalog_body(&boxes_a, &rev_a, &boxes_rev_a);
+        let old_status = split_status_body(&groups, &rev_a, &boxes_rev_a, &searches_a);
+        let new_catalog = split_catalog_body(&boxes_b, &rev_b, &boxes_rev_b);
+        let new_status = split_status_body(&groups, &rev_b, &boxes_rev_b, &searches_b);
+        assert_eq!(old_catalog.len(), new_catalog.len());
+        assert_eq!(old_status.len(), new_status.len());
+        fs::write(&catalog_path, old_catalog.as_bytes()).unwrap();
+        fs::write(&status_path, old_status.as_bytes()).unwrap();
+        let old_catalog_mtime = fs::metadata(&catalog_path).unwrap().modified().unwrap();
+        let old_status_mtime = fs::metadata(&status_path).unwrap().modified().unwrap();
+
+        let replace_with_same_stamp = |path: &Path, bytes: &[u8], modified: SystemTime| {
+            let temporary = path.with_extension("next");
+            fs::write(&temporary, bytes).unwrap();
+            let file = OpenOptions::new().write(true).open(&temporary).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            drop(file);
+            fs::rename(&temporary, path).unwrap();
+        };
+        replace_with_same_stamp(&catalog_path, new_catalog.as_bytes(), old_catalog_mtime);
+        replace_with_same_stamp(&status_path, new_status.as_bytes(), old_status_mtime);
+
+        let updated = status_json(&config, &format!("catalog_revision={rev_a}"));
+        assert_eq!(updated["catalog_revision"], rev_b);
+        assert_eq!(updated["catalog_unchanged"], false);
+        assert_eq!(updated["knowledge"]["boxes"][0]["id"], "box-b");
+        assert_eq!(updated["knowledge"]["searches"][0]["target"], "bbbb");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_catalog_keeps_raw_boxes_and_cache_is_bounded() {
+        let raw_boxes = r#"{ "id": "raw", "nested": [1, 2] }"#;
+        let raw = format!(
+            r#"{{"schema":1,"revision":"rev","boxes_revision":"boxes","catalog_at":"catalog.json","boxes":[{raw_boxes}],"targets":1}}"#
+        );
+        let catalog = parse_split_catalog(raw.as_bytes()).unwrap();
+        assert_eq!(catalog.boxes.get(), format!("[{raw_boxes}]"));
+        assert_eq!(catalog.targets, 1);
+        assert!(parse_split_catalog(br#"{"schema":1,"boxes":[broken]"#).is_none());
+
+        let boxes = Arc::from(RawValue::from_string("[]".into()).unwrap());
+        let snapshot = Arc::new(LiveSnapshot {
+            dynamic: Arc::new(json!({})),
+            boxes: BoxesFragment::Raw(boxes),
+            include_boxes: true,
+            revision: Some("rev".into()),
+            modified: None,
+            weight: 1024,
+        });
+        let mut cache = LiveCache::default();
+        for index in 0..(LIVE_CACHE_MAX_ENTRIES + 2) {
+            cache.insert_path(
+                PathBuf::from(format!("raw-{index}.json")),
+                CachedLivePath {
+                    stamp: index as u64,
+                    snapshot: Some(Arc::clone(&snapshot)),
+                    last_good: None,
+                    weight: 1024,
+                    tick: index as u64 + 1,
+                },
+            );
+        }
+        assert_eq!(cache.paths.len(), LIVE_CACHE_MAX_ENTRIES);
+        assert!(cache.weight <= LIVE_CACHE_MAX_WEIGHT);
+        assert!(!cache.paths.contains_key(Path::new("raw-0.json")));
+
+        let mut weighted = LiveCache::default();
+        for index in 0..10 {
+            weighted.insert_path(
+                PathBuf::from(format!("big-{index}.json")),
+                CachedLivePath {
+                    stamp: index as u64,
+                    snapshot: Some(Arc::clone(&snapshot)),
+                    last_good: None,
+                    weight: 1024 * 1024,
+                    tick: index as u64 + 1,
+                },
+            );
+        }
+        assert!(weighted.paths.len() <= LIVE_CACHE_MAX_WEIGHT / (1024 * 1024));
+        assert!(weighted.weight <= LIVE_CACHE_MAX_WEIGHT);
     }
 }
 

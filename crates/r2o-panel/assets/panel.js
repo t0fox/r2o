@@ -1284,15 +1284,8 @@
         return r.json();
       })
       .then(function (data) {
-        if (data.catalog_unchanged === true) {
-          if (!self.status || !self.status.knowledge || !data.knowledge ||
-              !data.catalog_revision || data.catalog_revision !== self.status.catalog_revision) {
-            throw new Error("catalog cache mismatch");
-          }
-          data.knowledge.boxes = self.status.knowledge.boxes;
-          data.knowledge.groups = self.status.knowledge.groups;
-        }
-        self.catalogRevision = typeof data.catalog_revision === "string" ? data.catalog_revision : null;
+        var adopted = adoptCatalogResponse(self.status, data);
+        self.catalogRevision = adopted.catalogRevision;
         var monitor = !!(data.snapshot && data.snapshot.monitor_only);
         if (self.status && monitor !== self.monitorOnly) return self.win.location.reload();
         self.monitorOnly = monitor;
@@ -7069,6 +7062,29 @@
     }
   };
 
+  /* Применить ответ /api/status к известной ревизии каталога. Пустой или
+     неполный каталог с валидной ревизией не должен закрепляться в браузере:
+     иначе следующий запрос получит catalog_unchanged и панель останется
+     пустой до полной перезагрузки. */
+  function adoptCatalogResponse(previous, data) {
+    var knowledge = data && data.knowledge;
+    var revision = data && typeof data.catalog_revision === "string" ? data.catalog_revision : null;
+    if (data && data.catalog_unchanged === true) {
+      if (!previous || !previous.knowledge || !knowledge ||
+          !revision || revision !== previous.catalog_revision ||
+          !Array.isArray(previous.knowledge.boxes) ||
+          !Array.isArray(previous.knowledge.groups)) {
+        throw new Error("catalog cache mismatch");
+      }
+      knowledge.boxes = previous.knowledge.boxes;
+      knowledge.groups = previous.knowledge.groups;
+    } else if (revision &&
+        (!knowledge || !Array.isArray(knowledge.boxes) || !Array.isArray(knowledge.groups))) {
+      throw new Error("catalog missing");
+    }
+    return { knowledge: knowledge, catalogRevision: revision };
+  }
+
   /* ─── Навигация ─── */
 
   App.prototype.renderNav = function (m) {
@@ -7110,6 +7126,7 @@
   var api = {
     model: model, livePage: livePage, coveredBy: coveredBy, trackFor: trackFor, shapeLabel: shapeLabel,
     planGist: planGist, plural: plural, duration: duration,
+    adoptCatalogResponse: adoptCatalogResponse,
     App: App
   };
   if (typeof module === "object" && module.exports) module.exports = api;

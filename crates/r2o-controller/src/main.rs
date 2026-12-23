@@ -2753,14 +2753,49 @@ const R2O_CATALOG_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from
 
 #[cfg(unix)]
 fn invalidate_catalog_live(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!(
-            "не удалось снять снимок состояния {}: {error}",
-            path.display()
-        );
+    // Снимаем и разделённые файлы, чтобы после перезапуска контроллера
+    // панель не приняла прошлое поколение статического каталога за текущее.
+    for stale in [
+        path.to_path_buf(),
+        r2o_controller::live::split_catalog_path(path),
+        r2o_controller::live::split_status_path(path),
+    ] {
+        if let Err(error) = std::fs::remove_file(&stale)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "не удалось снять снимок состояния {}: {error}",
+                stale.display()
+            );
+        }
     }
+}
+
+#[derive(serde::Serialize)]
+struct R2oLiveMeasurements<'a> {
+    shared: bool,
+    active: usize,
+    limit: usize,
+    queued: usize,
+    discovery_queued: usize,
+    worker_threads_finishing: usize,
+    cores: Option<u32>,
+    free_pct: Option<u64>,
+    cpu_usage_pct: Option<u64>,
+    busiest_core_usage_pct: Option<u64>,
+    scheduler_cpu_reserve_pct: Option<u64>,
+    scheduler_cpu_available_millicores: Option<u64>,
+    scheduler_cpu_headroom_millicores: Option<u64>,
+    discovery_cost_millicores: Option<u16>,
+    cpu_cores: &'a [r2o_controller::r2o_resource_limit::R2oCpuCoreLoad],
+    nfqueue: Vec<r2o_controller::r2o_resource_limit::R2oNfqueueReading>,
+    limiter_mask: u8,
+    resource_sequence: u64,
+    limit_sequence: u64,
+    mem_avail_mb: Option<u64>,
+    mem_total_mb: Option<u64>,
+    conntrack_pct: Option<u64>,
+    limited_by: Option<&'a str>,
 }
 
 #[cfg(unix)]
@@ -21566,9 +21601,49 @@ fn r2o_live_timestamp_at(
     (unix > 0).then(|| r2o_json_time(unix))
 }
 
+#[cfg(unix)]
+fn r2o_live_search_row(
+    entry: &R2oDiscoverySearch,
+    now: std::time::Instant,
+    wall_now: Option<i64>,
+) -> serde_json::Value {
+    let target = &entry.target;
+    let (ip, port) = target
+        .endpoint
+        .parse::<std::net::SocketAddr>()
+        .map(|endpoint| (endpoint.ip().to_string(), endpoint.port()))
+        .unwrap_or_default();
+    // Точный набор C `write_live` searches: shape/plan/
+    // application/last_result панель не получает.
+    // C `write_live`: probes = t->probes + ask_probes, question —
+    // сырой ask_question и только в состоянии T_ASKING
+    // («распознаём поведение»); у T_PROPS_* вопрос в live пуст.
+    let asking = entry.phase == "распознаём поведение";
+    let mut search = serde_json::json!({
+        "target": target.host,
+        "family": target.family,
+        "transport": r2o_discovery_transport(target),
+        "ip": ip,
+        "port": port,
+        "phase": entry.phase,
+        "attempts": entry.attempts,
+        "probes": entry.candidate_probes.saturating_add(entry.ask_probes),
+        "question": if asking { entry.ask_question.clone() } else { String::new() },
+        "candidate": entry.candidate,
+        "source": entry.source,
+    });
+    search["since"] = serde_json::Value::String(
+        r2o_live_timestamp_at(entry.started_at.unwrap_or(entry.queued_at), now, wall_now)
+            .unwrap_or_else(|| "0001-01-01T00:00:00Z".to_owned()),
+    );
+    search
+}
+
 /// Чистый production-builder `searches` для live.json. Отделён от
 /// `DiscoveryWorker`, чтобы differential вызывал тот же код, что и main-loop.
+/// В обычной сборке строки с деталями панели строятся за один проход.
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn r2o_live_searches_from_state(
     searches: &R2oDiscoverySearches,
     active: &HashMap<R2oDiscoveryTaskKey, r2o_controller::discovery::DiscoveryTarget>,
@@ -21580,37 +21655,29 @@ fn r2o_live_searches_from_state(
         .iter()
         .filter(|key| active.contains_key(*key))
         .filter_map(|key| searches.entries.get(key))
+        .map(|entry| r2o_live_search_row(entry, now, wall_now))
+        .collect()
+}
+
+/// Тот же список строк, но с полями карточки панели за один проход по
+/// активным поискам, без повторного обхода `order` и повторного поиска
+/// записей в таблице.
+#[cfg(unix)]
+fn r2o_live_searches_with_details(
+    searches: &R2oDiscoverySearches,
+    active: &HashMap<R2oDiscoveryTaskKey, r2o_controller::discovery::DiscoveryTarget>,
+    now: std::time::Instant,
+    wall_now: Option<i64>,
+) -> Vec<serde_json::Value> {
+    searches
+        .order
+        .iter()
+        .filter(|key| active.contains_key(*key))
+        .filter_map(|key| searches.entries.get(key))
         .map(|entry| {
-            let target = &entry.target;
-            let (ip, port) = target
-                .endpoint
-                .parse::<std::net::SocketAddr>()
-                .map(|endpoint| (endpoint.ip().to_string(), endpoint.port()))
-                .unwrap_or_default();
-            // Точный набор C `write_live` searches: shape/plan/
-            // application/last_result панель не получает.
-            // C `write_live`: probes = t->probes + ask_probes, question —
-            // сырой ask_question и только в состоянии T_ASKING
-            // («распознаём поведение»); у T_PROPS_* вопрос в live пуст.
-            let asking = entry.phase == "распознаём поведение";
-            let mut search = serde_json::json!({
-                "target": target.host,
-                "family": target.family,
-                "transport": r2o_discovery_transport(target),
-                "ip": ip,
-                "port": port,
-                "phase": entry.phase,
-                "attempts": entry.attempts,
-                "probes": entry.candidate_probes.saturating_add(entry.ask_probes),
-                "question": if asking { entry.ask_question.clone() } else { String::new() },
-                "candidate": entry.candidate,
-                "source": entry.source,
-            });
-            search["since"] = serde_json::Value::String(
-                r2o_live_timestamp_at(entry.started_at.unwrap_or(entry.queued_at), now, wall_now)
-                    .unwrap_or_else(|| "0001-01-01T00:00:00Z".to_owned()),
-            );
-            search
+            let mut row = r2o_live_search_row(entry, now, wall_now);
+            r2o_panel_search_details(&mut row, entry, now, wall_now);
+            row
         })
         .collect()
 }
@@ -28370,16 +28437,7 @@ group_block_proven: false,
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let wall = r2o_wall_now_unix();
-        let mut rows = r2o_live_searches_from_state(&searches, &self.active, now, wall);
-        for (row, entry) in rows.iter_mut().zip(
-            searches
-                .order
-                .iter()
-                .filter(|key| self.active.contains_key(*key))
-                .filter_map(|key| searches.entries.get(key)),
-        ) {
-            r2o_panel_search_details(row, entry, now, wall);
-        }
+        let mut rows = r2o_live_searches_with_details(&searches, &self.active, now, wall);
         rows.extend(
             searches
                 .panel_results
@@ -36151,35 +36209,43 @@ impl ControlClient {
                             .map(|(worker, _, _, _)| worker.r2o_live_searches(r2o_now))
                             .unwrap_or_default();
                         let status = measurement_gate.r2o_live_snapshot();
-                        let measurements = serde_json::json!({
-                            "shared": measurement_gate.r2o_is_dual_stack(),
-                            "active": status.active,
-                            "limit": status.limit,
-                            "queued": status.queued,
-                            "discovery_queued": discovery.as_ref().map_or(0, |(worker, _, _, _)| {
-                                worker.r2o_queued_task_count()
-                            }),
-                            "worker_threads_finishing": discovery.as_ref().map_or(0, |(worker, _, _, _)| {
-                                worker.r2o_finishing_thread_count()
-                            }),
-                            "cores": status.cores,
-                            "free_pct": status.scheduler_cpu_reserve_pct,
-                            "cpu_usage_pct": status.cpu_usage_pct,
-                            "busiest_core_usage_pct": status.busiest_core_usage_pct,
-                            "scheduler_cpu_reserve_pct": status.scheduler_cpu_reserve_pct,
-                            "scheduler_cpu_available_millicores": status.scheduler_cpu_available_millicores,
-                            "scheduler_cpu_headroom_millicores": status.scheduler_cpu_headroom_millicores,
-                            "discovery_cost_millicores": status.discovery_cost_millicores,
-                            "cpu_cores": status.cpu_cores,
-                            "nfqueue": status.nfqueue.into_iter().flatten().collect::<Vec<_>>(),
-                            "limiter_mask": status.limiter_mask,
-                            "resource_sequence": status.resource_sequence,
-                            "limit_sequence": status.limit_sequence,
-                            "mem_avail_mb": status.mem_avail_mb,
-                            "mem_total_mb": status.mem_total_mb,
-                            "conntrack_pct": status.conntrack_pct,
-                            "limited_by": status.limited_by,
-                        });
+                        let measurements_wire = R2oLiveMeasurements {
+                            shared: measurement_gate.r2o_is_dual_stack(),
+                            active: status.active,
+                            limit: status.limit,
+                            queued: status.queued,
+                            discovery_queued: discovery
+                                .as_ref()
+                                .map_or(0, |(worker, _, _, _)| worker.r2o_queued_task_count()),
+                            worker_threads_finishing: discovery
+                                .as_ref()
+                                .map_or(0, |(worker, _, _, _)| worker.r2o_finishing_thread_count()),
+                            cores: status.cores,
+                            free_pct: status.scheduler_cpu_reserve_pct,
+                            cpu_usage_pct: status.cpu_usage_pct,
+                            busiest_core_usage_pct: status.busiest_core_usage_pct,
+                            scheduler_cpu_reserve_pct: status.scheduler_cpu_reserve_pct,
+                            scheduler_cpu_available_millicores: status
+                                .scheduler_cpu_available_millicores,
+                            scheduler_cpu_headroom_millicores: status
+                                .scheduler_cpu_headroom_millicores,
+                            discovery_cost_millicores: status.discovery_cost_millicores,
+                            cpu_cores: &status.cpu_cores,
+                            nfqueue: status.nfqueue.into_iter().flatten().collect(),
+                            limiter_mask: status.limiter_mask,
+                            resource_sequence: status.resource_sequence,
+                            limit_sequence: status.limit_sequence,
+                            mem_avail_mb: status.mem_avail_mb,
+                            mem_total_mb: status.mem_total_mb,
+                            conntrack_pct: status.conntrack_pct,
+                            limited_by: status.limited_by.as_deref(),
+                        };
+                        let measurements = serde_json::value::to_raw_value(&measurements_wire)
+                            .map_err(|error| {
+                                std::io::Error::other(format!(
+                                    "сериализация live-измерений: {error}"
+                                ))
+                            })?;
                         let discovery_status = discovery
                             .as_ref()
                             .map(|(worker, catalog, _, _)| {
@@ -37789,7 +37855,11 @@ impl ControlClient {
                     {
                         std::time::Duration::ZERO
                     } else {
-                        std::time::Duration::from_millis(100)
+                        // В простое обслуживающие проверки не требуют частоты
+                        // 10 Гц; события датапата и пробуждения Discovery будят
+                        // poll немедленно, а 250 мс ограничивают задержку
+                        // периодических таймеров.
+                        std::time::Duration::from_millis(250)
                     };
                     let now = std::time::Instant::now();
                     let wait = pending_candidate_acks
@@ -37797,6 +37867,7 @@ impl ControlClient {
                         .map(|ack| ack.deadline)
                         .chain(pending_name_deletes.values().map(|ack| ack.deadline))
                         .chain(pending_addr_acks.values().map(|ack| ack.deadline))
+                        .chain(syn_probes.iter().map(|probe| probe.deadline))
                         .chain(
                             catalog_sync
                                 .as_ref()
