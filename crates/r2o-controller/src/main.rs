@@ -35572,7 +35572,7 @@ impl ControlClient {
                             components.meta_observed_names = Some(observed);
                             components.meta_pending_searches = Some(pending);
                         }
-                        if let Some(persistence) = &catalog_persistence {
+                        let current_catalog = catalog_persistence.as_ref().map(|persistence| {
                             let (current, owners) = {
                                 let guard = persistence
                                     .catalog_snapshot
@@ -35593,22 +35593,27 @@ impl ControlClient {
                             components.catalog_snapshot_owners = Some(owners);
                             components.catalog_generation = Some(persistence.generation);
                             components.catalog_dirty = Some(persistence.dirty);
-                            let mut catalogs = Vec::with_capacity(5);
-                            if let Some((_, catalog, _, _)) = &discovery {
-                                catalogs.push(catalog);
-                            }
-                            if let Some((catalog, _)) = &live_catalog {
-                                catalogs.push(catalog);
-                            }
-                            if let Some((catalog, _)) = &early_tcp_catalog {
-                                catalogs.push(catalog);
-                            }
-                            catalogs.push(&persistence.base_catalog);
-                            catalogs.push(&current);
-                            let (instances, bytes) = r2o_unique_catalog_usage(&catalogs);
-                            components.catalog_unique_instances = Some(instances);
-                            components.catalog_unique_bytes = Some(bytes);
+                            current
+                        });
+                        let mut catalogs = Vec::with_capacity(5);
+                        if let Some((_, catalog, _, _)) = &discovery {
+                            catalogs.push(catalog);
                         }
+                        if let Some((catalog, _)) = &live_catalog {
+                            catalogs.push(catalog);
+                        }
+                        if let Some((catalog, _)) = &early_tcp_catalog {
+                            catalogs.push(catalog);
+                        }
+                        if let Some(persistence) = &catalog_persistence {
+                            catalogs.push(&persistence.base_catalog);
+                        }
+                        if let Some(current) = &current_catalog {
+                            catalogs.push(current);
+                        }
+                        let (instances, bytes) = r2o_unique_catalog_usage(&catalogs);
+                        components.catalog_unique_instances = Some(instances);
+                        components.catalog_unique_bytes = Some(bytes);
                         if let Some((worker, _, _, _)) = &discovery {
                             let searches = worker
                                 .searches
