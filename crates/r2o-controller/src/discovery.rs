@@ -1393,7 +1393,7 @@ impl DiscoveryTarget {
             Some(host) => {
                 let host = std::str::from_utf8(host).ok()?;
                 let host = crate::domain::normalize(host).ok()?;
-                crate::domain::registrable_domain(&host)?;
+                crate::domain::registrable_domain_normalized(&host)?;
                 host
             }
             None if !address.is_unspecified()
@@ -1438,7 +1438,7 @@ impl DiscoveryTarget {
         }
         let host = String::from_utf8(event.host.clone()).ok()?;
         let host = crate::domain::normalize(&host).ok()?;
-        crate::domain::registrable_domain(&host)?;
+        crate::domain::registrable_domain_normalized(&host)?;
 
         let low_port = u16::from_be_bytes([event.key[33], event.key[34]]);
         let high_port = u16::from_be_bytes([event.key[35], event.key[36]]);
@@ -1487,7 +1487,7 @@ impl DiscoveryTarget {
         }
         let host = String::from_utf8(event.host.clone()).ok()?;
         let host = crate::domain::normalize(&host).ok()?;
-        crate::domain::registrable_domain(&host)?;
+        crate::domain::registrable_domain_normalized(&host)?;
 
         let low_port = u16::from_be_bytes([event.key[33], event.key[34]]);
         let high_port = u16::from_be_bytes([event.key[35], event.key[36]]);
@@ -2415,7 +2415,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         // Точная привязка записей TLS не строит доменную группу и может
         // хранить подтверждённый SNI из локальной зоны.
         if normalized != target.host
-            || (crate::domain::registrable_domain(&normalized).is_none()
+            || (crate::domain::registrable_domain_normalized(&normalized).is_none()
                 && outcomes::PlanFamily::classify(source_text) != outcomes::PlanFamily::TlsRecord)
         {
             return Err(
@@ -2914,7 +2914,7 @@ pub fn add_confirmed_quic_name_binding(
     let host = crate::domain::normalize(host)
         .map_err(|error| format!("имя QUIC-привязки недопустимо: {error}"))?;
     if host.parse::<std::net::IpAddr>().is_ok()
-        || crate::domain::registrable_domain(&host).is_none()
+        || crate::domain::registrable_domain_normalized(&host).is_none()
         || server.ip().is_unspecified()
         || server.ip().is_multicast()
         || server.port() == 0

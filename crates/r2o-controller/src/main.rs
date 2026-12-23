@@ -19103,15 +19103,26 @@ fn r2o_handshake_endpoints(
 
 /// Evidence is shared by connections to one server endpoint from the same client IP.
 #[cfg(unix)]
+struct R2oCleanHandshakeEntry {
+    name: String,
+    transport: u8,
+    family: u8,
+    endpoints: R2oHandshakeEndpoints,
+    seen: std::time::Instant,
+}
+
+/// Кэш из 16 записей: линейный поиск по VecDeque не создаёт временную
+/// `String` при проверке и быстрее хеширования составного ключа.
+#[cfg(unix)]
 struct R2oCleanHandshakeCache {
-    entries: LruCache<(String, u8, u8, R2oHandshakeEndpoints), std::time::Instant>,
+    entries: VecDeque<R2oCleanHandshakeEntry>,
 }
 
 #[cfg(unix)]
 impl Default for R2oCleanHandshakeCache {
     fn default() -> Self {
         Self {
-            entries: r2o_sparse_lru(R2O_CLEAN_HANDSHAKE_CAPACITY),
+            entries: VecDeque::new(),
         }
     }
 }
@@ -19119,11 +19130,11 @@ impl Default for R2oCleanHandshakeCache {
 #[cfg(unix)]
 impl R2oCleanHandshakeCache {
     fn prune(&mut self, now: std::time::Instant) {
-        while let Some((_, seen)) = self.entries.peek_lru() {
-            if now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL {
+        while let Some(front) = self.entries.front() {
+            if now.saturating_duration_since(front.seen) <= R2O_CLEAN_HANDSHAKE_TTL {
                 break;
             }
-            self.entries.pop_lru();
+            self.entries.pop_front();
         }
     }
 
@@ -19136,8 +19147,23 @@ impl R2oCleanHandshakeCache {
         now: std::time::Instant,
     ) {
         self.prune(now);
-        self.entries
-            .put((name.to_owned(), transport, family, endpoints), now);
+        if let Some(index) = self.entries.iter().position(|entry| {
+            entry.transport == transport
+                && entry.family == family
+                && entry.endpoints == endpoints
+                && entry.name == name
+        }) {
+            self.entries.remove(index);
+        } else if self.entries.len() >= R2O_CLEAN_HANDSHAKE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(R2oCleanHandshakeEntry {
+            name: name.to_owned(),
+            transport,
+            family,
+            endpoints,
+            seen: now,
+        });
     }
 
     fn maintain(&mut self, now: std::time::Instant) {
@@ -19152,10 +19178,13 @@ impl R2oCleanHandshakeCache {
         endpoints: R2oHandshakeEndpoints,
         now: std::time::Instant,
     ) -> bool {
-        let key = (name.to_owned(), transport, family, endpoints);
-        self.entries
-            .peek(&key)
-            .is_some_and(|seen| now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL)
+        self.entries.iter().any(|entry| {
+            entry.transport == transport
+                && entry.family == family
+                && entry.endpoints == endpoints
+                && entry.name == name
+                && now.saturating_duration_since(entry.seen) <= R2O_CLEAN_HANDSHAKE_TTL
+        })
     }
 }
 
@@ -63667,6 +63696,23 @@ mod tests {
             cache.note(&format!("other-{index}.example"), 6, 4, client_b, now);
         }
         assert!(!cache.r2o_recent("clean.example", 6, 4, client_a, now));
+
+        // Обновление существующей записи не вытесняет другую свежую запись.
+        let mut cache = super::R2oCleanHandshakeCache::default();
+        cache.note("first.example", 6, 4, client_a, now);
+        cache.note("second.example", 6, 4, client_b, now);
+        cache.note("first.example", 6, 4, client_a, now);
+        assert!(cache.r2o_recent("first.example", 6, 4, client_a, now));
+        assert!(cache.r2o_recent("second.example", 6, 4, client_b, now));
+        for index in 0..16 {
+            cache.note(&format!("fresh-{index}.example"), 6, 4, client_b, now);
+        }
+        assert!(
+            !cache.r2o_recent("first.example", 6, 4, client_a, now),
+            "обновлённая запись должна стать новее вытесняемых"
+        );
+        assert!(!cache.r2o_recent("second.example", 6, 4, client_b, now));
+        assert!(cache.r2o_recent("fresh-15.example", 6, 4, client_b, now));
     }
 
     #[cfg(unix)]
