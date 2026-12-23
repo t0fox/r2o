@@ -84,7 +84,7 @@ fn stun_endpoint_применяет_точную_пробу_и_сохраняе�
         assert_eq!(decode_stun_exchange(&proof), Ok(applied));
         proof.body.truncate(KEY_LEN + 32);
         assert!(decode_stun_exchange(&proof).is_err());
-        let PacketDecision::Transmit { packets, fate } = decide(plan, &request) else {
+        let PacketDecision::Transmit { packets, fate } = decide(plan.plan(), &request) else {
             panic!("STUN ipfrag 1 должен собрать два IP-фрагмента");
         };
         assert_eq!(fate, r2o_core::plan::OriginalFate::Drop);

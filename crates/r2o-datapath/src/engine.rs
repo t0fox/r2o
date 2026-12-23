@@ -468,6 +468,8 @@ pub struct TcpSessions {
     raw_generation: u64,
     flow_capacity: R2oFlowCapacity,
     tcp_flow_refusals: u64,
+    /// Последний отказ завести поток вызван нехваткой памяти при росте таблицы.
+    flow_reserve_failed: bool,
     /// Пакеты, к которым применён план.
     session_applied: u64,
     /// Исполнения, у которых кончились посылки.
@@ -518,23 +520,12 @@ impl TcpSessions {
 
     /// Создать таблицу TCP-потоков заданного размера с проверкой выделения памяти.
     pub fn try_with_capacity(flow_capacity: R2oFlowCapacity) -> Result<Self, TryReserveError> {
-        let mut flows = HashMap::new();
-        flows.try_reserve(flow_capacity.slots())?;
-        let mut tcp_exchange_events = VecDeque::new();
-        tcp_exchange_events.try_reserve(flow_capacity.slots().saturating_mul(2))?;
-        let mut tcp_rst_events = VecDeque::new();
-        tcp_rst_events.try_reserve(flow_capacity.slots())?;
-        let mut tcp_repeat_events = VecDeque::new();
-        tcp_repeat_events.try_reserve(flow_capacity.slots())?;
-        let mut tcp_rst_cut_events = VecDeque::new();
-        tcp_rst_cut_events.try_reserve(flow_capacity.slots())?;
-        let mut tcp_silence_events = VecDeque::new();
-        tcp_silence_events.try_reserve(flow_capacity.slots())?;
         Ok(Self {
-            flows,
+            flows: HashMap::new(),
             raw_generation: 0,
             flow_capacity,
             tcp_flow_refusals: 0,
+            flow_reserve_failed: false,
             session_applied: 0,
             session_done: 0,
             session_damaged: 0,
@@ -549,15 +540,15 @@ impl TcpSessions {
             tcp_hello_capture: CaptureTable::default(),
             r2o_reply_hidden: 0,
             r2o_tcp_rst_dropped: 0,
-            tcp_exchange_events,
+            tcp_exchange_events: VecDeque::new(),
             #[cfg(target_os = "linux")]
             client_tls: Default::default(),
-            tcp_rst_events,
-            tcp_repeat_events,
-            tcp_rst_cut_events,
+            tcp_rst_events: VecDeque::new(),
+            tcp_repeat_events: VecDeque::new(),
+            tcp_rst_cut_events: VecDeque::new(),
             fin_retry_events: VecDeque::new(),
             rst_after_app_events: VecDeque::new(),
-            tcp_silence_events,
+            tcp_silence_events: VecDeque::new(),
         })
     }
 
@@ -577,8 +568,10 @@ impl TcpSessions {
     /// предела таблицы. Такой пакет обязан пройти БЕЗ плана: исполнение без
     /// записи потока применило бы план повторно к тому же соединению.
     fn r2o_tcp_flow_refused_for_packet(&self, packet: &[u8]) -> bool {
-        self.flows.len() >= self.flow_capacity.limit()
-            && TcpFlowKey::from_packet(packet).is_some_and(|key| !self.flows.contains_key(&key))
+        self.flow_reserve_failed
+            || (self.flows.len() >= self.flow_capacity.limit()
+                && TcpFlowKey::from_packet(packet)
+                    .is_some_and(|key| !self.flows.contains_key(&key)))
     }
 
     /// Обработать отпущенный сегмент только для
@@ -1391,6 +1384,7 @@ impl TcpSessions {
         now: Instant,
         controller_probe: bool,
     ) -> Option<TrackedTcpPacket> {
+        self.flow_reserve_failed = false;
         let source = TcpEndpoint {
             address: view.src,
             port: tcp.source_port,
@@ -1421,6 +1415,12 @@ impl TcpSessions {
             let capture_key = crate::capture::TcpFlowKey::from_packet(packet)?;
             if !self.flows.contains_key(&key) && self.flows.len() >= self.flow_capacity.limit() {
                 self.tcp_flow_refusals = self.tcp_flow_refusals.wrapping_add(1);
+                return None;
+            }
+            // Таблица растёт по мере вставки; нехватка памяти — тот же отказ, что и предел.
+            if !self.flows.contains_key(&key) && self.flows.try_reserve(1).is_err() {
+                self.tcp_flow_refusals = self.tcp_flow_refusals.wrapping_add(1);
+                self.flow_reserve_failed = true;
                 return None;
             }
             self.tcp_hello_capture.forget(&capture_key);
@@ -1455,6 +1455,11 @@ impl TcpSessions {
         } else if !self.flows.contains_key(&key) {
             if self.flows.len() >= self.flow_capacity.limit() {
                 self.tcp_flow_refusals = self.tcp_flow_refusals.wrapping_add(1);
+                return None;
+            }
+            if self.flows.try_reserve(1).is_err() {
+                self.tcp_flow_refusals = self.tcp_flow_refusals.wrapping_add(1);
+                self.flow_reserve_failed = true;
                 return None;
             }
             let initiator = if syn && ack { destination } else { source };
@@ -1745,6 +1750,7 @@ impl TcpSessions {
                         self.session_exchanges = self.session_exchanges.saturating_add(1);
                         if self.tcp_exchange_events.len()
                             < self.flow_capacity.slots().saturating_mul(2)
+                            && self.tcp_exchange_events.try_reserve(1).is_ok()
                         {
                             self.tcp_exchange_events.push_back(event);
                         }
@@ -1931,7 +1937,9 @@ impl TcpSessions {
                 .any(|queued| queued.key == event.key);
             if already_queued {
                 session.fin_retry_queued = true;
-            } else if self.fin_retry_events.len() < self.flow_capacity.slots() {
+            } else if self.fin_retry_events.len() < self.flow_capacity.slots()
+                && self.fin_retry_events.try_reserve(1).is_ok()
+            {
                 self.fin_retry_events.push_back(event);
                 session.fin_retry_queued = true;
             }
@@ -1941,7 +1949,10 @@ impl TcpSessions {
                 .rst_after_app_events
                 .iter()
                 .any(|queued| queued.key == event.key);
-            if !already_queued && self.rst_after_app_events.len() < self.flow_capacity.slots() {
+            if !already_queued
+                && self.rst_after_app_events.len() < self.flow_capacity.slots()
+                && self.rst_after_app_events.try_reserve(1).is_ok()
+            {
                 self.rst_after_app_events.push_back(event);
                 session.rst_after_app_reported = true;
             }
@@ -1949,12 +1960,14 @@ impl TcpSessions {
         if !controller_probe
             && let Some(event) = rst_event
             && self.tcp_rst_events.len() < self.flow_capacity.slots()
+            && self.tcp_rst_events.try_reserve(1).is_ok()
         {
             self.tcp_rst_events.push_back(event);
         }
         if !controller_probe
             && let Some(event) = repeat_event
             && self.tcp_repeat_events.len() < self.flow_capacity.slots()
+            && self.tcp_repeat_events.try_reserve(1).is_ok()
         {
             self.tcp_repeat_events.push_back(event);
             session.repeat_reported = true;
@@ -1962,6 +1975,7 @@ impl TcpSessions {
         if !controller_probe
             && let Some(event) = rst_cut_event
             && self.tcp_rst_cut_events.len() < self.flow_capacity.slots()
+            && self.tcp_rst_cut_events.try_reserve(1).is_ok()
         {
             self.tcp_rst_cut_events.push_back(event);
             session.rst_cut_reported = true;
@@ -1971,7 +1985,9 @@ impl TcpSessions {
             && let Some(event) = tcp_silence_event(&key, session, now)
         {
             session.silence_reported = true;
-            if self.tcp_silence_events.len() < self.flow_capacity.slots() {
+            if self.tcp_silence_events.len() < self.flow_capacity.slots()
+                && self.tcp_silence_events.try_reserve(1).is_ok()
+            {
                 self.tcp_silence_events.push_back(event);
             }
         }
@@ -3537,7 +3553,7 @@ mod tests {
             .select_with_quic_host_probe(&get1, None, false)
             .expect("HTTP-план по Host");
         let before = sessions.session_applied();
-        let decision1 = decide_with_session(&mut sessions, selected1, &get1);
+        let decision1 = decide_with_session(&mut sessions, selected1.plan(), &get1);
         assert!(
             sessions.session_applied() > before,
             "первый GET должен применить HTTP-план, decision={decision1:?}"
@@ -3565,7 +3581,7 @@ mod tests {
             .select_with_quic_host_probe(&get2, None, false)
             .expect("HTTP-план для keep-alive");
         let before = sessions.session_applied();
-        let decision2 = decide_with_session(&mut sessions, selected2, &get2);
+        let decision2 = decide_with_session(&mut sessions, selected2.plan(), &get2);
         assert!(
             sessions.session_applied() > before,
             "второй GET на том же соединении должен применить план через http_next, decision={decision2:?}"
@@ -4655,6 +4671,42 @@ mod tests {
         ack[28..32].copy_from_slice(&(u32::MAX - 7).to_be_bytes());
         reverse_wrap.track_packet(&ack, Instant::now());
         assert_eq!(reverse_wrap.r2o_reply_hidden(), 0);
+    }
+
+    #[test]
+    fn tcp_default_table_grows_lazily_and_stops_at_1536() {
+        let mut sessions = TcpSessions::default();
+        assert_eq!(sessions.diagnostic_capacity(), (0, 0));
+        assert_eq!(sessions.tcp_exchange_events.capacity(), 0);
+        assert_eq!(sessions.tcp_rst_events.capacity(), 0);
+        assert_eq!(sessions.tcp_repeat_events.capacity(), 0);
+        assert_eq!(sessions.tcp_rst_cut_events.capacity(), 0);
+        assert_eq!(sessions.tcp_silence_events.capacity(), 0);
+        assert_eq!(sessions.flow_capacity.limit(), 1536);
+        let start = Instant::now();
+        for index in 0..1536_u16 {
+            let packet = ipv4_tcp_packet(
+                ([10, 0, (index >> 8) as u8, index as u8], 1000 + index),
+                ([203, 0, 113, 8], 443),
+                0x10,
+                64,
+                u32::from(index),
+                &[],
+            );
+            assert!(sessions.track_packet(&packet, start).is_some());
+        }
+        assert_eq!(sessions.len(), 1536);
+        assert!(sessions.diagnostic_capacity().1 < sessions.r2o_tcp_flow_capacity());
+        let refused = ipv4_tcp_packet(
+            ([10, 1, 0, 1], 50000),
+            ([203, 0, 113, 8], 443),
+            0x10,
+            64,
+            0,
+            &[],
+        );
+        assert!(sessions.track_packet(&refused, start).is_none());
+        assert_eq!(sessions.r2o_tcp_flow_refusals(), 1);
     }
 
     #[test]

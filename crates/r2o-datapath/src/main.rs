@@ -1040,6 +1040,7 @@ mod app {
     ) {
         let selected = name_plans
             .select_with_quic_host(packet, None)
+            .map(|selected| selected.plan())
             .unwrap_or(plan);
         if selected.proto != r2o_core::plan::PROTO_HTTP {
             return;
@@ -3865,23 +3866,28 @@ mod app {
                             let deny_video_quic =
                                 host.as_deref().is_some_and(r2o_quic_video_deny_name);
                             if deny_video_quic || r2o_quic_ttk_cache_ip(view.dst.as_ip_addr()) {
-                                selected = Some(r2o_quic_ttk_deny_plan());
+                                selected = Some(r2o_datapath::control::SelectedPlan::unbound(
+                                    r2o_quic_ttk_deny_plan(),
+                                ));
                             } else if host.as_deref().is_some_and(r2o_quic_clearance_google_name) {
-                                selected = Some(r2o_quic_clearance_plan());
+                                selected = Some(r2o_datapath::control::SelectedPlan::unbound(
+                                    r2o_quic_clearance_plan(),
+                                ));
                             }
                         }
                         if packet_view.as_ref().is_some_and(|view| view.protocol == 17) {
                             udp_selected_plan = Some(selected);
                         }
-                        let selected_plan = selected.unwrap_or(
-                            if rpdb_observe_only
-                                || matches!(dns_probe, DnsProbeSelection::DifferentQuestion)
-                            {
-                                &observe_plan
-                            } else {
-                                &plan
-                            },
-                        );
+                        let selected_plan =
+                            selected.unwrap_or(r2o_datapath::control::SelectedPlan::unbound(
+                                if rpdb_observe_only
+                                    || matches!(dns_probe, DnsProbeSelection::DifferentQuestion)
+                                {
+                                    &observe_plan
+                                } else {
+                                    &plan
+                                },
+                            ));
                         address_stun_replan = selected_plan.transport == 17
                             && selected_plan.proto == r2o_core::plan::PROTO_VOICE
                             && selected_plan.ipfrag == 1
@@ -3928,7 +3934,7 @@ mod app {
                             && !quic_deny_skip
                             && !controller_probe
                             && let Some(note) = r2o_datapath::engine::r2o_udp_no_plan_note(
-                                selected,
+                                selected.map(|selected| selected.plan()),
                                 global_plan_present,
                                 first_named_hello,
                             )
@@ -4080,7 +4086,7 @@ mod app {
                                         r2o_udp_decide_once_mode(
                                             &mut udp_sessions,
                                             &mut quic_sessions,
-                                            selected_plan,
+                                            selected_plan.plan(),
                                             bytes,
                                             controller_probe,
                                             quic_plan_skip_note,
@@ -4092,19 +4098,19 @@ mod app {
                                                     if selected_plan.transport == 6 {
                                                         r2o_datapath::engine::decide_with_dns_tcp_probe(
                                                             &mut tcp_sessions,
-                                                            selected_plan,
+                                                            selected_plan.plan(),
                                                             bytes,
                                                             raw.as_ref().map_or(0, |raw| raw.tls_route_segment_cap(bytes)),
                                                         )
                                                     } else {
                                                         r2o_datapath::engine::decide_owned_dns_udp_probe(
-                                                            selected_plan, bytes,
+                                                            selected_plan.plan(), bytes,
                                                         )
                                                     }
                                                 } else {
                                                     decide_with_tcp_session_mode(
                                                         &mut tcp_sessions,
-                                                        selected_plan,
+                                                        selected_plan.plan(),
                                                         bytes,
                                                         &mut control,
                                                         &mut flow_journal,
@@ -4185,7 +4191,9 @@ mod app {
                                         queue_hook,
                                         controller_probe,
                                     );
-                                    let selected_plan = selected.unwrap_or(&plan);
+                                    let selected_plan = selected.unwrap_or(
+                                        r2o_datapath::control::SelectedPlan::unbound(&plan),
+                                    );
                                     let tcp_syn_ack_seen =
                                         tcp_sessions.r2o_syn_ack_seen_for_packet(&packet);
                                     let mut conntrack_packet = R2oConntrackPacket::new(&packet);
@@ -4226,7 +4234,7 @@ mod app {
                                     } else {
                                         let decision = decide_with_tcp_session_mode(
                                             &mut tcp_sessions,
-                                            selected_plan,
+                                            selected_plan.plan(),
                                             &packet,
                                             &mut control,
                                             &mut flow_journal,
@@ -4312,7 +4320,9 @@ mod app {
                                         queue_hook,
                                         controller_probe,
                                     );
-                                    let selected_plan = selected.unwrap_or(&plan);
+                                    let selected_plan = selected.unwrap_or(
+                                        r2o_datapath::control::SelectedPlan::unbound(&plan),
+                                    );
                                     let tcp_syn_ack_seen =
                                         tcp_sessions.r2o_syn_ack_seen_for_packet(&packet);
                                     let mut conntrack_packet = R2oConntrackPacket::new(&packet);
@@ -4338,7 +4348,7 @@ mod app {
                                     } else {
                                         let decision = decide_with_tcp_session_mode(
                                             &mut tcp_sessions,
-                                            selected_plan,
+                                            selected_plan.plan(),
                                             &packet,
                                             &mut control,
                                             &mut flow_journal,
@@ -4437,7 +4447,7 @@ mod app {
                                     } else {
                                         let decision = decide_with_tcp_session_mode(
                                             &mut tcp_sessions,
-                                            selected_plan,
+                                            selected_plan.plan(),
                                             bytes,
                                             &mut control,
                                             &mut flow_journal,
@@ -7245,7 +7255,7 @@ mod app {
         backend: &mut r2o_datapath::tls_record_runtime::RecordBackend,
         packet: &[u8],
         originals: impl IntoIterator<Item = &'a [u8]>,
-        plan: &Plan,
+        plan: r2o_datapath::control::SelectedPlan<'_>,
         plans: &NamePlans,
         sessions: &mut TcpSessions,
         raw: Option<&RawSocket>,
@@ -11620,12 +11630,12 @@ mod app {
             let decision = super::r2o_udp_decide_once_mode(
                 &mut udp,
                 &mut quic,
-                selected,
+                selected.plan(),
                 &packet,
                 false,
                 None,
                 false,
-                || decide_with_session(&mut tcp_sessions, selected, &packet),
+                || decide_with_session(&mut tcp_sessions, selected.plan(), &packet),
             );
             assert!(matches!(
                 decision,
@@ -11641,7 +11651,7 @@ mod app {
             let second = super::r2o_udp_decide_once_mode(
                 &mut udp,
                 &mut quic,
-                selected,
+                selected.plan(),
                 &packet,
                 false,
                 Some(second_skip),

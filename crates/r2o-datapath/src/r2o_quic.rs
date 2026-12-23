@@ -186,26 +186,14 @@ impl R2oQuicSessions {
         flow_capacity: R2oFlowCapacity,
     ) -> Result<Self, std::collections::TryReserveError> {
         let flow_limit = flow_capacity.limit();
-        let mut flows = HashMap::new();
-        flows.try_reserve(flow_limit)?;
-        let mut hello_reported = HashMap::new();
-        hello_reported.try_reserve(flow_limit)?;
-        let mut named_reported = HashMap::new();
-        named_reported.try_reserve(flow_limit)?;
-        let mut probe_ring = HashMap::new();
-        probe_ring.try_reserve(flow_limit)?;
-        let mut empty_reported = HashMap::new();
-        empty_reported.try_reserve(flow_limit)?;
-        let mut udp_exchange_events = VecDeque::new();
-        udp_exchange_events.try_reserve(flow_limit)?;
         Ok(Self {
-            flows,
+            flows: HashMap::new(),
             initial_ring: VecDeque::new(),
-            hello_reported,
-            named_reported,
-            probe_ring,
-            empty_reported,
-            udp_exchange_events,
+            hello_reported: HashMap::new(),
+            named_reported: HashMap::new(),
+            probe_ring: HashMap::new(),
+            empty_reported: HashMap::new(),
+            udp_exchange_events: VecDeque::new(),
             flow_limit,
             r2o_idle_timeout: QUIC_IDLE,
             init_ring_done: 0,
@@ -371,6 +359,10 @@ impl R2oQuicSessions {
                 self.probe_ring.remove(&oldest);
             }
         }
+        // Ёмкость растёт по мере появления потоков; отказ выделения не роняет датапат.
+        if !self.probe_ring.contains_key(&key) && self.probe_ring.try_reserve(1).is_err() {
+            return None;
+        }
         let host = {
             let (last_seen, ring) = self
                 .probe_ring
@@ -490,7 +482,9 @@ impl R2oQuicSessions {
             {
                 self.empty_reported.remove(&oldest);
             }
-            self.empty_reported.insert(key, now);
+            if self.empty_reported.try_reserve(1).is_ok() {
+                self.empty_reported.insert(key, now);
+            }
             return Some(super::capture::QuicHello {
                 key: key.wire_key(),
                 host,
@@ -516,7 +510,9 @@ impl R2oQuicSessions {
         {
             self.named_reported.remove(&oldest);
         }
-        self.named_reported.insert(key, now);
+        if self.named_reported.try_reserve(1).is_ok() {
+            self.named_reported.insert(key, now);
+        }
         self.last_quic_name.clear();
         self.last_quic_name.extend_from_slice(&host);
 
@@ -538,7 +534,9 @@ impl R2oQuicSessions {
                 self.hello_reported.remove(&oldest);
             }
         }
-        self.hello_reported.insert(key, now);
+        if self.hello_reported.try_reserve(1).is_ok() {
+            self.hello_reported.insert(key, now);
+        }
         self.qsnap_done = self.qsnap_done.saturating_add(1);
         self.quic_name = self.quic_name.saturating_add(1);
         Some(super::capture::QuicHello {
@@ -626,6 +624,9 @@ impl R2oQuicSessions {
             if first_initial && self.flows.len() >= self.flow_limit {
                 return;
             }
+            if first_initial && self.flows.try_reserve(1).is_err() {
+                return;
+            }
             let flow = self.flows.entry(key).or_insert_with(|| FlowState {
                 client: source,
                 server: destination,
@@ -679,7 +680,9 @@ impl R2oQuicSessions {
         } else if source == flow.server && destination == flow.client {
             if flow.last_reverse.is_none() && !flow.exchange_told {
                 flow.exchange_told = true;
-                if self.udp_exchange_events.len() < self.flow_limit {
+                if self.udp_exchange_events.len() < self.flow_limit
+                    && self.udp_exchange_events.try_reserve(1).is_ok()
+                {
                     self.udp_exchange_events.push_back(R2oUdpExchangeEvent {
                         key: key.wire_key(),
                         code: 0,
@@ -1021,6 +1024,31 @@ mod tests {
         include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial_no_sni.bin");
     const INITIAL_FIRST: &[u8] = include_bytes!("../tests/fixtures/quic_v1_initial_first.bin");
     const INITIAL_SECOND: &[u8] = include_bytes!("../tests/fixtures/quic_v1_initial_second.bin");
+
+    #[test]
+    fn quic_таблицы_и_очередь_событий_растут_лениво() {
+        let capacity = R2oFlowCapacity::from_requested(64).unwrap();
+        let mut sessions = R2oQuicSessions::try_with_capacity(capacity).unwrap();
+        assert_eq!(sessions.diagnostic_capacity(), (0, 0));
+        assert_eq!(sessions.hello_reported.capacity(), 0);
+        assert_eq!(sessions.named_reported.capacity(), 0);
+        assert_eq!(sessions.probe_ring.capacity(), 0);
+        assert_eq!(sessions.empty_reported.capacity(), 0);
+        assert_eq!(sessions.udp_exchange_events.capacity(), 0);
+
+        let now = Instant::now();
+        let client = [192, 0, 2, 10];
+        let server = [198, 51, 100, 20];
+        sessions.observe_packet(&ipv4_packet(client, server, 53_123, 443, INITIAL), now);
+        assert_eq!(sessions.flows.len(), 1);
+        assert!(sessions.flows.capacity() < capacity.slots());
+        sessions.observe_packet(
+            &ipv4_packet(server, client, 443, 53_123, b"reply"),
+            now + Duration::from_millis(10),
+        );
+        assert_eq!(sessions.udp_exchange_events.len(), 1);
+        assert!(sessions.udp_exchange_events.capacity() < capacity.limit());
+    }
 
     #[test]
     fn quic_учёт_не_превышает_порог_ёмкости_udp_таблицы() {

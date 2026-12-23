@@ -17,15 +17,17 @@ use r2o_core::dns_config::DNS_SERVICE_MAX;
 use r2o_core::packet::PacketView;
 #[cfg(test)]
 use r2o_core::plan::PLAN_MAGIC;
-use r2o_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan};
+use r2o_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan, PlanError};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
+use std::ops::Deref;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Ровно 65536 байт.
@@ -95,8 +97,12 @@ struct DirectHttpsName {
     expires: Instant,
 }
 
+type PlanDefs = HashMap<([u8; 16], u64), Arc<Plan>>;
+
 pub struct NamePlans {
     plans: HashMap<NamePlanKey, InstalledPlan>,
+    /// Общие неизменяемые разобранные планы по ключу `(plan_id, хеш байтов)`.
+    plan_defs: PlanDefs,
     has_tcp_order: bool,
     tls_record_available: bool,
     dns_plans: HashMap<NamePlanKey, DnsBoundPlan>,
@@ -122,7 +128,7 @@ pub struct NamePlans {
 
 struct InstalledPlan {
     dns_query_len: u16,
-    plan: Plan,
+    plan: Arc<Plan>,
     generation: u64,
     last_used: Cell<u64>,
 }
@@ -154,11 +160,112 @@ struct AddrProbePlan {
     dns: Option<r2o_core::dns_probe::DnsProbeGuard>,
 }
 
+/// Выбранный привязкой план вместе с её поколением, trial_id и формой.
+/// `binding == None` бывает только у синтетических/глобальных планов вне NamePlans.
+#[derive(Clone, Copy)]
+pub struct SelectedPlan<'a> {
+    plan: &'a Plan,
+    binding: Option<PlanBinding>,
+}
+
+impl<'a> SelectedPlan<'a> {
+    pub fn unbound(plan: &'a Plan) -> Self {
+        Self {
+            plan,
+            binding: None,
+        }
+    }
+
+    fn bound(plan: &'a Plan, binding: PlanBinding) -> Self {
+        Self {
+            plan,
+            binding: Some(binding),
+        }
+    }
+
+    pub fn plan(self) -> &'a Plan {
+        self.plan
+    }
+
+    #[cfg(test)]
+    pub(crate) fn binding(self) -> Option<PlanBinding> {
+        self.binding
+    }
+}
+
+impl Deref for SelectedPlan<'_> {
+    type Target = Plan;
+
+    fn deref(&self) -> &Plan {
+        self.plan
+    }
+}
+
+impl InstalledPlan {
+    fn selected(&self, shape: u8) -> SelectedPlan<'_> {
+        SelectedPlan::bound(
+            self.plan.as_ref(),
+            PlanBinding {
+                trial_id: [0; 16],
+                generation: self.generation,
+                shape,
+                temporary: false,
+            },
+        )
+    }
+}
+
+impl ProbePlan {
+    fn selected(&self, shape: u8) -> SelectedPlan<'_> {
+        SelectedPlan::bound(
+            &self.plan,
+            PlanBinding {
+                trial_id: self.trial_id,
+                generation: self.generation,
+                shape,
+                temporary: true,
+            },
+        )
+    }
+}
+
+impl VoiceProbePlan {
+    fn selected(&self) -> SelectedPlan<'_> {
+        SelectedPlan::bound(
+            &self.plan,
+            PlanBinding {
+                trial_id: self.trial_id,
+                generation: self.generation,
+                shape: flow_probe_shape(&self.plan),
+                temporary: true,
+            },
+        )
+    }
+}
+
+impl AddrProbePlan {
+    fn selected(&self) -> SelectedPlan<'_> {
+        SelectedPlan::bound(
+            &self.plan,
+            PlanBinding {
+                trial_id: self.trial_id,
+                generation: self.generation,
+                shape: if self.dns.is_some() {
+                    control::SHAPE_DNS_PROBE
+                } else {
+                    flow_probe_shape(&self.plan)
+                },
+                temporary: true,
+            },
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum DnsProbeSelection<'a> {
     Unreserved,
     DifferentQuestion,
-    Matched(&'a Plan),
+    Matched(SelectedPlan<'a>),
 }
 
 /// C `char name[254]` + `uint64_t expires` (`datapath/http80.c:23-27`):
@@ -209,7 +316,7 @@ impl HttpsNameSlot {
 }
 
 #[derive(Clone, Copy)]
-struct PlanBinding {
+pub(crate) struct PlanBinding {
     trial_id: [u8; 16],
     generation: u64,
     shape: u8,
@@ -261,6 +368,7 @@ impl NamePlans {
         }
         Self {
             plans: HashMap::new(),
+            plan_defs: HashMap::new(),
             has_tcp_order: false,
             tls_record_available: false,
             dns_plans: HashMap::new(),
@@ -282,6 +390,24 @@ impl NamePlans {
             revision: 0,
             epoch,
         }
+    }
+
+    fn parse_plan_cached(&mut self, bytes: &[u8]) -> Result<Arc<Plan>, PlanError> {
+        let key = plan_wire_key(bytes);
+        if let Some(key) = key
+            && let Some(plan) = self.plan_defs.get(&key)
+        {
+            return Ok(Arc::clone(plan));
+        }
+        let plan = Arc::new(Plan::parse_wire(bytes)?);
+        if let Some(key) = key {
+            self.plan_defs.insert(key, Arc::clone(&plan));
+        }
+        Ok(plan)
+    }
+
+    fn prune_plan_defs(&mut self) {
+        self.plan_defs.retain(|_, plan| Arc::strong_count(plan) > 1);
     }
 
     /// Задаёт предел одной raw-посылки, чтобы отклонять неподходящие планы до установки.
@@ -531,6 +657,7 @@ impl NamePlans {
                 COMMAND_SET_HTTPS => self.set_https(body),
                 COMMAND_CLEAR if frame.body.is_empty() => {
                     self.plans.clear();
+                    self.plan_defs.clear();
                     self.has_tcp_order = false;
                     self.dns_plans.clear();
                     self.addr_plans.clear();
@@ -553,7 +680,7 @@ impl NamePlans {
         if ok && frame.kind != COMMAND_DEL_NAME_BOUND {
             self.revision = self.revision.wrapping_add(1);
         }
-        Ack {
+        let ack = Ack {
             command: frame.kind,
             ok,
             reason,
@@ -578,7 +705,9 @@ impl NamePlans {
             } else {
                 None
             },
-        }
+        };
+        self.prune_plan_defs();
+        ack
     }
 
     fn install_catalog_binding(&mut self, body: &[u8]) -> Ack {
@@ -605,6 +734,7 @@ impl NamePlans {
                 ack.binding_context = self.name_binding_context(payload, false);
             }
         }
+        self.prune_plan_defs();
         ack
     }
 
@@ -635,7 +765,7 @@ impl NamePlans {
         } else {
             dns_bound_name(name, family, shape)?
         };
-        let plan = Plan::parse_wire(&body[fields_end..]).ok()?;
+        let plan_id = plan_wire_id(&body[fields_end..])?;
         let key = NamePlanKey {
             host,
             family,
@@ -646,7 +776,7 @@ impl NamePlans {
         } else {
             &self.dns_plans.get(&key)?.installed
         };
-        if installed.plan.id != plan.id {
+        if installed.plan.id != plan_id {
             return None;
         }
         Some(BindingContext {
@@ -699,12 +829,16 @@ impl NamePlans {
         })
     }
 
-    pub fn select(&self, packet: &[u8]) -> Option<&Plan> {
+    pub fn select(&self, packet: &[u8]) -> Option<SelectedPlan<'_>> {
         self.select_with_quic_host_at_hook(packet, None, None)
     }
 
     /// Выбирает план по QUIC SNI, уже извлечённому циклом обработки пакетов.
-    pub fn select_with_quic_host(&self, packet: &[u8], quic_host: Option<&[u8]>) -> Option<&Plan> {
+    pub fn select_with_quic_host(
+        &self,
+        packet: &[u8],
+        quic_host: Option<&[u8]>,
+    ) -> Option<SelectedPlan<'_>> {
         self.select_with_quic_host_at_hook(packet, quic_host, None)
     }
 
@@ -714,7 +848,7 @@ impl NamePlans {
         packet: &[u8],
         quic_host: Option<&[u8]>,
         controller_probe: bool,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         self.select_with_quic_host_at_hook_probe(packet, quic_host, None, controller_probe)
     }
 
@@ -723,7 +857,7 @@ impl NamePlans {
         packet: &[u8],
         quic_host: Option<&[u8]>,
         hook: Option<u8>,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         self.select_with_quic_host_at_hook_probe(packet, quic_host, hook, false)
     }
 
@@ -778,7 +912,7 @@ impl NamePlans {
         quic_host: Option<&[u8]>,
         hook: Option<u8>,
         controller_probe: bool,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         self.select_with_quic_snapshot_at_hook_probe(
             packet,
             quic_host,
@@ -799,14 +933,14 @@ impl NamePlans {
         local_output: bool,
         snapshot: Option<&[u8]>,
         socket_owner: Option<QuicSocketOwner<'_>>,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         let view = PacketView::parse(packet)?;
         if view.protocol == 17 {
             if quic_host.is_some_and(|host| self.excluded_name(host)) {
                 return None;
             }
             if let Some(probe) = self.addr_probe_binding_at_hook(packet, hook) {
-                return Some(&probe.plan);
+                return Some(probe.selected());
             }
             let payload = packet.get(view.udp_payload_range(packet)?)?;
             let destination_port = packet
@@ -820,7 +954,7 @@ impl NamePlans {
                 return Some(plan);
             }
             if r2o_core::stun::is_discord_voice_request(payload, destination_port) {
-                if let Some((r2o_plan, _, _, _)) = self.voice_address_binding(packet) {
+                if let Some(r2o_plan) = self.voice_address_binding(packet) {
                     return Some(r2o_plan);
                 }
                 let plan = self
@@ -845,7 +979,7 @@ impl NamePlans {
                 return plan;
             }
             if r2o_core::stun::is_binding_request(payload) {
-                if let Some((r2o_plan, _, _, _)) = self.voice_address_binding(packet) {
+                if let Some(r2o_plan) = self.voice_address_binding(packet) {
                     return Some(r2o_plan);
                 }
                 let plan = self.find_addr(view.dst, SHAPE_VOICE);
@@ -940,7 +1074,7 @@ impl NamePlans {
                 })
             {
                 Self::touch_probe(probe, self.next_plan_clock());
-                return Some(&probe.plan);
+                return Some(probe.selected(SHAPE_HTTP));
             }
             return self.find_exact(payload.get(host_range)?, view.family, SHAPE_HTTP);
         }
@@ -1044,7 +1178,7 @@ impl NamePlans {
             self.note_shape_miss(Some(sni), view.dst, view.family, 0);
             return None;
         }
-        if let Some(probe) = self
+        let probe = self
             .probes
             .get(&NameProbeKey {
                 name: NamePlanKey {
@@ -1054,19 +1188,22 @@ impl NamePlans {
                 },
                 source_port: tcp.source_port,
             })
+            .map(|probe| (shape, probe))
             .or_else(|| {
-                self.probes.get(&NameProbeKey {
-                    name: NamePlanKey {
-                        host: canonical_plan_name(sni, bridge_shape)?,
-                        family: view.family,
-                        shape: bridge_shape,
-                    },
-                    source_port: tcp.source_port,
-                })
-            })
-        {
+                self.probes
+                    .get(&NameProbeKey {
+                        name: NamePlanKey {
+                            host: canonical_plan_name(sni, bridge_shape)?,
+                            family: view.family,
+                            shape: bridge_shape,
+                        },
+                        source_port: tcp.source_port,
+                    })
+                    .map(|probe| (bridge_shape, probe))
+            });
+        if let Some((probe_shape, probe)) = probe {
             Self::touch_probe(probe, self.next_plan_clock());
-            return Some(&probe.plan);
+            return Some(probe.selected(probe_shape));
         }
         if let Some(endpoint) = scoped_dns_endpoint
             && let Some(plan) = self.find_dns_tcp_plan(endpoint, sni, shape)
@@ -1101,7 +1238,7 @@ impl NamePlans {
                             (key.host == host
                                 && key.family == view.family
                                 && entry.plan.scoped_tls_target().is_some())
-                            .then_some(&entry.plan)
+                            .then(|| entry.selected(key.shape))
                         })
                     })
             })
@@ -1217,6 +1354,7 @@ impl NamePlans {
         if cleared {
             self.revision = self.revision.wrapping_add(1);
         }
+        self.prune_plan_defs();
     }
 
     pub fn has_tls_probe_on_port(&self, family: u8, source_port: u16) -> bool {
@@ -1551,7 +1689,7 @@ impl NamePlans {
         &self,
         packet: &[u8],
         execution_id: u64,
-        plan: &Plan,
+        plan: SelectedPlan<'_>,
     ) -> Option<AppliedEvent> {
         if execution_id == 0 {
             return None;
@@ -1562,7 +1700,8 @@ impl NamePlans {
             17 => 2,
             _ => return None,
         };
-        let binding = self.binding_for_plan(plan)?;
+        let binding = plan.binding?;
+        let plan = plan.plan;
         let key = if view.protocol == 6 {
             crate::capture::TcpFlowKey::from_packet(packet)?.wire_key()
         } else {
@@ -1584,89 +1723,7 @@ impl NamePlans {
         })
     }
 
-    fn binding_for_plan(&self, plan: &Plan) -> Option<PlanBinding> {
-        for (key, installed) in self.plans.iter().chain(
-            self.dns_plans
-                .iter()
-                .map(|(key, entry)| (key, &entry.installed)),
-        ) {
-            if std::ptr::eq(&installed.plan, plan) {
-                return Some(PlanBinding {
-                    trial_id: [0; 16],
-                    generation: installed.generation,
-                    shape: key.shape,
-                    temporary: false,
-                });
-            }
-        }
-        for (key, installed) in &self.addr_plans {
-            if std::ptr::eq(&installed.plan, plan) {
-                return Some(PlanBinding {
-                    trial_id: [0; 16],
-                    generation: installed.generation,
-                    shape: key.shape,
-                    temporary: false,
-                });
-            }
-        }
-        for (key, installed) in &self.suffix_plans {
-            if std::ptr::eq(&installed.plan, plan) {
-                return Some(PlanBinding {
-                    trial_id: [0; 16],
-                    generation: installed.generation,
-                    shape: key.shape,
-                    temporary: false,
-                });
-            }
-        }
-        for (key, probe) in &self.probes {
-            if std::ptr::eq(&probe.plan, plan) {
-                return Some(PlanBinding {
-                    trial_id: probe.trial_id,
-                    generation: probe.generation,
-                    shape: key.name.shape,
-                    temporary: true,
-                });
-            }
-        }
-        for probe in self.voice_addr_probes.values() {
-            if std::ptr::eq(&probe.plan, plan) && probe.expires > Instant::now() {
-                return Some(PlanBinding {
-                    trial_id: probe.trial_id,
-                    generation: probe.generation,
-                    shape: flow_probe_shape(&probe.plan),
-                    temporary: true,
-                });
-            }
-        }
-        for installed in self.voice_addr_plans.values() {
-            if std::ptr::eq(&installed.plan, plan) {
-                return Some(PlanBinding {
-                    trial_id: [0; 16],
-                    generation: installed.generation,
-                    shape: SHAPE_VOICE,
-                    temporary: false,
-                });
-            }
-        }
-        for probe in self.addr_probes.values() {
-            if std::ptr::eq(&probe.plan, plan) && probe.expires > Instant::now() {
-                return Some(PlanBinding {
-                    trial_id: probe.trial_id,
-                    generation: probe.generation,
-                    shape: if probe.dns.is_some() {
-                        control::SHAPE_DNS_PROBE
-                    } else {
-                        flow_probe_shape(&probe.plan)
-                    },
-                    temporary: true,
-                });
-            }
-        }
-        None
-    }
-
-    fn voice_address_binding(&self, packet: &[u8]) -> Option<(&Plan, [u8; 16], u64, bool)> {
+    fn voice_address_binding(&self, packet: &[u8]) -> Option<SelectedPlan<'_>> {
         let view = PacketView::parse(packet)?;
         if view.family != 4 || view.protocol != 17 || view.fragment & 0x3fff != 0 {
             return None;
@@ -1699,12 +1756,7 @@ impl NamePlans {
             && r2o_probe.dns.is_none()
             && !(r2o_probe.plan.proto == PROTO_VOICE && r2o_probe.plan.ipfrag != 0)
         {
-            return Some((
-                &r2o_probe.plan,
-                r2o_probe.trial_id,
-                r2o_probe.generation,
-                true,
-            ));
+            return Some(r2o_probe.selected());
         }
         if let Some(r2o_probe) = self.voice_addr_probes.get(&r2o_key)
             && r2o_probe.expires > r2o_now
@@ -1712,12 +1764,7 @@ impl NamePlans {
             && (!r2o_probe.plan.r2o_is_discord_discovery_only()
                 || r2o_core::stun::is_discord_ip_discovery_request(r2o_payload))
         {
-            return Some((
-                &r2o_probe.plan,
-                r2o_probe.trial_id,
-                r2o_probe.generation,
-                true,
-            ));
+            return Some(r2o_probe.selected());
         }
         // Дикая RTC-привязка клиента: первый Discord IP Discovery на голосовых
         // 50000–50099 или стримовых 19294–19344 портах получает discovery-only
@@ -1734,12 +1781,7 @@ impl NamePlans {
             && r2o_probe.expires > r2o_now
             && r2o_probe.plan.r2o_is_discord_discovery_only()
         {
-            return Some((
-                &r2o_probe.plan,
-                r2o_probe.trial_id,
-                r2o_probe.generation,
-                true,
-            ));
+            return Some(r2o_probe.selected());
         }
         // Постоянный план Discovery относится к точному серверному порту.
         // Фрагментация STUN остаётся в ветке обычного Binding Request.
@@ -1749,10 +1791,10 @@ impl NamePlans {
             && entry.plan.ipfrag == 0
         {
             Self::touch(entry, self.next_plan_clock());
-            return Some((&entry.plan, [0; 16], entry.generation, false));
+            return Some(entry.selected(SHAPE_VOICE));
         }
         let r2o_plan = self.voice_addr_plans.get(&r2o_server)?;
-        Some((&r2o_plan.plan, [0; 16], r2o_plan.generation, false))
+        Some(r2o_plan.selected(SHAPE_VOICE))
     }
 
     fn addr_probe_binding_at_hook(
@@ -1824,7 +1866,7 @@ impl NamePlans {
             .and_then(|probe| probe.dns.map(|guard| (probe, guard)))
         {
             return if payload.is_some_and(|payload| guard.matches_wire(payload, view.protocol)) {
-                DnsProbeSelection::Matched(&probe.plan)
+                DnsProbeSelection::Matched(probe.selected())
             } else {
                 DnsProbeSelection::DifferentQuestion
             };
@@ -1847,7 +1889,7 @@ impl NamePlans {
                 && r2o_core::dns_probe::is_dns_probe_wire(payload, view.protocol)
         }) {
             Self::touch(entry, self.next_plan_clock());
-            DnsProbeSelection::Matched(&entry.plan)
+            DnsProbeSelection::Matched(entry.selected(shape))
         } else {
             DnsProbeSelection::Unreserved
         }
@@ -1882,7 +1924,7 @@ impl NamePlans {
             family,
             shape,
         };
-        let plan = match Plan::parse_wire(&body[fields_end..]) {
+        let plan = match self.parse_plan_cached(&body[fields_end..]) {
             Ok(plan) => plan,
             Err(error) => {
                 eprintln!(
@@ -2005,7 +2047,7 @@ impl NamePlans {
         if !valid_addr_shape(shape) {
             return (false, control::ACK_BAD_ARGS);
         }
-        let plan = match Plan::parse_wire(&body[18..]) {
+        let plan = match self.parse_plan_cached(&body[18..]) {
             Ok(plan) => plan,
             Err(_) => return (false, control::ACK_BAD_PLAN),
         };
@@ -2053,7 +2095,7 @@ impl NamePlans {
         } else {
             (0, records)
         };
-        let Ok(plan) = Plan::parse_wire(records) else {
+        let Ok(plan) = self.parse_plan_cached(records) else {
             return (false, control::ACK_BAD_PLAN);
         };
         let shape_matches = match dns_transport {
@@ -2110,7 +2152,12 @@ impl NamePlans {
         (true, control::ACK_OK)
     }
 
-    fn install_addr(&mut self, key: AddrPlanKey, plan: Plan, dns_query_len: u16) -> (bool, u8) {
+    fn install_addr(
+        &mut self,
+        key: AddrPlanKey,
+        plan: Arc<Plan>,
+        dns_query_len: u16,
+    ) -> (bool, u8) {
         if !self.addr_plans.contains_key(&key) && !self.make_room_exact() {
             return (false, control::ACK_NO_ROOM);
         }
@@ -2154,7 +2201,7 @@ impl NamePlans {
         {
             return (false, control::ACK_BAD_ARGS);
         }
-        let plan = match Plan::parse_wire(&body[fields_end..]) {
+        let plan = match self.parse_plan_cached(&body[fields_end..]) {
             Ok(plan) => plan,
             Err(_) => return (false, control::ACK_BAD_PLAN),
         };
@@ -2487,7 +2534,7 @@ impl NamePlans {
         if r2o_server.is_unspecified() || r2o_server.is_multicast() {
             return (false, control::ACK_BAD_ARGS);
         }
-        let r2o_plan = match Plan::parse_wire(&body[4..]) {
+        let r2o_plan = match self.parse_plan_cached(&body[4..]) {
             Ok(r2o_plan) => r2o_plan,
             Err(_) => return (false, control::ACK_BAD_PLAN),
         };
@@ -3023,42 +3070,39 @@ impl NamePlans {
         self.plans
             .iter()
             .find(|(key, _)| key.host == host && key.family == family && key.shape != SHAPE_HTTP)
-            .map(|(_, entry)| &entry.plan)
+            .map(|(_, entry)| entry.plan.as_ref())
     }
 
     /// C `scan_addr` + `shape_fits`: адресная запись, совместимая с
     /// наблюдённой формой (grandfather/ECH-перенос/точное равенство).
-    fn find_addr_shape_fits(&self, address: Address, seen_shape: u8) -> Option<&Plan> {
-        let entry = self
-            .addr_plans
-            .iter()
-            .find(|(key, _)| {
-                key.address == address && key.port == 0 && r2o_shape_fits(key.shape, seen_shape)
-            })
-            .map(|(_, entry)| entry)?;
+    fn find_addr_shape_fits(&self, address: Address, seen_shape: u8) -> Option<SelectedPlan<'_>> {
+        let (key, entry) = self.addr_plans.iter().find(|(key, _)| {
+            key.address == address && key.port == 0 && r2o_shape_fits(key.shape, seen_shape)
+        })?;
         Self::touch(entry, self.next_plan_clock());
-        Some(&entry.plan)
+        Some(entry.selected(key.shape))
     }
 
     /// C `scan_name` + `shape_fits`: любая именная запись, совместимая с
     /// наблюдённой формой (grandfather/ECH-перенос/точное равенство).
-    fn find_shape_fits(&self, bytes: &[u8], family: u8, seen_shape: u8) -> Option<&Plan> {
+    fn find_shape_fits(
+        &self,
+        bytes: &[u8],
+        family: u8,
+        seen_shape: u8,
+    ) -> Option<SelectedPlan<'_>> {
         let host = canonical_name(bytes)?;
-        let entry = self
-            .plans
-            .iter()
-            .find(|(key, _)| {
-                key.host == host
-                    && key.family == family
-                    && key.shape != SHAPE_HTTP
-                    && r2o_shape_fits(key.shape, seen_shape)
-            })
-            .map(|(_, entry)| entry)?;
+        let (key, entry) = self.plans.iter().find(|(key, _)| {
+            key.host == host
+                && key.family == family
+                && key.shape != SHAPE_HTTP
+                && r2o_shape_fits(key.shape, seen_shape)
+        })?;
         Self::touch(entry, self.next_plan_clock());
-        Some(&entry.plan)
+        Some(entry.selected(key.shape))
     }
 
-    fn find_exact(&self, bytes: &[u8], family: u8, shape: u8) -> Option<&Plan> {
+    fn find_exact(&self, bytes: &[u8], family: u8, shape: u8) -> Option<SelectedPlan<'_>> {
         let host = canonical_plan_name(bytes, shape)?;
         let entry = self.plans.get(&NamePlanKey {
             host,
@@ -3066,10 +3110,15 @@ impl NamePlans {
             shape,
         })?;
         Self::touch(entry, self.next_plan_clock());
-        Some(&entry.plan)
+        Some(entry.selected(shape))
     }
 
-    fn find_dns_tcp_plan(&self, endpoint: SocketAddr, sni: &[u8], shape: u8) -> Option<&Plan> {
+    fn find_dns_tcp_plan(
+        &self,
+        endpoint: SocketAddr,
+        sni: &[u8],
+        shape: u8,
+    ) -> Option<SelectedPlan<'_>> {
         if self.dns_plans.is_empty() {
             return None;
         }
@@ -3079,15 +3128,18 @@ impl NamePlans {
             shape,
         };
         let now = Instant::now();
-        let entry = self
-            .dns_plans
-            .get(&key)
-            .filter(|entry| entry.expires > now)
-            .or_else(|| {
+        let (matched_shape, entry) =
+            if let Some(entry) = self.dns_plans.get(&key).filter(|entry| entry.expires > now) {
+                (key.shape, entry)
+            } else {
                 key.shape = r2o_link_shape_tcp_base(shape);
-                self.dns_plans.get(&key).filter(|entry| entry.expires > now)
-            })?;
-        Some(&entry.installed.plan)
+                let entry = self
+                    .dns_plans
+                    .get(&key)
+                    .filter(|entry| entry.expires > now)?;
+                (key.shape, entry)
+            };
+        Some(entry.installed.selected(matched_shape))
     }
 
     fn find_dns_quic_plan(
@@ -3096,7 +3148,7 @@ impl NamePlans {
         payload: &[u8],
         snapshot: Option<&[u8]>,
         socket_owner: Option<QuicSocketOwner<'_>>,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         if self.dns_plans.is_empty() {
             return None;
         }
@@ -3156,7 +3208,7 @@ impl NamePlans {
             .dns_plans
             .get(&key)
             .filter(|entry| entry.expires > now)?;
-        Some(&entry.installed.plan)
+        Some(entry.installed.selected(key.shape))
     }
 
     fn find_tcp_endpoint_probe(
@@ -3167,7 +3219,7 @@ impl NamePlans {
         source_port: u16,
         destination_port: u16,
         allow_syn_probe: bool,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         // Как у именных проб, порт выделяет локальный сокет контроллера.
         // Адрес клиента и метка не входят в этот ключ; это не полная пятёрка потока.
         if self.probes.is_empty()
@@ -3194,7 +3246,7 @@ impl NamePlans {
                 if found.is_some() {
                     return None;
                 }
-                found = Some(probe);
+                found = Some((key, probe));
             }
         }
         if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some() {
@@ -3203,9 +3255,9 @@ impl NamePlans {
                 found.is_some()
             );
         }
-        let probe = found?;
+        let (key, probe) = found?;
         Self::touch_probe(probe, self.next_plan_clock());
-        Some(&probe.plan)
+        Some(probe.selected(key.name.shape))
     }
 
     /// IPv4, без порта.
@@ -3214,7 +3266,7 @@ impl NamePlans {
         name: Option<&[u8]>,
         address: Option<Address>,
         seen_shape: u8,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         self.find_sport(name, address, seen_shape, 0)
     }
 
@@ -3225,7 +3277,7 @@ impl NamePlans {
         address: Option<Address>,
         seen_shape: u8,
         source_port: u16,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         self.find_family(name, address, seen_shape, source_port, 4)
     }
 
@@ -3237,7 +3289,7 @@ impl NamePlans {
         seen_shape: u8,
         source_port: u16,
         family: u8,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         if !matches!(family, 4 | 6) {
             return None;
         }
@@ -3253,7 +3305,7 @@ impl NamePlans {
         family: u8,
         seen_shape: u8,
         source_port: u16,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         if !matches!(family, 4 | 6) {
             return None;
         }
@@ -3262,7 +3314,7 @@ impl NamePlans {
 
         // C: пустое имя + порт — уникальная портовая проба подходящей формы.
         if no_name && source_port != 0 {
-            let mut found: Option<&ProbePlan> = None;
+            let mut found: Option<(&NameProbeKey, &ProbePlan)> = None;
             for (key, probe) in &self.probes {
                 if key.name.family == family
                     && key.source_port == source_port
@@ -3273,12 +3325,12 @@ impl NamePlans {
                     if found.is_some() {
                         return None;
                     }
-                    found = Some(probe);
+                    found = Some((key, probe));
                 }
             }
-            if let Some(probe) = found {
+            if let Some((key, probe)) = found {
                 Self::touch_probe(probe, self.next_plan_clock());
-                return Some(&probe.plan);
+                return Some(probe.selected(key.name.shape));
             }
         }
 
@@ -3336,7 +3388,7 @@ impl NamePlans {
                     if (seen_shape == 0 && key.source_port == source_port)
                         || r2o_shape_fits(key.name.shape, seen_shape)
                     {
-                        return Some(&value.plan);
+                        return Some(value.selected(key.name.shape));
                     }
                     if r2o_shape_is_udp(seen_shape) && !r2o_shape_is_udp(key.name.shape) {
                         // C: goto check_addr — имя другого транспорта уступает адресу.
@@ -3403,6 +3455,9 @@ impl NamePlans {
         if removed != 0 {
             self.revision = self.revision.wrapping_add(removed as u64);
         }
+        if removed != 0 {
+            self.prune_plan_defs();
+        }
         removed != 0
     }
 
@@ -3418,6 +3473,7 @@ impl NamePlans {
         let removed = before - self.addr_plans.len();
         if removed != 0 {
             self.revision = self.revision.wrapping_add(removed as u64);
+            self.prune_plan_defs();
         }
         removed != 0
     }
@@ -3428,11 +3484,11 @@ impl NamePlans {
     }
 
     /// C `find_addr(..., any_shape=1, 0)`: любая форма адреса.
-    pub fn find_addr_any(&self, address: Address) -> Option<&Plan> {
+    pub fn find_addr_any(&self, address: Address) -> Option<SelectedPlan<'_>> {
         self.addr_plans
             .iter()
             .find(|(key, _)| key.address == address && key.port == 0)
-            .map(|(_, entry)| &entry.plan)
+            .map(|(key, entry)| entry.selected(key.shape))
     }
 
     /// IPv4-адрес как grandfather-запись.
@@ -3480,7 +3536,7 @@ impl NamePlans {
             key,
             InstalledPlan {
                 dns_query_len: 0,
-                plan,
+                plan: Arc::new(plan),
                 generation,
                 last_used,
             },
@@ -3489,10 +3545,10 @@ impl NamePlans {
         true
     }
 
-    fn find_endpoint(&self, address: Address, shape: u8, port: u16) -> Option<&Plan> {
+    fn find_endpoint(&self, address: Address, shape: u8, port: u16) -> Option<SelectedPlan<'_>> {
         let entry = self.endpoint_entry(address, shape, port)?;
         Self::touch(entry, self.next_plan_clock());
-        Some(&entry.plan)
+        Some(entry.selected(shape))
     }
 
     fn endpoint_entry(&self, address: Address, shape: u8, port: u16) -> Option<&InstalledPlan> {
@@ -3503,31 +3559,31 @@ impl NamePlans {
         })
     }
 
-    fn find_addr(&self, address: Address, shape: u8) -> Option<&Plan> {
-        let entry = self
-            .addr_plans
-            .get(&AddrPlanKey {
+    fn find_addr(&self, address: Address, shape: u8) -> Option<SelectedPlan<'_>> {
+        let (matched_shape, entry) = if let Some(entry) = self.addr_plans.get(&AddrPlanKey {
+            address,
+            shape,
+            port: 0,
+        }) {
+            (shape, entry)
+        } else {
+            // C `modern_shape_for_ech`: ECH_TCP→MODERN,
+            // ECH_NO_TS→MODERN_NO_TS, ECH_TS→MODERN_TS.
+            let fallback = match shape {
+                SHAPE_ECH_TCP => SHAPE_MODERN,
+                SHAPE_ECH_NO_TS => SHAPE_MODERN_NO_TS,
+                SHAPE_ECH_TS => SHAPE_MODERN_TS,
+                _ => return None,
+            };
+            let entry = self.addr_plans.get(&AddrPlanKey {
                 address,
-                shape,
+                shape: fallback,
                 port: 0,
-            })
-            .or_else(|| {
-                // C `modern_shape_for_ech`: ECH_TCP→MODERN,
-                // ECH_NO_TS→MODERN_NO_TS, ECH_TS→MODERN_TS.
-                let fallback = match shape {
-                    SHAPE_ECH_TCP => SHAPE_MODERN,
-                    SHAPE_ECH_NO_TS => SHAPE_MODERN_NO_TS,
-                    SHAPE_ECH_TS => SHAPE_MODERN_TS,
-                    _ => return None,
-                };
-                self.addr_plans.get(&AddrPlanKey {
-                    address,
-                    shape: fallback,
-                    port: 0,
-                })
             })?;
+            (fallback, entry)
+        };
         Self::touch(entry, self.next_plan_clock());
-        Some(&entry.plan)
+        Some(entry.selected(matched_shape))
     }
 
     fn find_addr_fallback(
@@ -3537,7 +3593,7 @@ impl NamePlans {
         family: u8,
         shape: u8,
         transport: u8,
-    ) -> Option<&Plan> {
+    ) -> Option<SelectedPlan<'_>> {
         if let Some(name) = name {
             if self.name_has_transport_binding(name, family, shape, transport)
                 || self.name_is_bypassed(name, family, shape, transport)
@@ -3598,7 +3654,13 @@ impl NamePlans {
         })
     }
 
-    fn find_in_domain(&self, bytes: &[u8], family: u8, shape: u8, transport: u8) -> Option<&Plan> {
+    fn find_in_domain(
+        &self,
+        bytes: &[u8],
+        family: u8,
+        shape: u8,
+        transport: u8,
+    ) -> Option<SelectedPlan<'_>> {
         let host = canonical_name(bytes)?;
         let bypass = DomainBypassKey {
             name: host.clone(),
@@ -3618,7 +3680,7 @@ impl NamePlans {
                     && domain_suffix_member(&host, &key.suffix)
             })
             .max_by_key(|(key, _)| key.suffix.len())
-            .map(|(_, entry)| &entry.plan)
+            .map(|(key, entry)| entry.selected(key.shape))
     }
 
     fn next_generation(&self) -> u64 {
@@ -3629,6 +3691,47 @@ impl NamePlans {
         self.binding_generation.set(next);
         next
     }
+}
+
+/// Ключ общего разобранного плана: его id и хеш исходных wire-байтов.
+fn plan_wire_key(bytes: &[u8]) -> Option<([u8; 16], u64)> {
+    let id = plan_wire_id(bytes)?;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some((id, hash))
+}
+
+/// Достаёт id из заголовка плана без полного разбора, чтобы найти его в кэше.
+fn plan_wire_id(bytes: &[u8]) -> Option<[u8; 16]> {
+    const HEADER_LEN: usize = 12;
+    const REC_ID: u16 = 0x0001;
+    const PLAN_ID_LEN: usize = 16;
+    if bytes.len() < HEADER_LEN
+        || (bytes.get(..4) != Some(r2o_core::plan::PLAN_MAGIC.as_slice())
+            && !bytes.starts_with(r2o_core::plan::LEGACY_PLAN_MAGIC.as_slice()))
+    {
+        return None;
+    }
+    let mut id = [0_u8; PLAN_ID_LEN];
+    let mut offset = HEADER_LEN;
+    while offset < bytes.len() {
+        let header = bytes.get(offset..offset.checked_add(4)?)?;
+        let kind = u16::from_be_bytes([header[0], header[1]]);
+        let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let value_end = offset.checked_add(4)?.checked_add(len)?;
+        let value = bytes.get(offset + 4..value_end)?;
+        if kind == REC_ID {
+            if value.len() != PLAN_ID_LEN {
+                return None;
+            }
+            id.copy_from_slice(value);
+        }
+        offset = value_end;
+    }
+    Some(id)
 }
 
 /// C `shape_transport` (`plans.c:169-175`): QUIC → 17, TLS/ECH/контекст → 6,
@@ -4885,6 +4988,7 @@ mod tests {
     use r2o_core::plan::Plan;
     use std::io::Write;
     use std::os::unix::fs::FileTypeExt;
+    use std::sync::Arc;
 
     #[test]
     fn suffix_two_matches_youtube_siblings_but_not_other_services() {
@@ -4917,6 +5021,33 @@ mod tests {
         bytes.extend_from_slice(&id);
         bytes.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, 0x01]);
         bytes
+    }
+    fn tls_plan_records_with_payload(id: [u8; 16], marker: u8) -> Vec<u8> {
+        let mut bytes = plan_header(0, 3);
+        bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
+        bytes.extend_from_slice(&id);
+        bytes.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, 0x01]);
+        bytes.extend_from_slice(&[0x00, 0x10, 0x00, 0x03, 0x00, 0x01, marker]);
+        bytes
+    }
+    fn set_name_with_records(host: &str, shape: u8, family: u8, records: &[u8]) -> Frame {
+        let mut body = vec![host.len() as u8];
+        body.extend_from_slice(host.as_bytes());
+        body.extend_from_slice(&[shape, family]);
+        body.extend_from_slice(records);
+        Frame {
+            kind: COMMAND_SET_NAME,
+            body,
+        }
+    }
+    fn delete_name_frame(host: &str, shape: u8, family: u8) -> Frame {
+        let mut body = vec![host.len() as u8];
+        body.extend_from_slice(host.as_bytes());
+        body.extend_from_slice(&[6, shape, family]);
+        Frame {
+            kind: COMMAND_DEL_NAME,
+            body,
+        }
     }
     fn quic_plan_records(id: [u8; 16]) -> Vec<u8> {
         let mut bytes = plan_header(10, 3);
@@ -5828,6 +5959,186 @@ mod tests {
                 })
                 .ok
         );
+    }
+
+    #[test]
+    fn plan_defs_share_by_id_and_hash_without_mixing_bindings() {
+        let id = [0xA5; 16];
+        let first = tls_plan_records_with_payload(id, 0x11);
+        let second = tls_plan_records_with_payload(id, 0x22);
+        let mut plans = NamePlans::default();
+        let ack_a = plans.handle(&set_name_with_records("a.example", SHAPE_MODERN, 4, &first));
+        let ack_b = plans.handle(&set_name_with_records("b.example", SHAPE_MODERN, 4, &first));
+        assert!(ack_a.ok, "reason={}", ack_a.reason);
+        assert!(ack_b.ok, "reason={}", ack_b.reason);
+        let binding_a = ack_a.binding_context.expect("контекст a");
+        let binding_b = ack_b.binding_context.expect("контекст b");
+        assert_eq!(binding_a.shape, SHAPE_MODERN);
+        assert_eq!(binding_b.shape, SHAPE_MODERN);
+        assert_ne!(binding_a.generation, binding_b.generation);
+        assert_eq!(plans.plan_defs.len(), 1);
+
+        let key_a = NamePlanKey {
+            host: "a.example".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let key_b = NamePlanKey {
+            host: "b.example".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        assert!(Arc::ptr_eq(
+            &plans.plans[&key_a].plan,
+            &plans.plans[&key_b].plan
+        ));
+        assert_eq!(Arc::strong_count(&plans.plans[&key_a].plan), 3);
+
+        let packet_a = tcp_tls_packet("a.example");
+        let packet_b = tcp_tls_packet("b.example");
+        let event_a = plans.applied_event_for_packet(&packet_a, 101).unwrap();
+        let event_b = plans.applied_event_for_packet(&packet_b, 102).unwrap();
+        assert_eq!(event_a.plan_id, id);
+        assert_eq!(event_b.plan_id, id);
+        assert_eq!(event_a.binding.generation, binding_a.generation);
+        assert_eq!(event_b.binding.generation, binding_b.generation);
+        assert_eq!(event_a.binding.shape, SHAPE_MODERN);
+        assert_eq!(event_b.binding.shape, SHAPE_MODERN);
+        assert_eq!(
+            plans.select(&packet_a).unwrap().payloads[0].bytes,
+            vec![0x11]
+        );
+
+        assert!(
+            plans
+                .handle(&delete_name_frame("a.example", SHAPE_MODERN, 4))
+                .ok
+        );
+        assert!(!plans.plans.contains_key(&key_a));
+        assert!(plans.plans.contains_key(&key_b));
+        assert_eq!(plans.plan_defs.len(), 1);
+        assert_eq!(
+            plans.select(&packet_b).unwrap().payloads[0].bytes,
+            vec![0x11]
+        );
+        assert!(plans.applied_event_for_packet(&packet_b, 103).is_some());
+
+        // Смена байтов при том же id создаёт отдельный PlanDef и не смешивает версии.
+        assert!(
+            plans
+                .handle(&set_name_with_records(
+                    "c.example",
+                    SHAPE_MODERN,
+                    4,
+                    &second
+                ))
+                .ok
+        );
+        assert_eq!(plans.plan_defs.len(), 2);
+        let key_c = NamePlanKey {
+            host: "c.example".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        assert!(!Arc::ptr_eq(
+            &plans.plans[&key_b].plan,
+            &plans.plans[&key_c].plan
+        ));
+        assert_eq!(
+            plans.select(&packet_b).unwrap().payloads[0].bytes,
+            vec![0x11]
+        );
+        assert_eq!(
+            plans.select(&tcp_tls_packet("c.example")).unwrap().payloads[0].bytes,
+            vec![0x22]
+        );
+
+        assert!(
+            plans
+                .handle(&set_name_with_records(
+                    "b.example",
+                    SHAPE_MODERN,
+                    4,
+                    &second
+                ))
+                .ok
+        );
+        assert_eq!(plans.plan_defs.len(), 1);
+        assert!(Arc::ptr_eq(
+            &plans.plans[&key_b].plan,
+            &plans.plans[&key_c].plan
+        ));
+        assert_eq!(
+            plans.select(&packet_b).unwrap().payloads[0].bytes,
+            vec![0x22]
+        );
+        assert_eq!(
+            plans.select(&tcp_tls_packet("c.example")).unwrap().payloads[0].bytes,
+            vec![0x22]
+        );
+
+        // ACK-формат не изменился: команда, успех и контекст привязки на месте.
+        let wire = control::encode_ack_with_identifiers(
+            ack_b.command,
+            ack_b.ok,
+            ack_b.reason,
+            ack_b.trial_id,
+            ack_b.area_id,
+            Some(binding_b),
+        )
+        .unwrap();
+        let decoded =
+            control::decode_ack(&control::read_frame(&mut std::io::Cursor::new(wire)).unwrap())
+                .unwrap();
+        assert_eq!(decoded.command, COMMAND_SET_NAME);
+        assert!(decoded.ok);
+        assert_eq!(decoded.binding_context, Some(binding_b));
+
+        assert!(
+            plans
+                .handle(&delete_name_frame("b.example", SHAPE_MODERN, 4))
+                .ok
+        );
+        assert!(
+            plans
+                .handle(&delete_name_frame("c.example", SHAPE_MODERN, 4))
+                .ok
+        );
+        assert!(plans.plans.is_empty());
+        assert!(plans.plan_defs.is_empty());
+    }
+
+    #[test]
+    fn full_name_table_of_2048_evicts_only_least_recent() {
+        let mut plans = NamePlans::with_capacity(super::MAX_NAME_PLANS);
+        let records = tls_plan_records([0x7C; 16]);
+        for index in 0..super::MAX_NAME_PLANS {
+            let host = format!("n{index}.example");
+            let ack = plans.handle(&set_name_with_records(&host, SHAPE_MODERN, 4, &records));
+            assert!(ack.ok, "index={index} reason={}", ack.reason);
+        }
+        assert_eq!(plans.r2o_plan_count(), super::MAX_NAME_PLANS);
+        assert_eq!(plans.plan_defs.len(), 1);
+        assert!(plans.find_exact(b"n0.example", 4, SHAPE_MODERN).is_some());
+        let ack = plans.handle(&set_name_with_records(
+            "overflow.example",
+            SHAPE_MODERN,
+            4,
+            &records,
+        ));
+        assert!(ack.ok);
+        assert_eq!(plans.r2o_plan_count(), super::MAX_NAME_PLANS);
+        assert_eq!(plans.plan_defs.len(), 1);
+        let has = |host: &str| {
+            plans.plans.contains_key(&NamePlanKey {
+                host: host.into(),
+                family: 4,
+                shape: SHAPE_MODERN,
+            })
+        };
+        assert!(has("n0.example"));
+        assert!(!has("n1.example"));
+        assert!(has("overflow.example"));
     }
 
     #[test]
@@ -7392,7 +7703,7 @@ mod tests {
         packet[20..22].copy_from_slice(&50_000_u16.to_be_bytes());
         let selected = plans.select(&packet).expect("exact voice probe");
         assert_eq!(selected.id, [0x32; 16]);
-        assert_eq!(plans.binding_for_plan(selected).unwrap().shape, SHAPE_VOICE);
+        assert_eq!(selected.binding().unwrap().shape, SHAPE_VOICE);
 
         let mut other_port = packet.clone();
         other_port[20..22].copy_from_slice(&50_001_u16.to_be_bytes());
@@ -7415,7 +7726,7 @@ mod tests {
         any_packet[20..22].copy_from_slice(&50_002_u16.to_be_bytes());
         let selected = plans.select(&any_packet).expect("ANY exact probe");
         assert_eq!(selected.id, [0x33; 16]);
-        assert_eq!(plans.binding_for_plan(selected).unwrap().shape, 0);
+        assert_eq!(selected.binding().unwrap().shape, 0);
         assert_eq!(super::MAX_FLOW_PROBES, 2048);
     }
 
@@ -9421,7 +9732,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10158,7 +10469,7 @@ mod tests {
                 },
                 InstalledPlan {
                     dns_query_len: 0,
-                    plan: Plan::default(),
+                    plan: Arc::new(Plan::default()),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
                 },
@@ -10197,7 +10508,7 @@ mod tests {
                 },
                 InstalledPlan {
                     dns_query_len: 0,
-                    plan: Plan::default(),
+                    plan: Arc::new(Plan::default()),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
                 },
@@ -10276,7 +10587,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: plan.clone(),
+                plan: Arc::new(plan.clone()),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10293,7 +10604,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: plan.clone(),
+                plan: Arc::new(plan.clone()),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10317,7 +10628,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan,
+                plan: Arc::new(plan),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10345,7 +10656,7 @@ mod tests {
                 },
                 InstalledPlan {
                     dns_query_len: 0,
-                    plan: stream_input_tls_plan(),
+                    plan: Arc::new(stream_input_tls_plan()),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
                 },
@@ -10398,7 +10709,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10427,10 +10738,10 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan {
+                plan: Arc::new(Plan {
                     id: [0xE1; 16],
                     ..Plan::default()
-                },
+                }),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10493,10 +10804,10 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan {
+                plan: Arc::new(Plan {
                     id: [0xE3; 16],
                     ..Plan::default()
-                },
+                }),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10519,10 +10830,10 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan {
+                plan: Arc::new(Plan {
                     id: [0xE4; 16],
                     ..Plan::default()
-                },
+                }),
                 generation: 4,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10535,10 +10846,10 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan {
+                plan: Arc::new(Plan {
                     id: [0xE5; 16],
                     ..Plan::default()
-                },
+                }),
                 generation: 5,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10575,7 +10886,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10598,7 +10909,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10621,7 +10932,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10644,7 +10955,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 4,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10667,7 +10978,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 5,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10689,7 +11000,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10712,7 +11023,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10754,7 +11065,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 4,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10815,7 +11126,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10879,7 +11190,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -10892,7 +11203,7 @@ mod tests {
             },
             InstalledPlan {
                 dns_query_len: 0,
-                plan: Plan::default(),
+                plan: Arc::new(Plan::default()),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
             },

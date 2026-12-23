@@ -505,7 +505,8 @@ impl CaptureSlot {
 }
 
 pub struct CaptureTable {
-    slots: Vec<CaptureSlot>,
+    /// Слоты создаются лениво при первом использовании, чтобы не держать 64×4 КиБ в покое.
+    slots: Vec<Option<Box<CaptureSlot>>>,
     occupied: u64,
     buckets: [u64; CAPTURE_BUCKETS],
     oldest_start: Instant,
@@ -517,7 +518,7 @@ impl Default for CaptureTable {
     fn default() -> Self {
         let now = Instant::now();
         Self {
-            slots: (0..CAPTURE_SLOTS).map(|_| CaptureSlot::new(now)).collect(),
+            slots: (0..CAPTURE_SLOTS).map(|_| None).collect(),
             occupied: 0,
             buckets: [0; CAPTURE_BUCKETS],
             oldest_start: now,
@@ -538,7 +539,10 @@ impl CaptureTable {
         let mut candidates = self.buckets[Self::bucket(key)];
         while candidates != 0 {
             let index = candidates.trailing_zeros() as usize;
-            if &self.slots[index].key == key {
+            if self.slots[index]
+                .as_deref()
+                .is_some_and(|slot| &slot.key == key)
+            {
                 return Some(index);
             }
             candidates &= candidates - 1;
@@ -548,7 +552,9 @@ impl CaptureTable {
 
     fn free(&mut self, index: usize) {
         let bit = !(1_u64 << index);
-        self.buckets[Self::bucket(&self.slots[index].key)] &= bit;
+        if let Some(slot) = self.slots[index].as_deref() {
+            self.buckets[Self::bucket(&slot.key)] &= bit;
+        }
         self.occupied &= bit;
     }
 
@@ -569,7 +575,10 @@ impl CaptureTable {
         while live != 0 {
             let index = live.trailing_zeros() as usize;
             live &= live - 1;
-            let slot = &self.slots[index];
+            let Some(slot) = self.slots[index].as_deref() else {
+                self.free(index);
+                continue;
+            };
             let started = slot.started;
             if now
                 .checked_duration_since(started)
@@ -590,10 +599,11 @@ impl CaptureTable {
 
     pub(crate) fn r2o_http_capture_active(&self, key: TcpFlowKey, generation: u64) -> bool {
         self.find(&key).is_some_and(|index| {
-            let slot = &self.slots[index];
-            slot.generation == generation
-                && slot.mode == CaptureMode::Http
-                && slot.state == SlotState::Collecting
+            self.slots[index].as_deref().is_some_and(|slot| {
+                slot.generation == generation
+                    && slot.mode == CaptureMode::Http
+                    && slot.state == SlotState::Collecting
+            })
         })
     }
 
@@ -603,7 +613,7 @@ impl CaptureTable {
         key: TcpFlowKey,
         generation: u64,
     ) -> Option<(usize, Option<usize>)> {
-        let slot = &self.slots[self.find(&key)?];
+        let slot = self.slots[self.find(&key)?].as_deref()?;
         if slot.generation != generation || slot.state != SlotState::Collecting {
             return None;
         }
@@ -697,8 +707,10 @@ impl CaptureTable {
 
         self.expire(now);
         let found = self.find(&key).filter(|&index| {
-            let slot = &self.slots[index];
-            if slot.generation == generation && slot.mode == mode {
+            let matches = self.slots[index]
+                .as_deref()
+                .is_some_and(|slot| slot.generation == generation && slot.mode == mode);
+            if matches {
                 true
             } else {
                 self.free(index);
@@ -730,7 +742,12 @@ impl CaptureTable {
                 return CaptureResult::Full;
             }
             let start_sequence = anchor.unwrap_or(sequence);
-            self.slots[index].start(key, generation, now, start_sequence, mode, visible);
+            if self.slots[index].is_none() {
+                self.slots[index] = Some(Box::new(CaptureSlot::new(now)));
+            }
+            if let Some(slot) = self.slots[index].as_deref_mut() {
+                slot.start(key, generation, now, start_sequence, mode, visible);
+            }
             if self.occupied == 0 {
                 self.oldest_start = now;
             }
@@ -739,11 +756,16 @@ impl CaptureTable {
             self.newest_start = now;
             index
         };
-        self.slots[index].visible &= visible;
-        let capture_visible = self.slots[index].visible;
+        let Some(slot) = self.slots[index].as_deref_mut() else {
+            return CaptureResult::Ignored;
+        };
+        slot.visible &= visible;
+        let capture_visible = slot.visible;
 
         let result = {
-            let slot = &mut self.slots[index];
+            let slot = self.slots[index]
+                .as_deref_mut()
+                .expect("слот захвата создан");
             if slot.state != SlotState::Collecting {
                 return CaptureResult::Ignored;
             }
@@ -978,6 +1000,50 @@ mod tests {
         record.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         record.extend_from_slice(&body);
         record
+    }
+
+    #[test]
+    fn capture_table_allocates_slots_lazily_and_reuses_them() {
+        let start = Instant::now();
+        let mut capture = CaptureTable::default();
+        assert_eq!(
+            capture.slots.iter().filter(|slot| slot.is_some()).count(),
+            0
+        );
+        let payload = hello(32);
+        let first = key(1234);
+        assert!(matches!(
+            capture.feed(first, 1, start, 100, None, &payload),
+            CaptureResult::Complete { .. }
+        ));
+        assert_eq!(
+            capture.slots.iter().filter(|slot| slot.is_some()).count(),
+            1
+        );
+
+        capture.forget(&first);
+        assert_eq!(capture.occupied, 0);
+        assert_eq!(
+            capture.slots.iter().filter(|slot| slot.is_some()).count(),
+            1
+        );
+
+        let second = key(1235);
+        assert!(matches!(
+            capture.feed(
+                second,
+                2,
+                start + Duration::from_millis(1),
+                100,
+                None,
+                &payload,
+            ),
+            CaptureResult::Complete { .. }
+        ));
+        assert_eq!(
+            capture.slots.iter().filter(|slot| slot.is_some()).count(),
+            1
+        );
     }
 
     #[test]

@@ -181,14 +181,10 @@ impl R2oUdpSessions {
 
     /// Создать таблицу UDP-потоков заданного размера с проверкой выделения памяти.
     pub fn with_capacity(flow_capacity: R2oFlowCapacity) -> Result<Self, TryReserveError> {
-        let mut flows = HashMap::new();
-        flows.try_reserve(flow_capacity.slots())?;
-        let mut udp_exchange_events = VecDeque::new();
-        udp_exchange_events.try_reserve(flow_capacity.limit())?;
         Ok(Self {
-            flows,
+            flows: HashMap::new(),
             raw_generation: 0,
-            udp_exchange_events,
+            udp_exchange_events: VecDeque::new(),
             flow_capacity,
             refusals: 0,
             applied: 0,
@@ -257,6 +253,13 @@ impl R2oUdpSessions {
             return true;
         }
         if self.flows.len() >= self.flow_capacity.limit() {
+            if !controller_probe {
+                self.refusals = self.refusals.saturating_add(1);
+            }
+            return false;
+        }
+        // Новый поток занимает место в таблице только при удачном росте.
+        if self.flows.try_reserve(1).is_err() {
             if !controller_probe {
                 self.refusals = self.refusals.saturating_add(1);
             }
@@ -431,7 +434,9 @@ impl R2oUdpSessions {
             stun.proof_told = true;
             stun.exchange_told = true;
             self.exchanges = self.exchanges.saturating_add(1);
-            if self.udp_exchange_events.len() < self.flow_capacity.limit() {
+            if self.udp_exchange_events.len() < self.flow_capacity.limit()
+                && self.udp_exchange_events.try_reserve(1).is_ok()
+            {
                 self.udp_exchange_events.push_back(R2oUdpExchangeEvent {
                     key: key.wire_key(),
                     code: R2O_UDP_PROOF_STUN,
@@ -441,7 +446,9 @@ impl R2oUdpSessions {
         } else if !stun.exchange_told {
             stun.exchange_told = true;
             self.exchanges = self.exchanges.saturating_add(1);
-            if self.udp_exchange_events.len() < self.flow_capacity.limit() {
+            if self.udp_exchange_events.len() < self.flow_capacity.limit()
+                && self.udp_exchange_events.try_reserve(1).is_ok()
+            {
                 self.udp_exchange_events.push_back(R2oUdpExchangeEvent {
                     key: key.wire_key(),
                     code: R2O_UDP_PROOF_NONE,
@@ -1491,10 +1498,12 @@ mod tests {
             let mut sessions = crate::engine::TcpSessions::default();
             let decision = crate::engine::decide_with_session(
                 &mut sessions,
-                selected.unwrap_or(&fallback),
+                selected.map(|plan| plan.plan()).unwrap_or(&fallback),
                 packet,
             );
-            let no_plan_note = crate::engine::r2o_udp_no_plan_note(selected, false, true).is_some();
+            let no_plan_note =
+                crate::engine::r2o_udp_no_plan_note(selected.map(|plan| plan.plan()), false, true)
+                    .is_some();
             print_plan_decision(name, decision, compare_skip, no_plan_note);
         }
         fn plan_case(name: &str, plans: &crate::control::NamePlans, packet: &[u8]) {
@@ -1735,6 +1744,19 @@ mod tests {
             &other_transport,
             &r2o_stun_packet(([192, 0, 2, 10], 50111), (server_addr, 443), initial),
         );
+    }
+
+    #[test]
+    fn udp_таблица_и_очередь_событий_растут_лениво() {
+        let capacity = R2oFlowCapacity::from_requested(64).unwrap();
+        let mut sessions = R2oUdpSessions::with_capacity(capacity).unwrap();
+        assert_eq!(sessions.diagnostic_capacity(), (0, 0));
+        assert_eq!(sessions.udp_exchange_events.capacity(), 0);
+        let now = Instant::now();
+        assert!(sessions.observe_packet(&r2o_udp_packet(1000), now));
+        assert_eq!(sessions.diagnostic_capacity().0, 1);
+        assert!(sessions.diagnostic_capacity().1 < capacity.slots());
+        assert!(sessions.udp_exchange_events.capacity() < capacity.limit());
     }
 
     #[test]

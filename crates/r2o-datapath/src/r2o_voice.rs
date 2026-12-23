@@ -547,10 +547,8 @@ impl R2oVoiceSessions {
         flow_capacity: R2oFlowCapacity,
     ) -> Result<Self, std::collections::TryReserveError> {
         let flow_limit = flow_capacity.limit();
-        let mut flows = HashMap::new();
-        flows.try_reserve(flow_limit)?;
         Ok(Self {
-            flows,
+            flows: HashMap::new(),
             flow_limit,
             r2o_idle_timeout: VOICE_IDLE,
             next_observation_generation: 1,
@@ -638,7 +636,9 @@ impl R2oVoiceSessions {
         let expired =
             |flow: &FlowState| now.saturating_duration_since(flow.last_seen) >= idle_timeout;
         if is_voice_request {
-            let at_capacity = self.flows.len() >= self.flow_limit;
+            // Таблица растёт по мере появления потоков; нехватка памяти равна отказу по ёмкости.
+            let at_capacity = self.flows.len() >= self.flow_limit
+                || (!self.flows.contains_key(&key) && self.flows.try_reserve(1).is_err());
             let new_flow = || FlowState {
                 client: source,
                 server: destination,
@@ -1239,6 +1239,27 @@ mod tests {
                 .is_none()
         );
         assert!(sessions.sweep(later + VOICE_SILENCE, true).is_empty());
+    }
+
+    #[test]
+    fn voice_таблица_растёт_лениво() {
+        let capacity = R2oFlowCapacity::from_requested(64).unwrap();
+        let mut sessions = R2oVoiceSessions::try_with_capacity(capacity).unwrap();
+        assert_eq!(sessions.flows.capacity(), 0);
+        let now = Instant::now();
+        let request = discovery_request([1, 2, 3, 4]);
+        sessions.observe_packet(
+            &packet(
+                [192, 0, 2, 10],
+                [198, 51, 100, 20],
+                40_000,
+                50_004,
+                &request,
+            ),
+            now,
+        );
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions.flows.capacity() < capacity.slots());
     }
 
     #[test]

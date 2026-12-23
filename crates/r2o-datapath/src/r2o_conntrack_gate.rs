@@ -85,6 +85,7 @@ pub struct R2oConntrackGate {
     entries: HashMap<R2oFlowKey, CachedEntry>,
     capacity: usize,
     idle_timeout: Duration,
+    last_cleanup: Instant,
     /// C `g_nat_ok/miss/none/retried` (`session.c:648-656`).
     nat_ok: u64,
     nat_miss: u64,
@@ -116,9 +117,10 @@ impl R2oConntrackGate {
 
     pub fn with_idle_timeout(capacity: usize, idle_timeout: Duration) -> Self {
         Self {
-            entries: HashMap::with_capacity(capacity),
+            entries: HashMap::new(),
             capacity,
             idle_timeout,
+            last_cleanup: Instant::now(),
             nat_ok: 0,
             nat_miss: 0,
             nat_none: 0,
@@ -139,6 +141,12 @@ impl R2oConntrackGate {
         now: Instant,
         query: &mut impl FnMut(&R2oConntrackTuple) -> R2oProcNatLookup,
     ) -> Confirmation {
+        // Раз в интервал убираем только истёкшие Tracked-записи; NoConntrackTable вечна.
+        if now.saturating_duration_since(self.last_cleanup) >= self.idle_timeout {
+            self.entries
+                .retain(|_, cached| !cached.expired(now, self.idle_timeout));
+            self.last_cleanup = now;
+        }
         let key = R2oFlowKey::r2o_from_tuple(tuple);
         if let Entry::Occupied(mut entry) = self.entries.entry(key) {
             let cached = entry.get_mut();
@@ -215,6 +223,9 @@ impl R2oConntrackGate {
             {
                 self.entries.remove(&oldest);
             }
+        }
+        if self.entries.try_reserve(1).is_err() {
+            return;
         }
         self.entries.insert(key, CachedEntry { status, seen: now });
     }
@@ -1512,6 +1523,62 @@ mod nat_stats_tests {
             address: [203, 0, 113, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             port: 50000,
         })
+    }
+
+    #[test]
+    fn conntrack_gate_grows_lazily_and_expires_tracked_entries_periodically() {
+        let mut gate = R2oConntrackGate::with_idle_timeout(4, Duration::from_secs(10));
+        assert_eq!(gate.diagnostic_capacity(), (0, 0));
+        let start = Instant::now();
+        let flow = tuple(17);
+        assert_eq!(
+            gate.confirm(flow, false, false, start, &mut |_| found()),
+            Confirmation::Tracked
+        );
+        assert_eq!(gate.entries.len(), 1);
+        assert!(gate.entries.capacity() < 4);
+
+        let other = R2oConntrackTuple {
+            source_port: 51001,
+            ..flow
+        };
+        assert_eq!(
+            gate.confirm(
+                other,
+                false,
+                false,
+                start + Duration::from_secs(1),
+                &mut |_| found(),
+            ),
+            Confirmation::Tracked
+        );
+        assert_eq!(gate.entries.len(), 2);
+
+        let third = R2oConntrackTuple {
+            source_port: 51002,
+            ..flow
+        };
+        assert_eq!(
+            gate.confirm(
+                third,
+                false,
+                false,
+                start + Duration::from_secs(12),
+                &mut |_| found(),
+            ),
+            Confirmation::Tracked
+        );
+        assert!(
+            !gate
+                .entries
+                .contains_key(&super::R2oFlowKey::r2o_from_tuple(flow))
+        );
+        assert!(
+            !gate
+                .entries
+                .contains_key(&super::R2oFlowKey::r2o_from_tuple(other))
+        );
+        assert_eq!(gate.entries.len(), 1);
     }
 
     #[test]
