@@ -429,7 +429,7 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
             ) {
                 Ok(bytes) => Response::new(200, "application/json; charset=utf-8", bytes)
                     .header("Cache-Control", "no-store"),
-                Err(_) => json_response(200, &json!({"releases":[]})),
+                Err(_) => static_json_response(200, r#"{"releases":[]}"#),
             };
         }
         return api_update(config);
@@ -456,9 +456,9 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
         }
         return match read_telegram_stats(&config.telegram_stats_path) {
             Some(stats) => json_response(200, &stats),
-            None => json_response(
+            None => static_json_response(
                 503,
-                &json!({"ok": false, "error": "процесс Telegram не вернул статистику"}),
+                r#"{"error":"процесс Telegram не вернул статистику","ok":false}"#,
             ),
         };
     }
@@ -468,14 +468,14 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
         }
         if request.method == "POST" {
             return match start_telegram_check(config, "telegram-check") {
-                Ok(()) => json_response(202, &json!({"ok": true})),
-                Err(ActionError::Busy) => json_response(
+                Ok(()) => static_json_response(202, r#"{"ok":true}"#),
+                Err(ActionError::Busy) => static_json_response(
                     409,
-                    &json!({"ok": false, "error": "диагностика Telegram уже выполняется"}),
+                    r#"{"error":"диагностика Telegram уже выполняется","ok":false}"#,
                 ),
-                Err(_) => json_response(
+                Err(_) => static_json_response(
                     500,
-                    &json!({"ok": false, "error": "не удалось запустить диагностику Telegram"}),
+                    r#"{"error":"не удалось запустить диагностику Telegram","ok":false}"#,
                 ),
             };
         }
@@ -859,6 +859,15 @@ fn json_response<T: Serialize>(status: u16, value: &T) -> Response {
     )
 }
 
+#[inline(never)]
+fn static_json_response(status: u16, body: &'static str) -> Response {
+    Response::new(
+        status,
+        "application/json; charset=utf-8",
+        body.as_bytes().to_vec(),
+    )
+}
+
 fn json_error(status: u16, message: &str) -> Response {
     json_response(status, &json!({"ok":false,"message":message}))
 }
@@ -1134,7 +1143,7 @@ fn parse_live_revision_string(raw: &[u8]) -> Option<String> {
     }
     // Все байты выше проверены как ASCII graphic, поэтому UTF-8 корректен;
     // безопасное преобразование сохраняет ту же проверку без unsafe.
-    String::from_utf8(inner.to_vec()).ok()
+    std::str::from_utf8(inner).ok().map(str::to_owned)
 }
 
 fn is_hex16_revision(revision: &str) -> bool {
@@ -1226,42 +1235,22 @@ struct LiveSnapshot {
     weight: usize,
 }
 
-struct CachedLiveComponent<T> {
+#[derive(Clone, Copy, Default)]
+struct LiveComponentStamp {
     stamp: u64,
     content_hash: u64,
     byte_len: usize,
     modified: Option<SystemTime>,
-    value: Option<Arc<T>>,
 }
 
-impl<T> Default for CachedLiveComponent<T> {
-    fn default() -> Self {
-        Self {
-            stamp: 0,
-            content_hash: 0,
-            byte_len: 0,
-            modified: None,
-            value: None,
-        }
-    }
-}
-
-impl<T> Clone for CachedLiveComponent<T> {
-    fn clone(&self) -> Self {
-        Self {
-            stamp: self.stamp,
-            content_hash: self.content_hash,
-            byte_len: self.byte_len,
-            modified: self.modified,
-            value: self.value.clone(),
-        }
-    }
-}
-
+#[derive(Default)]
 struct CachedLivePath {
-    catalog: CachedLiveComponent<SplitCatalog>,
-    status: CachedLiveComponent<SplitStatus>,
-    legacy: CachedLiveComponent<LegacyLive>,
+    catalog_stamp: LiveComponentStamp,
+    catalog: Option<SplitCatalog>,
+    status_stamp: LiveComponentStamp,
+    status: Option<SplitStatus>,
+    legacy_stamp: LiveComponentStamp,
+    legacy: Option<LegacyLive>,
     snapshot: Option<Arc<LiveSnapshot>>,
     last_good: Option<Arc<LiveSnapshot>>,
     weight: usize,
@@ -1286,10 +1275,14 @@ impl LiveCache {
         self.tick
     }
 
+    fn take_path(&mut self, path: &Path) -> Option<CachedLivePath> {
+        let entry = self.paths.remove(path)?;
+        self.weight = self.weight.saturating_sub(entry.weight);
+        Some(entry)
+    }
+
     fn remove_path(&mut self, path: &Path) {
-        if let Some(entry) = self.paths.remove(path) {
-            self.weight = self.weight.saturating_sub(entry.weight);
-        }
+        self.take_path(path);
         if self.paths.is_empty() {
             self.paths.shrink_to(0);
         }
@@ -1320,21 +1313,27 @@ fn live_cache() -> &'static Mutex<LiveCache> {
     CACHE.get_or_init(|| Mutex::new(LiveCache::default()))
 }
 
-fn parse_split_catalog(raw: &[u8]) -> Option<SplitCatalog> {
+fn parse_split_header(raw: &[u8]) -> Option<(String, String, u64)> {
     if parse_simple_u64(top_level_raw_value(raw, "schema")?)? != 1 {
         return None;
     }
-    let revision = parse_live_revision_string(top_level_raw_value(raw, "revision")?)?;
-    let boxes_revision = parse_live_revision_string(top_level_raw_value(raw, "boxes_revision")?)?;
-    let targets = parse_simple_u64(top_level_raw_value(raw, "targets")?)?;
+    Some((
+        parse_live_revision_string(top_level_raw_value(raw, "revision")?)?,
+        parse_live_revision_string(top_level_raw_value(raw, "boxes_revision")?)?,
+        parse_simple_u64(top_level_raw_value(raw, "targets")?)?,
+    ))
+}
+
+fn parse_split_catalog(raw: &[u8]) -> Option<SplitCatalog> {
+    let (revision, boxes_revision, targets) = parse_split_header(raw)?;
     let boxes_raw = top_level_raw_value(raw, "boxes")?;
     // Сырой фрагмент проверяет и принимает сам serde_json, без transmute
     // между Arc<str> и Arc<RawValue>.
     if boxes_raw.first() != Some(&b'[') {
         return None;
     }
-    let boxes_json = std::str::from_utf8(boxes_raw).ok()?;
-    let boxes_json = RawValue::from_string(boxes_json.to_owned()).ok()?;
+    let boxes_text = std::str::from_utf8(boxes_raw).ok()?;
+    let boxes_json: Box<RawValue> = serde_json::from_str(boxes_text).ok()?;
     let boxes: Arc<RawValue> = Arc::from(boxes_json);
     let boxes_state = live_revision_after_boxes(boxes.get().as_bytes());
     Some(SplitCatalog {
@@ -1347,12 +1346,7 @@ fn parse_split_catalog(raw: &[u8]) -> Option<SplitCatalog> {
 }
 
 fn parse_split_status(raw: &[u8]) -> Option<SplitStatus> {
-    if parse_simple_u64(top_level_raw_value(raw, "schema")?)? != 1 {
-        return None;
-    }
-    let revision = parse_live_revision_string(top_level_raw_value(raw, "revision")?)?;
-    let boxes_revision = parse_live_revision_string(top_level_raw_value(raw, "boxes_revision")?)?;
-    let targets = parse_simple_u64(top_level_raw_value(raw, "targets")?)?;
+    let (revision, boxes_revision, targets) = parse_split_header(raw)?;
     let groups_raw = top_level_raw_value(raw, "groups")?.to_vec();
     let mut value: Value = serde_json::from_slice(raw).ok()?;
     if !value
@@ -1403,12 +1397,6 @@ fn live_mtime(modified: Option<SystemTime>) -> Option<u64> {
         .map(|duration| duration.as_secs())
 }
 
-struct LivePathStamps {
-    catalog: u64,
-    status: u64,
-    legacy: u64,
-}
-
 fn live_file_stamp(path: &Path) -> u64 {
     metadata_fingerprint(
         open_regular_file(path, LIVE_STATUS_MAX)
@@ -1418,128 +1406,102 @@ fn live_file_stamp(path: &Path) -> u64 {
     )
 }
 
-fn live_path_stamps(path: &Path) -> LivePathStamps {
-    LivePathStamps {
-        catalog: live_file_stamp(&live_split_catalog_path(path)),
-        status: live_file_stamp(&live_split_status_path(path)),
-        legacy: live_file_stamp(path),
-    }
+enum LiveComponentRead {
+    Missing,
+    Unchanged(LiveComponentStamp),
+    Changed(LiveComponentStamp, Vec<u8>),
 }
 
-fn refresh_live_component<T>(
-    path: &Path,
-    current_stamp: u64,
-    cached: &CachedLiveComponent<T>,
-    parse: fn(&[u8]) -> Option<T>,
-) -> CachedLiveComponent<T> {
+fn read_live_component(path: &Path, cached: LiveComponentStamp) -> LiveComponentRead {
     // В Windows метаданные файла имеют грубое разрешение по времени и не
     // содержат inode/ctime, поэтому быстрый путь по штампу там может не
     // заметить перезапись того же размера. Проверяем содержимое хэшем:
     // неизменённый каталог всё равно не разбирается повторно.
-    if !cfg!(windows) && current_stamp != 0 && cached.stamp == current_stamp {
-        return cached.clone();
+    if !cfg!(windows) && cached.stamp != 0 && live_file_stamp(path) == cached.stamp {
+        return LiveComponentRead::Unchanged(cached);
     }
     let Ok((bytes, metadata, _)) = read_open_file(path, LIVE_STATUS_MAX) else {
-        return CachedLiveComponent::default();
+        return LiveComponentRead::Missing;
     };
-    let stamp = metadata_fingerprint(Some(&metadata));
-    let content_hash = live_fnv_update(LIVE_FNV_OFFSET, &bytes);
-    let modified = metadata.modified().ok();
-    if cached.content_hash == content_hash && cached.byte_len == bytes.len() {
-        // Файл переписан или тронут без изменения содержимого: разбор не нужен.
-        return CachedLiveComponent {
-            stamp,
-            content_hash,
-            byte_len: bytes.len(),
-            modified,
-            value: cached.value.clone(),
-        };
-    }
-    CachedLiveComponent {
-        stamp,
-        content_hash,
+    let stamp = LiveComponentStamp {
+        stamp: metadata_fingerprint(Some(&metadata)),
+        content_hash: live_fnv_update(LIVE_FNV_OFFSET, &bytes),
         byte_len: bytes.len(),
-        modified,
-        value: parse(&bytes).map(Arc::new),
+        modified: metadata.modified().ok(),
+    };
+    if cached.content_hash == stamp.content_hash && cached.byte_len == stamp.byte_len {
+        // Файл переписан или тронут без изменения содержимого: разбор не нужен.
+        return LiveComponentRead::Unchanged(stamp);
     }
+    LiveComponentRead::Changed(stamp, bytes)
 }
 
-fn split_snapshot_from_components(
-    catalog: &CachedLiveComponent<SplitCatalog>,
-    status: &CachedLiveComponent<SplitStatus>,
+fn split_snapshot(
+    catalog: &SplitCatalog,
+    status: &SplitStatus,
+    catalog_stamp: LiveComponentStamp,
+    status_stamp: LiveComponentStamp,
 ) -> Option<Arc<LiveSnapshot>> {
-    let (Some(catalog_value), Some(status_value)) =
-        (catalog.value.as_deref(), status.value.as_deref())
-    else {
-        return None;
-    };
-    let consistent = catalog_value.revision == status_value.revision
-        && catalog_value.boxes_revision == status_value.boxes_revision
-        && catalog_value.targets == status_value.targets
-        && (!is_hex16_revision(&status_value.revision)
-            || !is_hex16_revision(&status_value.boxes_revision)
-            || live_revision_with_groups(catalog_value.boxes_state, &status_value.groups_raw)
-                == status_value.revision);
+    let consistent = catalog.revision == status.revision
+        && catalog.boxes_revision == status.boxes_revision
+        && catalog.targets == status.targets
+        && (!is_hex16_revision(&status.revision)
+            || !is_hex16_revision(&status.boxes_revision)
+            || live_revision_with_groups(catalog.boxes_state, &status.groups_raw)
+                == status.revision);
     if !consistent {
         return None;
     }
-    let weight = catalog
+    let weight = catalog_stamp
         .byte_len
-        .saturating_add(status.byte_len.saturating_mul(2))
+        .saturating_add(status_stamp.byte_len.saturating_mul(2))
         .saturating_add(512);
     Some(Arc::new(LiveSnapshot {
-        dynamic: Arc::clone(&status_value.dynamic),
-        boxes: BoxesFragment::Raw(Arc::clone(&catalog_value.boxes)),
+        dynamic: Arc::clone(&status.dynamic),
+        boxes: BoxesFragment::Raw(Arc::clone(&catalog.boxes)),
         include_boxes: true,
-        revision: Some(status_value.revision.clone()),
-        modified: status.modified,
+        revision: Some(status.revision.clone()),
+        modified: status_stamp.modified,
         weight,
     }))
 }
 
-fn legacy_snapshot_from_component(
-    legacy: &CachedLiveComponent<LegacyLive>,
-) -> Option<Arc<LiveSnapshot>> {
-    let value = legacy.value.as_deref()?;
-    let (boxes, include_boxes) = match &value.boxes {
+fn legacy_snapshot(legacy: &LegacyLive, legacy_stamp: LiveComponentStamp) -> Arc<LiveSnapshot> {
+    let (boxes, include_boxes) = match &legacy.boxes {
         Some(boxes) => (BoxesFragment::Owned(Arc::clone(boxes)), true),
         None => (BoxesFragment::Null, false),
     };
-    let weight = legacy.byte_len.saturating_mul(2).saturating_add(512);
-    Some(Arc::new(LiveSnapshot {
-        dynamic: Arc::clone(&value.dynamic),
+    let weight = legacy_stamp.byte_len.saturating_mul(2).saturating_add(512);
+    Arc::new(LiveSnapshot {
+        dynamic: Arc::clone(&legacy.dynamic),
         boxes,
         include_boxes,
-        revision: value.revision.clone(),
-        modified: legacy.modified,
+        revision: legacy.revision.clone(),
+        modified: legacy_stamp.modified,
         weight,
-    }))
+    })
 }
 
 fn resolve_live_components(
-    catalog: &CachedLiveComponent<SplitCatalog>,
-    status: &CachedLiveComponent<SplitStatus>,
-    legacy: &CachedLiveComponent<LegacyLive>,
+    split: Option<Arc<LiveSnapshot>>,
+    legacy: Option<Arc<LiveSnapshot>>,
     last_good: Option<Arc<LiveSnapshot>>,
 ) -> (Option<Arc<LiveSnapshot>>, Option<Arc<LiveSnapshot>>) {
-    let split = split_snapshot_from_components(catalog, status);
-    let legacy_snapshot = legacy_snapshot_from_component(legacy);
-    match (split, legacy_snapshot) {
-        (Some(split), Some(legacy_snapshot)) => {
-            let same_revision =
-                legacy_snapshot.revision.is_some() && legacy_snapshot.revision == split.revision;
+    match (split, legacy) {
+        (Some(split), Some(legacy)) => {
+            let same_revision = legacy.revision.is_some() && legacy.revision == split.revision;
             let legacy_newer = matches!(
-                (legacy_snapshot.modified, split.modified),
+                (legacy.modified, split.modified),
                 (Some(legacy_modified), Some(split_modified)) if legacy_modified > split_modified
             );
             if same_revision || !legacy_newer {
                 (Some(Arc::clone(&split)), Some(split))
             } else {
-                (Some(legacy_snapshot), Some(split))
+                (Some(legacy), Some(split))
             }
         }
         (Some(split), None) => (Some(Arc::clone(&split)), Some(split)),
-        (None, Some(legacy_snapshot)) => (Some(legacy_snapshot), last_good),
+        (None, Some(legacy)) => (Some(legacy), last_good),
         (None, None) => (last_good.clone(), last_good),
     }
 }
@@ -1558,69 +1520,83 @@ fn live_snapshot_weight(
 }
 
 fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
-    let stamps = live_path_stamps(path);
-    let (cached_catalog, cached_status, cached_legacy, last_good) = {
+    let mut entry = {
         let mut cache = live_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tick = cache.next_tick();
-        match cache.paths.get_mut(path) {
-            Some(entry) => {
-                if !cfg!(windows)
-                    && entry.catalog.stamp == stamps.catalog
-                    && entry.status.stamp == stamps.status
-                    && entry.legacy.stamp == stamps.legacy
-                {
-                    entry.tick = tick;
-                    return entry.snapshot.clone();
-                }
+        match cache.take_path(path) {
+            Some(mut entry) => {
                 entry.tick = tick;
-                (
-                    entry.catalog.clone(),
-                    entry.status.clone(),
-                    entry.legacy.clone(),
-                    entry.last_good.clone(),
-                )
+                entry
             }
-            None => (
-                CachedLiveComponent::default(),
-                CachedLiveComponent::default(),
-                CachedLiveComponent::default(),
-                None,
-            ),
+            None => CachedLivePath {
+                tick,
+                ..CachedLivePath::default()
+            },
         }
     };
-    let catalog = refresh_live_component(
-        &live_split_catalog_path(path),
-        stamps.catalog,
-        &cached_catalog,
-        parse_split_catalog,
-    );
-    let status = refresh_live_component(
-        &live_split_status_path(path),
-        stamps.status,
-        &cached_status,
-        parse_split_status,
-    );
-    let legacy = refresh_live_component(path, stamps.legacy, &cached_legacy, parse_legacy_live);
-    let (snapshot, last_good) = resolve_live_components(&catalog, &status, &legacy, last_good);
-    let weight = live_snapshot_weight(snapshot.as_ref(), last_good.as_ref());
+    let mut changed = false;
+    match read_live_component(&live_split_catalog_path(path), entry.catalog_stamp) {
+        LiveComponentRead::Missing => {
+            entry.catalog_stamp = LiveComponentStamp::default();
+            entry.catalog = None;
+            changed = true;
+        }
+        LiveComponentRead::Unchanged(stamp) => entry.catalog_stamp = stamp,
+        LiveComponentRead::Changed(stamp, bytes) => {
+            entry.catalog_stamp = stamp;
+            entry.catalog = parse_split_catalog(&bytes);
+            changed = true;
+        }
+    }
+    match read_live_component(&live_split_status_path(path), entry.status_stamp) {
+        LiveComponentRead::Missing => {
+            entry.status_stamp = LiveComponentStamp::default();
+            entry.status = None;
+            changed = true;
+        }
+        LiveComponentRead::Unchanged(stamp) => entry.status_stamp = stamp,
+        LiveComponentRead::Changed(stamp, bytes) => {
+            entry.status_stamp = stamp;
+            entry.status = parse_split_status(&bytes);
+            changed = true;
+        }
+    }
+    match read_live_component(path, entry.legacy_stamp) {
+        LiveComponentRead::Missing => {
+            entry.legacy_stamp = LiveComponentStamp::default();
+            entry.legacy = None;
+            changed = true;
+        }
+        LiveComponentRead::Unchanged(stamp) => entry.legacy_stamp = stamp,
+        LiveComponentRead::Changed(stamp, bytes) => {
+            entry.legacy_stamp = stamp;
+            entry.legacy = parse_legacy_live(&bytes);
+            changed = true;
+        }
+    }
+    if changed {
+        let split = match (entry.catalog.as_ref(), entry.status.as_ref()) {
+            (Some(catalog), Some(status)) => {
+                split_snapshot(catalog, status, entry.catalog_stamp, entry.status_stamp)
+            }
+            _ => None,
+        };
+        let legacy = entry
+            .legacy
+            .as_ref()
+            .map(|value| legacy_snapshot(value, entry.legacy_stamp));
+        let (snapshot, last_good) = resolve_live_components(split, legacy, entry.last_good.take());
+        entry.weight = live_snapshot_weight(snapshot.as_ref(), last_good.as_ref());
+        entry.snapshot = snapshot;
+        entry.last_good = last_good;
+    }
+    let snapshot = entry.snapshot.clone();
     let mut cache = live_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let tick = cache.next_tick();
-    cache.insert_path(
-        path.to_path_buf(),
-        CachedLivePath {
-            catalog,
-            status,
-            legacy,
-            snapshot: snapshot.clone(),
-            last_good,
-            weight,
-            tick,
-        },
-    );
+    cache.insert_path(path.to_path_buf(), entry);
     snapshot
 }
 
@@ -2682,7 +2658,10 @@ fn merge_live_u64(
 }
 
 fn unavailable_knowledge() -> Value {
-    json!({"linked":false,"link_note":"движок не отдаёт состояние","catalog_at":"","boxes":[],"searches":[],"targets":0,"confirms":0,"probes_used":0,"client_unfit":0})
+    serde_json::from_str(
+        r#"{"linked":false,"link_note":"движок не отдаёт состояние","catalog_at":"","boxes":[],"searches":[],"targets":0,"confirms":0,"probes_used":0,"client_unfit":0}"#,
+    )
+    .unwrap_or(Value::Null)
 }
 
 fn snapshot(config: &Config, linked: bool, have_catalog: bool, monitor: bool) -> Value {
@@ -2921,7 +2900,7 @@ fn api_update(config: &Config) -> Response {
     let updater_present = is_executable_file(&config.updater_path);
     let manager_present = is_executable_file(&config.manager_path);
     if !updater_present && !manager_present {
-        return json_response(200, &json!({"absent":true}));
+        return static_json_response(200, r#"{"absent":true}"#);
     }
     match read_update_state_body(&config.update_state_path) {
         Some(body) => {
@@ -2937,7 +2916,7 @@ fn api_update(config: &Config) -> Response {
             }
             Response::new(200, "application/json; charset=utf-8", body)
         }
-        None => json_response(200, &json!({"never":true})),
+        None => static_json_response(200, r#"{"never":true}"#),
     }
 }
 
@@ -3524,9 +3503,9 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
         },
         || {},
     ) {
-        Ok(()) => json_response(
+        Ok(()) => static_json_response(
             202,
-            &json!({"ok":true,"message":"Настройки сохранены. Обновляется локальный прокси."}),
+            r#"{"message":"Настройки сохранены. Обновляется локальный прокси.","ok":true}"#,
         ),
         Err(ActionError::Busy) => json_error(409, "Дождитесь завершения текущей команды"),
         Err(ActionError::Start) => json_error(
@@ -4267,13 +4246,10 @@ fn telegram_mtproto_link(config: &Config, request: &Request<'_>) -> Response {
         return text_response(405, "method not allowed\n");
     }
     if !config.control_enabled || !same_origin(request) {
-        return json_response(
-            403,
-            &json!({"message":"Ссылка доступна из панели управления"}),
-        );
+        return static_json_response(403, r#"{"message":"Ссылка доступна из панели управления"}"#);
     }
     let unavailable = || {
-        json_response(503, &json!({"message":"Вход MTProto ещё не готов"}))
+        static_json_response(503, r#"{"message":"Вход MTProto ещё не готов"}"#)
             .header("Cache-Control", "no-store")
     };
     if !read_regular_file(&config.config_path, BODY_MAX)
@@ -6122,13 +6098,10 @@ mod http_tests {
             cache.insert_path(
                 PathBuf::from(format!("raw-{index}.json")),
                 CachedLivePath {
-                    catalog: CachedLiveComponent::default(),
-                    status: CachedLiveComponent::default(),
-                    legacy: CachedLiveComponent::default(),
                     snapshot: Some(Arc::clone(&snapshot)),
-                    last_good: None,
                     weight: 1024,
                     tick: index as u64 + 1,
+                    ..CachedLivePath::default()
                 },
             );
         }
@@ -6141,13 +6114,10 @@ mod http_tests {
             weighted.insert_path(
                 PathBuf::from(format!("big-{index}.json")),
                 CachedLivePath {
-                    catalog: CachedLiveComponent::default(),
-                    status: CachedLiveComponent::default(),
-                    legacy: CachedLiveComponent::default(),
                     snapshot: Some(Arc::clone(&snapshot)),
-                    last_good: None,
                     weight: 1024 * 1024,
                     tick: index as u64 + 1,
+                    ..CachedLivePath::default()
                 },
             );
         }
