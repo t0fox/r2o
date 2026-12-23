@@ -304,14 +304,29 @@ mod tests {
 
     #[test]
     fn нормализация_проверяет_длину_и_метки_до_выделения_строки() {
-        let max_name = "a".repeat(253);
+        let max_name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(max_name.len(), 253);
         assert_eq!(normalize(&max_name).unwrap(), max_name);
         assert_eq!(
             normalize(&format!("{max_name}.")).unwrap(),
             max_name,
             "одна завершающая точка снимается до проверки длины"
         );
-        assert!(normalize(&"a".repeat(254)).is_err());
+        let too_long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62)
+        );
+        assert_eq!(too_long.len(), 254);
+        assert!(normalize(&too_long).is_err());
         assert!(normalize(&format!("{}.example", "a".repeat(64))).is_err());
         assert_eq!(normalize("EXAMPLE.COM").unwrap(), "example.com");
         assert_eq!(
