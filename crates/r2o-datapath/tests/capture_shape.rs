@@ -56,7 +56,7 @@ fn captured_client_hello_events_keep_tls12_and_tls13_shapes_distinct() {
 
     let decoded = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body: r2o_body,
+        body: (r2o_body).into(),
     })
     .unwrap();
     assert_eq!(decoded.shape, Some(SHAPE_MODERN));
@@ -66,7 +66,7 @@ fn captured_client_hello_events_keep_tls12_and_tls13_shapes_distinct() {
     let shape_body = modern_event.shape_event_body().unwrap();
     let shape = decode_client_shape(&Frame {
         kind: EVENT_CLIENT_SHAPE,
-        body: shape_body,
+        body: (shape_body).into(),
     })
     .unwrap();
     assert_eq!(shape.client_hello, modern);
@@ -85,7 +85,7 @@ fn authenticated_quic_initials_emit_udp_events_with_the_complete_sni() {
 
     let decoded = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body: hello.event_body().unwrap(),
+        body: (hello.event_body().unwrap()).into(),
     })
     .unwrap();
     assert_eq!(decoded.key[37], 17);
@@ -117,7 +117,7 @@ fn authenticated_quic_initial_without_sni_emits_an_ip_keyed_event() {
 
     let decoded = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body: hello.event_body().unwrap(),
+        body: (hello.event_body().unwrap()).into(),
     })
     .unwrap();
     assert_eq!(decoded.host, None);
@@ -140,7 +140,7 @@ fn quic_event_body_accepts_the_maximum_dns_name_length() {
 
     let decoded = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body: hello.event_body().unwrap(),
+        body: (hello.event_body().unwrap()).into(),
     })
     .unwrap();
 
@@ -159,7 +159,7 @@ fn control_decoder_accepts_http_portal_response_events() {
     };
     let decoded = decode_http_portal(&Frame {
         kind: EVENT_HTTP_PORTAL,
-        body: portal.event_body().unwrap(),
+        body: (portal.event_body().unwrap()).into(),
     })
     .unwrap();
 
@@ -188,7 +188,7 @@ fn complete_http_requests_emit_shape_tagged_name_events() {
     let event = r2o_datapath::capture::tcp_http_hello_from_packet(&packet).unwrap();
     let decoded = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body: event.event_body(),
+        body: (event.event_body()).into(),
     })
     .unwrap();
 

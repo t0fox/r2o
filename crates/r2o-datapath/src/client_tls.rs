@@ -333,15 +333,25 @@ mod tests {
         tracker.observe(1, 11, 7, applied.key, &segment(), &[23, 3, 3, 0, 1, 1], now);
         let event = tracker.pop().unwrap().event;
         assert_eq!(event.level, Level::EncryptedRecord);
-        let mut frame = Frame {
+        let frame = Frame {
             kind: EVENT_R2O_CLIENT_TLS,
-            body: event.event_body(&mut [0; ClientTlsEvent::MAX_LEN]).to_vec(),
+            body: (event.event_body(&mut [0; ClientTlsEvent::MAX_LEN]).to_vec()).into(),
         };
         assert_eq!(decode_client_tls(&frame), Ok(event));
         let legacy_len = frame.body.len();
-        frame.body[KEY_LEN + 33] = 2;
+        let mut body = frame.body.to_vec();
+        body[KEY_LEN + 33] = 2;
+        let frame = Frame {
+            kind: frame.kind,
+            body: body.into(),
+        };
         assert!(decode_client_tls(&frame).is_err());
-        frame.body.pop();
+        let mut body = frame.body.to_vec();
+        body.pop();
+        let frame = Frame {
+            kind: frame.kind,
+            body: body.into(),
+        };
         assert!(decode_client_tls(&frame).is_err());
         let alert = ClientTlsEvent {
             level: Level::FatalAlert,
@@ -349,10 +359,18 @@ mod tests {
             target_digest: client_tls_target_digest(b"example.com", SHAPE_MODERN, 1, true).unwrap(),
             ..event
         };
-        frame.body = alert.event_body(&mut [0; ClientTlsEvent::MAX_LEN]).to_vec();
-        assert_eq!(frame.body.len(), legacy_len + 16);
+        let mut body = alert.event_body(&mut [0; ClientTlsEvent::MAX_LEN]).to_vec();
+        assert_eq!(body.len(), legacy_len + 16);
+        let frame = Frame {
+            kind: frame.kind,
+            body: body.clone().into(),
+        };
         assert_eq!(decode_client_tls(&frame), Ok(alert));
-        frame.body.truncate(legacy_len);
+        body.truncate(legacy_len);
+        let frame = Frame {
+            kind: frame.kind,
+            body: body.into(),
+        };
         assert_eq!(
             decode_client_tls(&frame),
             Ok(ClientTlsEvent {

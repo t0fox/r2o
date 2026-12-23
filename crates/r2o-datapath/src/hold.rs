@@ -2964,7 +2964,7 @@ mod tests {
         assert_eq!(event.body_bytes, 0);
         let controller_event = r2o_core::control::Frame {
             kind: r2o_core::control::EVENT_HTTP_EARLY_END,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
         assert_eq!(
             r2o_core::control::decode_http_response(&controller_event)

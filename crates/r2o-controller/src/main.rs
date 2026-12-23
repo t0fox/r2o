@@ -33201,7 +33201,7 @@ fn read_optional_frame(stream: &mut impl std::io::Read) -> std::io::Result<Optio
     stream.read_exact(&mut content)?;
     Ok(Some(Frame {
         kind: u16::from_be_bytes([content[0], content[1]]),
-        body: content[2..].to_vec(),
+        body: (content[2..].to_vec()).into(),
     }))
 }
 
@@ -33348,10 +33348,12 @@ impl ControlInput {
                     ));
                 }
                 if self.0.len() >= length + 4 {
-                    let packet = self.0.split_to(length + 4);
+                    let mut packet = self.0.split_to(length + 4);
+                    let kind = u16::from_be_bytes([packet[4], packet[5]]);
+                    bytes::Buf::advance(&mut packet, 6);
                     return Ok(ControlRead::Frame(Frame {
-                        kind: u16::from_be_bytes([packet[4], packet[5]]),
-                        body: packet[6..].to_vec(),
+                        kind,
+                        body: packet.freeze(),
                     }));
                 }
             }
@@ -55474,7 +55476,7 @@ mod tests {
             panic!("expected the original datapath frame");
         };
         assert_eq!(frame.kind, 0x9000);
-        assert_eq!(frame.body, b"kept");
+        assert_eq!(&frame.body[..], b"kept");
     }
 
     #[cfg(unix)]
@@ -55920,14 +55922,14 @@ mod tests {
         body.extend_from_slice(&[1, 1, 4, 2]);
         let frame = Frame {
             kind: EVENT_R2O_VOICE_SUSPECT,
-            body,
+            body: body.into(),
         };
         assert!(!r2o_voice_suspect_frame_is_udp(&frame));
 
         key[37] = 17;
         let frame = Frame {
             kind: EVENT_R2O_VOICE_SUSPECT,
-            body: key.to_vec(),
+            body: (key.to_vec()).into(),
         };
         assert!(r2o_voice_suspect_frame_is_udp(&frame));
     }
@@ -66007,7 +66009,7 @@ mod tests {
         client
             .queue_async_frame(Frame {
                 kind: r2o_core::control::EVENT_STATS,
-                body,
+                body: body.into(),
             })
             .unwrap();
         assert_eq!(worker_counter.load(Ordering::Relaxed), 7);
@@ -66018,7 +66020,7 @@ mod tests {
             client
                 .queue_async_frame(Frame {
                     kind: r2o_core::control::EVENT_STATS,
-                    body: malformed
+                    body: (malformed).into()
                 })
                 .is_err()
         );
@@ -72577,13 +72579,13 @@ group_block_proven: false,
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].kind, 1);
         assert_eq!(batch[1].kind, 2);
-        assert_eq!(batch[1].body, [0x22]);
+        assert_eq!(&batch[1].body[..], &[0x22]);
         writer.write_all(&following[6..]).unwrap();
         let super::ControlRead::Frame(last) = input.read(&mut reader, now).unwrap() else {
             panic!("хвост кадра потерян");
         };
         assert_eq!(last.kind, 3);
-        assert_eq!(last.body, [0x33]);
+        assert_eq!(&last.body[..], &[0x33]);
     }
 
     #[cfg(unix)]
@@ -73066,7 +73068,7 @@ group_block_proven: false,
         };
         let applied = Frame {
             kind: EVENT_APPLIED,
-            body: vec![0x5a; 12],
+            body: (vec![0x5a; 12]).into(),
         };
 
         client.queue_async_frame(applied.clone()).unwrap();
@@ -73163,11 +73165,11 @@ group_block_proven: false,
 
         let hello = Frame {
             kind: super::EVENT_HELLO,
-            body: Vec::new(),
+            body: (Vec::new()).into(),
         };
         let syn = Frame {
             kind: super::EVENT_R2O_TCP_SYN,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
         client
             .pending_events
@@ -73856,7 +73858,7 @@ group_block_proven: false,
         };
         let event = Frame {
             kind: EVENT_R2O_TCP_SILENT,
-            body: vec![0; KEY_LEN + 6],
+            body: (vec![0; KEY_LEN + 6]).into(),
         };
 
         client.queue_async_frame(event.clone()).unwrap();
@@ -73881,7 +73883,7 @@ group_block_proven: false,
         };
         let event = Frame {
             kind: r2o_core::control::EVENT_R2O_TCP_REPEAT,
-            body: vec![0; KEY_LEN + 2],
+            body: (vec![0; KEY_LEN + 2]).into(),
         };
 
         client.queue_async_frame(event.clone()).unwrap();
@@ -73906,7 +73908,7 @@ group_block_proven: false,
         };
         let event = Frame {
             kind: r2o_core::control::EVENT_R2O_TCP_RST_CUT,
-            body: vec![0; KEY_LEN + 1],
+            body: (vec![0; KEY_LEN + 1]).into(),
         };
 
         client.queue_async_frame(event.clone()).unwrap();
@@ -73931,7 +73933,7 @@ group_block_proven: false,
         };
         let event = Frame {
             kind: EVENT_R2O_TCP_STALL,
-            body: vec![0; KEY_LEN + 10],
+            body: (vec![0; KEY_LEN + 10]).into(),
         };
 
         client.queue_async_frame(event.clone()).unwrap();
@@ -76130,7 +76132,7 @@ group_block_proven: false,
             };
             let frame = control::Frame {
                 kind: control::EVENT_REFUSED,
-                body: refusal.event_body().unwrap(),
+                body: (refusal.event_body().unwrap()).into(),
             };
             super::r2o_note_early_refusal(&control::decode_refused(&frame).unwrap());
             reply.send(Ok(Vec::new())).unwrap();
@@ -82342,9 +82344,12 @@ group_block_proven: false,
             control::append_tcp_hello_metadata(&mut body, Some(false), None);
             body
         };
-        let mut queue = |kind, body| {
+        let mut queue = |kind: u16, body: Vec<u8>| {
             client
-                .queue_async_frame(super::Frame { kind, body })
+                .queue_async_frame(super::Frame {
+                    kind,
+                    body: body.into(),
+                })
                 .unwrap();
         };
         queue(control::EVENT_HELLO, hello(&targets[0].host));
@@ -82500,12 +82505,12 @@ group_block_proven: false,
         let mut client = super::ControlClient::handshake(client_socket).unwrap();
         client.pending_events.push_back(super::Frame {
             kind: super::control::EVENT_STATS,
-            body: vec![0; super::control::KEY_LEN + 8],
+            body: (vec![0; super::control::KEY_LEN + 8]).into(),
         });
         // Ошибка в конце очереди гарантирует, что до её опустошения был ход синхронизации.
         client.pending_events.push_back(super::Frame {
             kind: super::control::EVENT_ACK,
-            body: Vec::new(),
+            body: (Vec::new()).into(),
         });
         let compiled = super::CompiledCatalog {
             commands: Vec::new(),
@@ -82732,7 +82737,7 @@ group_block_proven: false,
                     == Some(&control::COMMAND_INSTALL_CATALOG_BINDING.to_be_bytes())
             })
             .unwrap();
-        let mut frame = control::read_frame(&mut std::io::Cursor::new(&command.command)).unwrap();
+        let frame = control::read_frame(&mut std::io::Cursor::new(&command.command)).unwrap();
         let (_, kind, payload) = control::decode_catalog_binding_install(&frame.body).unwrap();
         assert_eq!(kind, control::COMMAND_SET_ENDPOINT);
         assert_eq!(
@@ -82742,7 +82747,12 @@ group_block_proven: false,
                 .port(),
             9443
         );
-        frame.body.truncate(18);
+        let mut body = frame.body.to_vec();
+        body.truncate(18);
+        let frame = Frame {
+            kind: frame.kind,
+            body: body.into(),
+        };
         let mut datapath = r2o_datapath::control::NamePlans::default();
         let refusal = datapath.handle(&frame);
         assert!(!refusal.ok);

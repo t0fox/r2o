@@ -1,4 +1,5 @@
 use crate::plan::{PROTO_VOICE, Plan};
+use bytes::Bytes;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -389,7 +390,16 @@ pub fn r2o_snapshot_socket_path(control_path: &Path) -> PathBuf {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
     pub kind: u16,
-    pub body: Vec<u8>,
+    pub body: Bytes,
+}
+
+#[cfg(test)]
+impl Frame {
+    fn edit_body(&mut self, edit: impl FnOnce(&mut Vec<u8>)) {
+        let mut body = self.body.to_vec();
+        edit(&mut body);
+        self.body = body.into();
+    }
 }
 
 /// Счётчики STATS. Датапат отправляет их с нулевым ключом вне потока.
@@ -499,11 +509,12 @@ mod stats_tests {
 
     #[test]
     fn nfqueue_stats_keep_the_legacy_counters() {
-        let mut frame = Frame {
+        let mut body = vec![0; KEY_LEN + 8];
+        body[KEY_LEN + 3] = 7;
+        let frame = Frame {
             kind: EVENT_STATS,
-            body: vec![0; KEY_LEN + 8],
+            body: body.clone().into(),
         };
-        frame.body[KEY_LEN + 3] = 7;
         assert_eq!(NfqueueStats::decode(&frame), None);
         let stats = NfqueueStats {
             queue: 2001,
@@ -513,10 +524,19 @@ mod stats_tests {
             timed_packets: 112,
             sampled_at_ms: 1000,
         };
-        stats.append(&mut frame.body);
+        stats.append(&mut body);
+        let frame = Frame {
+            kind: EVENT_STATS,
+            body: body.into(),
+        };
         assert_eq!(decode_stats(&frame), Ok((7, 0)));
         assert_eq!(NfqueueStats::decode(&frame), Some(stats));
-        frame.body.pop();
+        let mut body = frame.body.to_vec();
+        body.pop();
+        let frame = Frame {
+            kind: EVENT_STATS,
+            body: body.into(),
+        };
         assert_eq!(NfqueueStats::decode(&frame), None);
         assert_eq!(decode_stats(&frame), Ok((7, 0)));
     }
@@ -534,7 +554,7 @@ mod stats_tests {
             body[KEY_LEN + 7] = 19;
             let frame = Frame {
                 kind: EVENT_STATS,
-                body,
+                body: body.into(),
             };
             let decoded = decode_stats(&frame);
             assert_eq!(decoded.is_ok(), family != 0);
@@ -547,22 +567,22 @@ mod stats_tests {
             ));
             for length in [KEY_LEN, KEY_LEN + 7] {
                 let mut short = frame.clone();
-                short.body.truncate(length);
+                short.edit_body(|body| body.truncate(length));
                 assert_eq!(decode_stats(&short).ok(), (family != 0).then_some((0, 0)));
             }
         }
         // Служебный STATS датапата целиком обнуляет ключ.
         let mut stats = Frame {
             kind: EVENT_STATS,
-            body: vec![0; KEY_LEN],
+            body: (vec![0; KEY_LEN]).into(),
         };
         assert_eq!(decode_stats(&stats), Ok((0, 0)));
-        stats.body.extend_from_slice(&[0, 0, 0, 7, 0, 0, 0, 19]);
+        stats.edit_body(|body| body.extend_from_slice(&[0, 0, 0, 7, 0, 0, 0, 19]));
         assert_eq!(decode_stats(&stats), Ok((7, 19)));
         assert!(
             decode_stats(&Frame {
                 kind: EVENT_STATS,
-                body: vec![4; KEY_LEN - 1]
+                body: (vec![4; KEY_LEN - 1]).into()
             })
             .is_err()
         );
@@ -572,7 +592,7 @@ mod stats_tests {
         assert!(
             decode_stats(&Frame {
                 kind: EVENT_STATS,
-                body: invalid
+                body: (invalid).into()
             })
             .is_err()
         );
@@ -1394,7 +1414,7 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Frame> {
     reader.read_exact(&mut body)?;
     Ok(Frame {
         kind: u16::from_be_bytes([header[4], header[5]]),
-        body,
+        body: body.into(),
     })
 }
 
@@ -1636,7 +1656,7 @@ pub fn decode_legacy_client_tcp(frame: &Frame) -> Result<LegacyClientTcpEvent, &
 pub fn translate_event_to_v22(kind: u16, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
     let frame = Frame {
         kind,
-        body: body.to_vec(),
+        body: (body.to_vec()).into(),
     };
     match kind {
         EVENT_CLIENT_SHAPE => {
@@ -3173,7 +3193,7 @@ mod ack_binding_context_tests {
             .expect("valid HTTP ACK context");
         let mut frame = read_frame(&mut Cursor::new(bytes)).unwrap();
         let family_offset = super::KEY_LEN + 4 + 4 + 8 + 1;
-        frame.body[family_offset] = 0;
+        frame.edit_body(|body| body[family_offset] = 0);
         assert!(decode_ack(&frame).is_err());
 
         let temporary = BindingContext {
@@ -3392,7 +3412,7 @@ mod refused_event_tests {
         assert_eq!(
             decode_refused(&Frame {
                 kind: EVENT_REFUSED,
-                body: expected.event_body().unwrap(),
+                body: (expected.event_body().unwrap()).into(),
             }),
             Ok(expected)
         );
@@ -3411,7 +3431,7 @@ mod refused_event_tests {
         };
         let frame = Frame {
             kind: EVENT_REFUSED,
-            body: expected.event_body().unwrap(),
+            body: (expected.event_body().unwrap()).into(),
         };
         assert_eq!(frame.body.len(), KEY_LEN + 1 + 16 + 16 + 1);
         assert_eq!(decode_refused(&frame), Ok(expected));
@@ -3435,7 +3455,7 @@ mod refused_event_tests {
         body.extend_from_slice(&binding);
         Frame {
             kind: EVENT_REFUSED,
-            body,
+            body: body.into(),
         }
     }
 
@@ -3468,7 +3488,7 @@ mod refused_event_tests {
             body.extend_from_slice(&binding);
             Frame {
                 kind: EVENT_APPLIED,
-                body,
+                body: body.into(),
             }
         }
         assert!(super::decode_applied(&applied_with_binding(0, 0, 0, 0)).is_ok());
@@ -3487,7 +3507,7 @@ mod refused_event_tests {
         body.extend_from_slice(&[2; 16]);
         let frame = Frame {
             kind: EVENT_REFUSED,
-            body,
+            body: body.into(),
         };
         let event = decode_refused(&frame).unwrap();
         assert_eq!(event.code, 0);
@@ -3496,7 +3516,9 @@ mod refused_event_tests {
         assert_eq!(event.binding, None);
 
         let mut truncated = frame;
-        truncated.body.pop();
+        truncated.edit_body(|body| {
+            body.pop();
+        });
         assert!(decode_refused(&truncated).is_err());
     }
 }
@@ -3711,12 +3733,12 @@ mod client_shape_no_sni_tests {
             let event = event(family);
             let frame = Frame {
                 kind: EVENT_CLIENT_SHAPE,
-                body: event.event_body().unwrap(),
+                body: (event.event_body().unwrap()).into(),
             };
             assert_eq!(frame.body[KEY_LEN], 0);
             assert_eq!(super::decode_client_shape(&frame), Ok(event.clone()));
             let mut invalid = frame.clone();
-            *invalid.body.last_mut().unwrap() = 2;
+            invalid.edit_body(|body| *body.last_mut().unwrap() = 2);
             assert!(super::decode_client_shape(&invalid).is_err());
             let legacy = super::translate_event_to_v22(frame.kind, &frame.body);
             assert_eq!(legacy.len(), 2);
@@ -3731,12 +3753,12 @@ mod client_shape_no_sni_tests {
         let valid = event(4);
         let mut forged = Frame {
             kind: EVENT_CLIENT_SHAPE,
-            body: valid.event_body().unwrap(),
+            body: (valid.event_body().unwrap()).into(),
         };
         // Превращаем supported_versions в повреждённый server_name, не меняя длин.
         let snapshot_at = KEY_LEN + 6;
-        forged.body[snapshot_at + 53] = 0;
-        forged.body[KEY_LEN + 1] = super::SHAPE_LEGACY;
+        forged.edit_body(|body| body[snapshot_at + 53] = 0);
+        forged.edit_body(|body| body[KEY_LEN + 1] = super::SHAPE_LEGACY);
         assert!(super::decode_client_shape(&forged).is_err());
 
         for extensions in [
@@ -3795,7 +3817,7 @@ mod r2o_tcp_exchange_control_tests {
         let expected = event();
         let frame = Frame {
             kind: EVENT_R2O_TCP_EXCHANGE,
-            body: expected.event_body().unwrap(),
+            body: (expected.event_body().unwrap()).into(),
         };
         assert_eq!(decode_r2o_tcp_exchange(&frame), Ok(expected));
     }
@@ -3808,9 +3830,9 @@ mod r2o_tcp_exchange_control_tests {
 
         let mut frame = Frame {
             kind: EVENT_R2O_TCP_EXCHANGE,
-            body: event().event_body().unwrap(),
+            body: (event().event_body().unwrap()).into(),
         };
-        frame.body[super::KEY_LEN + 7] = 2;
+        frame.edit_body(|body| body[super::KEY_LEN + 7] = 2);
         assert!(decode_r2o_tcp_exchange(&frame).is_err());
     }
 }
@@ -4633,7 +4655,7 @@ mod clean_handshake_event_tests {
         let event = R2oTcpCleanHandshakeEvent { key };
         let frame = Frame {
             kind: EVENT_R2O_TCP_CLEAN_HANDSHAKE,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
 
         assert_eq!(decode_r2o_tcp_clean_handshake(&frame), Ok(event));
@@ -4671,12 +4693,12 @@ mod tcp_syn_event_tests {
         };
         let frame = Frame {
             kind: EVENT_R2O_TCP_SYN,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
         assert_eq!(decode_r2o_tcp_syn(&frame), Ok(event));
 
         let mut bad_flag = frame.clone();
-        bad_flag.body[KEY_LEN] = 2;
+        bad_flag.edit_body(|body| body[KEY_LEN] = 2);
         assert!(decode_r2o_tcp_syn(&bad_flag).is_err());
 
         let mut udp_key = key();
@@ -4721,11 +4743,11 @@ mod early_tcp_event_tests {
         };
         let frame = Frame {
             kind: EVENT_R2O_TCP_EARLY,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
         assert_eq!(decode_r2o_early_tcp(&frame), Ok(event));
         let mut bad = frame;
-        bad.body.push(b'!');
+        bad.edit_body(|body| body.push(b'!'));
         assert!(decode_r2o_early_tcp(&bad).is_err());
     }
 
@@ -4734,12 +4756,12 @@ mod early_tcp_event_tests {
         let command = encode_early_tcp_release(&key(), true).unwrap();
         let frame = Frame {
             kind: COMMAND_EARLY_TCP_RELEASE,
-            body: command[6..].to_vec(),
+            body: (command[6..].to_vec()).into(),
         };
         assert_eq!(decode_early_tcp_release(&frame), Ok((key(), true)));
         let frame = Frame {
             kind: COMMAND_EARLY_TCP_RELEASE,
-            body: command[6..command.len() - 1].to_vec(),
+            body: (command[6..command.len() - 1].to_vec()).into(),
         };
         assert!(decode_early_tcp_release(&frame).is_err());
     }
@@ -4749,12 +4771,12 @@ mod early_tcp_event_tests {
         let command = encode_early_tcp_drop(&key()).unwrap();
         let frame = Frame {
             kind: COMMAND_EARLY_TCP_DROP,
-            body: command[6..].to_vec(),
+            body: (command[6..].to_vec()).into(),
         };
         assert_eq!(decode_early_tcp_drop(&frame), Ok(key()));
         let bad = Frame {
             kind: COMMAND_EARLY_TCP_DROP,
-            body: command[6..command.len() - 1].to_vec(),
+            body: (command[6..command.len() - 1].to_vec()).into(),
         };
         assert!(decode_early_tcp_drop(&bad).is_err());
     }
@@ -4786,13 +4808,13 @@ mod early_rst_event_tests {
         };
         let frame = Frame {
             kind: EVENT_R2O_TCP_EARLY_RST,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
 
         assert_eq!(decode_r2o_tcp_early_rst(&frame), Ok(event));
 
         let mut invalid = frame;
-        invalid.body[KEY_LEN + 1] = 2;
+        invalid.edit_body(|body| body[KEY_LEN + 1] = 2);
         assert!(decode_r2o_tcp_early_rst(&invalid).is_err());
     }
 }
@@ -4817,13 +4839,13 @@ mod tcp_repeat_event_tests {
         };
         let frame = Frame {
             kind: EVENT_R2O_TCP_REPEAT,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
 
         assert_eq!(decode_r2o_tcp_repeat(&frame), Ok(event));
 
         let mut invalid = frame;
-        invalid.body[KEY_LEN] = 2;
+        invalid.edit_body(|body| body[KEY_LEN] = 2);
         assert!(decode_r2o_tcp_repeat(&invalid).is_err());
     }
 }
@@ -4850,13 +4872,13 @@ mod quic_suspect_event_tests {
         };
         let frame = Frame {
             kind: EVENT_R2O_QUIC_SUSPECT,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
 
         assert_eq!(decode_r2o_quic_suspect(&frame), Ok(event));
 
         let mut invalid = frame;
-        invalid.body[KEY_LEN + 1] = 2;
+        invalid.edit_body(|body| body[KEY_LEN + 1] = 2);
         assert!(decode_r2o_quic_suspect(&invalid).is_err());
     }
 }
@@ -4887,13 +4909,13 @@ mod tcp_rst_cut_event_tests {
         };
         let frame = Frame {
             kind: EVENT_R2O_TCP_RST_CUT,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         };
 
         assert_eq!(decode_r2o_tcp_rst_cut_signal(&frame), Ok(event));
 
         let mut invalid = frame;
-        invalid.body[KEY_LEN] = 2;
+        invalid.edit_body(|body| body[KEY_LEN] = 2);
         assert!(decode_r2o_tcp_rst_cut_signal(&invalid).is_err());
     }
 }
@@ -4935,7 +4957,7 @@ mod arm_shape_command_tests {
 
         let frame = Frame {
             kind: COMMAND_ARM_SHAPE,
-            body: vec![3, b'a', b'b', b'c', 5, 4],
+            body: (vec![3, b'a', b'b', b'c', 5, 4]).into(),
         };
         assert!(decode_arm_shape(&frame).is_err());
     }
@@ -5217,7 +5239,7 @@ mod legacy_v22_wire_tests {
         assert_eq!(&body[KEY_LEN + 4..KEY_LEN + 6], &[0x12, 0x34]);
         let frame = Frame {
             kind: EVENT_LEGACY_SUSPECT,
-            body,
+            body: body.into(),
         };
         assert_eq!(decode_legacy_suspect(&frame), Ok(suspect));
 
@@ -5234,7 +5256,7 @@ mod legacy_v22_wire_tests {
         assert_eq!(&body[KEY_LEN..KEY_LEN + 2], &[22, 0b1001]);
         let frame = Frame {
             kind: EVENT_LEGACY_EXCHANGE,
-            body,
+            body: body.into(),
         };
         assert_eq!(decode_legacy_exchange(&frame), Ok(exchange));
     }
@@ -5255,7 +5277,7 @@ mod legacy_v22_wire_tests {
         assert_eq!(frames[0].0, EVENT_LEGACY_SUSPECT);
         let decoded = decode_legacy_suspect(&Frame {
             kind: frames[0].0,
-            body: frames[0].1.clone(),
+            body: (frames[0].1.clone()).into(),
         })
         .unwrap();
         assert_eq!(decoded.code, 8);
@@ -5275,7 +5297,7 @@ mod legacy_v22_wire_tests {
         assert_eq!(frames.len(), 1);
         let decoded = decode_legacy_exchange(&Frame {
             kind: frames[0].0,
-            body: frames[0].1.clone(),
+            body: (frames[0].1.clone()).into(),
         })
         .unwrap();
         assert_eq!(decoded.first_record_type, 22);
@@ -5300,7 +5322,7 @@ mod legacy_v22_wire_tests {
         let frames = translate_event_to_v22(EVENT_R2O_TCP_EARLY_RST, &rst.event_body().unwrap());
         let decoded = decode_legacy_suspect(&Frame {
             kind: frames[0].0,
-            body: frames[0].1.clone(),
+            body: (frames[0].1.clone()).into(),
         })
         .unwrap();
         assert_eq!(decoded.code, 1);
@@ -5325,7 +5347,7 @@ mod legacy_v22_wire_tests {
         assert_eq!(
             decode_legacy_client_tcp(&Frame {
                 kind: frames[0].0,
-                body: frames[0].1.clone(),
+                body: (frames[0].1.clone()).into(),
             })
             .unwrap()
             .options,
@@ -5333,7 +5355,7 @@ mod legacy_v22_wire_tests {
         );
         let shape = decode_legacy_shape(&Frame {
             kind: frames[1].0,
-            body: frames[1].1.clone(),
+            body: (frames[1].1.clone()).into(),
         })
         .unwrap();
         assert_eq!(shape.client_hello, hello);

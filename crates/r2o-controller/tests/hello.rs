@@ -91,7 +91,7 @@ fn discovery_events_preserve_the_maximum_valid_dns_name() {
     let event = tcp_hello_from_bytes(key, &hello).unwrap();
     let decoded = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body: event.event_body(),
+        body: (event.event_body()).into(),
     })
     .unwrap();
 

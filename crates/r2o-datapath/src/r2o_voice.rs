@@ -1038,7 +1038,7 @@ mod tests {
     fn event_packet(event: &r2o_core::control::R2oVoiceSuspectEvent) -> r2o_core::control::Frame {
         r2o_core::control::Frame {
             kind: r2o_core::control::EVENT_R2O_VOICE_SUSPECT,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         }
     }
 

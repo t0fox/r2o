@@ -1179,7 +1179,7 @@ mod tests {
     fn event_frame(event: &r2o_core::control::R2oQuicSuspectEvent) -> Frame {
         Frame {
             kind: EVENT_R2O_QUIC_SUSPECT,
-            body: event.event_body().unwrap(),
+            body: (event.event_body().unwrap()).into(),
         }
     }
 
@@ -1299,7 +1299,7 @@ mod tests {
             .unwrap();
         let event = r2o_core::control::decode_hello(&Frame {
             kind: r2o_core::control::EVENT_HELLO,
-            body: hello.event_body().unwrap(),
+            body: (hello.event_body().unwrap()).into(),
         })
         .unwrap();
         assert_eq!(event.host.as_deref(), Some(b"example.com".as_slice()));
@@ -1343,7 +1343,7 @@ mod tests {
         assert!(hello.host.is_empty());
         let event = r2o_core::control::decode_hello(&Frame {
             kind: r2o_core::control::EVENT_HELLO,
-            body: hello.event_body().unwrap(),
+            body: (hello.event_body().unwrap()).into(),
         })
         .unwrap();
         assert_eq!(event.host, None);

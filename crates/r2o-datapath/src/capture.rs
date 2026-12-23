@@ -1079,13 +1079,13 @@ mod tests {
             assert!(captured.host.is_none());
             let hello = r2o_core::control::decode_hello(&r2o_core::control::Frame {
                 kind: r2o_core::control::EVENT_HELLO,
-                body: captured.event_body(),
+                body: (captured.event_body()).into(),
             })
             .unwrap();
             assert_eq!(hello.tcp_client_is_low, Some(true));
             let frame = r2o_core::control::Frame {
                 kind: r2o_core::control::EVENT_CLIENT_SHAPE,
-                body: captured.shape_event_body().unwrap(),
+                body: (captured.shape_event_body().unwrap()).into(),
             };
             let decoded = r2o_core::control::decode_client_shape(&frame).unwrap();
             assert!(decoded.host.is_empty());

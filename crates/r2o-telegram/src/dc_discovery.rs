@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Buf, BytesMut};
 use cipher::StreamCipher;
 use futures_util::{SinkExt, StreamExt};
 use grammers_crypto::DequeBuffer;
@@ -117,7 +118,7 @@ where
     let started = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + EXCHANGE_TIMEOUT;
     let mut transport = Obfuscated::new(Intermediate::new());
-    let mut wire = Vec::with_capacity(16 * 1024);
+    let mut wire = BytesMut::with_capacity(16 * 1024);
     let (nonce, mut packet) = plain_probe_request()?;
     transport.pack(&mut packet);
     tokio::time::timeout_at(deadline, stream.write_all(packet.as_ref()))
@@ -304,23 +305,35 @@ async fn bridge_ws_byte_stream(stream: DuplexStream, ws: TgWsStream, framed: boo
 
         let (mut decrypt, mut encrypt) = direct_stream_ciphers(&init);
         let mut splitter = MsgSplitter::new(ProtoTag::Intermediate);
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = if framed {
+            vec![0u8; 16 * 1024]
+        } else {
+            Vec::new()
+        };
         loop {
+            if !framed {
+                let mut frame = Vec::with_capacity(16 * 1024);
+                let length = reader
+                    .read_buf(&mut frame)
+                    .await
+                    .map_err(|error| format!("ошибка чтения bootstrap-запроса: {error}"))?;
+                if length == 0 {
+                    break;
+                }
+                upload_sink
+                    .lock()
+                    .await
+                    .send(Message::Binary(frame))
+                    .await
+                    .map_err(|error| format!("ошибка передачи в TCP-туннель Worker: {error}"))?;
+                continue;
+            }
             let length = reader
                 .read(&mut buffer)
                 .await
                 .map_err(|error| format!("ошибка чтения bootstrap-запроса: {error}"))?;
             if length == 0 {
                 break;
-            }
-            if !framed {
-                upload_sink
-                    .lock()
-                    .await
-                    .send(Message::Binary(buffer[..length].to_vec()))
-                    .await
-                    .map_err(|error| format!("ошибка передачи в TCP-туннель Worker: {error}"))?;
-                continue;
             }
             decrypt.apply_keystream(&mut buffer[..length]);
             let packets = splitter.split_and_encrypt(&mut buffer[..length], &mut encrypt);
@@ -412,7 +425,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut transport = Obfuscated::new(Intermediate::new());
-    let mut wire = Vec::with_capacity(16 * 1024);
+    let mut wire = BytesMut::with_capacity(16 * 1024);
 
     let (request, state) =
         authentication::step1().map_err(|error| format!("начало авторизации MTProto: {error}"))?;
@@ -481,7 +494,7 @@ fn config_request() -> grammers_tl_types::functions::InvokeWithLayer<
 async fn exchange_plain<S, R>(
     stream: &mut S,
     transport: &mut TelegramTransport,
-    wire: &mut Vec<u8>,
+    wire: &mut BytesMut,
     request: &R,
 ) -> Result<Vec<u8>, String>
 where
@@ -495,7 +508,7 @@ where
 async fn exchange_encrypted<S, R>(
     stream: &mut S,
     transport: &mut TelegramTransport,
-    wire: &mut Vec<u8>,
+    wire: &mut BytesMut,
     mtp: &mut Encrypted,
     request: &R,
 ) -> Result<Vec<u8>, String>
@@ -509,7 +522,7 @@ where
 async fn exchange<S, M, R>(
     stream: &mut S,
     transport: &mut TelegramTransport,
-    wire: &mut Vec<u8>,
+    wire: &mut BytesMut,
     mtp: &mut M,
     request: &R,
 ) -> Result<Vec<u8>, String>
@@ -575,7 +588,7 @@ where
 async fn read_transport_packet<S>(
     stream: &mut S,
     transport: &mut TelegramTransport,
-    wire: &mut Vec<u8>,
+    wire: &mut BytesMut,
 ) -> Result<Vec<u8>, String>
 where
     S: AsyncRead + Unpin,
@@ -586,7 +599,7 @@ where
             match transport.unpack(wire) {
                 Ok(offset) => {
                     let payload = wire[offset.data_range].to_vec();
-                    wire.drain(..offset.next_offset);
+                    wire.advance(offset.next_offset);
                     return Ok(payload);
                 }
                 Err(TransportError::MissingBytes) => {}
@@ -1377,7 +1390,7 @@ mod tests {
             bytes
         });
         let mut transport = Obfuscated::new(Intermediate::new());
-        let mut wire = Vec::new();
+        let mut wire = bytes::BytesMut::new();
         let mut encrypted = Encrypted::build()
             .time_offset(0)
             .first_salt(1)

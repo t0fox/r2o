@@ -336,7 +336,7 @@ impl R2oFlowJournalEntry {
         }
         Ok(Frame {
             kind: EVENT_R2O_JOURNAL_ENTRY,
-            body,
+            body: body.into(),
         })
     }
 
@@ -346,7 +346,7 @@ impl R2oFlowJournalEntry {
             return Err("неверный размер события журнала");
         }
         let mut cursor = 0;
-        let body = frame.body.as_slice();
+        let body = frame.body.as_ref();
         if take_journal(body, &mut cursor, 1)?[0] != R2O_JOURNAL_WIRE_VERSION {
             return Err("неподдерживаемая версия записи журнала");
         }
@@ -472,7 +472,7 @@ impl R2oFlowJournalSummary {
         body.extend_from_slice(&self.count.to_be_bytes());
         Frame {
             kind: EVENT_R2O_JOURNAL_END,
-            body,
+            body: body.into(),
         }
     }
 
@@ -938,7 +938,7 @@ impl R2oFlowJournal {
         }
         let frame = Frame {
             kind: event_type,
-            body: body.to_vec(),
+            body: (body.to_vec()).into(),
         };
         if event_type == EVENT_APPLIED {
             return decode_applied(&frame).is_ok_and(|event| self.record_applied(at_ns, &event));

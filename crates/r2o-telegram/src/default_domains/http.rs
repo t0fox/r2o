@@ -290,31 +290,38 @@ where
     let mut buf = Vec::new();
     let header_len = read_until_headers(reader, &mut buf).await?;
 
-    let header_count = http_header_count(&buf[..header_len]);
-    let mut headers = vec![httparse::EMPTY_HEADER; header_count];
-    let mut response = httparse::Response::new(&mut headers);
-    match response
-        .parse(&buf[..header_len])
-        .map_err(|e| format!("ошибка разбора HTTP: {e}"))?
-    {
-        httparse::Status::Complete(_) => {}
-        httparse::Status::Partial => return Err("incomplete HTTP response headers".to_string()),
+    let (chunked, declared_len) = {
+        let header_count = http_header_count(&buf[..header_len]);
+        let mut headers = vec![httparse::EMPTY_HEADER; header_count];
+        let mut response = httparse::Response::new(&mut headers);
+        match response
+            .parse(&buf[..header_len])
+            .map_err(|e| format!("ошибка разбора HTTP: {e}"))?
+        {
+            httparse::Status::Complete(_) => {}
+            httparse::Status::Partial => {
+                return Err("incomplete HTTP response headers".to_string());
+            }
+        }
+
+        let code = response
+            .code
+            .ok_or_else(|| "response status line has no status code".to_string())?;
+        if code != 200 {
+            return Err(format!("HTTP status {code}"));
+        }
+        (
+            is_chunked(response.headers),
+            content_length(response.headers)?,
+        )
     };
-
-    let code = response
-        .code
-        .ok_or_else(|| "response status line has no status code".to_string())?;
-    if code != 200 {
-        return Err(format!("HTTP status {code}"));
-    }
-
-    let declared_len = content_length(response.headers)?;
-    let body = if is_chunked(response.headers) {
-        read_chunked_body(reader, buf[header_len..].to_vec()).await?
+    buf.drain(..header_len);
+    let body = if chunked {
+        read_chunked_body(reader, buf).await?
     } else if let Some(len) = declared_len {
-        read_content_length_body(reader, buf[header_len..].to_vec(), len).await?
+        read_content_length_body(reader, buf, len).await?
     } else {
-        read_until_eof_limited(reader, buf[header_len..].to_vec()).await?
+        read_until_eof_limited(reader, buf).await?
     };
 
     Ok(body)

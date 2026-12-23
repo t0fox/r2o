@@ -396,8 +396,53 @@ pub(crate) async fn bridge_transparent_ws(
 
             let (mut decrypt, mut encrypt) = transparent::direct_stream_ciphers(&init);
             let mut splitter = (framing == WsFraming::Packets).then(|| MsgSplitter::new(proto));
-            let mut buffer = vec![0u8; RELAY_BUF_SIZE];
+            let mut buffer = if splitter.is_some() {
+                vec![0u8; RELAY_BUF_SIZE]
+            } else {
+                Vec::new()
+            };
             loop {
+                if splitter.is_none() {
+                    let mut frame = Vec::with_capacity(RELAY_BUF_SIZE);
+                    let length = match client_read.read_buf(&mut frame).await {
+                        Ok(0) => break,
+                        Err(error) => {
+                            return UploadEnd::Aborted(format!(
+                                "ошибка чтения TCP клиента: {error}"
+                            ));
+                        }
+                        Ok(length) => length,
+                    };
+                    telemetry.record_client_bytes(length as u64);
+                    let _frame_reservation = match memory_budget.as_ref() {
+                        Some(budget) => match BudgetReservation::acquire(budget, length) {
+                            Some(reservation) => Some(reservation),
+                            None => {
+                                return UploadEnd::Aborted(
+                                    "бюджет памяти Telegram исчерпан для кадра WSS".into(),
+                                );
+                            }
+                        },
+                        None => None,
+                    };
+                    if let Some(progress) = progress {
+                        progress.sent();
+                    }
+                    if let Err(error) = send_application_frame(
+                        &ws_write,
+                        &response_state,
+                        &feedback,
+                        first_request_signal,
+                        frame,
+                    )
+                    .await
+                    {
+                        return UploadEnd::Aborted(error);
+                    }
+                    bytes_up.fetch_add(length, Ordering::Relaxed);
+                    activity.touch();
+                    continue;
+                }
                 let length = match client_read.read(&mut buffer).await {
                     Ok(0) => break,
                     Err(error) => {
@@ -443,34 +488,6 @@ pub(crate) async fn bridge_transparent_ws(
                         bytes_up.fetch_add(frame_len, Ordering::Relaxed);
                         activity.touch();
                     }
-                } else {
-                    let _frame_reservation = match memory_budget.as_ref() {
-                        Some(budget) => match BudgetReservation::acquire(budget, length) {
-                            Some(reservation) => Some(reservation),
-                            None => {
-                                return UploadEnd::Aborted(
-                                    "бюджет памяти Telegram исчерпан для кадра WSS".into(),
-                                );
-                            }
-                        },
-                        None => None,
-                    };
-                    if let Some(progress) = progress {
-                        progress.sent();
-                    }
-                    if let Err(error) = send_application_frame(
-                        &ws_write,
-                        &response_state,
-                        &feedback,
-                        first_request_signal,
-                        buffer[..length].to_vec(),
-                    )
-                    .await
-                    {
-                        return UploadEnd::Aborted(error);
-                    }
-                    bytes_up.fetch_add(length, Ordering::Relaxed);
-                    activity.touch();
                 }
             }
 

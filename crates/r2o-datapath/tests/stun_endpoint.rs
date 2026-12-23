@@ -77,12 +77,17 @@ fn stun_endpoint_применяет_точную_пробу_и_сохраняе�
         assert_eq!(applied.binding.shape, SHAPE_VOICE);
         assert!(applied.binding.temporary);
         assert_eq!(applied.key.len(), KEY_LEN);
-        let mut proof = Frame {
+        let proof = Frame {
             kind: EVENT_R2O_STUN_EXCHANGE,
-            body: applied.event_body().unwrap(),
+            body: (applied.event_body().unwrap()).into(),
         };
         assert_eq!(decode_stun_exchange(&proof), Ok(applied));
-        proof.body.truncate(KEY_LEN + 32);
+        let mut body = proof.body.to_vec();
+        body.truncate(KEY_LEN + 32);
+        let proof = Frame {
+            kind: proof.kind,
+            body: body.into(),
+        };
         assert!(decode_stun_exchange(&proof).is_err());
         let PacketDecision::Transmit { packets, fate } = decide(plan.plan(), &request) else {
             panic!("STUN ipfrag 1 должен собрать два IP-фрагмента");

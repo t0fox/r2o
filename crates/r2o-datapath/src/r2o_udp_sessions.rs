@@ -1414,7 +1414,7 @@ mod tests {
             body.extend_from_slice(plan);
             let ack = plans.handle(&r2o_core::control::Frame {
                 kind: r2o_core::control::COMMAND_SET_NAME,
-                body,
+                body: body.into(),
             });
             assert!(
                 ack.ok,
@@ -1435,7 +1435,7 @@ mod tests {
             body.extend_from_slice(plan);
             let ack = plans.handle(&r2o_core::control::Frame {
                 kind: r2o_core::control::COMMAND_SET_ADDR,
-                body,
+                body: body.into(),
             });
             assert!(ack.ok, "SET_ADDR {address:?} shape {shape}");
         }

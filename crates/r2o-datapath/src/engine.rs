@@ -3528,7 +3528,7 @@ mod tests {
             body.extend_from_slice(&records);
             let ack = plans.handle(&Frame {
                 kind: COMMAND_SET_NAME,
-                body,
+                body: body.into(),
             });
             assert!(ack.ok, "HTTP SET_NAME должен установиться");
         }

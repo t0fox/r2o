@@ -22,6 +22,18 @@ use r2o_core::control::{
 };
 use std::io::Cursor;
 
+trait FrameBodyEdit {
+    fn edit_body(&mut self, edit: impl FnOnce(&mut Vec<u8>));
+}
+
+impl FrameBodyEdit for Frame {
+    fn edit_body(&mut self, edit: impl FnOnce(&mut Vec<u8>)) {
+        let mut body = self.body.to_vec();
+        edit(&mut body);
+        self.body = body.into();
+    }
+}
+
 fn r2o_tls_plan_records() -> Vec<u8> {
     let mut plan = b"R2OP".to_vec();
     plan.extend_from_slice(&1_u16.to_be_bytes());
@@ -410,12 +422,12 @@ fn событие_зависшего_tcp_потока_кодируется_и_с
     };
     let frame = Frame {
         kind: EVENT_R2O_TCP_STALL,
-        body: event.event_body().unwrap(),
+        body: (event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_tcp_stall(&frame).unwrap(), event);
 
     let mut invalid = frame;
-    invalid.body[KEY_LEN + 9] = 2;
+    invalid.edit_body(|body| body[KEY_LEN + 9] = 2);
     assert!(decode_r2o_tcp_stall(&invalid).is_err());
 }
 
@@ -432,13 +444,13 @@ fn бюджеты_tcp_кодируются_и_проверяются_включ�
     assert!(encode_set_tcp_stall_budgets(&[1; 9]).is_err());
 
     let mut malformed = frame;
-    malformed.body[0] = 2;
+    malformed.edit_body(|body| body[0] = 2);
     assert!(decode_set_tcp_stall_budgets(&malformed).is_err());
     let mut zero = read_frame(&mut Cursor::new(
         encode_set_tcp_stall_budgets(&[25]).unwrap(),
     ))
     .unwrap();
-    zero.body[1..3].copy_from_slice(&0_u16.to_be_bytes());
+    zero.edit_body(|body| body[1..3].copy_from_slice(&0_u16.to_be_bytes()));
     assert!(decode_set_tcp_stall_budgets(&zero).is_err());
 }
 
@@ -458,7 +470,7 @@ fn событие_повтора_fin_tcp_кодируется_и_строго_п
     };
     let frame = Frame {
         kind: EVENT_R2O_TCP_FIN_RETRY,
-        body: event.event_body().unwrap(),
+        body: (event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_tcp_fin_retry(&frame).unwrap(), event);
 
@@ -468,12 +480,12 @@ fn событие_повтора_fin_tcp_кодируется_и_строго_п
     };
     let planned_frame = Frame {
         kind: EVENT_R2O_TCP_FIN_RETRY,
-        body: planned.event_body().unwrap(),
+        body: (planned.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_tcp_fin_retry(&planned_frame).unwrap(), planned);
 
     let mut invalid = frame;
-    invalid.body[KEY_LEN] = 2;
+    invalid.edit_body(|body| body[KEY_LEN] = 2);
     assert!(decode_r2o_tcp_fin_retry(&invalid).is_err());
 
     let mut invalid = event.event_body().unwrap();
@@ -481,7 +493,7 @@ fn событие_повтора_fin_tcp_кодируется_и_строго_п
     assert!(
         decode_r2o_tcp_fin_retry(&Frame {
             kind: EVENT_R2O_TCP_FIN_RETRY,
-            body: invalid,
+            body: (invalid).into(),
         })
         .is_err()
     );
@@ -503,12 +515,12 @@ fn событие_rst_после_tls_app_data_кодируется_и_строг
     };
     let frame = Frame {
         kind: EVENT_R2O_TCP_RST_AFTER_APP,
-        body: event.event_body().unwrap(),
+        body: (event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_tcp_rst_after_app(&frame).unwrap(), event);
 
     let mut invalid = frame;
-    invalid.body[KEY_LEN + 1] = 2;
+    invalid.edit_body(|body| body[KEY_LEN + 1] = 2);
     assert!(decode_r2o_tcp_rst_after_app(&invalid).is_err());
 }
 
@@ -527,20 +539,20 @@ fn событие_голосового_потока_кодируется_и_ст
     };
     let frame = Frame {
         kind: EVENT_R2O_VOICE_SUSPECT,
-        body: event.event_body().unwrap(),
+        body: (event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_voice_suspect(&frame).unwrap(), event);
 
     let mut invalid_direction = frame.clone();
-    invalid_direction.body[KEY_LEN] = 2;
+    invalid_direction.edit_body(|body| body[KEY_LEN] = 2);
     assert!(decode_r2o_voice_suspect(&invalid_direction).is_err());
 
     let mut invalid_transport = frame.clone();
-    invalid_transport.body[37] = 6;
+    invalid_transport.edit_body(|body| body[37] = 6);
     assert!(decode_r2o_voice_suspect(&invalid_transport).is_err());
 
     let mut invalid_family = frame;
-    invalid_family.body[0] = 6;
+    invalid_family.edit_body(|body| body[0] = 6);
     assert!(decode_r2o_voice_suspect(&invalid_family).is_err());
 }
 
@@ -570,16 +582,16 @@ fn событие_молчания_quic_строго_проверяет_ipv6_к�
     };
     let frame = Frame {
         kind: EVENT_R2O_QUIC_SUSPECT,
-        body: event.event_body().unwrap(),
+        body: (event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_quic_suspect(&frame).unwrap(), event);
 
     let mut invalid_direction = frame.clone();
-    invalid_direction.body[KEY_LEN] = 2;
+    invalid_direction.edit_body(|body| body[KEY_LEN] = 2);
     assert!(decode_r2o_quic_suspect(&invalid_direction).is_err());
 
     let mut invalid_transport = frame;
-    invalid_transport.body[37] = 6;
+    invalid_transport.edit_body(|body| body[37] = 6);
     assert!(decode_r2o_quic_suspect(&invalid_transport).is_err());
 }
 
@@ -599,7 +611,7 @@ fn r2o_событие_quic_зависания_проверяет_ключ_и_н�
     };
     let frame = Frame {
         kind: EVENT_R2O_QUIC_STALL,
-        body: event.event_body().unwrap(),
+        body: (event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_quic_stall(&frame).unwrap(), event);
     assert!(decode_r2o_quic_suspect(&frame).is_err());
@@ -622,24 +634,25 @@ fn r2o_событие_молчания_tcp_проверяет_ключ_напр�
     };
     let frame = Frame {
         kind: EVENT_R2O_TCP_SILENT,
-        body: event.event_body().unwrap(),
+        body: (event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_tcp_silence(&frame).unwrap(), event);
 
     let mut invalid_transport = frame.clone();
-    invalid_transport.body[37] = 17;
+    invalid_transport.edit_body(|body| body[37] = 17);
     assert!(decode_r2o_tcp_silence(&invalid_transport).is_err());
 
     let mut invalid_direction = frame.clone();
-    invalid_direction.body[KEY_LEN] = 2;
+    invalid_direction.edit_body(|body| body[KEY_LEN] = 2);
     assert!(decode_r2o_tcp_silence(&invalid_direction).is_err());
 
     let mut invalid_planned = frame.clone();
-    invalid_planned.body[KEY_LEN + 1] = 2;
+    invalid_planned.edit_body(|body| body[KEY_LEN + 1] = 2);
     assert!(decode_r2o_tcp_silence(&invalid_planned).is_err());
 
     let mut invalid_interval = frame;
-    invalid_interval.body[KEY_LEN + 2..KEY_LEN + 6].copy_from_slice(&0_u32.to_be_bytes());
+    invalid_interval
+        .edit_body(|body| body[KEY_LEN + 2..KEY_LEN + 6].copy_from_slice(&0_u32.to_be_bytes()));
     assert!(decode_r2o_tcp_silence(&invalid_interval).is_err());
 }
 
@@ -962,12 +975,12 @@ fn кодирует_только_подтверждение_с_валидным_
     };
     let r2o_frame = Frame {
         kind: EVENT_R2O_VOICE_PROOF,
-        body: r2o_event.event_body().unwrap(),
+        body: (r2o_event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_voice_proof(&r2o_frame).unwrap(), r2o_event);
 
     let mut r2o_invalid = r2o_frame;
-    r2o_invalid.body[KEY_LEN..KEY_LEN + 16].fill(0);
+    r2o_invalid.edit_body(|body| body[KEY_LEN..KEY_LEN + 16].fill(0));
     assert!(decode_r2o_voice_proof(&r2o_invalid).is_err());
 
     let r2o_stun_event = R2oVoiceProofEvent {
@@ -977,7 +990,7 @@ fn кодирует_только_подтверждение_с_валидным_
     };
     let r2o_stun_frame = Frame {
         kind: EVENT_R2O_VOICE_STUN_PROOF,
-        body: r2o_stun_event.event_body().unwrap(),
+        body: (r2o_stun_event.event_body().unwrap()).into(),
     };
     assert_eq!(
         decode_r2o_voice_proof(&r2o_stun_frame).unwrap(),
@@ -1004,7 +1017,7 @@ fn r2o_voice_rtp_proof_round_trips_directional_packet_counts() {
     };
     let r2o_frame = Frame {
         kind: EVENT_R2O_VOICE_RTP_PROOF,
-        body: r2o_event.event_body().unwrap(),
+        body: (r2o_event.event_body().unwrap()).into(),
     };
     assert_eq!(r2o_event.event_type(), EVENT_R2O_VOICE_RTP_PROOF);
     assert_eq!(decode_r2o_voice_proof(&r2o_frame).unwrap(), r2o_event);
@@ -1129,7 +1142,7 @@ fn round_trips_an_applied_http_probe_with_its_exact_binding_identity() {
 
     let decoded = decode_applied(&Frame {
         kind: EVENT_APPLIED,
-        body,
+        body: body.into(),
     })
     .unwrap();
     assert_eq!(decoded, event);
@@ -1144,7 +1157,7 @@ fn rejects_applied_events_with_invalid_binding_fields() {
     body[KEY_LEN + 48] = 5;
     let decoded = decode_applied(&Frame {
         kind: EVENT_APPLIED,
-        body,
+        body: body.into(),
     });
     assert!(decoded.is_err());
 }
@@ -1164,7 +1177,7 @@ fn decodes_a_tcp_hello_event_with_its_canonical_key_and_sni() {
 
     let hello = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body,
+        body: body.into(),
     })
     .unwrap();
 
@@ -1187,7 +1200,7 @@ fn decodes_the_wire_length_of_a_tcp_client_hello() {
 
     let hello = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body,
+        body: body.into(),
     })
     .unwrap();
     assert_eq!(hello.r2o_wire_len, Some(1275));
@@ -1205,7 +1218,7 @@ fn rejects_invalid_r2o_tls_record_lengths_and_trailing_bytes() {
     assert!(
         decode_hello(&Frame {
             kind: EVENT_HELLO,
-            body: short_record,
+            body: (short_record).into(),
         })
         .is_err()
     );
@@ -1221,7 +1234,7 @@ fn rejects_invalid_r2o_tls_record_lengths_and_trailing_bytes() {
     assert!(
         decode_hello(&Frame {
             kind: EVENT_HELLO,
-            body: trailing,
+            body: (trailing).into(),
         })
         .is_err()
     );
@@ -1242,7 +1255,7 @@ fn decodes_a_quic_initial_event_with_a_udp_key_and_quic_shape() {
 
     let hello = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body,
+        body: body.into(),
     })
     .unwrap();
 
@@ -1270,7 +1283,7 @@ fn событие_quic_initial_декодирует_исходный_снимо�
 
     let hello = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body,
+        body: body.into(),
     })
     .unwrap();
 
@@ -1293,7 +1306,7 @@ fn отвергает_снимок_quic_если_sni_не_совпадает_с_
     assert!(
         decode_hello(&Frame {
             kind: EVENT_HELLO,
-            body,
+            body: body.into(),
         })
         .is_err()
     );
@@ -1307,7 +1320,7 @@ fn accepts_legacy_hello_events_without_the_shape_extension() {
     body.push(0);
     let hello = decode_hello(&Frame {
         kind: EVENT_HELLO,
-        body,
+        body: body.into(),
     })
     .unwrap();
 
@@ -1325,7 +1338,7 @@ fn rejects_a_hello_event_with_a_truncated_host() {
     assert!(
         decode_hello(&Frame {
             kind: EVENT_HELLO,
-            body,
+            body: body.into(),
         })
         .is_err()
     );
@@ -1341,7 +1354,7 @@ fn rejects_a_hello_event_with_an_unknown_shape() {
     assert!(
         decode_hello(&Frame {
             kind: EVENT_HELLO,
-            body
+            body: body.into()
         })
         .is_err()
     );
@@ -1405,7 +1418,7 @@ fn decodes_r2o_http_response_context_and_measurements() {
 
     let decoded = decode_http_response(&Frame {
         kind: EVENT_HTTP_RESPONSE,
-        body,
+        body: body.into(),
     })
     .unwrap();
     assert_eq!(decoded, event);
@@ -1422,7 +1435,7 @@ fn rejects_http_response_events_with_invalid_outcome_or_truncated_context() {
     assert!(
         decode_http_response(&Frame {
             kind: EVENT_HTTP_RESPONSE,
-            body: body.clone(),
+            body: (body.clone()).into(),
         })
         .is_err()
     );
@@ -1431,7 +1444,7 @@ fn rejects_http_response_events_with_invalid_outcome_or_truncated_context() {
     assert!(
         decode_http_response(&Frame {
             kind: EVENT_HTTP_RESPONSE,
-            body,
+            body: body.into(),
         })
         .is_err()
     );

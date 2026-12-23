@@ -1314,6 +1314,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "allocator-api2",
+ "equivalent",
 ]
 
 [[package]]
@@ -2736,6 +2737,7 @@ dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "base64 0.22.1",
+ "bytes",
  "getrandom 0.2.17",
  "hkdf 0.12.4",
  "hmac 0.12.1",
@@ -2750,12 +2752,15 @@ dependencies = [
 name = "r2o-datapath"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "etherparse",
+ "hashbrown",
  "libc",
  "proptest",
  "r2o-core",
  "serde_json",
  "sha2 0.10.9",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -4222,6 +4227,12 @@ dependencies = [
  "libc",
  "rustix",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yasna"

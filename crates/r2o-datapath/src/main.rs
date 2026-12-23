@@ -9040,7 +9040,7 @@ mod app {
             let signal = r2o_tcp_rst_cut_signal_event(&packet_event);
             let frame = r2o_core::control::Frame {
                 kind: r2o_core::control::EVENT_R2O_TCP_RST_CUT,
-                body: signal.event_body().unwrap(),
+                body: (signal.event_body().unwrap()).into(),
             };
             assert_eq!(
                 r2o_core::control::decode_r2o_tcp_rst_cut_signal(&frame),
@@ -9063,7 +9063,7 @@ mod app {
             let mut sessions = TcpSessions::default();
             let valid = r2o_core::control::Frame {
                 kind: r2o_core::control::COMMAND_SET_TCP_STALL_BUDGETS,
-                body: vec![2, 0, 15, 0, 35],
+                body: (vec![2, 0, 15, 0, 35]).into(),
             };
             let ack = handle_control_command(&mut plans, &mut sessions, &valid);
             assert!(ack.ok);
@@ -9071,7 +9071,7 @@ mod app {
 
             let invalid = r2o_core::control::Frame {
                 kind: r2o_core::control::COMMAND_SET_TCP_STALL_BUDGETS,
-                body: vec![1, 0, 0],
+                body: (vec![1, 0, 0]).into(),
             };
             let ack = handle_control_command(&mut plans, &mut sessions, &invalid);
             assert!(!ack.ok);
@@ -10876,13 +10876,16 @@ mod app {
             );
             let cached_arm = r2o_core::control::Frame {
                 kind: r2o_core::control::COMMAND_ARM_SHAPE,
-                body: vec![7, b'_', b'_', b'S', b'N', b'I', b'_', b'_', 6, 4],
+                body: (vec![7, b'_', b'_', b'S', b'N', b'I', b'_', b'_', 6, 4]).into(),
             };
             let (cached_ack, cached_body) = control.as_mut().unwrap().arm_client_shape(&cached_arm);
             assert!(cached_ack.ok);
             assert_eq!(
                 cached_body,
-                Some((r2o_core::control::EVENT_CLIENT_SHAPE, captured_shape.body))
+                Some((
+                    r2o_core::control::EVENT_CLIENT_SHAPE,
+                    captured_shape.body.to_vec(),
+                ))
             );
             for reader in [&mut controller, &mut browser_capture] {
                 let frame = r2o_core::control::read_frame(reader).unwrap();
@@ -11592,7 +11595,7 @@ mod app {
                 plans
                     .handle(&Frame {
                         kind: COMMAND_SET_NAME,
-                        body,
+                        body: body.into(),
                     })
                     .ok
             );
