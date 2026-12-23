@@ -174,8 +174,8 @@ impl MetaTraffic {
                     return None;
                 }
                 Some(DiscoveryTarget {
-                    host,
-                    endpoint: SocketAddr::new(ip, 443).to_string(),
+                    host: host.into(),
+                    endpoint: SocketAddr::new(ip, 443).to_string().into(),
                     family,
                     shape: SHAPE_MODERN,
                     tcp_profile: 0,

@@ -1,4 +1,7 @@
 use crate::engine::WirePacket;
+use r2o_core::capacity::{
+    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_hash_map, maintain_vec,
+};
 use r2o_core::packet::PacketView;
 use std::collections::HashMap;
 use std::io;
@@ -78,6 +81,9 @@ pub struct ScheduledQueue {
     next_order: u64,
     next_batch: u64,
     refusals: u64,
+    entries_release: CapacityRelease,
+    flows_release: CapacityRelease,
+    reservations_release: CapacityRelease,
 }
 
 impl ScheduledQueue {
@@ -103,6 +109,9 @@ impl ScheduledQueue {
             next_order: 0,
             next_batch: 1,
             refusals: 0,
+            entries_release: CapacityRelease::default(),
+            flows_release: CapacityRelease::default(),
+            reservations_release: CapacityRelease::default(),
         })
     }
 
@@ -380,6 +389,31 @@ impl ScheduledQueue {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Адаптивно освободить избыточную ёмкость очереди и индексов после пиков.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        maintain_vec(
+            &mut self.entries,
+            &mut self.entries_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_hash_map(
+            &mut self.flows,
+            &mut self.flows_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_hash_map(
+            &mut self.reservations,
+            &mut self.reservations_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
     }
 
     fn cancel_flow(&mut self, key: FlowKey) {

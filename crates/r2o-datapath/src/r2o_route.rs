@@ -1,6 +1,7 @@
 //! Сопоставление меток маршрутизации и выходных интерфейсов для потоков R2O.
 
 use r2o_core::addr::Address;
+use r2o_core::capacity::{CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_hash_map};
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1308,6 +1309,7 @@ impl R2oRouteFlowKey {
 #[derive(Clone, Debug)]
 pub struct R2oRoutedFlows {
     flows: HashMap<R2oRouteFlowKey, Instant>,
+    release: CapacityRelease,
     next_expire: Instant,
     /// C `s->routed_flows`: кумулятивное число впервые помеченных потоков.
     routed_flows: u64,
@@ -1317,6 +1319,7 @@ impl Default for R2oRoutedFlows {
     fn default() -> Self {
         Self {
             flows: HashMap::with_capacity(R2O_ROUTE_FLOW_CAPACITY),
+            release: CapacityRelease::default(),
             next_expire: Instant::now(),
             routed_flows: 0,
         }
@@ -1328,6 +1331,7 @@ impl R2oRoutedFlows {
         // Полная таблица нужна только при наличии соответствующих потоков.
         Self {
             flows: HashMap::new(),
+            release: CapacityRelease::default(),
             next_expire: Instant::now(),
             routed_flows: 0,
         }
@@ -1346,6 +1350,17 @@ impl R2oRoutedFlows {
 
     pub fn capacity(&self) -> usize {
         self.flows.capacity()
+    }
+
+    /// Адаптивно сжать таблицу промаркированных потоков после пиков.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        maintain_hash_map(
+            &mut self.flows,
+            &mut self.release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
     }
 
     pub fn r2o_forget_packet(&mut self, packet: &[u8]) {

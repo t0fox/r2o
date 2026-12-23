@@ -103,6 +103,9 @@ impl CfDomainPool {
             .expect("повреждена блокировка ограничения частоты Cloudflare");
         rate_limits
             .retain(|_, state| now.saturating_duration_since(state.until) < RATE_LIMIT_HISTORY);
+        if rate_limits.is_empty() {
+            rate_limits.shrink_to(0);
+        }
         if rate_limits.len() == RATE_LIMIT_CAPACITY
             && !rate_limits.contains_key(domain)
             && let Some(oldest) = rate_limits

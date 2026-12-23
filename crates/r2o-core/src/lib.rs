@@ -1,4 +1,5 @@
 pub mod addr;
+pub mod capacity;
 pub mod cidr;
 pub mod control;
 pub mod cpu;
@@ -31,3 +32,4 @@ pub mod meta;
 pub mod process_diagnostics;
 
 pub mod raw_flow;
+pub mod slab_map;

@@ -144,7 +144,7 @@ fn learning_deduplicates_hosts_builds_groups_and_keeps_member_exceptions_local()
 
     let clean = r2o_controller::catalog::DomainObservation {
         name: "clean.googlevideo.com".into(),
-        plan_id: String::new(),
+        plan_id: Default::default(),
         key: key.clone(),
         evidence: 2,
         at: 101,
@@ -294,7 +294,7 @@ fn capacity_reenable_reuses_the_room_opened_by_dropping_old_votes() {
     for index in 0..253 {
         state
             .learn(r2o_controller::catalog::DomainObservation {
-                name: format!("f{index}.other.example.com"),
+                name: format!("f{index}.other.example.com").into(),
                 plan_id: "plan-q".into(),
                 key: key.clone(),
                 evidence: 4,
@@ -312,7 +312,7 @@ fn capacity_reenable_reuses_the_room_opened_by_dropping_old_votes() {
         state
             .learn(r2o_controller::catalog::DomainObservation {
                 name: "clean.googlevideo.com".into(),
-                plan_id: String::new(),
+                plan_id: Default::default(),
                 key: key.clone(),
                 evidence: 2,
                 at: 200,

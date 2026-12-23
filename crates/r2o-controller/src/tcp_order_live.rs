@@ -93,7 +93,7 @@ fn tcp_order_nfq_lifecycle() {
             assert_eq!(stream.local_addr().unwrap().ip().to_string(), "203.0.113.2");
         }
         let options = r2o_controller::fetch::FetchOptions {
-            name: target.host,
+            name: target.host.to_string(),
             ip: Some(destination.ip()),
             port: destination.port(),
             path: "/".into(),

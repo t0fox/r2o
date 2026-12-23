@@ -13,9 +13,12 @@ aes = "0.8.4"
 aes-gcm = "0.10.3"
 base64 = "0.22"
 bytes = "1"
+compact_str = { version = "0.10.0", default-features = false, features = ["std"] }
 getrandom = "0.2.17"
 hkdf = "0.12.4"
 sha2 = "0.10.9"
+smallvec = { version = "1.15.2", default-features = false }
+thin-vec = { version = "0.2.21", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

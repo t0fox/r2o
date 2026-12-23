@@ -5,6 +5,9 @@ use crate::capture::{
     tcp_http_hello_from_bytes,
 };
 use r2o_core::addr::Address;
+use r2o_core::capacity::{
+    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_vec, maintain_vec_deque,
+};
 use r2o_core::control::{AppliedEvent, BindingContext, HttpPortalEvent, HttpResponseEvent};
 use r2o_core::packet::{PacketView, TcpSegmentView};
 use std::collections::VecDeque;
@@ -243,9 +246,70 @@ pub struct HoldTable {
     observe_releases: Vec<Vec<u8>>,
     keep_record_originals: bool,
     record_originals: Vec<Vec<u8>>,
+    syns_release: CapacityRelease,
+    http_release: CapacityRelease,
+    slots_release: CapacityRelease,
+    diagnostics_release: CapacityRelease,
+    owned_release: CapacityRelease,
+    observe_release: CapacityRelease,
+    record_release: CapacityRelease,
 }
 
 impl HoldTable {
+    /// Адаптивно освободить избыточную ёмкость удерживаемых буферов.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        self.capture.expire(now);
+        maintain_vec(
+            &mut self.syns,
+            &mut self.syns_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_vec(
+            &mut self.http_requests,
+            &mut self.http_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_vec(
+            &mut self.slots,
+            &mut self.slots_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_vec_deque(
+            &mut self.incomplete_diagnostics,
+            &mut self.diagnostics_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
+        maintain_vec(
+            &mut self.owned_releases,
+            &mut self.owned_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_vec(
+            &mut self.observe_releases,
+            &mut self.observe_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_vec(
+            &mut self.record_originals,
+            &mut self.record_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+    }
+
     pub fn keep_tls_record_originals(&mut self, keep: bool) {
         self.keep_record_originals = keep;
     }
@@ -4419,5 +4483,30 @@ mod tests {
             vec![vec![1, 2], vec![3, 4], vec![5, 6]]
         );
         assert_eq!(hold.r2o_take_owned_releases(), vec![vec![3, 4]]);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::HoldOptions>(), 16);
+            assert_eq!(std::mem::align_of::<super::HoldOptions>(), 8);
+            assert_eq!(std::mem::size_of::<super::SynAnchor>(), 216);
+            assert_eq!(std::mem::align_of::<super::SynAnchor>(), 8);
+            assert_eq!(std::mem::size_of::<super::Endpoint>(), 20);
+            assert_eq!(std::mem::align_of::<super::Endpoint>(), 2);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::HoldOptions>(), 16);
+            assert_eq!(std::mem::align_of::<super::HoldOptions>(), 4);
+            assert_eq!(std::mem::size_of::<super::SynAnchor>(), 200);
+            assert_eq!(std::mem::align_of::<super::SynAnchor>(), 4);
+            assert_eq!(std::mem::size_of::<super::Endpoint>(), 20);
+            assert_eq!(std::mem::align_of::<super::Endpoint>(), 2);
+        }
     }
 }

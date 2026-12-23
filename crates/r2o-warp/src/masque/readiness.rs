@@ -11,6 +11,7 @@ use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 const CAPACITY: usize = 32;
+const IDLE_SHRINK_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(super) struct Worker {
     inbox: Arc<Inbox>,
@@ -27,6 +28,8 @@ struct Inbox {
 struct Incoming {
     packets: VecDeque<Packet>,
     error: Option<io::Error>,
+    /// Момент опустошения очереди для отложенного возврата памяти.
+    empty_since: Option<Instant>,
 }
 
 struct Packet {
@@ -164,8 +167,9 @@ impl Inbox {
         Ok(Self {
             event,
             incoming: Mutex::new(Incoming {
-                packets: VecDeque::with_capacity(CAPACITY),
+                packets: VecDeque::new(),
                 error: None,
+                empty_since: Some(Instant::now()),
             }),
         })
     }
@@ -179,6 +183,13 @@ impl Inbox {
             return Ok(());
         }
         if incoming.packets.is_empty() {
+            if incoming
+                .empty_since
+                .is_some_and(|since| since.elapsed() >= IDLE_SHRINK_AFTER)
+            {
+                incoming.packets.shrink_to(0);
+            }
+            incoming.empty_since = None;
             self.wake()?;
         }
         incoming.packets.push_back(Packet::new(bytes));
@@ -206,6 +217,7 @@ impl Inbox {
             // Дескриптор готов, пока в очереди есть пакеты или ошибка.
             if incoming.packets.is_empty() {
                 (&self.event).read_exact(&mut [0; 8])?;
+                incoming.empty_since = Some(Instant::now());
             }
             if packet.len <= buffer.len() {
                 buffer[..packet.len].copy_from_slice(packet.bytes());

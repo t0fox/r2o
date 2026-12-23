@@ -151,7 +151,7 @@ pub fn save_confirmed(catalog: &mut Catalog, report: Report, now: i64) -> Result
                 }
             }
             catalog.boxes.push(BoxRecord {
-                id: box_id.clone(),
+                id: box_id.as_str().into(),
                 created: now,
                 updated: now,
                 ..BoxRecord::default()
@@ -190,7 +190,7 @@ pub fn save_confirmed(catalog: &mut Catalog, report: Report, now: i64) -> Result
         &endpoint.to_string(),
         None,
     )?;
-    catalog.boxes[index].bindings[0].raw_profile = profile_text;
+    catalog.boxes[index].bindings[0].raw_profile = profile_text.into();
     Ok(())
 }
 

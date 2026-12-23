@@ -1,6 +1,7 @@
 use crate::engine::validate_runtime_plan;
 use crate::r2o_udp_hold::R2oUdpHoldBatch;
 use bytes::{Buf, Bytes, BytesMut};
+use compact_str::CompactString;
 use hashbrown::{Equivalent, HashMap as HashBrownMap, HashSet as HashBrownSet};
 use r2o_core::addr::Address;
 use r2o_core::control::{
@@ -103,7 +104,7 @@ const MAX_INITIAL_HTTPS_DIRECT: usize = 256;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct NamePlanKey {
-    host: String,
+    host: CompactString,
     family: u8,
     shape: u8,
 }
@@ -178,7 +179,7 @@ struct VoiceProbeKey {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct SuffixPlanKey {
-    suffix: String,
+    suffix: CompactString,
     transport: u8,
     family: u8,
     shape: u8,
@@ -186,7 +187,7 @@ struct SuffixPlanKey {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DomainBypassKey {
-    name: String,
+    name: CompactString,
     transport: u8,
     family: u8,
     shape: u8,
@@ -219,7 +220,7 @@ impl Equivalent<DomainBypassKey> for DomainBypassRef<'_> {
 }
 
 struct DirectHttpsName {
-    name: String,
+    name: CompactString,
     expires: Instant,
 }
 
@@ -1329,7 +1330,7 @@ impl NamePlans {
         };
         let plan_id = plan_wire_id(&body[fields_end..])?;
         let key = NamePlanKey {
-            host,
+            host: host.into(),
             family,
             shape,
         };
@@ -1371,7 +1372,7 @@ impl NamePlans {
         let host = canonical_probe_name(&body[1..1 + name_len], shape, family)?;
         let key = NameProbeKey {
             name: NamePlanKey {
-                host,
+                host: host.into(),
                 family,
                 shape,
             },
@@ -2012,7 +2013,7 @@ impl NamePlans {
                 .probes
                 .get(&NameProbeKey {
                     name: NamePlanKey {
-                        host: endpoint.to_string(),
+                        host: endpoint.to_string().into(),
                         family: if endpoint.is_ipv4() { 4 } else { 6 },
                         shape: 0,
                     },
@@ -2486,7 +2487,7 @@ impl NamePlans {
             return (false, control::ACK_BAD_ARGS);
         };
         let key = NamePlanKey {
-            host,
+            host: host.into(),
             family,
             shape,
         };
@@ -2814,7 +2815,7 @@ impl NamePlans {
             return (false, control::ACK_BAD_PLAN);
         }
         let key = SuffixPlanKey {
-            suffix,
+            suffix: suffix.into(),
             transport: plan.transport,
             family,
             shape,
@@ -2860,7 +2861,7 @@ impl NamePlans {
             return (false, control::ACK_BAD_ARGS);
         }
         let key = DomainBypassKey {
-            name,
+            name: name.into(),
             transport,
             family,
             shape,
@@ -2929,7 +2930,7 @@ impl NamePlans {
             return (false, control::ACK_NO_ROOM);
         }
         names.push(DirectHttpsName {
-            name,
+            name: name.into(),
             expires: now + lease,
         });
         (true, control::ACK_OK)
@@ -2964,14 +2965,14 @@ impl NamePlans {
         }
         if suffix {
             self.remove_suffix_key(&SuffixPlanKey {
-                suffix: name,
+                suffix: name.into(),
                 transport,
                 family,
                 shape,
             });
         } else {
             self.domain_bypasses.remove(&DomainBypassKey {
-                name,
+                name: name.into(),
                 transport,
                 family,
                 shape,
@@ -3061,7 +3062,7 @@ impl NamePlans {
         }
         let key = NameProbeKey {
             name: NamePlanKey {
-                host,
+                host: host.into(),
                 family,
                 shape,
             },
@@ -3520,7 +3521,7 @@ impl NamePlans {
         }
         let key = NameProbeKey {
             name: NamePlanKey {
-                host,
+                host: host.into(),
                 family,
                 shape,
             },
@@ -3552,7 +3553,7 @@ impl NamePlans {
             return (false, control::ACK_BAD_ARGS);
         }
         self.remove_exact_name(&NamePlanKey {
-            host,
+            host: host.into(),
             family,
             shape,
         });
@@ -3599,7 +3600,7 @@ impl NamePlans {
             return (true, control::ACK_OK);
         }
         let key = NamePlanKey {
-            host,
+            host: host.into(),
             family: binding.family,
             shape: binding.shape,
         };
@@ -3780,7 +3781,7 @@ impl NamePlans {
                         .cloned();
                 }
                 found = Some(NamePlanKey {
-                    host: host.to_owned(),
+                    host: host.to_owned().into(),
                     family,
                     shape,
                 });
@@ -3923,7 +3924,7 @@ impl NamePlans {
             return None;
         }
         let mut key = NamePlanKey {
-            host: control::dns_tcp_plan_key(endpoint, sni)?,
+            host: control::dns_tcp_plan_key(endpoint, sni)?.into(),
             family: if endpoint.is_ipv4() { 4 } else { 6 },
             shape,
         };
@@ -4000,7 +4001,7 @@ impl NamePlans {
             return None;
         };
         let key = NamePlanKey {
-            host,
+            host: host.into(),
             family: if endpoint.is_ipv4() { 4 } else { 6 },
             shape: SHAPE_QUIC,
         };
@@ -7108,7 +7109,7 @@ mod tests {
         for round in 0..64u8 {
             let host = format!("owner{round}.example");
             let key = NamePlanKey {
-                host: host.clone(),
+                host: host.clone().into(),
                 family: 4,
                 shape: SHAPE_MODERN,
             };
@@ -9888,7 +9889,7 @@ mod tests {
         let binding = set_ack.binding_context.expect("HTTP binding context");
         let installed_revision = plans.revision();
         let key = NamePlanKey {
-            host: host.to_owned(),
+            host: host.to_owned().into(),
             family: 4,
             shape: SHAPE_HTTP,
         };
@@ -10077,7 +10078,7 @@ mod tests {
             let lease = plans
                 .dns_plans
                 .get_mut(&super::NamePlanKey {
-                    host: ip_only,
+                    host: ip_only.into(),
                     family,
                     shape: SHAPE_MODERN,
                 })

@@ -46,8 +46,8 @@ fn main() {
         };
         key.probe_path = "/".into();
         observations.push(DomainObservation {
-            name: format!("h{index}.example.org"),
-            plan_id: format!("p{}", index / 32),
+            name: format!("h{index}.example.org").into(),
+            plan_id: format!("p{}", index / 32).into(),
             key,
             evidence: 1,
             at: 1_700_000_000 + i64::from(index),

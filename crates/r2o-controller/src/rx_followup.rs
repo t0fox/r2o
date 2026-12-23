@@ -261,7 +261,7 @@ impl Followups {
                         client: slot.origin.client,
                         planned: flow.planned,
                         options: FetchOptions {
-                            name: target.host.clone(),
+                            name: target.host.to_string(),
                             ip: Some(peer.ip()),
                             port: peer.port(),
                             path: "/".into(),

@@ -323,13 +323,13 @@ pub struct LiveAreaState {
 impl From<&DomainGroup> for LiveGroupKey {
     fn from(group: &DomainGroup) -> Self {
         Self {
-            suffix: group.suffix.clone(),
-            plan_id: group.plan_id.clone(),
+            suffix: group.suffix.to_string(),
+            plan_id: group.plan_id.to_string(),
             transport: group.key.transport,
             family: group.key.family,
             shape: group.key.shape,
-            probe_path: group.key.probe_path.clone(),
-            ech_origin: group.key.ech_origin.clone(),
+            probe_path: group.key.probe_path.to_string(),
+            ech_origin: group.key.ech_origin.to_string(),
             network_id: group.key.network_id,
             client_profile: group.key.client_profile,
         }
@@ -658,7 +658,7 @@ fn live_groups(
         }
         state.groups.iter().map(|group| {
             let evidence = state.observations.iter().filter(|observation| group_evidence(group, observation))
-                .map(|observation| Value::String(observation.name.clone())).collect::<Vec<_>>();
+                .map(|observation| Value::String(observation.name.to_string())).collect::<Vec<_>>();
             let exceptions = state.observations.iter().filter(|observation| group_exception(catalog, group, observation))
                 .map(|observation| json!({
                     "name": observation.name,
@@ -2491,9 +2491,9 @@ mod tests {
         assert_eq!(live["diagnostics"]["events"], 1);
 
         let mut changed = catalog.clone();
-        changed.boxes[0].plans[0]
-            .text
-            .push_str("payload-pad64 2 172 15\n");
+        let mut changed_text = changed.boxes[0].plans[0].text.to_string();
+        changed_text.push_str("payload-pad64 2 172 15\n");
+        changed.boxes[0].plans[0].text = changed_text.into();
         let changed = recipes_snapshot(&changed, &outcomes, now + 1);
         assert_eq!(changed["rows"][0]["state"], "plan_changed");
         assert_eq!(changed["rows"][0]["family"], "measured_split");
@@ -2665,7 +2665,7 @@ mod tests {
             family: 4,
             shape: 1,
             probe_path: "/".into(),
-            ech_origin: String::new(),
+            ech_origin: Default::default(),
             ..Default::default()
         };
         let group = DomainGroup {
@@ -2840,7 +2840,7 @@ mod tests {
             family: 4,
             shape: 1,
             probe_path: "/".into(),
-            ech_origin: String::new(),
+            ech_origin: Default::default(),
             ..Default::default()
         };
         let group = DomainGroup {
@@ -2987,8 +2987,8 @@ mod tests {
             transport: 6,
             family: 4,
             shape: 1,
-            probe_path: String::new(),
-            ech_origin: String::new(),
+            probe_path: Default::default(),
+            ech_origin: Default::default(),
             ..Default::default()
         };
         let catalog = |plan_enabled: bool| Catalog {
@@ -3911,8 +3911,8 @@ mod tests {
             transport: 6,
             family: 4,
             shape: 1,
-            probe_path: String::new(),
-            ech_origin: String::new(),
+            probe_path: Default::default(),
+            ech_origin: Default::default(),
             ..Default::default()
         };
         let catalog = Catalog {
@@ -4410,8 +4410,8 @@ mod tests {
                 transport: 6,
                 family: 4,
                 shape: 1,
-                probe_path: String::new(),
-                ech_origin: String::new(),
+                probe_path: Default::default(),
+                ech_origin: Default::default(),
                 ..Default::default()
             };
             catalog.domain_state = Some(DomainState {

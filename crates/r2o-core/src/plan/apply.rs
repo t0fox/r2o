@@ -2,6 +2,7 @@ use super::{
     Fake, ORDER_REVERSE, PLACE_AFTER, PLACE_BEFORE, PLACE_BETWEEN, POISON_MD5, PROTO_HTTP, Plan,
     Poison, SeqOverlay, WIRE_BATCH_MAX, WIRE_TCP_TEMPLATE,
 };
+use smallvec::SmallVec;
 use std::error::Error;
 use std::fmt;
 
@@ -563,7 +564,7 @@ impl Plan {
                 },
             ));
         }
-        let points = if recipe {
+        let points: SmallVec<[usize; 8]> = if recipe {
             recipe_split_points(self, input, sni.as_ref().expect("SNI проверен выше"))?
         } else {
             self.splits
@@ -837,7 +838,7 @@ impl Plan {
             return Ok(());
         }
         let mut chunk_count = 0usize;
-        let mut limits = Vec::new();
+        let mut limits: SmallVec<[usize; 8]> = SmallVec::new();
         limits
             .try_reserve_exact(emits.len())
             .map_err(|_| ApplyError::new("out-of-memory", "нет памяти на нарезку посылок"))?;
@@ -1039,8 +1040,8 @@ fn recipe_split_points(
     plan: &Plan,
     input: &PacketInput<'_>,
     sni: &std::ops::Range<usize>,
-) -> Result<Vec<usize>, ApplyError> {
-    let mut points = Vec::new();
+) -> Result<SmallVec<[usize; 8]>, ApplyError> {
+    let mut points = SmallVec::new();
     points
         .try_reserve_exact(plan.splits.len())
         .map_err(|_| ApplyError::new("out-of-memory", "нет памяти на разрезы рецепта"))?;
@@ -1121,8 +1122,8 @@ fn anchor_offset(input: &PacketInput<'_>, anchor: u16) -> Result<usize, ApplyErr
     }
 }
 
-fn split_points(plan: &Plan, input: &PacketInput<'_>) -> Result<Vec<usize>, ApplyError> {
-    let mut points = Vec::new();
+fn split_points(plan: &Plan, input: &PacketInput<'_>) -> Result<SmallVec<[usize; 8]>, ApplyError> {
+    let mut points = SmallVec::new();
     points
         .try_reserve_exact(plan.splits.len())
         .map_err(|_| ApplyError::new("out-of-memory", "нет памяти на разрезы плана"))?;
@@ -1139,7 +1140,7 @@ fn split_points(plan: &Plan, input: &PacketInput<'_>) -> Result<Vec<usize>, Appl
 }
 
 fn reverse_payload_emissions(emits: &mut [Emission]) {
-    let mut payload_indexes: Vec<usize> = emits
+    let mut payload_indexes: SmallVec<[usize; 8]> = emits
         .iter()
         .enumerate()
         .filter_map(|(index, emit)| (emit.kind == EmitKind::Payload).then_some(index))

@@ -38,7 +38,7 @@ impl Target {
         }
         r2o_controller::domain::registrable_domain(&target.host)?;
         Some(Self {
-            name: target.host,
+            name: target.host.to_string(),
             endpoint,
             shape,
         })

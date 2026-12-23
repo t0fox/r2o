@@ -10,8 +10,14 @@ use crate::netlink::{
     R2O_NF_INET_LOCAL_IN, R2O_NF_INET_LOCAL_OUT, R2O_NF_INET_POST_ROUTING, R2O_NF_INET_PRE_ROUTING,
 };
 use r2o_core::addr::Address;
+use r2o_core::capacity::{
+    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_hash_map, maintain_slab_map,
+    maintain_vec_deque,
+};
 use r2o_core::control::{KEY_LEN, R2oQuicSuspectEvent};
 use r2o_core::packet::PacketView;
+use r2o_core::slab_map::SlabMap;
+use smallvec::SmallVec;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -86,31 +92,37 @@ impl FlowKey {
     }
 }
 
+bitflags::bitflags! {
+    /// Признаки состояния QUIC-потока.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct QuicFlowFlags: u8 {
+        const CLIENT_IS_LOW = 1 << 0;
+        const CONNTRACK_HIDDEN = 1 << 1;
+        const SHORT_REPLY = 1 << 2;
+        const QUIC_STALL_EXCLUDED = 1 << 3;
+        const EXCHANGE_TOLD = 1 << 4;
+        const SUSPECTED = 1 << 5;
+        const PLAN_APPLIED = 1 << 6;
+    }
+}
+
 struct FlowState {
     client: Endpoint,
     server: Endpoint,
-    client_is_low: bool,
     first_initial: Instant,
     last_forward: Instant,
     last_reverse: Option<Instant>,
+    last_seen: Instant,
     #[cfg(target_os = "linux")]
-    reverse_packets: u32,
-    #[cfg(target_os = "linux")]
-    conntrack_hidden: bool,
-    short_reply: bool,
+    last_retry: Option<Instant>,
     #[cfg(target_os = "linux")]
     first_response_rtt: Option<Duration>,
     #[cfg(target_os = "linux")]
     conntrack_mark: Option<Box<R2oConntrackBaseline>>,
     #[cfg(target_os = "linux")]
-    last_retry: Option<Instant>,
-    #[cfg(target_os = "linux")]
-    quic_stall_excluded: bool,
-    last_seen: Instant,
+    reverse_packets: u32,
     forward_after_initial: u32,
-    exchange_told: bool,
-    suspected: bool,
-    plan_applied: bool,
+    flags: QuicFlowFlags,
 }
 
 /// Событие UDP-обмена или протокольного подтверждения для журнала.
@@ -140,7 +152,7 @@ struct InitialDatagram {
 
 /// Ограниченное состояние для наблюдения за повторами QUIC Initial без ответа.
 pub struct R2oQuicSessions {
-    flows: HashMap<FlowKey, FlowState>,
+    flows: SlabMap<FlowKey, FlowState>,
     initial_ring: VecDeque<InitialDatagram>,
     hello_reported: HashMap<FlowKey, Instant>,
     /// Имя уже отдано событием HELLO (C `fl->saw_hello`). Отдельно от
@@ -156,6 +168,13 @@ pub struct R2oQuicSessions {
     /// только для named).
     empty_reported: HashMap<FlowKey, Instant>,
     udp_exchange_events: VecDeque<R2oUdpExchangeEvent>,
+    flows_release: CapacityRelease,
+    hello_release: CapacityRelease,
+    named_release: CapacityRelease,
+    empty_release: CapacityRelease,
+    probe_release: CapacityRelease,
+    ring_release: CapacityRelease,
+    events_release: CapacityRelease,
     flow_limit: usize,
     r2o_idle_timeout: Duration,
     /// C `init_ring_add`: датаграмма принята в кольцо Initial.
@@ -178,7 +197,60 @@ impl R2oQuicSessions {
     }
 
     pub fn diagnostic_slot_bytes(&self) -> usize {
-        crate::diagnostic_map_slot_bytes(&self.flows)
+        self.flows.allocated_bytes()
+    }
+
+    /// Адаптивно освободить избыточную ёмкость QUIC-таблиц после пиков.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        maintain_slab_map(
+            &mut self.flows,
+            &mut self.flows_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_hash_map(
+            &mut self.hello_reported,
+            &mut self.hello_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
+        maintain_hash_map(
+            &mut self.named_reported,
+            &mut self.named_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
+        maintain_hash_map(
+            &mut self.empty_reported,
+            &mut self.empty_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
+        maintain_hash_map(
+            &mut self.probe_ring,
+            &mut self.probe_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
+        maintain_vec_deque(
+            &mut self.initial_ring,
+            &mut self.ring_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
+        maintain_vec_deque(
+            &mut self.udp_exchange_events,
+            &mut self.events_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
     }
 
     /// Создать состояние с тем же пределом потоков, что и у UDP-таблицы.
@@ -187,13 +259,20 @@ impl R2oQuicSessions {
     ) -> Result<Self, std::collections::TryReserveError> {
         let flow_limit = flow_capacity.limit();
         Ok(Self {
-            flows: HashMap::new(),
+            flows: SlabMap::new(),
             initial_ring: VecDeque::new(),
             hello_reported: HashMap::new(),
             named_reported: HashMap::new(),
             probe_ring: HashMap::new(),
             empty_reported: HashMap::new(),
             udp_exchange_events: VecDeque::new(),
+            flows_release: CapacityRelease::default(),
+            hello_release: CapacityRelease::default(),
+            named_release: CapacityRelease::default(),
+            empty_release: CapacityRelease::default(),
+            probe_release: CapacityRelease::default(),
+            ring_release: CapacityRelease::default(),
+            events_release: CapacityRelease::default(),
             flow_limit,
             r2o_idle_timeout: QUIC_IDLE,
             init_ring_done: 0,
@@ -257,7 +336,7 @@ impl R2oQuicSessions {
     /// C `init_ring_pack` (`session.c:253-283`): датаграммы потока с тем же
     /// DCID от самой старой к новой, не больше `MAX_INITIAL_DATAGRAMS`.
     /// Версия не входит в ключ: C хранит только DCID.
-    fn r2o_initial_flight(&self, key: &FlowKey, dcid: &[u8]) -> Vec<&[u8]> {
+    fn r2o_initial_flight(&self, key: &FlowKey, dcid: &[u8]) -> SmallVec<[&[u8]; 4]> {
         self.initial_ring
             .iter()
             .filter(|entry| entry.key == *key && entry.dcid == dcid)
@@ -581,7 +660,7 @@ impl R2oQuicSessions {
         let Some(flow) = self.flows.get_mut(&key) else {
             return false;
         };
-        flow.plan_applied = true;
+        flow.flags.insert(QuicFlowFlags::PLAN_APPLIED);
         true
     }
 
@@ -627,37 +706,37 @@ impl R2oQuicSessions {
             if first_initial && self.flows.try_reserve(1).is_err() {
                 return;
             }
-            let flow = self.flows.entry(key).or_insert_with(|| FlowState {
-                client: source,
-                server: destination,
-                client_is_low,
-                first_initial: now,
-                last_forward: now,
-                last_reverse: None,
-                #[cfg(target_os = "linux")]
-                reverse_packets: 0,
-                #[cfg(target_os = "linux")]
-                conntrack_hidden: false,
-                short_reply: false,
-                #[cfg(target_os = "linux")]
-                first_response_rtt: None,
-                #[cfg(target_os = "linux")]
-                conntrack_mark: None,
-                #[cfg(target_os = "linux")]
-                last_retry: None,
-                #[cfg(target_os = "linux")]
-                quic_stall_excluded: false,
-                last_seen: now,
-                forward_after_initial: 0,
-                exchange_told: false,
-                suspected: false,
-                plan_applied: false,
-            });
-            if !first_initial {
+            if first_initial {
+                self.flows.insert(
+                    key,
+                    FlowState {
+                        client: source,
+                        server: destination,
+                        first_initial: now,
+                        last_forward: now,
+                        last_reverse: None,
+                        last_seen: now,
+                        #[cfg(target_os = "linux")]
+                        last_retry: None,
+                        #[cfg(target_os = "linux")]
+                        first_response_rtt: None,
+                        #[cfg(target_os = "linux")]
+                        conntrack_mark: None,
+                        #[cfg(target_os = "linux")]
+                        reverse_packets: 0,
+                        forward_after_initial: 0,
+                        flags: if client_is_low {
+                            QuicFlowFlags::CLIENT_IS_LOW
+                        } else {
+                            QuicFlowFlags::empty()
+                        },
+                    },
+                );
+            } else if let Some(flow) = self.flows.get_mut(&key) {
                 flow.forward_after_initial = flow.forward_after_initial.saturating_add(1);
+                flow.last_forward = now;
+                flow.last_seen = now;
             }
-            flow.last_forward = now;
-            flow.last_seen = now;
             return;
         }
 
@@ -673,13 +752,13 @@ impl R2oQuicSessions {
             if r2o_core::stun::is_binding_request(payload)
                 || r2o_core::stun::is_discord_ip_discovery_request(payload)
             {
-                flow.quic_stall_excluded = true;
+                flow.flags.insert(QuicFlowFlags::QUIC_STALL_EXCLUDED);
             }
             flow.forward_after_initial = flow.forward_after_initial.saturating_add(1);
             flow.last_forward = now;
         } else if source == flow.server && destination == flow.client {
-            if flow.last_reverse.is_none() && !flow.exchange_told {
-                flow.exchange_told = true;
+            if flow.last_reverse.is_none() && !flow.flags.contains(QuicFlowFlags::EXCHANGE_TOLD) {
+                flow.flags.insert(QuicFlowFlags::EXCHANGE_TOLD);
                 if self.udp_exchange_events.len() < self.flow_limit
                     && self.udp_exchange_events.try_reserve(1).is_ok()
                 {
@@ -699,8 +778,9 @@ impl R2oQuicSessions {
                 flow.reverse_packets = flow.reverse_packets.saturating_add(1);
             }
             // Short header after the handshake signals progress, even for an ACK-only packet.
-            flow.short_reply |=
-                flow.last_reverse.is_some() && payload.len() >= 21 && payload[0] & 0xc0 == 0x40;
+            if flow.last_reverse.is_some() && payload.len() >= 21 && payload[0] & 0xc0 == 0x40 {
+                flow.flags.insert(QuicFlowFlags::SHORT_REPLY);
+            }
             flow.last_reverse = Some(now);
         } else {
             return;
@@ -750,7 +830,7 @@ impl R2oQuicSessions {
         self.flows
             .get(&key)
             .map(|flow| {
-                if source_is_low == flow.client_is_low {
+                if source_is_low == flow.flags.contains(QuicFlowFlags::CLIENT_IS_LOW) {
                     R2O_NF_INET_LOCAL_OUT
                 } else {
                     R2O_NF_INET_LOCAL_IN
@@ -764,13 +844,19 @@ impl R2oQuicSessions {
     pub fn sweep(&mut self, now: Instant, reverse_queue_visible: bool) -> Vec<R2oQuicSuspectEvent> {
         let mut events = Vec::new();
         if reverse_queue_visible {
-            for (key, flow) in &mut self.flows {
+            let keys: Vec<FlowKey> = self.flows.keys().copied().collect();
+            for key in keys {
+                let Some(flow) = self.flows.get_mut(&key) else {
+                    continue;
+                };
                 #[cfg(target_os = "linux")]
-                if flow.conntrack_hidden || flow.quic_stall_excluded {
+                if flow.flags.contains(QuicFlowFlags::CONNTRACK_HIDDEN)
+                    || flow.flags.contains(QuicFlowFlags::QUIC_STALL_EXCLUDED)
+                {
                     continue;
                 }
-                if flow.suspected
-                    || flow.short_reply
+                if flow.flags.contains(QuicFlowFlags::SUSPECTED)
+                    || flow.flags.contains(QuicFlowFlags::SHORT_REPLY)
                     || flow.forward_after_initial == 0
                     || now.saturating_duration_since(flow.first_initial) < QUIC_SILENCE
                     || flow
@@ -781,8 +867,8 @@ impl R2oQuicSessions {
                 }
                 events.push(R2oQuicSuspectEvent {
                     key: key.wire_key(),
-                    client_is_low: flow.client_is_low,
-                    planned: flow.plan_applied,
+                    client_is_low: flow.flags.contains(QuicFlowFlags::CLIENT_IS_LOW),
+                    planned: flow.flags.contains(QuicFlowFlags::PLAN_APPLIED),
                 });
             }
         }
@@ -795,7 +881,9 @@ impl R2oQuicSessions {
         self.flows
             .iter()
             .filter_map(|(key, flow)| {
-                if flow.suspected || flow.quic_stall_excluded {
+                if flow.flags.contains(QuicFlowFlags::SUSPECTED)
+                    || flow.flags.contains(QuicFlowFlags::QUIC_STALL_EXCLUDED)
+                {
                     return None;
                 }
                 let client =
@@ -818,10 +906,11 @@ impl R2oQuicSessions {
         key: &[u8; KEY_LEN],
         info: crate::conntrack::R2oConntrackInfo,
     ) -> Option<R2oQuicSuspectEvent> {
-        let (flow_key, flow) = self
+        let flow_key = *self
             .flows
-            .iter_mut()
-            .find(|(flow_key, _)| flow_key.wire_key() == *key)?;
+            .keys()
+            .find(|flow_key| flow_key.wire_key() == *key)?;
+        let flow = self.flows.get_mut(&flow_key)?;
         let endpoint =
             |side: Endpoint| std::net::SocketAddr::new(side.address.as_ip_addr(), side.port);
         let reply = r2o_conntrack_tuple_from_socket_addrs(
@@ -830,7 +919,7 @@ impl R2oQuicSessions {
             17,
         )?;
         Self::observe_conntrack(
-            *flow_key,
+            flow_key,
             flow,
             now,
             Some(R2oConntrackObservation {
@@ -858,7 +947,9 @@ impl R2oQuicSessions {
         now: Instant,
         observation: Option<R2oConntrackObservation>,
     ) -> Option<R2oQuicSuspectEvent> {
-        if flow.suspected || flow.quic_stall_excluded {
+        if flow.flags.contains(QuicFlowFlags::SUSPECTED)
+            || flow.flags.contains(QuicFlowFlags::QUIC_STALL_EXCLUDED)
+        {
             return None;
         }
         let Some(sample) = observation else {
@@ -868,7 +959,7 @@ impl R2oQuicSessions {
         };
         let info = sample.info;
         if info.reply_packets > u64::from(flow.reverse_packets) {
-            flow.conntrack_hidden = true;
+            flow.flags.insert(QuicFlowFlags::CONNTRACK_HIDDEN);
         }
         let previous = flow
             .conntrack_mark
@@ -895,8 +986,8 @@ impl R2oQuicSessions {
         // The baseline counts retries since the last reply. Elapsed time alone
         // cannot turn a burst of ACKs followed by idle polls into a stall.
         if previous == Some(info.original_packets)
-            || (!flow.conntrack_hidden
-                && !(flow.short_reply
+            || (!flow.flags.contains(QuicFlowFlags::CONNTRACK_HIDDEN)
+                && !(flow.flags.contains(QuicFlowFlags::SHORT_REPLY)
                     && info.reply_packets == u64::from(flow.reverse_packets)
                     && info.original_packets > u64::from(flow.forward_after_initial)))
         {
@@ -925,20 +1016,25 @@ impl R2oQuicSessions {
         }
         Some(R2oQuicSuspectEvent {
             key: flow_key.wire_key(),
-            client_is_low: flow.client_is_low,
-            planned: flow.plan_applied,
+            client_is_low: flow.flags.contains(QuicFlowFlags::CLIENT_IS_LOW),
+            planned: flow.flags.contains(QuicFlowFlags::PLAN_APPLIED),
         })
     }
 
     /// Не повторять событие до истечения состояния потока.
     pub fn mark_suspected(&mut self, key: &[u8; KEY_LEN]) {
-        if let Some((_, flow)) = self
+        let Some(flow_key) = self
             .flows
-            .iter_mut()
-            .find(|(flow_key, _)| flow_key.wire_key() == *key)
-            && !flow.suspected
+            .keys()
+            .copied()
+            .find(|flow_key| flow_key.wire_key() == *key)
+        else {
+            return;
+        };
+        if let Some(flow) = self.flows.get_mut(&flow_key)
+            && !flow.flags.contains(QuicFlowFlags::SUSPECTED)
         {
-            flow.suspected = true;
+            flow.flags.insert(QuicFlowFlags::SUSPECTED);
             crate::session_stats::r2o_note_session_suspect();
         }
     }
@@ -964,7 +1060,7 @@ impl R2oQuicSessions {
         };
         let (key, _) = FlowKey::new(source, destination);
         if let Some(flow) = self.flows.get_mut(&key) {
-            flow.suspected = true;
+            flow.flags.insert(QuicFlowFlags::SUSPECTED);
         }
     }
 
@@ -986,13 +1082,20 @@ impl R2oQuicSessions {
 impl Default for R2oQuicSessions {
     fn default() -> Self {
         Self {
-            flows: HashMap::new(),
+            flows: SlabMap::new(),
             initial_ring: VecDeque::new(),
             hello_reported: HashMap::new(),
             named_reported: HashMap::new(),
             probe_ring: HashMap::new(),
             empty_reported: HashMap::new(),
             udp_exchange_events: VecDeque::new(),
+            flows_release: CapacityRelease::default(),
+            hello_release: CapacityRelease::default(),
+            named_release: CapacityRelease::default(),
+            empty_release: CapacityRelease::default(),
+            probe_release: CapacityRelease::default(),
+            ring_release: CapacityRelease::default(),
+            events_release: CapacityRelease::default(),
             flow_limit: R2oFlowCapacity::default().limit(),
             r2o_idle_timeout: QUIC_IDLE,
             init_ring_done: 0,
@@ -1229,7 +1332,10 @@ mod tests {
         assert_eq!(flight.len(), 4);
         assert_eq!(
             flight,
-            variants[..4].iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            variants[..4]
+                .iter()
+                .map(Vec::as_slice)
+                .collect::<smallvec::SmallVec<[&[u8]; 4]>>(),
             "C init_ring_pack идёт от самой старой записи"
         );
     }
@@ -2486,6 +2592,31 @@ mod tests {
 
         if let Ok(path) = std::env::var("R2O_QUIC_STATEFUL_EDGES_OUTPUT") {
             std::fs::write(path, out).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::FlowState>(), 160);
+            assert_eq!(std::mem::align_of::<super::FlowState>(), 8);
+            assert_eq!(std::mem::size_of::<super::FlowKey>(), 40);
+            assert_eq!(std::mem::align_of::<super::FlowKey>(), 2);
+            assert_eq!(std::mem::size_of::<super::R2oQuicSessions>(), 720);
+            assert_eq!(std::mem::align_of::<super::R2oQuicSessions>(), 8);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::FlowState>(), 128);
+            assert_eq!(std::mem::align_of::<super::FlowState>(), 4);
+            assert_eq!(std::mem::size_of::<super::FlowKey>(), 40);
+            assert_eq!(std::mem::align_of::<super::FlowKey>(), 2);
+            assert_eq!(std::mem::size_of::<super::R2oQuicSessions>(), 476);
+            assert_eq!(std::mem::align_of::<super::R2oQuicSessions>(), 4);
         }
     }
 }

@@ -17,7 +17,8 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
     let plan = |id: &str, pace, successes| Plan {
         id: id.into(),
         proto: "tls".into(),
-        text: format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +0\npace {pace}\n"),
+        text: format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +0\npace {pace}\n")
+            .into(),
         successes,
         enabled: true,
         ..Plan::default()
@@ -713,7 +714,7 @@ fn atomic_save_replaces_the_file_and_leaves_no_temporary_file() {
     assert!(round_trip.boxes.is_empty());
     let invalid = Catalog {
         boxes: vec![BoxRecord {
-            id: "x".repeat(40),
+            id: "x".repeat(40).into(),
             ..BoxRecord::default()
         }],
         ..Catalog::default()

@@ -69,6 +69,12 @@ impl Observer {
         self.observation.patterns.sort_unstable();
         self.observation.patterns.dedup();
         self.observation.pending.clear();
+        if self.observation.patterns.is_empty() {
+            self.observation.patterns.shrink_to(0);
+        }
+        if self.observation.pending.is_empty() {
+            self.observation.pending.shrink_to(0);
+        }
     }
 
     pub fn drain(&mut self, mut emit: impl FnMut(&str, IpAddr, Duration)) -> io::Result<()> {

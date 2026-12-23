@@ -334,7 +334,9 @@ impl R2oLateRxCache {
             return None;
         }
         let mut target = DiscoveryTarget::from_event(newest_hello)?;
-        target.endpoint = std::net::SocketAddr::new(server_ip, server_port).to_string();
+        target.endpoint = std::net::SocketAddr::new(server_ip, server_port)
+            .to_string()
+            .into();
         Some(target)
     }
 
@@ -426,8 +428,8 @@ fn exact_rx_target(
     port: u16,
 ) -> Option<DiscoveryTarget> {
     Some(DiscoveryTarget {
-        host: host.to_owned(),
-        endpoint: std::net::SocketAddr::new(ip, port).to_string(),
+        host: host.into(),
+        endpoint: std::net::SocketAddr::new(ip, port).to_string().into(),
         family: hello.key[0],
         shape: hello.shape?,
         tcp_profile: r2o_core::control::tcp_profile_from_has_timestamp(hello.tcp_has_timestamp),

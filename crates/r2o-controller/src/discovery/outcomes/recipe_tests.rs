@@ -154,7 +154,7 @@ fn recipe_index_filters_scope_before_ranking_and_prefers_lower_measured_cost() {
     }
     assert_eq!(history.diagnostics().recipe.records, 8);
     let mut target = crate::discovery::DiscoveryTarget {
-        endpoint: format!("192.0.2.1:{}", SCOPE.port),
+        endpoint: format!("192.0.2.1:{}", SCOPE.port).into(),
         host: "example.test".into(),
         family: SCOPE.family,
         shape: SCOPE.shape,

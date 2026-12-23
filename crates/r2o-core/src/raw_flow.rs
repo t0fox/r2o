@@ -135,7 +135,8 @@ impl Profile {
             splits: vec![crate::plan::Split {
                 anchor: 0,
                 offset: cut as i16,
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }

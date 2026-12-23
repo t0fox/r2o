@@ -403,14 +403,14 @@ mod tests {
         let catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![Plan {
-                    id: id.clone(),
+                    id: id.as_str().into(),
                     text: TEXT.into(),
                     enabled: true,
                     ..Default::default()
                 }],
                 bindings: vec![Binding {
                     target: target.host.clone(),
-                    plan_id: id.clone(),
+                    plan_id: id.as_str().into(),
                     kind: "name".into(),
                     enabled: true,
                     level: 3,

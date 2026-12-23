@@ -1,4 +1,7 @@
 use crate::capture::{CAPTURE_WINDOW, CaptureResult, CaptureStats, CaptureTable};
+use r2o_core::capacity::{
+    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_slab_map, target_capacity,
+};
 use r2o_core::control::{
     KEY_LEN, R2oTcpFinRetryEvent, R2oTcpRstAfterAppEvent, R2oTcpSilenceEvent, R2oTcpStallEvent,
 };
@@ -8,7 +11,9 @@ use r2o_core::plan::{
     PacketInput, Plan,
 };
 use r2o_core::quic::r2o_quic_is_initial;
-use std::collections::{HashMap, TryReserveError, VecDeque};
+use r2o_core::slab_map::SlabMap;
+use smallvec::SmallVec;
+use std::collections::{TryReserveError, VecDeque};
 #[cfg(target_os = "linux")]
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -133,83 +138,85 @@ pub struct R2oTcpFlowMetrics {
     pub reverse_bytes: u64,
 }
 
+bitflags::bitflags! {
+    /// Независимые признаки состояния TCP-потока.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct TcpSessionFlags: u32 {
+        const DIRECTION_KNOWN = 1 << 0;
+        const CONTROLLER_PROBE = 1 << 1;
+        const R2O_EXECUTION_PENDING = 1 << 2;
+        const SENDS_FAILED = 1 << 3;
+        const ORIG_TAKEN = 1 << 4;
+        const DAMAGED_TOLD = 1 << 5;
+        const DAMAGED = 1 << 6;
+        const REPEAT_REPORTED = 1 << 7;
+        const REVERSE_SEEN = 1 << 8;
+        const REVERSE_SYN_ACK_SEEN = 1 << 9;
+        const RESPONSE_PAYLOAD = 1 << 10;
+        const REVERSE_TLS_APP_DATA = 1 << 11;
+        const REVERSE_SERVER_HELLO = 1 << 12;
+        const REVERSE_TLS_REPLY = 1 << 13;
+        const EXCHANGE_TOLD = 1 << 14;
+        const APPDATA_TOLD = 1 << 15;
+        const PLAN_DONE = 1 << 16;
+        const REVERSE_RST = 1 << 17;
+        const SAW_REVERSE_RST = 1 << 18;
+        const HELLO_HAS_SNI = 1 << 19;
+        const DISCORD_RTC = 1 << 20;
+        const SILENCE_REPORTED = 1 << 21;
+        const STALL_WATCH_OFF = 1 << 22;
+        const STALL_REPORTED = 1 << 23;
+        const FIN_RETRY_QUEUED = 1 << 24;
+        const FIN_RETRY_REPORTED = 1 << 25;
+        const RST_CUT_REPORTED = 1 << 26;
+        const RST_AFTER_APP_REPORTED = 1 << 27;
+        const R2O_REPLY_HIDDEN_REPORTED = 1 << 28;
+        const SUSPECT_COUNTED = 1 << 29;
+        const NO_PLAN_REFUSED = 1 << 30;
+        const HELLO_CAPTURE_DONE = 1 << 31;
+    }
+}
+
 struct TcpSession {
     raw_generation: u64,
-    raw_server_seq: Option<u32>,
+    execution_id: u64,
+    first_syn: Option<Instant>,
+    hello_at: Option<Instant>,
+    pending_fin_at: Option<Instant>,
+    rtt: Option<Duration>,
+    last_seen: Instant,
     receive_windows: Option<TcpWindows>,
-    client_syn_window: u16,
-    initiator: TcpEndpoint,
-    direction_known: bool,
-    controller_probe: bool,
-    r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence,
-    #[cfg(target_os = "linux")]
-    client_tls_slot: u8,
     metrics: R2oTcpFlowMetrics,
-    reverse_ttl: Option<u8>,
-    client_offered_tcp_timestamps: Option<bool>,
+    r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence,
+    raw_server_seq: Option<u32>,
+    capture_anchor: Option<u32>,
+    hello_seq: Option<u32>,
+    hello_ack: Option<u32>,
+    pending_fin_sequence_end: Option<u32>,
+    reverse_payload_bytes_after_hello: u32,
+    reverse_packets_after_hello: u32,
+    forward_data_packets: u32,
+    reverse_data_packets: u32,
     /// C `shape_opts`: опции SYN клиента, которые уходят в v22 CLIENT_TCP.
     client_tcp_options: Option<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    conntrack_baseline: Option<Box<R2oConntrackBaseline>>,
+    initiator: TcpEndpoint,
+    flags: TcpSessionFlags,
+    client_syn_window: u16,
+    reverse_ttl: Option<u8>,
+    client_offered_tcp_timestamps: Option<bool>,
     guards: u8,
-    execution_id: u64,
-    r2o_execution_pending: bool,
+    client_shape: u8,
     /// C `fl->sends_left`: сколько посылок попытки ещё не зачтено.
     sends_left: u8,
     /// C `fl->sends_done`: сколько посылок зачтено (насыщается 0xFF).
     sends_done: u8,
-    /// C `fl->sends_failed`: отказ попытки уже записан (PLAN_UNSENT).
-    sends_failed: bool,
-    /// C `fl->orig_taken`: оригинал снят вердиктом DROP на передаче плана.
-    orig_taken: bool,
-    /// C `fl->damaged_told`: PLAN_DAMAGED уже сообщён.
-    damaged_told: bool,
-    damaged: bool,
-    first_syn: Option<Instant>,
-    capture_anchor: Option<u32>,
-    rtt: Option<Duration>,
-    hello_at: Option<Instant>,
-    hello_seq: Option<u32>,
     hello_repeats: u8,
-    repeat_reported: bool,
-    hello_ack: Option<u32>,
-    reverse_seen: bool,
-    reverse_syn_ack_seen: bool,
-    response_payload: bool,
-    reverse_tls_app_data: bool,
-    reverse_server_hello: bool,
-    reverse_tls_reply: bool,
-    reverse_payload_bytes_after_hello: u32,
-    reverse_packets_after_hello: u32,
     reverse_first_record_type: u8,
     reverse_record_types: u8,
-    exchange_told: bool,
-    appdata_told: bool,
-    plan_done: bool,
-    reverse_rst: bool,
-    saw_reverse_rst: bool,
-    hello_has_sni: bool,
-    discord_rtc: bool,
-    forward_data_packets: u32,
-    reverse_data_packets: u32,
-    silence_reported: bool,
     #[cfg(target_os = "linux")]
-    conntrack_baseline: Option<Box<R2oConntrackBaseline>>,
-    stall_watch_off: bool,
-    stall_reported: bool,
-    pending_fin_at: Option<Instant>,
-    pending_fin_sequence_end: Option<u32>,
-    fin_retry_queued: bool,
-    fin_retry_reported: bool,
-    rst_cut_reported: bool,
-    rst_after_app_reported: bool,
-    r2o_reply_hidden_reported: bool,
-    /// C `fl->suspected`: подозрение уже учтено в общем счётчике.
-    suspect_counted: bool,
-    client_shape: u8,
-    /// C `session_packet`: отказ «плана для этой цели нет» уже сообщён по
-    /// первому ClientHello этого потока.
-    no_plan_refused: bool,
-    hello_capture_done: bool,
-    last_seen: Instant,
+    client_tls_slot: u8,
 }
 
 impl TcpSession {
@@ -221,72 +228,45 @@ impl TcpSession {
     ) -> Self {
         Self {
             raw_generation: 0,
-            raw_server_seq: None,
-            receive_windows: None,
-            client_syn_window: 0,
-            initiator,
-            direction_known,
-            controller_probe: false,
-            r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence::default(),
-            #[cfg(target_os = "linux")]
-            client_tls_slot: 0,
-            metrics: R2oTcpFlowMetrics::default(),
-            reverse_ttl: None,
-            client_offered_tcp_timestamps: None,
-            client_tcp_options: None,
-            guards: 0,
             execution_id: 0,
-            r2o_execution_pending: false,
-            sends_left: 0,
-            sends_done: 0,
-            sends_failed: false,
-            orig_taken: false,
-            damaged_told: false,
-            damaged: false,
             first_syn,
-            capture_anchor: None,
-            rtt: None,
             hello_at: None,
+            pending_fin_at: None,
+            rtt: None,
+            last_seen: now,
+            receive_windows: None,
+            metrics: R2oTcpFlowMetrics::default(),
+            r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence::default(),
+            raw_server_seq: None,
+            capture_anchor: None,
             hello_seq: None,
-            hello_repeats: 0,
-            repeat_reported: false,
             hello_ack: None,
-            reverse_seen: false,
-            reverse_syn_ack_seen: false,
-            response_payload: false,
-            reverse_tls_app_data: false,
-            reverse_server_hello: false,
-            reverse_tls_reply: false,
+            pending_fin_sequence_end: None,
             reverse_payload_bytes_after_hello: 0,
             reverse_packets_after_hello: 0,
-            reverse_first_record_type: 0,
-            reverse_record_types: 0,
-            exchange_told: false,
-            appdata_told: false,
-            plan_done: false,
-            reverse_rst: false,
-            saw_reverse_rst: false,
-            hello_has_sni: false,
-            discord_rtc: false,
             forward_data_packets: 0,
             reverse_data_packets: 0,
-            silence_reported: false,
+            client_tcp_options: None,
             #[cfg(target_os = "linux")]
             conntrack_baseline: None,
-            stall_watch_off: false,
-            stall_reported: false,
-            pending_fin_at: None,
-            pending_fin_sequence_end: None,
-            fin_retry_queued: false,
-            fin_retry_reported: false,
-            rst_cut_reported: false,
-            rst_after_app_reported: false,
-            r2o_reply_hidden_reported: false,
-            suspect_counted: false,
+            initiator,
+            flags: if direction_known {
+                TcpSessionFlags::DIRECTION_KNOWN
+            } else {
+                TcpSessionFlags::empty()
+            },
+            client_syn_window: 0,
+            reverse_ttl: None,
+            client_offered_tcp_timestamps: None,
+            guards: 0,
             client_shape: 0,
-            no_plan_refused: false,
-            hello_capture_done: false,
-            last_seen: now,
+            sends_left: 0,
+            sends_done: 0,
+            hello_repeats: 0,
+            reverse_first_record_type: 0,
+            reverse_record_types: 0,
+            #[cfg(target_os = "linux")]
+            client_tls_slot: 0,
         }
     }
 
@@ -294,12 +274,12 @@ impl TcpSession {
     /// `proto == 6` неявен (таблица только TCP), `routed` проверяет
     /// вызывающий по таблице маршрутов.
     fn r2o_tcp_watch(&self) -> bool {
-        self.hello_has_sni
-            && self.response_payload
-            && !self.suspect_counted
-            && !self.controller_probe
+        self.flags.contains(TcpSessionFlags::HELLO_HAS_SNI)
+            && self.flags.contains(TcpSessionFlags::RESPONSE_PAYLOAD)
+            && !self.flags.contains(TcpSessionFlags::SUSPECT_COUNTED)
+            && !self.flags.contains(TcpSessionFlags::CONTROLLER_PROBE)
             && self.pending_fin_at.is_none()
-            && !self.stall_watch_off
+            && !self.flags.contains(TcpSessionFlags::STALL_WATCH_OFF)
     }
 }
 
@@ -309,12 +289,12 @@ fn tcp_silence_event(
     now: Instant,
 ) -> Option<R2oTcpSilenceEvent> {
     let hello_at = session.hello_at?;
-    if session.controller_probe
-        || session.silence_reported
-        || session.repeat_reported
-        || !session.reverse_seen
-        || session.response_payload
-        || session.saw_reverse_rst
+    if session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE)
+        || session.flags.contains(TcpSessionFlags::SILENCE_REPORTED)
+        || session.flags.contains(TcpSessionFlags::REPEAT_REPORTED)
+        || !session.flags.contains(TcpSessionFlags::REVERSE_SEEN)
+        || session.flags.contains(TcpSessionFlags::RESPONSE_PAYLOAD)
+        || session.flags.contains(TcpSessionFlags::SAW_REVERSE_RST)
     {
         return None;
     }
@@ -329,7 +309,7 @@ fn tcp_silence_event(
     Some(R2oTcpSilenceEvent {
         key: key.wire_key(),
         client_is_low: session.initiator == key.low,
-        planned: session.plan_done,
+        planned: session.flags.contains(TcpSessionFlags::PLAN_DONE),
         elapsed_ms: elapsed.as_millis().min(u128::from(u32::MAX)) as u32,
     })
 }
@@ -463,8 +443,21 @@ struct TrackedTcpPacket {
 }
 
 /// Ограниченное состояние потока для runtime-защит и очистки соединений.
+/// Очередь уже сжата до цели, допустимой для её длины.
+fn event_queue_at_target<T>(queue: &VecDeque<T>, policy: CapacityPolicy) -> bool {
+    queue.capacity() <= target_capacity(queue.len(), policy)
+}
+
+/// Сжать очередь событий до цели с запасом, не опускаясь ниже резерва.
+fn shrink_event_queue<T>(queue: &mut VecDeque<T>, policy: CapacityPolicy) {
+    let target = target_capacity(queue.len(), policy);
+    if target < queue.capacity() {
+        queue.shrink_to(target);
+    }
+}
+
 pub struct TcpSessions {
-    flows: HashMap<TcpFlowKey, TcpSession>,
+    flows: SlabMap<TcpFlowKey, TcpSession>,
     raw_generation: u64,
     flow_capacity: R2oFlowCapacity,
     tcp_flow_refusals: u64,
@@ -482,7 +475,7 @@ pub struct TcpSessions {
     session_exchanges: u64,
     http_keepalive_stats: R2oHttpKeepAliveStats,
     tcp_payload_stats: R2oTcpPayloadStats,
-    tcp_stall_budgets: Vec<u16>,
+    tcp_stall_budgets: SmallVec<[u16; 8]>,
     r2o_tcp_hello_flows: u64,
     r2o_tcp_hellos_with_sni: u64,
     /// Все приветствия TCP, включая зонды
@@ -500,6 +493,8 @@ pub struct TcpSessions {
     fin_retry_events: VecDeque<R2oTcpFinRetryEvent>,
     rst_after_app_events: VecDeque<R2oTcpRstAfterAppEvent>,
     tcp_silence_events: VecDeque<R2oTcpSilenceEvent>,
+    flows_release: CapacityRelease,
+    events_release: CapacityRelease,
 }
 
 impl Default for TcpSessions {
@@ -515,13 +510,13 @@ impl TcpSessions {
     }
 
     pub fn diagnostic_slot_bytes(&self) -> usize {
-        crate::diagnostic_map_slot_bytes(&self.flows)
+        self.flows.allocated_bytes()
     }
 
     /// Создать таблицу TCP-потоков заданного размера с проверкой выделения памяти.
     pub fn try_with_capacity(flow_capacity: R2oFlowCapacity) -> Result<Self, TryReserveError> {
         Ok(Self {
-            flows: HashMap::new(),
+            flows: SlabMap::new(),
             raw_generation: 0,
             flow_capacity,
             tcp_flow_refusals: 0,
@@ -533,7 +528,7 @@ impl TcpSessions {
             session_exchanges: 0,
             http_keepalive_stats: R2oHttpKeepAliveStats::default(),
             tcp_payload_stats: R2oTcpPayloadStats::default(),
-            tcp_stall_budgets: vec![TCP_STALL_PACKET_BUDGET as u16],
+            tcp_stall_budgets: SmallVec::from_slice(&[TCP_STALL_PACKET_BUDGET as u16]),
             r2o_tcp_hello_flows: 0,
             r2o_tcp_hellos_with_sni: 0,
             r2o_tcp_hellos_all: 0,
@@ -549,11 +544,70 @@ impl TcpSessions {
             fin_retry_events: VecDeque::new(),
             rst_after_app_events: VecDeque::new(),
             tcp_silence_events: VecDeque::new(),
+            flows_release: CapacityRelease::default(),
+            events_release: CapacityRelease::default(),
         })
     }
 
     pub fn len(&self) -> usize {
         self.flows.len()
+    }
+
+    /// Адаптивно освободить избыточную ёмкость таблиц и буферов обслуживания.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        // Просроченные слоты сборки ClientHello освобождаются вместе с памятью.
+        self.tcp_hello_capture.expire(now);
+        maintain_slab_map(
+            &mut self.flows,
+            &mut self.flows_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        let event_len = self.tcp_exchange_events.len()
+            + self.tcp_rst_events.len()
+            + self.tcp_repeat_events.len()
+            + self.tcp_rst_cut_events.len()
+            + self.fin_retry_events.len()
+            + self.rst_after_app_events.len()
+            + self.tcp_silence_events.len();
+        let event_capacity = self.tcp_exchange_events.capacity()
+            + self.tcp_rst_events.capacity()
+            + self.tcp_repeat_events.capacity()
+            + self.tcp_rst_cut_events.capacity()
+            + self.fin_retry_events.capacity()
+            + self.rst_after_app_events.capacity()
+            + self.tcp_silence_events.capacity();
+        if budget.remaining() == 0 {
+            return;
+        }
+        let policy = CapacityPolicy::STREAMING;
+        if event_queue_at_target(&self.tcp_exchange_events, policy)
+            && event_queue_at_target(&self.tcp_rst_events, policy)
+            && event_queue_at_target(&self.tcp_repeat_events, policy)
+            && event_queue_at_target(&self.tcp_rst_cut_events, policy)
+            && event_queue_at_target(&self.fin_retry_events, policy)
+            && event_queue_at_target(&self.rst_after_app_events, policy)
+            && event_queue_at_target(&self.tcp_silence_events, policy)
+        {
+            // Ни одна очередь не выше своей цели: не копим ложный простой.
+            self.events_release.reset();
+            return;
+        }
+        if self
+            .events_release
+            .observe(now, event_len, event_capacity, policy)
+            .is_some()
+            && budget.take()
+        {
+            shrink_event_queue(&mut self.tcp_exchange_events, policy);
+            shrink_event_queue(&mut self.tcp_rst_events, policy);
+            shrink_event_queue(&mut self.tcp_repeat_events, policy);
+            shrink_event_queue(&mut self.tcp_rst_cut_events, policy);
+            shrink_event_queue(&mut self.fin_retry_events, policy);
+            shrink_event_queue(&mut self.rst_after_app_events, policy);
+            shrink_event_queue(&mut self.tcp_silence_events, policy);
+        }
     }
 
     pub fn r2o_tcp_flow_capacity(&self) -> usize {
@@ -619,10 +673,12 @@ impl TcpSessions {
             return false;
         };
         // C `suspect_num`: зонд и уже подозревавшийся поток не учитываются.
-        if session.controller_probe || session.suspect_counted {
+        if session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE)
+            || session.flags.contains(TcpSessionFlags::SUSPECT_COUNTED)
+        {
             return false;
         }
-        session.suspect_counted = true;
+        session.flags.insert(TcpSessionFlags::SUSPECT_COUNTED);
         crate::session_stats::r2o_note_session_suspect();
         true
     }
@@ -655,7 +711,7 @@ impl TcpSessions {
     pub fn r2o_plan_done_for_packet(&self, packet: &[u8]) -> bool {
         TcpFlowKey::from_packet(packet)
             .and_then(|key| self.flows.get(&key))
-            .is_some_and(|session| session.plan_done)
+            .is_some_and(|session| session.flags.contains(TcpSessionFlags::PLAN_DONE))
     }
 
     /// C `fl->sends_left` для пакета: сколько посылок ещё не зачтено.
@@ -668,7 +724,7 @@ impl TcpSessions {
     /// Флаг повреждения потока.
     pub fn session_flow_damaged(&self, key: &[u8; KEY_LEN]) -> bool {
         self.session_from_wire(key)
-            .is_some_and(|session| session.damaged)
+            .is_some_and(|session| session.flags.contains(TcpSessionFlags::DAMAGED))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -700,7 +756,7 @@ impl TcpSessions {
     /// Возвращает счётчики активного потока по его ключу сетевого протокола.
     pub fn r2o_flow_metrics(&self, key: &[u8; KEY_LEN]) -> Option<R2oTcpFlowMetrics> {
         self.session_from_wire(key)
-            .filter(|session| !session.controller_probe)
+            .filter(|session| !session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE))
             .map(|session| session.metrics)
     }
 
@@ -709,7 +765,7 @@ impl TcpSessions {
         let key = TcpFlowKey::from_packet(packet)?;
         self.flows
             .get(&key)
-            .filter(|session| !session.controller_probe)
+            .filter(|session| !session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE))
             .and_then(|session| session.client_offered_tcp_timestamps)
     }
 
@@ -719,7 +775,7 @@ impl TcpSessions {
         let key = TcpFlowKey::from_packet(packet)?;
         self.flows
             .get(&key)
-            .filter(|session| !session.controller_probe)
+            .filter(|session| !session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE))
             .and_then(|session| session.client_tcp_options.as_deref())
     }
 
@@ -768,9 +824,11 @@ impl TcpSessions {
                 high: source,
             }
         };
-        self.flows
-            .get(&key)
-            .is_some_and(|session| session.reverse_syn_ack_seen)
+        self.flows.get(&key).is_some_and(|session| {
+            session
+                .flags
+                .contains(TcpSessionFlags::REVERSE_SYN_ACK_SEEN)
+        })
     }
 
     pub fn record_first_sequence(&self, packet: &[u8]) -> Option<u32> {
@@ -778,13 +836,17 @@ impl TcpSessions {
         let session = self.flows.get(&key)?;
         let view = PacketView::parse(packet)?;
         let tcp = view.tcp_segment(packet)?;
-        if session.damaged
-            || session.plan_done
-            || session.r2o_execution_pending
+        if session.flags.contains(TcpSessionFlags::DAMAGED)
+            || session.flags.contains(TcpSessionFlags::PLAN_DONE)
+            || session
+                .flags
+                .contains(TcpSessionFlags::R2O_EXECUTION_PENDING)
             || session.forward_data_packets != 0
             || session.initiator.address != view.src
             || session.initiator.port != tcp.source_port
-            || !session.reverse_syn_ack_seen
+            || !session
+                .flags
+                .contains(TcpSessionFlags::REVERSE_SYN_ACK_SEEN)
             || session.raw_server_seq != Some(tcp.acknowledgment)
         {
             return None;
@@ -874,10 +936,10 @@ impl TcpSessions {
         let Some(session) = self.flows.get_mut(&key) else {
             return false;
         };
-        if session.no_plan_refused {
+        if session.flags.contains(TcpSessionFlags::NO_PLAN_REFUSED) {
             return false;
         }
-        session.no_plan_refused = true;
+        session.flags.insert(TcpSessionFlags::NO_PLAN_REFUSED);
         true
     }
 
@@ -896,7 +958,9 @@ impl TcpSessions {
         let Some(session) = self.flows.get_mut(&key) else {
             return;
         };
-        if session.controller_probe || session.execution_id != applied.execution_id {
+        if session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE)
+            || session.execution_id != applied.execution_id
+        {
             return;
         }
         session.client_tls_slot = self
@@ -918,7 +982,7 @@ impl TcpSessions {
     #[cfg(target_os = "linux")]
     pub fn note_client_tls_applied(&mut self, applied: &r2o_core::control::AppliedEvent) {
         if let Some(session) = self.session_from_wire(&applied.key)
-            && session.plan_done
+            && session.flags.contains(TcpSessionFlags::PLAN_DONE)
             && session.execution_id == applied.execution_id
         {
             let (slot, generation) = (session.client_tls_slot, session.raw_generation);
@@ -964,8 +1028,8 @@ impl TcpSessions {
 
     pub fn mark_plan_done(&mut self, key: &[u8; KEY_LEN]) {
         if let Some(session) = self.session_from_wire_mut(key) {
-            session.r2o_execution_pending = false;
-            session.plan_done = true;
+            session.flags.remove(TcpSessionFlags::R2O_EXECUTION_PENDING);
+            session.flags.insert(TcpSessionFlags::PLAN_DONE);
         }
     }
 
@@ -986,29 +1050,31 @@ impl TcpSessions {
         }
         let key = TcpFlowKey::from_packet(packet)?;
         let session = self.flows.get_mut(&key)?;
-        if session.damaged {
+        if session.flags.contains(TcpSessionFlags::DAMAGED) {
             return None;
         }
         session.execution_id = execution_id;
-        session.r2o_execution_pending = true;
+        session.flags.insert(TcpSessionFlags::R2O_EXECUTION_PENDING);
         session.sends_left = n_out.saturating_add(1) as u8;
         session.sends_done = 0;
-        session.sends_failed = false;
-        session.orig_taken = original_taken;
+        session.flags.remove(TcpSessionFlags::SENDS_FAILED);
+        session
+            .flags
+            .set(TcpSessionFlags::ORIG_TAKEN, original_taken);
         Some(key.wire_key())
     }
 
     /// C `fl->orig_taken` текущего поколения.
     pub fn r2o_orig_taken(&self, key: &[u8; KEY_LEN]) -> Option<bool> {
         self.session_from_wire(key)
-            .map(|session| session.orig_taken)
+            .map(|session| session.flags.contains(TcpSessionFlags::ORIG_TAKEN))
     }
 
     /// Проверить, испорчено ли текущее поколение TCP-потока.
     pub fn r2o_is_damaged_packet(&self, packet: &[u8]) -> bool {
         TcpFlowKey::from_packet(packet)
             .and_then(|key| self.flows.get(&key))
-            .is_some_and(|session| session.damaged)
+            .is_some_and(|session| session.flags.contains(TcpSessionFlags::DAMAGED))
     }
 
     /// Проверить, что отложенная посылка относится к активному исполнению.
@@ -1020,7 +1086,7 @@ impl TcpSessions {
             execution_id != 0
                 && session.execution_id == execution_id
                 && session.sends_left != 0
-                && !session.sends_failed
+                && !session.flags.contains(TcpSessionFlags::SENDS_FAILED)
         })
     }
 
@@ -1039,9 +1105,9 @@ impl TcpSessions {
         }
         session.sends_left -= 1;
         session.sends_done = session.sends_done.saturating_add(1).min(0xFF);
-        if session.sends_left == 0 && !session.sends_failed {
-            session.plan_done = true;
-            session.r2o_execution_pending = false;
+        if session.sends_left == 0 && !session.flags.contains(TcpSessionFlags::SENDS_FAILED) {
+            session.flags.insert(TcpSessionFlags::PLAN_DONE);
+            session.flags.remove(TcpSessionFlags::R2O_EXECUTION_PENDING);
             self.session_done = self.session_done.saturating_add(1);
             return true;
         }
@@ -1078,7 +1144,7 @@ impl TcpSessions {
             }
         }
         if let Some(session) = self.session_from_wire_mut(key) {
-            session.r2o_execution_pending = false;
+            session.flags.remove(TcpSessionFlags::R2O_EXECUTION_PENDING);
         }
         completed
     }
@@ -1098,11 +1164,11 @@ impl TcpSessions {
         if execution_id == 0 || session.execution_id != execution_id {
             return false;
         }
-        if !session.sends_failed {
+        if !session.flags.contains(TcpSessionFlags::SENDS_FAILED) {
             session.sends_left = 0;
-            session.sends_failed = true;
+            session.flags.insert(TcpSessionFlags::SENDS_FAILED);
         }
-        session.r2o_execution_pending = false;
+        session.flags.remove(TcpSessionFlags::R2O_EXECUTION_PENDING);
         true
     }
 
@@ -1122,16 +1188,16 @@ impl TcpSessions {
         if execution_id == 0 || session.execution_id != execution_id {
             return false;
         }
-        if session.damaged {
+        if session.flags.contains(TcpSessionFlags::DAMAGED) {
             return false;
         }
-        if !session.sends_failed {
+        if !session.flags.contains(TcpSessionFlags::SENDS_FAILED) {
             session.sends_left = 0;
-            session.sends_failed = true;
+            session.flags.insert(TcpSessionFlags::SENDS_FAILED);
         }
-        session.damaged = true;
-        session.damaged_told = true;
-        session.r2o_execution_pending = false;
+        session.flags.insert(TcpSessionFlags::DAMAGED);
+        session.flags.insert(TcpSessionFlags::DAMAGED_TOLD);
+        session.flags.remove(TcpSessionFlags::R2O_EXECUTION_PENDING);
         session.guards = 0;
         self.session_damaged = self.session_damaged.saturating_add(1);
         true
@@ -1163,7 +1229,7 @@ impl TcpSessions {
                 && !fin_expired
                 && let Some(event) = tcp_silence_event(key, session, now)
             {
-                session.silence_reported = true;
+                session.flags.insert(TcpSessionFlags::SILENCE_REPORTED);
                 on_silent(event);
             }
 
@@ -1193,8 +1259,8 @@ impl TcpSessions {
     pub fn mark_fin_retry(&mut self, key: &[u8; KEY_LEN]) {
         self.fin_retry_events.retain(|event| event.key != *key);
         if let Some(session) = self.session_from_wire_mut(key) {
-            session.fin_retry_queued = false;
-            session.fin_retry_reported = true;
+            session.flags.remove(TcpSessionFlags::FIN_RETRY_QUEUED);
+            session.flags.insert(TcpSessionFlags::FIN_RETRY_REPORTED);
         }
     }
 
@@ -1215,9 +1281,13 @@ impl TcpSessions {
         if !reverse_queue_visible {
             return events;
         }
-        for (key, session) in &mut self.flows {
-            if let Some(event) = tcp_silence_event(key, session, now) {
-                session.silence_reported = true;
+        let keys: Vec<TcpFlowKey> = self.flows.keys().copied().collect();
+        for key in keys {
+            let Some(session) = self.flows.get_mut(&key) else {
+                continue;
+            };
+            if let Some(event) = tcp_silence_event(&key, session, now) {
+                session.flags.insert(TcpSessionFlags::SILENCE_REPORTED);
                 events.push(event);
             }
         }
@@ -1226,7 +1296,7 @@ impl TcpSessions {
 
     pub fn mark_silent(&mut self, key: &[u8; KEY_LEN]) {
         if let Some(session) = self.session_from_wire_mut(key) {
-            session.silence_reported = true;
+            session.flags.insert(TcpSessionFlags::SILENCE_REPORTED);
         }
     }
 
@@ -1298,7 +1368,7 @@ impl TcpSessions {
             return None;
         };
         if state != 3 {
-            session.stall_watch_off = true;
+            session.flags.insert(TcpSessionFlags::STALL_WATCH_OFF);
             return None;
         }
 
@@ -1310,7 +1380,7 @@ impl TcpSessions {
             .saturating_add(unseen);
         let band_top = tcp_band_top(&self.tcp_stall_budgets);
         if estimate > band_top {
-            session.stall_watch_off = true;
+            session.flags.insert(TcpSessionFlags::STALL_WATCH_OFF);
             return None;
         }
         let baseline =
@@ -1332,10 +1402,14 @@ impl TcpSessions {
             estimate.saturating_add(TCP_STALL_PACKET_SLACK) >= u64::from(*budget)
                 && estimate <= u64::from(*budget) + TCP_STALL_PACKET_SLACK
         });
-        let early_discord_stall = session.discord_rtc
-            && !session.plan_done
-            && session.reverse_server_hello
-            && session.reverse_tls_app_data
+        let early_discord_stall = session.flags.contains(TcpSessionFlags::DISCORD_RTC)
+            && !session.flags.contains(TcpSessionFlags::PLAN_DONE)
+            && session
+                .flags
+                .contains(TcpSessionFlags::REVERSE_SERVER_HELLO)
+            && session
+                .flags
+                .contains(TcpSessionFlags::REVERSE_TLS_APP_DATA)
             && session.hello_at.is_some_and(|hello| {
                 now.saturating_duration_since(hello) < Duration::from_secs(15)
             });
@@ -1348,14 +1422,16 @@ impl TcpSessions {
             elapsed_ms: elapsed.as_millis().min(u128::from(u32::MAX)) as u32,
             // C `suspect_num`: num капается до UINT16_MAX.
             estimated_packets: estimate.min(u64::from(u16::MAX)) as u32,
-            planned: session.plan_done,
-            server_hello: session.reverse_server_hello,
+            planned: session.flags.contains(TcpSessionFlags::PLAN_DONE),
+            server_hello: session
+                .flags
+                .contains(TcpSessionFlags::REVERSE_SERVER_HELLO),
         })
     }
 
     pub fn mark_tcp_stall(&mut self, key: &[u8; KEY_LEN]) {
         if let Some(session) = self.session_from_wire_mut(key) {
-            session.stall_reported = true;
+            session.flags.insert(TcpSessionFlags::STALL_REPORTED);
         }
     }
 
@@ -1442,7 +1518,9 @@ impl TcpSessions {
             session.raw_generation = self.raw_generation;
             session.capture_anchor = Some(tcp.sequence.wrapping_add(1));
             session.client_syn_window = tcp.window;
-            session.controller_probe = controller_probe;
+            session
+                .flags
+                .set(TcpSessionFlags::CONTROLLER_PROBE, controller_probe);
             let syn_options = packet.get(tcp.options.clone()).unwrap_or_default();
             session.client_offered_tcp_timestamps =
                 Some(crate::capture::tcp_timestamp_option_present(syn_options));
@@ -1508,34 +1586,37 @@ impl TcpSessions {
             ));
         }
         if controller_probe {
-            session.controller_probe = true;
+            session.flags.insert(TcpSessionFlags::CONTROLLER_PROBE);
         }
-        let controller_probe = session.controller_probe;
+        let controller_probe = session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE);
         let hello_was_seen = session.hello_at.is_some();
-        let reverse_tls_app_data_before_packet = session.reverse_tls_app_data;
+        let reverse_tls_app_data_before_packet = session
+            .flags
+            .contains(TcpSessionFlags::REVERSE_TLS_APP_DATA);
         let reverse_packets_after_hello_before_packet = session.reverse_packets_after_hello;
         let reverse_ttl_before_packet = session.reverse_ttl;
-        if syn && ack && !session.direction_known {
+        if syn && ack && !session.flags.contains(TcpSessionFlags::DIRECTION_KNOWN) {
             session.initiator = destination;
-            session.direction_known = true;
+            session.flags.insert(TcpSessionFlags::DIRECTION_KNOWN);
         }
         let reverse_before_hello = source != session.initiator;
-        let forward_packet_count_before_hello = if session.direction_known {
-            session
-                .metrics
-                .forward_packets
-                .saturating_add(u32::from(!reverse_before_hello))
-        } else {
-            session
-                .metrics
-                .forward_packets
-                .saturating_add(session.metrics.reverse_packets)
-                .saturating_add(1)
-        };
+        let forward_packet_count_before_hello =
+            if session.flags.contains(TcpSessionFlags::DIRECTION_KNOWN) {
+                session
+                    .metrics
+                    .forward_packets
+                    .saturating_add(u32::from(!reverse_before_hello))
+            } else {
+                session
+                    .metrics
+                    .forward_packets
+                    .saturating_add(session.metrics.reverse_packets)
+                    .saturating_add(1)
+            };
         let tls_parse_attempted = !hello_was_seen
             && !rst
             && !fin
-            && (!reverse_before_hello || !session.direction_known)
+            && (!reverse_before_hello || !session.flags.contains(TcpSessionFlags::DIRECTION_KNOWN))
             && !payload.is_empty()
             && forward_packet_count_before_hello <= TCP_HELLO_WINDOW;
         let hello = if tls_parse_attempted {
@@ -1549,7 +1630,7 @@ impl TcpSessions {
             .is_some_and(|parsed| parsed.sni_range.is_none() && parsed.record_end.is_none());
         let tls_is_client_hello = hello.is_some();
         if let Some(hello) = hello {
-            if !session.direction_known {
+            if !session.flags.contains(TcpSessionFlags::DIRECTION_KNOWN) {
                 if source != session.initiator {
                     std::mem::swap(
                         &mut session.metrics.forward_packets,
@@ -1563,12 +1644,15 @@ impl TcpSessions {
                         &mut session.forward_data_packets,
                         &mut session.reverse_data_packets,
                     );
-                    session.reverse_seen = session.metrics.reverse_packets != 0;
+                    session.flags.set(
+                        TcpSessionFlags::REVERSE_SEEN,
+                        session.metrics.reverse_packets != 0,
+                    );
                     session.reverse_ttl = None;
-                    session.reverse_rst = false;
+                    session.flags.remove(TcpSessionFlags::REVERSE_RST);
                 }
                 session.initiator = source;
-                session.direction_known = true;
+                session.flags.insert(TcpSessionFlags::DIRECTION_KNOWN);
             }
             session.hello_at = Some(now);
             session.hello_seq = Some(tcp.sequence);
@@ -1580,15 +1664,20 @@ impl TcpSessions {
                 }
             }
             session.hello_ack = ack.then_some(tcp.acknowledgment);
-            session.hello_has_sni = hello.sni_range.is_some();
-            session.discord_rtc = hello
-                .sni_range
-                .as_ref()
-                .and_then(|range| payload.get(range.clone()))
-                .is_some_and(|host| {
-                    r2o_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
-                });
-            session.client_shape = if session.hello_has_sni {
+            session
+                .flags
+                .set(TcpSessionFlags::HELLO_HAS_SNI, hello.sni_range.is_some());
+            session.flags.set(
+                TcpSessionFlags::DISCORD_RTC,
+                hello
+                    .sni_range
+                    .as_ref()
+                    .and_then(|range| payload.get(range.clone()))
+                    .is_some_and(|host| {
+                        r2o_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
+                    }),
+            );
+            session.client_shape = if session.flags.contains(TcpSessionFlags::HELLO_HAS_SNI) {
                 if hello.is_tls13 {
                     if hello.ech_offer {
                         r2o_core::control::SHAPE_ECH_TCP
@@ -1608,9 +1697,9 @@ impl TcpSessions {
         if fin || rst {
             let capture_key = crate::capture::TcpFlowKey::from_packet(packet)?;
             tcp_hello_capture.forget(&capture_key);
-            session.hello_capture_done = true;
+            session.flags.insert(TcpSessionFlags::HELLO_CAPTURE_DONE);
         } else if !reverse
-            && !session.hello_capture_done
+            && !session.flags.contains(TcpSessionFlags::HELLO_CAPTURE_DONE)
             && session.metrics.forward_packets < CAPTURE_WINDOW as u32
             && view.fragment & 0x3fff == 0
             && !payload.is_empty()
@@ -1663,26 +1752,34 @@ impl TcpSessions {
                                 *r2o_tcp_hello_flows = (*r2o_tcp_hello_flows).wrapping_add(1);
                             }
                         }
-                        session.discord_rtc = complete_hello
-                            .sni_range
-                            .as_ref()
-                            .and_then(|range| bytes.get(range.clone()))
-                            .is_some_and(|host| {
-                                r2o_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
-                            });
-                        if complete_hello.sni_range.is_some() && !session.hello_has_sni {
-                            session.hello_has_sni = true;
+                        session.flags.set(
+                            TcpSessionFlags::DISCORD_RTC,
+                            complete_hello
+                                .sni_range
+                                .as_ref()
+                                .and_then(|range| bytes.get(range.clone()))
+                                .is_some_and(|host| {
+                                    r2o_core::tls::is_discord_rtc_websocket(
+                                        host,
+                                        tcp.destination_port,
+                                    )
+                                }),
+                        );
+                        if complete_hello.sni_range.is_some()
+                            && !session.flags.contains(TcpSessionFlags::HELLO_HAS_SNI)
+                        {
+                            session.flags.insert(TcpSessionFlags::HELLO_HAS_SNI);
                             if !controller_probe {
                                 *r2o_tcp_hellos_with_sni =
                                     (*r2o_tcp_hellos_with_sni).wrapping_add(1);
                             }
                         }
                     }
-                    session.hello_capture_done = true;
+                    session.flags.insert(TcpSessionFlags::HELLO_CAPTURE_DONE);
                     tcp_hello_capture.forget(&capture_key);
                 }
                 CaptureResult::Rejected => {
-                    session.hello_capture_done = true;
+                    session.flags.insert(TcpSessionFlags::HELLO_CAPTURE_DONE);
                     tcp_hello_capture.forget(&capture_key);
                 }
                 CaptureResult::Ignored | CaptureResult::Incomplete | CaptureResult::Full => {}
@@ -1694,8 +1791,10 @@ impl TcpSessions {
             session.metrics.reverse_packets = session.metrics.reverse_packets.saturating_add(1);
             session.metrics.reverse_bytes =
                 session.metrics.reverse_bytes.saturating_add(packet_bytes);
-            session.reverse_seen = true;
-            session.reverse_syn_ack_seen |= syn && ack;
+            session.flags.insert(TcpSessionFlags::REVERSE_SEEN);
+            if syn && ack {
+                session.flags.insert(TcpSessionFlags::REVERSE_SYN_ACK_SEEN);
+            }
             if session.hello_at.is_some() {
                 session.reverse_packets_after_hello =
                     session.reverse_packets_after_hello.saturating_add(1);
@@ -1712,18 +1811,25 @@ impl TcpSessions {
                 session.reverse_data_packets = session.reverse_data_packets.saturating_add(1);
             }
             if session.hello_at.is_some() && !received.is_empty() {
-                session.response_payload = true;
+                session.flags.insert(TcpSessionFlags::RESPONSE_PAYLOAD);
                 session.reverse_payload_bytes_after_hello = session
                     .reverse_payload_bytes_after_hello
                     .saturating_add(received.len() as u32);
-                session.reverse_tls_app_data |= received.first() == Some(&0x17);
+                if received.first() == Some(&0x17) {
+                    session.flags.insert(TcpSessionFlags::REVERSE_TLS_APP_DATA);
+                }
                 let response_tls = r2o_core::tls::parse(received);
-                session.reverse_server_hello |= response_tls.is_server_hello;
-                session.reverse_tls_reply |= response_tls.is_server_hello
+                if response_tls.is_server_hello {
+                    session.flags.insert(TcpSessionFlags::REVERSE_SERVER_HELLO);
+                }
+                if response_tls.is_server_hello
                     || (response_tls.is_tls_record
                         && response_tls.record_type == 23
                         && response_tls.record_end.is_some_and(|end| end > 5)
-                        && received.get(2).is_some_and(|minor| *minor <= 3));
+                        && received.get(2).is_some_and(|minor| *minor <= 3))
+                {
+                    session.flags.insert(TcpSessionFlags::REVERSE_TLS_REPLY);
+                }
                 if session.reverse_first_record_type == 0 {
                     session.reverse_first_record_type = received[0];
                 }
@@ -1731,16 +1837,23 @@ impl TcpSessions {
                     session.reverse_record_types |= 1 << (received[0] - 20);
                 }
                 let has_application_data = session.reverse_record_types & (1 << 3) != 0;
-                if !session.exchange_told || (!session.appdata_told && has_application_data) {
-                    session.exchange_told = true;
-                    session.appdata_told |= has_application_data;
+                if !session.flags.contains(TcpSessionFlags::EXCHANGE_TOLD)
+                    || (!session.flags.contains(TcpSessionFlags::APPDATA_TOLD)
+                        && has_application_data)
+                {
+                    session.flags.insert(TcpSessionFlags::EXCHANGE_TOLD);
+                    if has_application_data {
+                        session.flags.insert(TcpSessionFlags::APPDATA_TOLD);
+                    }
                     let event = R2oTcpExchangeEvent {
                         key: key.wire_key(),
                         code: session.reverse_first_record_type,
                         num: session.reverse_payload_bytes_after_hello,
                         tos: session.reverse_record_types,
-                        server_hello: session.reverse_server_hello,
-                        planned: if session.plan_done {
+                        server_hello: session
+                            .flags
+                            .contains(TcpSessionFlags::REVERSE_SERVER_HELLO),
+                        planned: if session.flags.contains(TcpSessionFlags::PLAN_DONE) {
                             R2oTcpExchangeEvent::PLANNED_YES
                         } else {
                             R2oTcpExchangeEvent::PLANNED_NO
@@ -1758,10 +1871,11 @@ impl TcpSessions {
                 }
             }
             if rst && close {
-                session.reverse_rst = true;
+                session.flags.insert(TcpSessionFlags::REVERSE_RST);
                 // Match C: only a reset before any post-hello reverse packet blocks silence.
-                session.saw_reverse_rst |=
-                    session.hello_at.is_some() && reverse_packets_after_hello_before_packet == 0;
+                if session.hello_at.is_some() && reverse_packets_after_hello_before_packet == 0 {
+                    session.flags.insert(TcpSessionFlags::SAW_REVERSE_RST);
+                }
             }
         } else {
             if !payload.is_empty() {
@@ -1776,15 +1890,15 @@ impl TcpSessions {
             && !reverse
             && !payload.is_empty()
             && session.hello_seq == Some(tcp.sequence)
-            && !session.reverse_tls_reply
-            && !session.repeat_reported
+            && !session.flags.contains(TcpSessionFlags::REVERSE_TLS_REPLY)
+            && !session.flags.contains(TcpSessionFlags::REPEAT_REPORTED)
         {
             session.hello_repeats = session.hello_repeats.saturating_add(1).min(2);
             if session.hello_repeats >= 2 {
                 repeat_event = Some(R2oTcpRepeatEvent {
                     key: key.wire_key(),
                     client_is_low: session.initiator == key.low,
-                    planned: session.plan_done,
+                    planned: session.flags.contains(TcpSessionFlags::PLAN_DONE),
                 });
             }
         }
@@ -1797,14 +1911,18 @@ impl TcpSessions {
             && !reverse
             && ack
             && !syn
-            && !session.r2o_reply_hidden_reported
+            && !session
+                .flags
+                .contains(TcpSessionFlags::R2O_REPLY_HIDDEN_REPORTED)
             && reverse_packets_after_hello_before_packet == 0
             && session
                 .hello_ack
                 .is_some_and(|hello_ack| (tcp.acknowledgment.wrapping_sub(hello_ack) as i32) > 0)
         {
             *r2o_reply_hidden = (*r2o_reply_hidden).wrapping_add(1);
-            session.r2o_reply_hidden_reported = true;
+            session
+                .flags
+                .insert(TcpSessionFlags::R2O_REPLY_HIDDEN_REPORTED);
         }
         let mut keep_fin_session = false;
         let mut fin_retry_event = None;
@@ -1833,8 +1951,14 @@ impl TcpSessions {
                 reference_ttl: reverse_ttl_before_packet.unwrap_or_default(),
                 traffic_class: view.traffic_class,
                 ip_id: view.ip_id,
-                server_hello: session.reverse_server_hello,
-                planned: if session.plan_done { 1 } else { 2 },
+                server_hello: session
+                    .flags
+                    .contains(TcpSessionFlags::REVERSE_SERVER_HELLO),
+                planned: if session.flags.contains(TcpSessionFlags::PLAN_DONE) {
+                    1
+                } else {
+                    2
+                },
                 client_shape: session.client_shape,
                 client_is_low: session.initiator == key.low,
             });
@@ -1847,7 +1971,7 @@ impl TcpSessions {
             && reverse_packets_after_hello_before_packet == 0
             && session.guards & GUARD_RST_ALIEN != 0
             && reverse_ttl_before_packet.is_some_and(|reference| reference != view.hop_limit)
-            && !session.rst_cut_reported
+            && !session.flags.contains(TcpSessionFlags::RST_CUT_REPORTED)
         {
             rst_cut_event = Some(R2oTcpRstCutEvent {
                 key: key.wire_key(),
@@ -1855,8 +1979,14 @@ impl TcpSessions {
                 reference_ttl: reverse_ttl_before_packet.unwrap_or_default(),
                 traffic_class: view.traffic_class,
                 ip_id: view.ip_id,
-                server_hello: session.reverse_server_hello,
-                planned: if session.plan_done { 1 } else { 2 },
+                server_hello: session
+                    .flags
+                    .contains(TcpSessionFlags::REVERSE_SERVER_HELLO),
+                planned: if session.flags.contains(TcpSessionFlags::PLAN_DONE) {
+                    1
+                } else {
+                    2
+                },
                 client_shape: session.client_shape,
                 client_is_low: session.initiator == key.low,
             });
@@ -1866,7 +1996,9 @@ impl TcpSessions {
             && (close || reverse)
             && session.hello_at.is_some()
             && reverse_tls_app_data_before_packet
-            && !session.rst_after_app_reported
+            && !session
+                .flags
+                .contains(TcpSessionFlags::RST_AFTER_APP_REPORTED)
             && session
                 .receive_windows
                 .as_ref()
@@ -1875,22 +2007,28 @@ impl TcpSessions {
             rst_after_app_event = Some(R2oTcpRstAfterAppEvent {
                 key: key.wire_key(),
                 client_is_low: session.initiator == key.low,
-                planned: session.plan_done,
+                planned: session.flags.contains(TcpSessionFlags::PLAN_DONE),
             });
         }
         if fin
             && !rst
             && !reverse
             && session.hello_at.is_some()
-            && (session.plan_done || !controller_probe)
+            && (session.flags.contains(TcpSessionFlags::PLAN_DONE) || !controller_probe)
         {
             let ack_beyond_response =
                 ack && session.hello_ack.is_some_and(|hello_ack| {
                     let acknowledged = tcp.acknowledgment.wrapping_sub(hello_ack);
                     (acknowledged as i32) > 0
                         && acknowledged > session.reverse_payload_bytes_after_hello
-                }) && session.reverse_server_hello;
-            if session.reverse_tls_app_data || ack_beyond_response {
+                }) && session
+                    .flags
+                    .contains(TcpSessionFlags::REVERSE_SERVER_HELLO);
+            if session
+                .flags
+                .contains(TcpSessionFlags::REVERSE_TLS_APP_DATA)
+                || ack_beyond_response
+            {
                 let fin_sequence_end = tcp.sequence.wrapping_add(payload.len() as u32);
                 // C `session_packet`: повтор узнаётся по равенству
                 // `pending_fin_seq`; `fin_retry_window` действует только в
@@ -1899,11 +2037,13 @@ impl TcpSessions {
                 let same_active_fin = session.pending_fin_sequence_end == Some(fin_sequence_end)
                     && session.pending_fin_at.is_some();
                 if same_active_fin {
-                    if !session.fin_retry_reported && !session.fin_retry_queued {
+                    if !session.flags.contains(TcpSessionFlags::FIN_RETRY_REPORTED)
+                        && !session.flags.contains(TcpSessionFlags::FIN_RETRY_QUEUED)
+                    {
                         fin_retry_event = Some(R2oTcpFinRetryEvent {
                             key: key.wire_key(),
                             client_is_low: session.initiator == key.low,
-                            planned: session.plan_done,
+                            planned: session.flags.contains(TcpSessionFlags::PLAN_DONE),
                         });
                     }
                 } else {
@@ -1936,12 +2076,12 @@ impl TcpSessions {
                 .iter()
                 .any(|queued| queued.key == event.key);
             if already_queued {
-                session.fin_retry_queued = true;
+                session.flags.insert(TcpSessionFlags::FIN_RETRY_QUEUED);
             } else if self.fin_retry_events.len() < self.flow_capacity.slots()
                 && self.fin_retry_events.try_reserve(1).is_ok()
             {
                 self.fin_retry_events.push_back(event);
-                session.fin_retry_queued = true;
+                session.flags.insert(TcpSessionFlags::FIN_RETRY_QUEUED);
             }
         }
         if !controller_probe && let Some(event) = rst_after_app_event {
@@ -1954,7 +2094,9 @@ impl TcpSessions {
                 && self.rst_after_app_events.try_reserve(1).is_ok()
             {
                 self.rst_after_app_events.push_back(event);
-                session.rst_after_app_reported = true;
+                session
+                    .flags
+                    .insert(TcpSessionFlags::RST_AFTER_APP_REPORTED);
             }
         }
         if !controller_probe
@@ -1970,7 +2112,7 @@ impl TcpSessions {
             && self.tcp_repeat_events.try_reserve(1).is_ok()
         {
             self.tcp_repeat_events.push_back(event);
-            session.repeat_reported = true;
+            session.flags.insert(TcpSessionFlags::REPEAT_REPORTED);
         }
         if !controller_probe
             && let Some(event) = rst_cut_event
@@ -1978,13 +2120,13 @@ impl TcpSessions {
             && self.tcp_rst_cut_events.try_reserve(1).is_ok()
         {
             self.tcp_rst_cut_events.push_back(event);
-            session.rst_cut_reported = true;
+            session.flags.insert(TcpSessionFlags::RST_CUT_REPORTED);
         }
         if ((rst && close) || fin)
             && !rst_dropped
             && let Some(event) = tcp_silence_event(&key, session, now)
         {
-            session.silence_reported = true;
+            session.flags.insert(TcpSessionFlags::SILENCE_REPORTED);
             if self.tcp_silence_events.len() < self.flow_capacity.slots()
                 && self.tcp_silence_events.try_reserve(1).is_ok()
             {
@@ -2029,9 +2171,11 @@ impl TcpSessions {
         let tcp = view.tcp_segment(packet)?;
         let session = self.flows.get(&key)?;
         if session.raw_generation == 0
-            || !session.reverse_syn_ack_seen
-            || session.controller_probe
-            || session.damaged
+            || !session
+                .flags
+                .contains(TcpSessionFlags::REVERSE_SYN_ACK_SEEN)
+            || session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE)
+            || session.flags.contains(TcpSessionFlags::DAMAGED)
         {
             return None;
         }
@@ -2048,7 +2192,10 @@ impl TcpSessions {
                 .client_offered_tcp_timestamps
                 .map_or(0, |ts| if ts { 2 } else { 1 }),
             recognized: session.hello_at.is_some() || session.client_shape != 0,
-            planned: session.plan_done || session.r2o_execution_pending,
+            planned: session.flags.contains(TcpSessionFlags::PLAN_DONE)
+                || session
+                    .flags
+                    .contains(TcpSessionFlags::R2O_EXECUTION_PENDING),
         })
     }
 }
@@ -2208,7 +2355,7 @@ fn decide_with_session_view(
     if sessions
         .flows
         .get(&key)
-        .is_some_and(|session| session.damaged)
+        .is_some_and(|session| session.flags.contains(TcpSessionFlags::DAMAGED))
     {
         return PacketDecision::Accept;
     }
@@ -2285,15 +2432,21 @@ fn decide_with_session_view(
     }
     let execution_state = sessions.flows.get(&key);
     if execution_state.is_some_and(|session| {
-        (session.plan_done && !http_request) || (session.r2o_execution_pending && http_request)
+        (session.flags.contains(TcpSessionFlags::PLAN_DONE) && !http_request)
+            || (session
+                .flags
+                .contains(TcpSessionFlags::R2O_EXECUTION_PENDING)
+                && http_request)
     }) {
         return PacketDecision::Accept;
     }
     if dns_tcp
         && (reverse
             || !execution_state.is_some_and(|session| {
-                session.controller_probe
-                    && session.reverse_syn_ack_seen
+                session.flags.contains(TcpSessionFlags::CONTROLLER_PROBE)
+                    && session
+                        .flags
+                        .contains(TcpSessionFlags::REVERSE_SYN_ACK_SEEN)
                     && tcp.as_ref().is_some_and(|tcp| {
                         tcp.flags & 0x17 == 0x10 && session.capture_anchor == Some(tcp.sequence)
                     })
@@ -2336,9 +2489,9 @@ fn decide_with_session_view(
     // после успешной сборки/передачи плана, включая `Transmit` с отложенными
     // посылками: повтор ClientHello до их завершения уже не получает план.
     if applied && let Some(session) = sessions.flows.get_mut(&key) {
-        session.plan_done = true;
+        session.flags.insert(TcpSessionFlags::PLAN_DONE);
         if matches!(&decision, PacketDecision::Accept | PacketDecision::Drop) {
-            session.r2o_execution_pending = false;
+            session.flags.remove(TcpSessionFlags::R2O_EXECUTION_PENDING);
         }
     }
     if applied {
@@ -2575,7 +2728,7 @@ pub fn is_dns_tcp_split_plan(plan: &Plan, wire_length: usize) -> bool {
             id: plan.id,
             transport: 6,
             proto: 1,
-            splits: vec![r2o_core::plan::Split { anchor: 0, offset }],
+            splits: vec![r2o_core::plan::Split { anchor: 0, offset }].into(),
             ..Plan::default()
         }
 }
@@ -3354,8 +3507,8 @@ pub fn r2o_session_with_sni(
 mod tests {
     use super::{
         KEY_LEN, PacketDecision, R2O_QUIC_MAX_DGRAM, R2oTcpFlowMetrics, TcpEndpoint, TcpFlowKey,
-        TcpSession, TcpSessions, decide, decide_with_session, decide_with_session_mtu,
-        decide_with_session_probe, tcp_plan_input, validate_runtime_plan,
+        TcpSession, TcpSessionFlags, TcpSessions, decide, decide_with_session,
+        decide_with_session_mtu, decide_with_session_probe, tcp_plan_input, validate_runtime_plan,
     };
     #[cfg(target_os = "linux")]
     use crate::conntrack::R2oConntrackInfo;
@@ -3456,16 +3609,16 @@ mod tests {
         decide_with_session(&mut sessions, &plan, &hello);
         let key = TcpFlowKey::from_packet(&hello).unwrap();
         let session = sessions.flows.get_mut(&key).unwrap();
-        session.reverse_seen = true;
+        session.flags.insert(TcpSessionFlags::REVERSE_SEEN);
         let deadline = session.hello_at.unwrap() + Duration::from_secs(6);
         assert!(super::tcp_silence_event(&key, session, deadline).is_some());
-        session.response_payload = true;
+        session.flags.insert(TcpSessionFlags::RESPONSE_PAYLOAD);
         assert!(super::tcp_silence_event(&key, session, deadline).is_none());
-        session.response_payload = false;
-        session.saw_reverse_rst = true;
+        session.flags.remove(TcpSessionFlags::RESPONSE_PAYLOAD);
+        session.flags.insert(TcpSessionFlags::SAW_REVERSE_RST);
         assert!(super::tcp_silence_event(&key, session, deadline).is_none());
-        session.saw_reverse_rst = false;
-        session.controller_probe = true;
+        session.flags.remove(TcpSessionFlags::SAW_REVERSE_RST);
+        session.flags.insert(TcpSessionFlags::CONTROLLER_PROBE);
         assert!(super::tcp_silence_event(&key, session, deadline).is_none());
     }
 
@@ -3642,8 +3795,8 @@ mod tests {
         assert_eq!(sessions.r2o_sends_left_for_packet(&hello), 3);
         assert!(sessions.r2o_plan_done_for_packet(&hello));
         assert_eq!(session.sends_done, 0);
-        assert!(!session.sends_failed);
-        assert!(!session.orig_taken);
+        assert!(!session.flags.contains(TcpSessionFlags::SENDS_FAILED));
+        assert!(!session.flags.contains(TcpSessionFlags::ORIG_TAKEN));
         assert!(sessions.r2o_send_pending(&key, 100));
         assert!(!sessions.r2o_send_pending(&key, 99));
 
@@ -3654,7 +3807,7 @@ mod tests {
         let session = &sessions.flows[&flow_key];
         assert_eq!(session.sends_left, 0);
         assert_eq!(session.sends_done, 3);
-        assert!(session.plan_done);
+        assert!(session.flags.contains(TcpSessionFlags::PLAN_DONE));
         assert_eq!(sessions.session_done(), 1);
         assert!(!sessions.r2o_send_pending(&key, 100));
         // Повторное завершение уже пустого счётчика — sent_lost у вызывающего.
@@ -3662,13 +3815,17 @@ mod tests {
 
         // Sends_left=0, sends_failed=1.
         assert!(sessions.r2o_begin_execution(&hello, 101, 0, true).is_some());
-        assert!(sessions.flows[&flow_key].orig_taken);
+        assert!(
+            sessions.flows[&flow_key]
+                .flags
+                .contains(TcpSessionFlags::ORIG_TAKEN)
+        );
         assert!(sessions.r2o_send_pending(&key, 101));
         assert!(sessions.r2o_mark_execution_failed_for_execution(&key, 101));
         let session = &sessions.flows[&flow_key];
         assert_eq!(session.sends_left, 0);
-        assert!(session.sends_failed);
-        assert!(!session.damaged);
+        assert!(session.flags.contains(TcpSessionFlags::SENDS_FAILED));
+        assert!(!session.flags.contains(TcpSessionFlags::DAMAGED));
         assert!(!sessions.r2o_send_pending(&key, 101));
         assert_eq!(sessions.session_done(), 1);
 
@@ -3682,9 +3839,9 @@ mod tests {
         assert!(sessions.r2o_mark_damaged_for_execution(&key, 102));
         let session = &sessions.flows[&flow_key];
         assert_eq!(session.sends_left, 0);
-        assert!(session.sends_failed);
-        assert!(session.damaged_told);
-        assert!(session.damaged);
+        assert!(session.flags.contains(TcpSessionFlags::SENDS_FAILED));
+        assert!(session.flags.contains(TcpSessionFlags::DAMAGED_TOLD));
+        assert!(session.flags.contains(TcpSessionFlags::DAMAGED));
         assert_eq!(session.guards, 0);
         assert_eq!(sessions.session_damaged(), 1);
         assert!(!sessions.r2o_mark_damaged_for_execution(&key, 102));
@@ -3807,7 +3964,8 @@ mod tests {
             payloads: vec![Payload {
                 id: 1,
                 bytes: b"geneva-fake".to_vec(),
-            }],
+            }]
+            .into(),
             fakes: vec![Fake {
                 payload_id: 1,
                 poison_id: 0,
@@ -3815,7 +3973,8 @@ mod tests {
                 placement: 2,
                 gap_us: 0,
                 tls_mod: 0,
-            }],
+            }]
+            .into(),
             ..Plan::default()
         };
         let client = ([192, 0, 2, 10], 41000);
@@ -3869,7 +4028,8 @@ mod tests {
             payloads: vec![r2o_core::plan::Payload {
                 id: 1,
                 bytes: b"decoy".to_vec(),
-            }],
+            }]
+            .into(),
             poisons: vec![r2o_core::plan::Poison {
                 id: 1,
                 ttl: 0,
@@ -3886,7 +4046,8 @@ mod tests {
                     min: 2,
                     max: 12,
                 }),
-            }],
+            }]
+            .into(),
             fakes: vec![r2o_core::plan::Fake {
                 payload_id: 1,
                 poison_id: 1,
@@ -3894,7 +4055,8 @@ mod tests {
                 placement: 0,
                 gap_us: 0,
                 tls_mod: 0,
-            }],
+            }]
+            .into(),
             ..Plan::default()
         };
         let mut sessions = TcpSessions::default();
@@ -3969,7 +4131,8 @@ mod tests {
             payloads: vec![r2o_core::plan::Payload {
                 id: 1,
                 bytes: hello.clone(),
-            }],
+            }]
+            .into(),
             poisons: vec![r2o_core::plan::Poison {
                 id: 1,
                 ttl: 0,
@@ -3982,7 +4145,8 @@ mod tests {
                 ip_len: None,
                 tcp_window: None,
                 autottl: None,
-            }],
+            }]
+            .into(),
             fakes: vec![r2o_core::plan::Fake {
                 payload_id: 1,
                 poison_id: 1,
@@ -3990,7 +4154,8 @@ mod tests {
                 placement: 0,
                 gap_us: 0,
                 tls_mod: 3,
-            }],
+            }]
+            .into(),
             ..Plan::default()
         };
 
@@ -4039,7 +4204,8 @@ mod tests {
             payloads: vec![r2o_core::plan::Payload {
                 id: 1,
                 bytes: http.to_vec(),
-            }],
+            }]
+            .into(),
             poisons: vec![r2o_core::plan::Poison {
                 id: 1,
                 ttl: 0,
@@ -4052,7 +4218,8 @@ mod tests {
                 ip_len: None,
                 tcp_window: None,
                 autottl: None,
-            }],
+            }]
+            .into(),
             fakes: vec![r2o_core::plan::Fake {
                 payload_id: 1,
                 poison_id: 1,
@@ -4060,7 +4227,8 @@ mod tests {
                 placement: 0,
                 gap_us: 0,
                 tls_mod: 0,
-            }],
+            }]
+            .into(),
             ..Plan::default()
         };
         let http_packet = ipv4_tcp_packet(client, server, 0x18, 64, 3001, http);
@@ -4173,8 +4341,8 @@ mod tests {
             );
             let probe = sessions.tcp_stall_candidates().pop().unwrap();
             let session = sessions.session_from_wire_mut(&probe.wire_key()).unwrap();
-            session.reverse_server_hello = true;
-            session.plan_done = planned;
+            session.flags.insert(TcpSessionFlags::REVERSE_SERVER_HELLO);
+            session.flags.set(TcpSessionFlags::PLAN_DONE, planned);
             session.metrics.reverse_packets = 8;
             session.forward_data_packets = 4;
             session.reverse_data_packets = 4;
@@ -4710,6 +4878,35 @@ mod tests {
     }
 
     #[test]
+    fn tcp_maintenance_releases_excess_flow_capacity_after_idle() {
+        let mut sessions = TcpSessions::default();
+        let start = Instant::now();
+        for index in 0..256_u16 {
+            let packet = ipv4_tcp_packet(
+                ([10, 2, (index >> 8) as u8, index as u8], 1000 + index),
+                ([203, 0, 113, 8], 443),
+                0x10,
+                64,
+                u32::from(index),
+                &[],
+            );
+            assert!(sessions.track_packet(&packet, start).is_some());
+        }
+        let peak = sessions.diagnostic_capacity().1;
+        assert!(peak >= 256);
+        sessions.flows.clear();
+        let mut budget = r2o_core::capacity::MaintenanceBudget::new(4);
+        // Первый цикл только запускает отсчёт устойчиво низкой нагрузки.
+        sessions.maintain(start + Duration::from_secs(1), &mut budget);
+        assert_eq!(sessions.diagnostic_capacity().1, peak);
+        sessions.maintain(start + Duration::from_secs(17), &mut budget);
+        let released = sessions.diagnostic_capacity().1;
+        assert!(released < peak, "{released} против {peak}");
+        assert!(released >= r2o_core::capacity::CapacityPolicy::STREAMING.min_reserve);
+        assert_eq!(sessions.len(), 0);
+    }
+
+    #[test]
     fn tcp_таблица_отказывает_после_трёх_четвертей_слотов_и_обновляет_известные_потоки() {
         let mut sessions =
             TcpSessions::try_with_capacity(R2oFlowCapacity::from_requested(64).unwrap()).unwrap();
@@ -5075,12 +5272,22 @@ mod tests {
                 None,
                 Instant::now(),
             );
-            session.hello_has_sni = mask & 1 == 0;
-            session.response_payload = mask & 2 == 0;
-            session.suspect_counted = mask & 4 != 0;
-            session.controller_probe = mask & 8 != 0;
+            session
+                .flags
+                .set(TcpSessionFlags::HELLO_HAS_SNI, mask & 1 == 0);
+            session
+                .flags
+                .set(TcpSessionFlags::RESPONSE_PAYLOAD, mask & 2 == 0);
+            session
+                .flags
+                .set(TcpSessionFlags::SUSPECT_COUNTED, mask & 4 != 0);
+            session
+                .flags
+                .set(TcpSessionFlags::CONTROLLER_PROBE, mask & 8 != 0);
             session.pending_fin_at = (mask & 16 != 0).then(Instant::now);
-            session.stall_watch_off = mask & 32 != 0;
+            session
+                .flags
+                .set(TcpSessionFlags::STALL_WATCH_OFF, mask & 32 != 0);
             println!("case={mask} rc={}", u8::from(session.r2o_tcp_watch()));
         }
     }
@@ -5522,7 +5729,7 @@ mod tests {
         {
             let session = sessions.flows.get_mut(&key).unwrap();
             session.guards = 1;
-            session.reverse_rst = true;
+            session.flags.insert(TcpSessionFlags::REVERSE_RST);
         }
         assert_eq!(
             sessions.tcp_stall_candidates().len(),
@@ -5532,13 +5739,38 @@ mod tests {
         sessions.flows.get_mut(&key).unwrap().pending_fin_at = Some(start);
         assert!(sessions.tcp_stall_candidates().is_empty(), "pending_fin");
         sessions.flows.get_mut(&key).unwrap().pending_fin_at = None;
-        sessions.flows.get_mut(&key).unwrap().suspect_counted = true;
+        sessions
+            .flows
+            .get_mut(&key)
+            .unwrap()
+            .flags
+            .insert(TcpSessionFlags::SUSPECT_COUNTED);
         assert!(sessions.tcp_stall_candidates().is_empty(), "suspected");
-        sessions.flows.get_mut(&key).unwrap().suspect_counted = false;
-        sessions.flows.get_mut(&key).unwrap().controller_probe = true;
+        sessions
+            .flows
+            .get_mut(&key)
+            .unwrap()
+            .flags
+            .remove(TcpSessionFlags::SUSPECT_COUNTED);
+        sessions
+            .flows
+            .get_mut(&key)
+            .unwrap()
+            .flags
+            .insert(TcpSessionFlags::CONTROLLER_PROBE);
         assert!(sessions.tcp_stall_candidates().is_empty(), "probe");
-        sessions.flows.get_mut(&key).unwrap().controller_probe = false;
-        sessions.flows.get_mut(&key).unwrap().stall_watch_off = true;
+        sessions
+            .flows
+            .get_mut(&key)
+            .unwrap()
+            .flags
+            .remove(TcpSessionFlags::CONTROLLER_PROBE);
+        sessions
+            .flows
+            .get_mut(&key)
+            .unwrap()
+            .flags
+            .insert(TcpSessionFlags::STALL_WATCH_OFF);
         assert!(sessions.tcp_stall_candidates().is_empty(), "tcp_watch_off");
     }
 
@@ -7857,10 +8089,10 @@ mod tests {
         {
             let session = sessions.flows.get_mut(&key).unwrap();
             session.execution_id = 77;
-            session.r2o_execution_pending = true;
+            session.flags.insert(TcpSessionFlags::R2O_EXECUTION_PENDING);
             session.sends_left = 3;
             session.sends_done = 2;
-            session.sends_failed = true;
+            session.flags.insert(TcpSessionFlags::SENDS_FAILED);
         }
         let generation = sessions.flows[&key].raw_generation;
         decide_with_session(&mut sessions, &plan, &syn);
@@ -7874,10 +8106,14 @@ mod tests {
         let session = &sessions.flows[&key];
         assert_ne!(session.raw_generation, generation);
         assert_eq!(session.execution_id, 0);
-        assert!(!session.r2o_execution_pending);
+        assert!(
+            !session
+                .flags
+                .contains(TcpSessionFlags::R2O_EXECUTION_PENDING)
+        );
         assert_eq!(session.sends_left, 0);
         assert_eq!(session.sends_done, 0);
-        assert!(!session.sends_failed);
+        assert!(!session.flags.contains(TcpSessionFlags::SENDS_FAILED));
         assert_eq!(session.metrics.forward_packets, 1);
         assert!(!sessions.r2o_session_sent(&key.wire_key(), 77));
     }
@@ -8064,7 +8300,15 @@ mod tests {
         // C `session_packet` ставит `plan_done=1` уже на передаче плана,
         // до фактического завершения отложенных посылок. Повтор
         // ClientHello в этом окне обязан пройти без плана.
-        assert!(sessions.flows.values().next().unwrap().plan_done);
+        assert!(
+            sessions
+                .flows
+                .values()
+                .next()
+                .unwrap()
+                .flags
+                .contains(TcpSessionFlags::PLAN_DONE)
+        );
         assert_eq!(
             decide_with_session(&mut sessions, &plan, &hello),
             PacketDecision::Accept,
@@ -9382,5 +9626,30 @@ mod tests {
             sum = (sum & 0xffff) + (sum >> 16);
         }
         assert_eq!(sum, 0xffff);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::TcpSession>(), 392);
+            assert_eq!(std::mem::align_of::<super::TcpSession>(), 8);
+            assert_eq!(std::mem::size_of::<super::TcpSessionFlags>(), 4);
+            assert_eq!(std::mem::align_of::<super::TcpSessionFlags>(), 4);
+            assert_eq!(std::mem::size_of::<super::TcpSessions>(), 888);
+            assert_eq!(std::mem::align_of::<super::TcpSessions>(), 8);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::TcpSession>(), 348);
+            assert_eq!(std::mem::align_of::<super::TcpSession>(), 4);
+            assert_eq!(std::mem::size_of::<super::TcpSessionFlags>(), 4);
+            assert_eq!(std::mem::align_of::<super::TcpSessionFlags>(), 4);
+            assert_eq!(std::mem::size_of::<super::TcpSessions>(), 632);
+            assert_eq!(std::mem::align_of::<super::TcpSessions>(), 4);
+        }
     }
 }

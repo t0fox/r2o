@@ -9,6 +9,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use r2o_core::capacity::{CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_vec};
 use r2o_core::control::R2oEarlyTcpEvent;
 use r2o_core::dns::{observed_address_question, parse_address_reply_with_ttl};
 use r2o_core::packet::PacketView;
@@ -159,6 +160,9 @@ pub struct EarlyTcpTable {
     dns_names: Vec<DnsName>,
     stats: EarlyTcpStats,
     next_deadline: Option<Instant>,
+    held_release: CapacityRelease,
+    dns_queries_release: CapacityRelease,
+    dns_names_release: CapacityRelease,
 }
 
 impl Default for EarlyTcpTable {
@@ -175,6 +179,9 @@ impl EarlyTcpTable {
             dns_names: Vec::with_capacity(DNS_NAME_SLOTS),
             stats: EarlyTcpStats::default(),
             next_deadline: None,
+            held_release: CapacityRelease::default(),
+            dns_queries_release: CapacityRelease::default(),
+            dns_names_release: CapacityRelease::default(),
         }
     }
 
@@ -192,6 +199,31 @@ impl EarlyTcpTable {
 
     pub fn next_deadline(&self) -> Option<Instant> {
         self.next_deadline
+    }
+
+    /// Адаптивно сжать рабочие списки ранней TCP-проверки после пиков.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        maintain_vec(
+            &mut self.held,
+            &mut self.held_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_vec(
+            &mut self.dns_queries,
+            &mut self.dns_queries_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
+        maintain_vec(
+            &mut self.dns_names,
+            &mut self.dns_names_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
     }
 
     /// Correlates a plain DNS A/AAAA answer with the client that asked it.

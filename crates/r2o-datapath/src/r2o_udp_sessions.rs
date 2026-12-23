@@ -4,9 +4,13 @@ use crate::netlink::{
 };
 use crate::r2o_quic::R2oUdpExchangeEvent;
 use r2o_core::addr::Address;
+use r2o_core::capacity::{
+    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_slab_map, maintain_vec_deque,
+};
 use r2o_core::control::{KEY_LEN, R2oUdpSuspectEvent};
 use r2o_core::packet::PacketView;
-use std::collections::{HashMap, TryReserveError, VecDeque};
+use r2o_core::slab_map::SlabMap;
+use std::collections::{TryReserveError, VecDeque};
 use std::time::{Duration, Instant};
 
 const UDP_IDLE: Duration = Duration::from_secs(120);
@@ -98,25 +102,31 @@ impl StunAttempt {
     }
 }
 
+bitflags::bitflags! {
+    /// Признаки состояния UDP-потока.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct UdpFlowFlags: u8 {
+        const PLAN_APPLIED = 1 << 0;
+        const DAMAGED = 1 << 1;
+        const QUIC_DENY = 1 << 2;
+        const HELLO_SEEN = 1 << 3;
+        const QUIC_HELLO_COUNTED = 1 << 4;
+        const CONTROLLER_PROBE = 1 << 5;
+        const HOLD_REPLAY_FIRST = 1 << 6;
+    }
+}
+
 struct FlowState {
     raw_generation: u64,
     last_seen: Instant,
-    plan_applied: bool,
+    /// STUN-состояние создаётся только для распознанных потоков.
+    stun: Option<Box<StunFlow>>,
     /// C `fl->sends_left` для UDP-исполнения: n_out + оригинал.
     plan_sends_left: u8,
-    damaged: bool,
-    /// «QUIC для имени не пропускается». Поток
-    /// снимается целиком на клиентской стороне, не только первый Initial,
-    /// иначе повтор/0-RTT проходит мимо решения контроллера.
-    quic_deny: bool,
-    hello_seen: bool,
-    quic_hello_counted: bool,
-    controller_probe: bool,
     hold_attempts: u8,
-    hold_replay_first: bool,
-    r2o_client_is_low: Option<bool>,
     r2o_client_packets_seen: u8,
-    stun: Option<StunFlow>,
+    flags: UdpFlowFlags,
+    r2o_client_is_low: Option<bool>,
 }
 
 fn flow_endpoints_from_packet(packet: &[u8]) -> Option<(Endpoint, Endpoint)> {
@@ -152,9 +162,11 @@ pub struct R2oUdpTableStats {
 
 /// Ограниченное состояние всех корректных UDP-кортежей datapath.
 pub struct R2oUdpSessions {
-    flows: HashMap<R2oUdpFlowKey, FlowState>,
+    flows: SlabMap<R2oUdpFlowKey, FlowState>,
     raw_generation: u64,
     udp_exchange_events: VecDeque<R2oUdpExchangeEvent>,
+    flows_release: CapacityRelease,
+    events_release: CapacityRelease,
     flow_capacity: R2oFlowCapacity,
     refusals: u64,
     /// Применения плана к UDP-потоку.
@@ -172,7 +184,25 @@ impl R2oUdpSessions {
     }
 
     pub fn diagnostic_slot_bytes(&self) -> usize {
-        crate::diagnostic_map_slot_bytes(&self.flows)
+        self.flows.allocated_bytes()
+    }
+
+    /// Адаптивно освободить избыточную ёмкость UDP-таблиц после пиков.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        maintain_slab_map(
+            &mut self.flows,
+            &mut self.flows_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+        maintain_vec_deque(
+            &mut self.udp_exchange_events,
+            &mut self.events_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
     }
 
     pub fn new() -> Result<Self, TryReserveError> {
@@ -182,9 +212,11 @@ impl R2oUdpSessions {
     /// Создать таблицу UDP-потоков заданного размера с проверкой выделения памяти.
     pub fn with_capacity(flow_capacity: R2oFlowCapacity) -> Result<Self, TryReserveError> {
         Ok(Self {
-            flows: HashMap::new(),
+            flows: SlabMap::new(),
             raw_generation: 0,
             udp_exchange_events: VecDeque::new(),
+            flows_release: CapacityRelease::default(),
+            events_release: CapacityRelease::default(),
             flow_capacity,
             refusals: 0,
             applied: 0,
@@ -245,7 +277,9 @@ impl R2oUdpSessions {
 
         if let Some(flow) = self.flows.get_mut(&key) {
             flow.last_seen = now;
-            flow.controller_probe |= controller_probe;
+            if controller_probe {
+                flow.flags.insert(UdpFlowFlags::CONTROLLER_PROBE);
+            }
             flow.r2o_client_is_low = r2o_client_is_low;
             if r2o_client_packet {
                 flow.r2o_client_packets_seen = flow.r2o_client_packets_seen.saturating_add(1);
@@ -271,18 +305,16 @@ impl R2oUdpSessions {
             FlowState {
                 raw_generation: self.raw_generation,
                 last_seen: now,
-                plan_applied: false,
-                plan_sends_left: 0,
-                damaged: false,
-                quic_deny: false,
-                hello_seen: false,
-                quic_hello_counted: false,
-                controller_probe,
-                hold_attempts: 0,
-                hold_replay_first: false,
-                r2o_client_is_low,
-                r2o_client_packets_seen: u8::from(r2o_client_packet),
                 stun: None,
+                plan_sends_left: 0,
+                hold_attempts: 0,
+                r2o_client_packets_seen: u8::from(r2o_client_packet),
+                flags: if controller_probe {
+                    UdpFlowFlags::CONTROLLER_PROBE
+                } else {
+                    UdpFlowFlags::empty()
+                },
+                r2o_client_is_low,
             },
         );
         true
@@ -293,7 +325,11 @@ impl R2oUdpSessions {
         let key = R2oUdpFlowKey::new(source, destination);
         let flow = self.flows.get(&key)?;
         let side = flow.r2o_client_is_low?;
-        if flow.controller_probe || flow.plan_applied || flow.damaged || flow.quic_deny {
+        if flow.flags.contains(UdpFlowFlags::CONTROLLER_PROBE)
+            || flow.flags.contains(UdpFlowFlags::PLAN_APPLIED)
+            || flow.flags.contains(UdpFlowFlags::DAMAGED)
+            || flow.flags.contains(UdpFlowFlags::QUIC_DENY)
+        {
             return None;
         }
         Some(crate::raw_discovery::RawUdpContext {
@@ -301,7 +337,7 @@ impl R2oUdpSessions {
             generation: flow.raw_generation,
             client_is_low: side,
             reverse: (source == key.low) != side,
-            recognized: flow.hello_seen || flow.stun.is_some(),
+            recognized: flow.flags.contains(UdpFlowFlags::HELLO_SEEN) || flow.stun.is_some(),
         })
     }
 
@@ -366,13 +402,15 @@ impl R2oUdpSessions {
             else {
                 return;
             };
-            let stun = flow.stun.get_or_insert_with(|| StunFlow {
-                client: source,
-                server: destination,
-                transaction_id,
-                exchange_told: false,
-                proof_told: false,
-                address_attempts: None,
+            let stun = flow.stun.get_or_insert_with(|| {
+                Box::new(StunFlow {
+                    client: source,
+                    server: destination,
+                    transaction_id,
+                    exchange_told: false,
+                    proof_told: false,
+                    address_attempts: None,
+                })
             });
             if source != stun.client
                 || destination != stun.server
@@ -478,7 +516,7 @@ impl R2oUdpSessions {
 
     pub fn address_stun_can_fragment(&self, packet: &[u8]) -> bool {
         self.r2o_client_flow(packet)
-            .is_some_and(|flow| !flow.damaged)
+            .is_some_and(|flow| !flow.flags.contains(UdpFlowFlags::DAMAGED))
             && self
                 .address_stun_attempt(packet)
                 .is_some_and(|attempt| !attempt.fragmented)
@@ -515,8 +553,14 @@ impl R2oUdpSessions {
         now: Instant,
         mut send: impl FnMut(&R2oUdpSuspectEvent) -> bool,
     ) {
-        for (key, flow) in &mut self.flows {
-            if flow.controller_probe || flow.damaged {
+        let keys: Vec<R2oUdpFlowKey> = self.flows.keys().copied().collect();
+        for key in keys {
+            let Some(flow) = self.flows.get_mut(&key) else {
+                continue;
+            };
+            if flow.flags.contains(UdpFlowFlags::CONTROLLER_PROBE)
+                || flow.flags.contains(UdpFlowFlags::DAMAGED)
+            {
                 continue;
             }
             let Some(stun) = flow.stun.as_mut() else {
@@ -532,7 +576,7 @@ impl R2oUdpSessions {
                 && send(&R2oUdpSuspectEvent {
                     key: key.wire_key(),
                     client_is_low: stun.client == key.low,
-                    planned: flow.plan_applied,
+                    planned: flow.flags.contains(UdpFlowFlags::PLAN_APPLIED),
                 })
             {
                 for attempt in attempts
@@ -566,7 +610,7 @@ impl R2oUdpSessions {
     pub fn r2o_plan_applied(&self, packet: &[u8]) -> bool {
         flow_key_from_packet(packet)
             .and_then(|key| self.flows.get(&key))
-            .is_some_and(|flow| flow.plan_applied)
+            .is_some_and(|flow| flow.flags.contains(UdpFlowFlags::PLAN_APPLIED))
     }
 
     /// Клиентская сторона уже известного UDP-потока. C проверяет пропуски
@@ -590,10 +634,11 @@ impl R2oUdpSessions {
     /// учтён `observe`).
     pub fn r2o_second_hello_skip_note(&self, packet: &[u8]) -> Option<&'static str> {
         let flow = self.r2o_client_flow(packet)?;
-        if (flow.plan_applied && flow.quic_hello_counted)
+        if (flow.flags.contains(UdpFlowFlags::PLAN_APPLIED)
+            && flow.flags.contains(UdpFlowFlags::QUIC_HELLO_COUNTED))
             || flow.r2o_client_packets_seen > UDP_HELLO_WINDOW
         {
-            return Some(if flow.quic_hello_counted {
+            return Some(if flow.flags.contains(UdpFlowFlags::QUIC_HELLO_COUNTED) {
                 "поток уже показывал приветствие"
             } else {
                 "за окном поиска"
@@ -611,10 +656,10 @@ impl R2oUdpSessions {
         plan_available: bool,
     ) -> Option<&'static str> {
         let flow = self.r2o_client_flow(packet)?;
-        if !flow.plan_applied {
+        if !flow.flags.contains(UdpFlowFlags::PLAN_APPLIED) {
             return None;
         }
-        if flow.quic_hello_counted {
+        if flow.flags.contains(UdpFlowFlags::QUIC_HELLO_COUNTED) {
             return Some("поток уже показывал приветствие");
         }
         let view = PacketView::parse(packet).filter(|view| view.protocol == 17)?;
@@ -645,7 +690,7 @@ impl R2oUdpSessions {
         else {
             return false;
         };
-        flow.hold_replay_first = true;
+        flow.flags.insert(UdpFlowFlags::HOLD_REPLAY_FIRST);
         true
     }
 
@@ -659,7 +704,8 @@ impl R2oUdpSessions {
         };
         let is_client = r2o_udp_packet_direction(packet, key, None, flow.r2o_client_is_low)
             .is_some_and(|(is_client, _)| is_client);
-        let replay_first = std::mem::replace(&mut flow.hold_replay_first, false);
+        let replay_first = flow.flags.contains(UdpFlowFlags::HOLD_REPLAY_FIRST);
+        flow.flags.remove(UdpFlowFlags::HOLD_REPLAY_FIRST);
         is_client && (replay_first || flow.r2o_client_packets_seen <= 1)
     }
 
@@ -695,7 +741,8 @@ impl R2oUdpSessions {
             return false;
         };
         flow.plan_sends_left = n_out.saturating_add(1) as u8;
-        let was_applied = std::mem::replace(&mut flow.plan_applied, true);
+        let was_applied = flow.flags.contains(UdpFlowFlags::PLAN_APPLIED);
+        flow.flags.insert(UdpFlowFlags::PLAN_APPLIED);
         if !was_applied {
             self.applied = self.applied.saturating_add(1);
         }
@@ -721,7 +768,9 @@ impl R2oUdpSessions {
         let Some(flow) = self.flows.get(&key) else {
             return false;
         };
-        if !flow.quic_deny || flow.controller_probe {
+        if !flow.flags.contains(UdpFlowFlags::QUIC_DENY)
+            || flow.flags.contains(UdpFlowFlags::CONTROLLER_PROBE)
+        {
             return false;
         }
         let source_is_low = source.order_key() <= destination.order_key();
@@ -738,10 +787,12 @@ impl R2oUdpSessions {
         else {
             return false;
         };
-        if flow.controller_probe {
+        if flow.flags.contains(UdpFlowFlags::CONTROLLER_PROBE) {
             return false;
         }
-        !std::mem::replace(&mut flow.quic_deny, true)
+        let was_denied = flow.flags.contains(UdpFlowFlags::QUIC_DENY);
+        flow.flags.insert(UdpFlowFlags::QUIC_DENY);
+        !was_denied
     }
 
     /// Разрешить повтор плана после потери UDP-датаграммы при его исполнении.
@@ -757,7 +808,7 @@ impl R2oUdpSessions {
         else {
             return false;
         };
-        if !flow.plan_applied || r2o_payload_on_wire {
+        if !flow.flags.contains(UdpFlowFlags::PLAN_APPLIED) || r2o_payload_on_wire {
             return false;
         }
         let lost = if r2o_original_spent {
@@ -766,8 +817,8 @@ impl R2oUdpSessions {
             r2o_sends_done
         };
         if lost {
-            flow.plan_applied = false;
-            flow.damaged = true;
+            flow.flags.remove(UdpFlowFlags::PLAN_APPLIED);
+            flow.flags.insert(UdpFlowFlags::DAMAGED);
         }
         lost
     }
@@ -787,9 +838,9 @@ impl R2oUdpSessions {
         else {
             return false;
         };
-        if flow.plan_applied
-            || flow.damaged
-            || flow.hello_seen
+        if flow.flags.contains(UdpFlowFlags::PLAN_APPLIED)
+            || flow.flags.contains(UdpFlowFlags::DAMAGED)
+            || flow.flags.contains(UdpFlowFlags::HELLO_SEEN)
             || flow.hold_attempts >= UDP_HELLO_WINDOW
             || flow.r2o_client_packets_seen > UDP_HELLO_WINDOW
         {
@@ -806,10 +857,12 @@ impl R2oUdpSessions {
             else {
                 return false;
             };
-            let first_hello = !std::mem::replace(&mut flow.hello_seen, true);
-            let count_named_hello = has_sni && !flow.quic_hello_counted;
+            let first_hello = !flow.flags.contains(UdpFlowFlags::HELLO_SEEN);
+            flow.flags.insert(UdpFlowFlags::HELLO_SEEN);
+            let count_named_hello =
+                has_sni && !flow.flags.contains(UdpFlowFlags::QUIC_HELLO_COUNTED);
             if count_named_hello {
-                flow.quic_hello_counted = true;
+                flow.flags.insert(UdpFlowFlags::QUIC_HELLO_COUNTED);
             }
             (first_hello, count_named_hello)
         };
@@ -858,7 +911,7 @@ impl R2oUdpSessions {
             flows: self
                 .flows
                 .values()
-                .filter(|flow| !flow.controller_probe)
+                .filter(|flow| !flow.flags.contains(UdpFlowFlags::CONTROLLER_PROBE))
                 .count(),
             capacity: self.flow_capacity.slots(),
             refusals: self.refusals,
@@ -2081,5 +2134,30 @@ mod tests {
             Some(R2O_NF_INET_FORWARD),
         );
         assert!(sessions.r2o_take_udp_exchange_events().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::FlowState>(), 40);
+            assert_eq!(std::mem::align_of::<super::FlowState>(), 8);
+            assert_eq!(std::mem::size_of::<super::StunFlow>(), 64);
+            assert_eq!(std::mem::align_of::<super::StunFlow>(), 8);
+            assert_eq!(std::mem::size_of::<super::R2oUdpSessions>(), 288);
+            assert_eq!(std::mem::align_of::<super::R2oUdpSessions>(), 8);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::FlowState>(), 32);
+            assert_eq!(std::mem::align_of::<super::FlowState>(), 4);
+            assert_eq!(std::mem::size_of::<super::StunFlow>(), 60);
+            assert_eq!(std::mem::align_of::<super::StunFlow>(), 4);
+            assert_eq!(std::mem::size_of::<super::R2oUdpSessions>(), 196);
+            assert_eq!(std::mem::align_of::<super::R2oUdpSessions>(), 4);
+        }
     }
 }

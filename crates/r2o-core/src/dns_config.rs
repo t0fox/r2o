@@ -4,6 +4,7 @@
 //! поэтому они вынесены в `r2o-core`; чтение UCI/doqd/Keenetic и
 //! планировщик подключаются на уровне контроллера.
 
+use compact_str::CompactString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Числовые unicast-резолверы для адресной проверки обычного DNS.
@@ -70,23 +71,23 @@ const DNSPROXY_HTTP3_SOURCE: &str = "dnsproxy-http3";
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DnsService {
     /// `doh`, `dot`, `doq` или `doh3`.
-    pub protocol: String,
+    pub protocol: CompactString,
     pub host: String,
     /// Пусто, если host — IP-литерал.
     pub sni: String,
     pub path: String,
     pub bootstrap_dns: String,
-    pub source: String,
+    pub source: CompactString,
     pub port: u16,
     pub keenetic: Option<Box<KeeneticDnsPolicy>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KeeneticDnsPolicy {
-    doh_format: String,
+    doh_format: CompactString,
     spki: String,
-    interface: String,
-    domain: String,
+    interface: CompactString,
+    domain: CompactString,
 }
 
 impl DnsService {
@@ -98,21 +99,21 @@ impl DnsService {
             hash.update(value.as_bytes());
         };
         for value in [
-            &self.protocol,
-            &self.host,
-            &self.sni,
-            &self.path,
-            &self.bootstrap_dns,
-            &self.source,
+            self.protocol.as_str(),
+            self.host.as_str(),
+            self.sni.as_str(),
+            self.path.as_str(),
+            self.bootstrap_dns.as_str(),
+            self.source.as_str(),
         ] {
             add(value);
         }
         if let Some(policy) = &self.keenetic {
             for value in [
-                &policy.doh_format,
-                &policy.spki,
-                &policy.interface,
-                &policy.domain,
+                policy.doh_format.as_str(),
+                policy.spki.as_str(),
+                policy.interface.as_str(),
+                policy.domain.as_str(),
             ] {
                 add(value);
             }
@@ -289,12 +290,12 @@ pub fn dns_uri_parse(uri: &str, source: Option<&str>) -> Option<DnsService> {
         "/".to_owned()
     };
     Some(DnsService {
-        protocol: protocol.to_owned(),
+        protocol: protocol.into(),
         host,
         sni,
         path,
         bootstrap_dns: String::new(),
-        source: source.map(truncate_source).unwrap_or_default(),
+        source: source.map(truncate_source).unwrap_or_default().into(),
         port,
         keenetic: None,
     })
@@ -1077,11 +1078,11 @@ pub fn parse_keenetic(status: &str) -> Vec<DnsService> {
                     let value = value.trim();
                     match key {
                         "format" if server == Section::Https => {
-                            policy.doh_format = value.to_ascii_lowercase()
+                            policy.doh_format = value.to_ascii_lowercase().into()
                         }
                         "spki" => policy.spki = value.to_owned(),
-                        "interface" => policy.interface = value.to_owned(),
-                        "domain" => policy.domain = value.to_owned(),
+                        "interface" => policy.interface = value.into(),
+                        "domain" => policy.domain = value.into(),
                         _ => {}
                     }
                 }
@@ -2030,6 +2031,23 @@ proxy-https-filters:
                 bad.map(|ip| ip.to_string()).unwrap_or_default(),
             );
             std::fs::write(path, text).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::DnsService>(), 160);
+            assert_eq!(std::mem::align_of::<super::DnsService>(), 8);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::DnsService>(), 80);
+            assert_eq!(std::mem::align_of::<super::DnsService>(), 4);
         }
     }
 }

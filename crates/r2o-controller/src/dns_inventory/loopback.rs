@@ -295,7 +295,7 @@ mod tests {
 
     fn instance(listener: SocketAddr, service: &DnsService) -> Instance {
         Instance {
-            source: service.source.clone(),
+            source: service.source.to_string(),
             pid: None,
             upstreams: vec![service.clone()],
             listeners: vec![listener],

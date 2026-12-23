@@ -71,7 +71,7 @@ fn excluded_addresses_are_never_resolved_for_discovery_or_saved() {
         let endpoint = |ip: &str| std::net::SocketAddr::new(ip.parse().unwrap(), 443).to_string();
         let mut target = DiscoveryTarget {
             host: "shared.example.org".into(),
-            endpoint: endpoint(excluded),
+            endpoint: endpoint(excluded).into(),
             family,
             shape: SHAPE_MODERN,
             tcp_profile: 0,
@@ -85,8 +85,8 @@ fn excluded_addresses_are_never_resolved_for_discovery_or_saved() {
             "maps.yandex.net",
         ] {
             let blocked = DiscoveryTarget {
-                host: host.to_string(),
-                endpoint: endpoint(allowed),
+                host: host.into(),
+                endpoint: endpoint(allowed).into(),
                 ..target.clone()
             };
             assert!(blocked.is_excluded());

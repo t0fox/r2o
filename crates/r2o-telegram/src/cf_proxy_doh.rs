@@ -74,6 +74,7 @@ pub(crate) fn doh_tls(ca_bundle: Option<&Path>) -> Result<Arc<DohTls>, String> {
     }
     if cache.len() >= 8 {
         cache.clear();
+        cache.shrink_to(0);
     }
     let built = (|| {
         Ok::<_, String>(Arc::new(DohTls {
@@ -322,6 +323,9 @@ fn domain_resolution_lock(domain: &str) -> Arc<AsyncMutex<()>> {
 
 fn retain_active_domain_locks(locks: &mut CfDomainLocks) {
     locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    if locks.is_empty() {
+        locks.shrink_to(0);
+    }
 }
 
 fn cached_cf_ips(domain: &str) -> Option<Vec<IpAddr>> {
@@ -329,6 +333,9 @@ fn cached_cf_ips(domain: &str) -> Option<Vec<IpAddr>> {
         .lock()
         .expect("повреждена блокировка кэша списка DNS Cloudflare");
     cache.retain(|_, (_, expires_at)| Instant::now() < *expires_at);
+    if cache.is_empty() {
+        cache.shrink_to(0);
+    }
     cache.get(domain).map(|(ips, _)| ips.clone())
 }
 
@@ -337,6 +344,9 @@ fn cache_cf_ips(domain: &str, ips: Vec<IpAddr>, ttl: Duration) {
         .lock()
         .expect("повреждена блокировка кэша списка DNS Cloudflare");
     cache.retain(|_, (_, expires_at)| Instant::now() < *expires_at);
+    if cache.is_empty() {
+        cache.shrink_to(0);
+    }
     while cache.len() >= MAX_CF_DNS_CACHE_ENTRIES && !cache.contains_key(domain) {
         let Some(oldest) = cache
             .iter()

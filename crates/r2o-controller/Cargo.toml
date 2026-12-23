@@ -12,6 +12,9 @@ r2o-manager = { path = "../r2o-manager" }
 r2o-panel = { path = "../r2o-panel" }
 r2o-telegram = { path = "../r2o-telegram" }
 base64 = "0.22"
+arcstr = { version = "1.2.0", default-features = false, features = ["std", "serde"] }
+bitflags = { version = "2.13.2", default-features = false }
+compact_str = { version = "0.10.0", default-features = false, features = ["std", "serde"] }
 libc = "0.2"
 memchr = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

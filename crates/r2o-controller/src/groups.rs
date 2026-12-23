@@ -50,7 +50,7 @@ pub(crate) fn restore(state: &mut DomainState) -> Result<(), CatalogError> {
                 "blocked and failed observations require a plan id",
             ));
         }
-        observation.name = name;
+        observation.name = name.into();
 
         for prior in prior_observations {
             if prior.name == observation.name
@@ -115,7 +115,7 @@ pub(crate) fn learn(
             "domain observation has no known registrable domain",
         ));
     }
-    observation.name = name;
+    observation.name = name.into();
     if state.observations.iter().any(|old| {
         old.name == observation.name
             && old.key == observation.key
@@ -675,7 +675,7 @@ fn add_group_in(
         return;
     }
     groups.push(DomainGroup {
-        suffix: suffix.to_owned(),
+        suffix: suffix.into(),
         plan_id: seed.plan_id.clone(),
         key: seed.key.clone(),
         evidence_count,
@@ -694,8 +694,8 @@ mod tests {
             transport: 6,
             family: 4,
             shape,
-            probe_path: String::new(),
-            ech_origin: String::new(),
+            probe_path: Default::default(),
+            ech_origin: Default::default(),
             ..Default::default()
         }
     }
@@ -729,8 +729,8 @@ mod tests {
             transport: 6,
             family: 4,
             shape: 1,
-            probe_path: String::new(),
-            ech_origin: String::new(),
+            probe_path: Default::default(),
+            ech_origin: Default::default(),
             ..Default::default()
         }
     }
@@ -1009,15 +1009,15 @@ mod tests {
         let mut k = key(1);
         assert!(validate_key(&k).is_ok());
 
-        k.probe_path = "a".repeat(255);
+        k.probe_path = "a".repeat(255).into();
         assert!(validate_key(&k).is_ok());
-        k.probe_path = "a".repeat(256);
+        k.probe_path = "a".repeat(256).into();
         assert!(validate_key(&k).is_err());
         k.probe_path.clear();
 
-        k.ech_origin = "a".repeat(256);
+        k.ech_origin = "a".repeat(256).into();
         assert!(validate_key(&k).is_err());
-        k.ech_origin.clear();
+        k.ech_origin = "".into();
 
         k.probe_path = "a\0b".into();
         assert!(validate_key(&k).is_err());
@@ -1192,7 +1192,7 @@ mod tests {
         let mut full = state(vec![]);
         for index in 0..MAX_GROUPS {
             full.groups.push(DomainGroup {
-                suffix: format!("g{index}.example"),
+                suffix: format!("g{index}.example").into(),
                 plan_id: "p1".into(),
                 key: k.clone(),
                 evidence_count: 1,

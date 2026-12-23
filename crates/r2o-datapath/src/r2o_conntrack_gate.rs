@@ -3,6 +3,7 @@
 use crate::conntrack::{R2oConntrackNatSource, R2oConntrackTuple, tuple_from_packet};
 use crate::engine::{PacketDecision, WirePacket};
 use crate::proc_nat::{PROC_CONNTRACK_PATH, R2oProcNatLookup};
+use r2o_core::capacity::{CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_hash_map};
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -83,6 +84,7 @@ enum CachedStatus {
 /// Ограниченный кеш только подтверждённых записей conntrack.
 pub struct R2oConntrackGate {
     entries: HashMap<R2oFlowKey, CachedEntry>,
+    release: CapacityRelease,
     capacity: usize,
     idle_timeout: Duration,
     last_cleanup: Instant,
@@ -111,6 +113,17 @@ impl R2oConntrackGate {
         crate::diagnostic_map_slot_bytes(&self.entries)
     }
 
+    /// Адаптивно сжать кэш подтверждённых записей conntrack после пиков.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        maintain_hash_map(
+            &mut self.entries,
+            &mut self.release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+    }
+
     pub fn with_capacity(capacity: usize) -> Self {
         Self::with_idle_timeout(capacity, R2O_CONNTRACK_CACHE_IDLE)
     }
@@ -118,6 +131,7 @@ impl R2oConntrackGate {
     pub fn with_idle_timeout(capacity: usize, idle_timeout: Duration) -> Self {
         Self {
             entries: HashMap::new(),
+            release: CapacityRelease::default(),
             capacity,
             idle_timeout,
             last_cleanup: Instant::now(),

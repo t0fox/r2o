@@ -2,12 +2,13 @@
 
 use crate::flow_capacity::R2oFlowCapacity;
 use r2o_core::addr::Address;
+use r2o_core::capacity::{CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_slab_map};
 use r2o_core::control::{
     AppliedEvent, KEY_LEN, R2oVoiceDiscoveryObservation, R2oVoiceSuspectEvent,
 };
 use r2o_core::packet::PacketView;
+use r2o_core::slab_map::SlabMap;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 const VOICE_SILENCE: Duration = Duration::from_secs(2);
@@ -69,18 +70,26 @@ impl FlowKey {
     }
 }
 
+bitflags::bitflags! {
+    /// Признаки состояния голосового UDP-потока.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct VoiceFlowFlags: u8 {
+        const CLIENT_IS_LOW = 1 << 0;
+        const DISCOVERY_PENDING = 1 << 1;
+        const HAS_FOLLOWUP = 1 << 2;
+        const SUSPECTED = 1 << 3;
+    }
+}
+
 struct FlowState {
     client: Endpoint,
     server: Endpoint,
-    client_is_low: bool,
     voice_ssrc: Option<[u8; 4]>,
-    discovery_pending: bool,
     stun_ids: Option<Box<std::collections::VecDeque<[u8; 12]>>>,
     discovery_observation: DiscordDiscoveryObservation,
     unanswered_since: Option<Instant>,
     last_seen: Instant,
-    has_followup: bool,
-    suspected: bool,
+    flags: VoiceFlowFlags,
 }
 
 #[derive(Clone, Copy)]
@@ -100,7 +109,8 @@ pub struct DiscordDiscoveryPacket {
 
 /// Ограниченное состояние для наблюдения за голосовыми UDP-потоками.
 pub struct R2oVoiceSessions {
-    flows: HashMap<FlowKey, FlowState>,
+    flows: SlabMap<FlowKey, FlowState>,
+    flows_release: CapacityRelease,
     flow_limit: usize,
     r2o_idle_timeout: Duration,
     next_observation_generation: u64,
@@ -542,13 +552,25 @@ impl R2oVoiceTrialProofs {
 }
 
 impl R2oVoiceSessions {
+    /// Адаптивно освободить избыточную ёмкость голосовой таблицы после пиков.
+    pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
+        maintain_slab_map(
+            &mut self.flows,
+            &mut self.flows_release,
+            now,
+            CapacityPolicy::STREAMING,
+            budget,
+        );
+    }
+
     /// Создать состояние с тем же пределом потоков, что и у UDP-таблицы.
     pub fn try_with_capacity(
         flow_capacity: R2oFlowCapacity,
     ) -> Result<Self, std::collections::TryReserveError> {
         let flow_limit = flow_capacity.limit();
         Ok(Self {
-            flows: HashMap::new(),
+            flows: SlabMap::new(),
+            flows_release: CapacityRelease::default(),
             flow_limit,
             r2o_idle_timeout: VOICE_IDLE,
             next_observation_generation: 1,
@@ -639,59 +661,64 @@ impl R2oVoiceSessions {
             // Таблица растёт по мере появления потоков; нехватка памяти равна отказу по ёмкости.
             let at_capacity = self.flows.len() >= self.flow_limit
                 || (!self.flows.contains_key(&key) && self.flows.try_reserve(1).is_err());
-            let new_flow = || FlowState {
-                client: source,
-                server: destination,
-                client_is_low,
-                voice_ssrc,
-                discovery_pending: voice_ssrc.is_some(),
-                stun_ids: None,
-                discovery_observation: if voice_ssrc.is_some() {
-                    DiscordDiscoveryObservation::RequestSeen
+            let new_flow = || {
+                let mut flags = if client_is_low {
+                    VoiceFlowFlags::CLIENT_IS_LOW
                 } else {
-                    DiscordDiscoveryObservation::Unavailable
-                },
-                unanswered_since: Some(now),
-                last_seen: now,
-                has_followup: false,
-                suspected: false,
-            };
-            let flow = match self.flows.entry(key) {
-                Entry::Vacant(entry) if !at_capacity => {
-                    *changed = Some(key);
-                    entry.insert(new_flow())
-                }
-                Entry::Occupied(entry) => {
-                    let flow = entry.into_mut();
-                    // Срок состояния определяется последним пакетом, даже если
-                    // очередной обход таблицы ещё не успел его удалить.
-                    if expired(flow) {
-                        *changed = Some(key);
-                        // При повторном использовании того же SSRC поздние ответы неразличимы.
-                        let reused_ssrc = voice_ssrc.is_some() && flow.voice_ssrc == voice_ssrc;
-                        let mut replacement = new_flow();
-                        if reused_ssrc {
-                            replacement.discovery_observation =
-                                DiscordDiscoveryObservation::Unavailable;
-                        }
-                        *flow = replacement;
-                    } else if source == flow.client && destination == flow.server {
-                        if voice_ssrc.is_some()
-                            && (flow.voice_ssrc != voice_ssrc || !flow.discovery_pending)
-                        {
-                            *flow = new_flow();
-                            *changed = Some(key);
-                        } else {
-                            flow.has_followup = true;
-                            flow.unanswered_since.get_or_insert(now);
-                            flow.last_seen = now;
-                        }
+                    VoiceFlowFlags::empty()
+                };
+                flags.set(VoiceFlowFlags::DISCOVERY_PENDING, voice_ssrc.is_some());
+                FlowState {
+                    client: source,
+                    server: destination,
+                    voice_ssrc,
+                    stun_ids: None,
+                    discovery_observation: if voice_ssrc.is_some() {
+                        DiscordDiscoveryObservation::RequestSeen
                     } else {
-                        flow.discovery_observation = DiscordDiscoveryObservation::Unavailable;
-                    }
-                    flow
+                        DiscordDiscoveryObservation::Unavailable
+                    },
+                    unanswered_since: Some(now),
+                    last_seen: now,
+                    flags,
                 }
-                Entry::Vacant(_) => return None,
+            };
+            let flow = if let Some(flow) = self.flows.get_mut(&key) {
+                // Срок состояния определяется последним пакетом, даже если
+                // очередной обход таблицы ещё не успел его удалить.
+                if expired(flow) {
+                    *changed = Some(key);
+                    // При повторном использовании того же SSRC поздние ответы неразличимы.
+                    let reused_ssrc = voice_ssrc.is_some() && flow.voice_ssrc == voice_ssrc;
+                    let mut replacement = new_flow();
+                    if reused_ssrc {
+                        replacement.discovery_observation =
+                            DiscordDiscoveryObservation::Unavailable;
+                    }
+                    *flow = replacement;
+                } else if source == flow.client && destination == flow.server {
+                    if voice_ssrc.is_some()
+                        && (flow.voice_ssrc != voice_ssrc
+                            || !flow.flags.contains(VoiceFlowFlags::DISCOVERY_PENDING))
+                    {
+                        *flow = new_flow();
+                        *changed = Some(key);
+                    } else {
+                        flow.flags.insert(VoiceFlowFlags::HAS_FOLLOWUP);
+                        flow.unanswered_since.get_or_insert(now);
+                        flow.last_seen = now;
+                    }
+                } else {
+                    flow.discovery_observation = DiscordDiscoveryObservation::Unavailable;
+                }
+                flow
+            } else {
+                if at_capacity {
+                    return None;
+                }
+                *changed = Some(key);
+                self.flows.insert(key, new_flow());
+                self.flows.get_mut(&key)?
             };
             if source != flow.client {
                 return None;
@@ -727,7 +754,7 @@ impl R2oVoiceSessions {
         let flow = self.flows.get_mut(&key).filter(|flow| !expired(flow))?;
         let mut answer = None;
         if source == flow.client && destination == flow.server {
-            flow.has_followup = true;
+            flow.flags.insert(VoiceFlowFlags::HAS_FOLLOWUP);
             flow.unanswered_since.get_or_insert(now);
         } else if source == flow.server && destination == flow.client {
             if payload.starts_with(&[0, 2, 0, 70]) {
@@ -742,14 +769,14 @@ impl R2oVoiceSessions {
                     return None;
                 }
                 ids.clear();
-                if flow.discovery_pending {
+                if flow.flags.contains(VoiceFlowFlags::DISCOVERY_PENDING) {
                     return None;
                 }
             }
-            flow.discovery_pending = false;
+            flow.flags.remove(VoiceFlowFlags::DISCOVERY_PENDING);
             flow.unanswered_since = None;
-            flow.suspected = false;
-            flow.has_followup = false;
+            flow.flags.remove(VoiceFlowFlags::SUSPECTED);
+            flow.flags.remove(VoiceFlowFlags::HAS_FOLLOWUP);
             if let DiscordDiscoveryObservation::RequestAccepted(deadline) =
                 &mut flow.discovery_observation
             {
@@ -781,12 +808,18 @@ impl R2oVoiceSessions {
         connection: u64,
         publish: impl FnOnce(&R2oVoiceDiscoveryObservation) -> bool,
     ) -> bool {
-        let Some((_, flow)) = self.flows.iter_mut().find(|(key, flow)| {
-            key.wire_key() == suspect.key && flow.client_is_low == suspect.client_is_low
+        let Some(key) = self.flows.keys().copied().find(|key| {
+            key.wire_key() == suspect.key
+                && self.flows.get(key).is_some_and(|flow| {
+                    flow.flags.contains(VoiceFlowFlags::CLIENT_IS_LOW) == suspect.client_is_low
+                })
         }) else {
             return false;
         };
-        if flow.suspected
+        let Some(flow) = self.flows.get_mut(&key) else {
+            return false;
+        };
+        if flow.flags.contains(VoiceFlowFlags::SUSPECTED)
             || !matches!(
                 flow.discovery_observation,
                 DiscordDiscoveryObservation::RequestAccepted(_)
@@ -846,7 +879,7 @@ impl R2oVoiceSessions {
                 Some(R2oVoiceDiscoveryObservation {
                     flow: R2oVoiceSuspectEvent {
                         key: packet.key.wire_key(),
-                        client_is_low: flow.client_is_low,
+                        client_is_low: flow.flags.contains(VoiceFlowFlags::CLIENT_IS_LOW),
                     },
                     generation,
                     answered: true,
@@ -869,14 +902,18 @@ impl R2oVoiceSessions {
         let mut events = Vec::new();
         self.next_discovery_check = None;
         if reverse_queue_visible {
-            for (key, flow) in &mut self.flows {
-                if flow.suspected {
+            let keys: Vec<FlowKey> = self.flows.keys().copied().collect();
+            for key in keys {
+                let Some(flow) = self.flows.get_mut(&key) else {
+                    continue;
+                };
+                if flow.flags.contains(VoiceFlowFlags::SUSPECTED) {
                     continue;
                 }
                 let deadline = match flow.discovery_observation {
                     // Первый запрос уже отправлен. Замер можно начать до повтора клиента.
                     DiscordDiscoveryObservation::RequestAccepted(Some(deadline)) => Some(deadline),
-                    _ if flow.has_followup => {
+                    _ if flow.flags.contains(VoiceFlowFlags::HAS_FOLLOWUP) => {
                         flow.unanswered_since.map(|first| first + VOICE_SILENCE)
                     }
                     _ => None,
@@ -896,7 +933,7 @@ impl R2oVoiceSessions {
                 }
                 events.push(R2oVoiceSuspectEvent {
                     key: key.wire_key(),
-                    client_is_low: flow.client_is_low,
+                    client_is_low: flow.flags.contains(VoiceFlowFlags::CLIENT_IS_LOW),
                 });
             }
         }
@@ -906,13 +943,18 @@ impl R2oVoiceSessions {
 
     /// Отметить событие отправленным только после успешной передачи контроллеру.
     pub fn mark_suspected(&mut self, key: &[u8; KEY_LEN]) {
-        if let Some((_, flow)) = self
+        let Some(flow_key) = self
             .flows
-            .iter_mut()
-            .find(|(flow_key, _)| flow_key.wire_key() == *key)
-            && !flow.suspected
+            .keys()
+            .copied()
+            .find(|flow_key| flow_key.wire_key() == *key)
+        else {
+            return;
+        };
+        if let Some(flow) = self.flows.get_mut(&flow_key)
+            && !flow.flags.contains(VoiceFlowFlags::SUSPECTED)
         {
-            flow.suspected = true;
+            flow.flags.insert(VoiceFlowFlags::SUSPECTED);
             crate::session_stats::r2o_note_session_suspect();
         }
     }
@@ -920,7 +962,7 @@ impl R2oVoiceSessions {
     /// Повторно выдавать неразрешённые потоки после возврата control-соединения.
     pub fn rearm_pending_suspicions(&mut self) {
         for flow in self.flows.values_mut() {
-            flow.suspected = false;
+            flow.flags.remove(VoiceFlowFlags::SUSPECTED);
             if matches!(
                 flow.discovery_observation,
                 DiscordDiscoveryObservation::Tagged { .. }
@@ -950,7 +992,8 @@ impl R2oVoiceSessions {
 impl Default for R2oVoiceSessions {
     fn default() -> Self {
         Self {
-            flows: HashMap::new(),
+            flows: SlabMap::new(),
+            flows_release: CapacityRelease::default(),
             flow_limit: R2oFlowCapacity::default().limit(),
             r2o_idle_timeout: VOICE_IDLE,
             next_observation_generation: 1,
@@ -2573,6 +2616,31 @@ mod tests {
             sessions.observe_packet(&response, expired);
             assert!(sessions.sweep(expired, true).is_empty());
             assert!(sessions.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::FlowState>(), 112);
+            assert_eq!(std::mem::align_of::<super::FlowState>(), 8);
+            assert_eq!(std::mem::size_of::<super::FlowKey>(), 40);
+            assert_eq!(std::mem::align_of::<super::FlowKey>(), 2);
+            assert_eq!(std::mem::size_of::<super::R2oVoiceSessions>(), 184);
+            assert_eq!(std::mem::align_of::<super::R2oVoiceSessions>(), 8);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::FlowState>(), 96);
+            assert_eq!(std::mem::align_of::<super::FlowState>(), 4);
+            assert_eq!(std::mem::size_of::<super::FlowKey>(), 40);
+            assert_eq!(std::mem::align_of::<super::FlowKey>(), 2);
+            assert_eq!(std::mem::size_of::<super::R2oVoiceSessions>(), 120);
+            assert_eq!(std::mem::align_of::<super::R2oVoiceSessions>(), 4);
         }
     }
 }

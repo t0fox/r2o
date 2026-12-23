@@ -1269,6 +1269,9 @@ impl LiveCache {
         if let Some(entry) = self.paths.remove(path) {
             self.weight = self.weight.saturating_sub(entry.weight);
         }
+        if self.paths.is_empty() {
+            self.paths.shrink_to(0);
+        }
     }
 
     fn insert_path(&mut self, path: PathBuf, entry: CachedLivePath) {

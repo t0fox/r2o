@@ -98,7 +98,9 @@ fn video_dial_respects_name_and_user_networks_on_shared_addresses() {
                 .ip(),
             permitted.parse::<std::net::IpAddr>().unwrap()
         );
-        target.endpoint = std::net::SocketAddr::new(denied.parse().unwrap(), 443).to_string();
+        target.endpoint = std::net::SocketAddr::new(denied.parse().unwrap(), 443)
+            .to_string()
+            .into();
         assert!(
             discovery::resolve_unspecified_endpoint_with(&target, |_, _, _| unreachable!())
                 .is_err()
@@ -129,7 +131,11 @@ fn candidates(catalog: &Catalog, target: &DiscoveryTarget, bound: Option<&str>) 
         if batch.is_empty() {
             return ids;
         }
-        ids.extend(batch.into_iter().map(|candidate| candidate.plan.id.clone()));
+        ids.extend(
+            batch
+                .into_iter()
+                .map(|candidate| candidate.plan.id.to_string()),
+        );
     }
 }
 
@@ -148,17 +154,17 @@ fn video_cold_then_warm_catalog_prefers_compatible_cluster_without_binding() {
             };
             catalog.boxes.push(BoxRecord {
                 plans: vec![Plan {
-                    id: id.clone(),
+                    id: id.as_str().into(),
                     proto: "tls".into(),
                     enabled: true,
                     successes: 21 - i,
-                    text: format!("r2o-plan 1 10\nproto tcp tls\nsplit payload_start {i}\n"),
+                    text: format!("r2o-plan 1 10\nproto tcp tls\nsplit payload_start {i}\n").into(),
                     ..Default::default()
                 }],
                 bindings: vec![Binding {
                     kind: "name".into(),
                     target: peer.into(),
-                    plan_id: id,
+                    plan_id: id.as_str().into(),
                     family,
                     shape: SHAPE_MODERN,
                     tcp_profile: 2,

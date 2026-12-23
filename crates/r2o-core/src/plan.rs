@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use thin_vec::ThinVec;
 
 mod apply;
 pub use apply::{Actions, ApplyError, Cancellation, Emission, EmitKind, OriginalFate, PacketInput};
@@ -293,11 +294,11 @@ pub struct Plan {
     pub qdeny: u8,
     pub pace_us: u32,
     pub delay_us: u32,
-    pub payloads: Vec<Payload>,
-    pub poisons: Vec<Poison>,
-    pub splits: Vec<Split>,
-    pub fakes: Vec<Fake>,
-    pub seq_overlays: Vec<SeqOverlay>,
+    pub payloads: ThinVec<Payload>,
+    pub poisons: ThinVec<Poison>,
+    pub splits: ThinVec<Split>,
+    pub fakes: ThinVec<Fake>,
+    pub seq_overlays: ThinVec<SeqOverlay>,
 }
 
 impl Plan {
@@ -400,11 +401,11 @@ impl Plan {
         let mut plan = Self {
             schema,
             minexec,
-            payloads: Vec::with_capacity(counts.payloads),
-            poisons: Vec::with_capacity(counts.poisons),
-            splits: Vec::with_capacity(counts.splits),
-            fakes: Vec::with_capacity(counts.fakes),
-            seq_overlays: Vec::with_capacity(counts.seq_overlays),
+            payloads: ThinVec::with_capacity(counts.payloads),
+            poisons: ThinVec::with_capacity(counts.poisons),
+            splits: ThinVec::with_capacity(counts.splits),
+            fakes: ThinVec::with_capacity(counts.fakes),
+            seq_overlays: ThinVec::with_capacity(counts.seq_overlays),
             ..Self::default()
         };
         let mut offset = HEADER_LEN;
@@ -1363,5 +1364,26 @@ mod write_into_tests {
         let written = error.write_into(&mut roomy);
         assert_eq!(&roomy[..written], "план слишком длинный".as_bytes());
         assert_eq!(roomy[written], 0);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::Plan>(), 128);
+            assert_eq!(std::mem::align_of::<super::Plan>(), 8);
+            assert_eq!(std::mem::size_of::<super::ThinVec<u8>>(), 8);
+            assert_eq!(std::mem::align_of::<super::ThinVec<u8>>(), 8);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::Plan>(), 96);
+            assert_eq!(std::mem::align_of::<super::Plan>(), 4);
+            assert_eq!(std::mem::size_of::<super::ThinVec<u8>>(), 4);
+            assert_eq!(std::mem::align_of::<super::ThinVec<u8>>(), 4);
+        }
     }
 }

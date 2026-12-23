@@ -2364,7 +2364,8 @@ mod tests {
             id: id.into(),
             plans: vec![Plan {
                 id: id.into(),
-                text: format!("r2o-plan 1 10\nproto tcp tls\nsplit payload_start +{index}\n"),
+                text: format!("r2o-plan 1 10\nproto tcp tls\nsplit payload_start +{index}\n")
+                    .into(),
                 proto: proto.into(),
                 enabled: true,
                 successes,

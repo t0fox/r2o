@@ -88,9 +88,9 @@ fn catalog(boxes: usize) -> Catalog {
         .map(|group| {
             let plans: Vec<_> = (0..8)
                 .map(|i| Plan {
-                    id: format!("{i}"),
+                    id: format!("{i}").into(),
                     proto: "tls".into(),
-                    text: format!("proto tcp tls\nsplit hello_middle +{i}\norder forward\n"),
+                    text: format!("proto tcp tls\nsplit hello_middle +{i}\norder forward\n").into(),
                     enabled: true,
                     successes: 12 - i,
                     ..Plan::default()
@@ -113,7 +113,7 @@ fn catalog(boxes: usize) -> Catalog {
                 })
                 .collect();
             BoxRecord {
-                id: format!("b{group}"),
+                id: format!("b{group}").into(),
                 plans,
                 bindings,
                 ..BoxRecord::default()

@@ -370,3 +370,20 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 56);
+            assert_eq!(std::mem::align_of::<super::R2oVolumeObservation>(), 8);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 52);
+            assert_eq!(std::mem::align_of::<super::R2oVolumeObservation>(), 4);
+        }
+    }
+}

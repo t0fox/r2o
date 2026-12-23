@@ -144,6 +144,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcstr"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -541,6 +550,7 @@ dependencies = [
  "castaway",
  "cfg-if",
  "itoa",
+ "serde",
  "static_assertions",
  "zmij",
 ]
@@ -2701,8 +2711,11 @@ name = "r2o-controller"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "arcstr",
  "base64 0.22.1",
+ "bitflags 2.13.2",
  "bytes",
+ "compact_str",
  "h2",
  "h3",
  "h3-quinn",
@@ -2738,12 +2751,15 @@ dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
  "bytes",
+ "compact_str",
  "getrandom 0.2.17",
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "libc",
  "p256",
  "sha2 0.10.9",
+ "smallvec",
+ "thin-vec",
  "tls-parser",
  "x25519-dalek 3.0.0",
 ]
@@ -2752,7 +2768,9 @@ dependencies = [
 name = "r2o-datapath"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.13.2",
  "bytes",
+ "compact_str",
  "etherparse",
  "hashbrown",
  "libc",
@@ -2760,6 +2778,8 @@ dependencies = [
  "r2o-core",
  "serde_json",
  "sha2 0.10.9",
+ "slab",
+ "smallvec",
  "xxhash-rust",
 ]
 
@@ -3516,6 +3536,12 @@ dependencies = [
  "url",
  "webpki-roots 0.26.11",
 ]
+
+[[package]]
+name = "thin-vec"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
 
 [[package]]
 name = "thiserror"

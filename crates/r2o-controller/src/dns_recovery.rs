@@ -281,8 +281,8 @@ impl Request {
             endpoint,
             owner,
             target: DiscoveryTarget {
-                host: host.clone(),
-                endpoint: endpoint.to_string(),
+                host: host.clone().into(),
+                endpoint: endpoint.to_string().into(),
                 family: endpoint_family,
                 shape: if service.transport() == 17 {
                     SHAPE_QUIC

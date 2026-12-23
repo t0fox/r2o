@@ -4,6 +4,9 @@ mod diagnostic_evidence;
 #[cfg(target_os = "linux")]
 mod app {
     use super::diagnostic_evidence::Evidence;
+    use r2o_core::capacity::{
+        CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_hash_map,
+    };
     use r2o_core::control::{
         ACK_BAD_ARGS, ACK_OK, Ack, AppliedEvent, COMMAND_SET_TCP_STALL_BUDGETS, EVENT_APPLIED,
         EVENT_HELLO, EVENT_HTTP_PORTAL, EVENT_HTTP_RESPONSE, EVENT_R2O_QUIC_STALL,
@@ -2024,6 +2027,8 @@ mod app {
             raw_reason.unwrap_or("ready"),
         );
         let mut next_session_sweep = Instant::now();
+        let mut pending_applied_release = CapacityRelease::default();
+        let mut pending_udp_releases_release = CapacityRelease::default();
         let mut next_stats = options
             .stats_interval
             .map(|interval| Instant::now() + interval);
@@ -2539,6 +2544,30 @@ mod app {
                     });
                 }
                 udp_sessions.expire(now);
+                let mut maintenance_budget = MaintenanceBudget::new(4);
+                tcp_sessions.maintain(now, &mut maintenance_budget);
+                udp_sessions.maintain(now, &mut maintenance_budget);
+                quic_sessions.maintain(now, &mut maintenance_budget);
+                voice_sessions.maintain(now, &mut maintenance_budget);
+                conntrack_gate.maintain(now, &mut maintenance_budget);
+                routed_flows.maintain(now, &mut maintenance_budget);
+                holding.maintain(now, &mut maintenance_budget);
+                early_tcp.maintain(now, &mut maintenance_budget);
+                scheduled.maintain(now, &mut maintenance_budget);
+                maintain_hash_map(
+                    &mut pending_applied,
+                    &mut pending_applied_release,
+                    now,
+                    CapacityPolicy::STREAMING,
+                    &mut maintenance_budget,
+                );
+                maintain_hash_map(
+                    &mut pending_udp_releases,
+                    &mut pending_udp_releases_release,
+                    now,
+                    CapacityPolicy::STREAMING,
+                    &mut maintenance_budget,
+                );
                 next_session_sweep = now + Duration::from_secs(1);
             }
             if session_sweep_due
@@ -11962,7 +11991,8 @@ mod app {
                 payloads: vec![r2o_core::plan::Payload {
                     id: 1,
                     bytes: vec![0; 16],
-                }],
+                }]
+                .into(),
                 fakes: vec![r2o_core::plan::Fake {
                     payload_id: 1,
                     poison_id: 0,
@@ -11970,7 +12000,8 @@ mod app {
                     placement: 0,
                     gap_us: 0,
                     tls_mod: 0,
-                }],
+                }]
+                .into(),
                 ..super::Plan::default()
             };
             let ttl_plan = super::Plan {
@@ -11980,7 +12011,8 @@ mod app {
                 payloads: vec![r2o_core::plan::Payload {
                     id: 1,
                     bytes: r2o_core::plan::R2O_QUIC_TTL_PROBE_PAYLOAD.to_vec(),
-                }],
+                }]
+                .into(),
                 poisons: vec![r2o_core::plan::Poison {
                     id: 1,
                     ttl: 3,
@@ -11993,7 +12025,8 @@ mod app {
                     ip_len: None,
                     tcp_window: None,
                     autottl: None,
-                }],
+                }]
+                .into(),
                 fakes: vec![r2o_core::plan::Fake {
                     payload_id: 1,
                     poison_id: 1,
@@ -12001,7 +12034,8 @@ mod app {
                     placement: 0,
                     gap_us: 0,
                     tls_mod: 0,
-                }],
+                }]
+                .into(),
                 ..super::Plan::default()
             };
             let fake_plan = super::Plan {
@@ -12011,7 +12045,8 @@ mod app {
                 payloads: vec![r2o_core::plan::Payload {
                     id: 1,
                     bytes: vec![1],
-                }],
+                }]
+                .into(),
                 fakes: vec![r2o_core::plan::Fake {
                     payload_id: 1,
                     poison_id: 0,
@@ -12019,7 +12054,8 @@ mod app {
                     placement: 0,
                     gap_us: 0,
                     tls_mod: 0,
-                }],
+                }]
+                .into(),
                 ..super::Plan::default()
             };
             for plan in [

@@ -1,3 +1,5 @@
+use arcstr::ArcStr;
+use compact_str::CompactString;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
@@ -239,7 +241,7 @@ pub struct Catalog {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct BoxRecord {
-    pub id: String,
+    pub id: ArcStr,
     #[serde(with = "timestamp")]
     pub created: i64,
     #[serde(with = "timestamp")]
@@ -363,7 +365,7 @@ impl Fingerprint {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Signal {
-    pub kind: String,
+    pub kind: CompactString,
     pub ttl: u8,
     pub ttl_delta: i32,
     pub tos: u8,
@@ -377,9 +379,9 @@ pub struct Signal {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Plan {
-    pub id: String,
-    pub proto: String,
-    pub text: String,
+    pub id: ArcStr,
+    pub proto: CompactString,
+    pub text: ArcStr,
     #[serde(with = "timestamp")]
     pub added: i64,
     pub successes: i32,
@@ -473,7 +475,7 @@ impl BoxRecord {
         drop(occupied);
         for binding in &mut self.bindings {
             if let Some(&id) = remaps.get(binding.plan_id.as_str()) {
-                binding.plan_id = id.to_owned();
+                binding.plan_id = ArcStr::from(id);
             }
         }
         drop(remaps);
@@ -494,9 +496,9 @@ impl BoxRecord {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Binding {
-    pub kind: String,
-    pub target: String,
-    pub plan_id: String,
+    pub kind: CompactString,
+    pub target: ArcStr,
+    pub plan_id: ArcStr,
     pub level: i32,
     #[serde(with = "timestamp")]
     pub confirmed: i64,
@@ -507,13 +509,13 @@ pub struct Binding {
     pub port: u16,
     /// Последний endpoint (IP:порт), на котором план был подтверждён.
     /// Нужен холодному SYN, чтобы применить именную привязку до появления SNI.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "ArcStr::is_empty")]
+    pub endpoint: ArcStr,
     /// Измеренное число байтов запроса обычного DNS.
     #[serde(skip_serializing_if = "is_zero")]
     pub dns_query_bytes: u16,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub raw_profile: String,
+    #[serde(skip_serializing_if = "ArcStr::is_empty")]
+    pub raw_profile: ArcStr,
     pub transport: u8,
     #[serde(default = "default_family", serialize_with = "serialize_family")]
     pub family: u8,
@@ -523,10 +525,10 @@ pub struct Binding {
     pub tcp_profile: u8,
     pub verified_by: u8,
     pub input: u8,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub probe_path: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub ech_origin: String,
+    #[serde(skip_serializing_if = "CompactString::is_empty")]
+    pub probe_path: CompactString,
+    #[serde(skip_serializing_if = "ArcStr::is_empty")]
+    pub ech_origin: ArcStr,
     #[serde(
         default,
         with = "optional_timestamp",
@@ -553,8 +555,8 @@ pub struct GroupKey {
     pub transport: u8,
     pub family: u8,
     pub shape: u8,
-    pub probe_path: String,
-    pub ech_origin: String,
+    pub probe_path: CompactString,
+    pub ech_origin: ArcStr,
     /// Сеть, в которой подтверждён групповой план. 0 — wildcard для
     /// старых записей и для случаев, когда маршрут ещё не измерен.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -697,8 +699,8 @@ fn cluster_id_for_endpoint_with_shape(
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DomainObservation {
-    pub name: String,
-    pub plan_id: String,
+    pub name: ArcStr,
+    pub plan_id: ArcStr,
     #[serde(flatten)]
     pub key: GroupKey,
     pub evidence: u8,
@@ -721,8 +723,8 @@ pub struct DomainObservation {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DomainGroup {
-    pub suffix: String,
-    pub plan_id: String,
+    pub suffix: ArcStr,
+    pub plan_id: ArcStr,
     #[serde(flatten)]
     pub key: GroupKey,
     pub evidence_count: u32,
@@ -749,7 +751,7 @@ pub struct DomainState {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct NetworkWhitelist {
-    pub name: String,
+    pub name: ArcStr,
     pub searched: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub tx_only: bool,
@@ -825,7 +827,7 @@ impl Catalog {
             return index;
         }
         self.boxes.push(BoxRecord {
-            id: id.to_owned(),
+            id: id.into(),
             ..BoxRecord::default()
         });
         self.boxes.len() - 1
@@ -1005,7 +1007,69 @@ impl Catalog {
         catalog.prune_weak_generic_bindings();
         catalog.merge_voice_boxes();
         catalog.prune_empty_boxes();
+        catalog.intern_shared_strings();
         Ok(catalog)
+    }
+
+    /// Ограниченно разделить одинаковые неизменяемые строки каталога.
+    ///
+    /// Проход выполняется после разбора и очистки, чтобы не удерживать
+    /// временные записи. Объём интернера ограничен числом записей, длиной
+    /// одной строки и суммарными байтами; при исчерпании бюджета новые
+    /// строки остаются как есть.
+    fn intern_shared_strings(&mut self) {
+        const MAX_ENTRIES: usize = 2048;
+        const MAX_STRING_BYTES: usize = 4096;
+        const MAX_TOTAL_BYTES: usize = 256 * 1024;
+
+        let mut seen: HashMap<ArcStr, ()> = HashMap::new();
+        let mut total_bytes = 0usize;
+        let mut intern = |value: &mut ArcStr| {
+            let text = value.as_str();
+            if text.is_empty()
+                || text.len() > MAX_STRING_BYTES
+                || seen.len() >= MAX_ENTRIES
+                || total_bytes.saturating_add(text.len()) > MAX_TOTAL_BYTES
+            {
+                return;
+            }
+            if let Some((canonical, _)) = seen.get_key_value(text) {
+                *value = canonical.clone();
+            } else {
+                seen.insert(value.clone(), ());
+                total_bytes += text.len();
+            }
+        };
+
+        for record in &mut self.boxes {
+            intern(&mut record.id);
+            for plan in &mut record.plans {
+                intern(&mut plan.id);
+                intern(&mut plan.text);
+            }
+            for binding in &mut record.bindings {
+                intern(&mut binding.target);
+                intern(&mut binding.plan_id);
+                intern(&mut binding.endpoint);
+                intern(&mut binding.raw_profile);
+                intern(&mut binding.ech_origin);
+            }
+        }
+        if let Some(state) = &mut self.domain_state {
+            for group in &mut state.groups {
+                intern(&mut group.suffix);
+                intern(&mut group.plan_id);
+                intern(&mut group.key.ech_origin);
+            }
+            for observation in &mut state.observations {
+                intern(&mut observation.name);
+                intern(&mut observation.plan_id);
+                intern(&mut observation.key.ech_origin);
+            }
+        }
+        if let Some(network) = &mut self.network_whitelist {
+            intern(&mut network.name);
+        }
     }
 
     /// Убирает одинаковые программы до установки привязок в datapath.
@@ -1065,18 +1129,20 @@ impl Catalog {
         let mut catalog = Self::load(source)?;
         for record in &mut catalog.boxes {
             for plan in &mut record.plans {
-                rename_donor_plan_header(&mut plan.text).map_err(|error| {
+                let mut text = plan.text.to_string();
+                rename_donor_plan_header(&mut text).map_err(|error| {
                     CatalogError::new(format!(
                         "план {} нельзя безопасно перенести: {error}",
                         plan.id
                     ))
                 })?;
-                crate::plan_text::compile_text(&plan.text).map_err(|error| {
+                crate::plan_text::compile_text(&text).map_err(|error| {
                     CatalogError::new(format!(
                         "план {} не проходит проверку R2O: {error}",
                         plan.id
                     ))
                 })?;
+                plan.text = text.into();
             }
         }
         let content = catalog.serialize_json_at(updated, false)?;
@@ -2388,7 +2454,7 @@ fn voice_auto_boxes_merge_on_load() {
     let voice_plan = |id: &str| Plan {
         id: id.into(),
         proto: "voice".into(),
-        text: format!("r2o-plan 1 5\nid {id}\nproto udp voice\nipfrag 1\n"),
+        text: format!("r2o-plan 1 5\nid {id}\nproto udp voice\nipfrag 1\n").into(),
         added: 1,
         successes: 1,
         enabled: true,
@@ -2452,7 +2518,7 @@ fn restored_old_cluster_group_matches_same_subnet_but_not_neighbour() {
             .iter()
             .enumerate()
             .map(|(index, label)| DomainObservation {
-                name: format!("{label}.example.org"),
+                name: format!("{label}.example.org").into(),
                 plan_id: "p1".into(),
                 key: key.clone(),
                 evidence: 1,
@@ -2691,4 +2757,95 @@ fn excluded_domain_clears_observations_without_bindings() {
     let observations = catalog.domain_state.unwrap().observations;
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0].name, "notexample.org");
+}
+
+#[test]
+fn intern_shared_strings_deduplicates_and_respects_limits() {
+    let mut catalog = Catalog::default();
+    let i = catalog.r2o_box_ensure("box");
+    let repeated = "shared-plan-identifier";
+    let long = "x".repeat(5000);
+    for endpoint in ["192.0.2.1:443", "192.0.2.2:443"] {
+        catalog.boxes[i].bindings.push(Binding {
+            kind: "name".into(),
+            target: "example.org".into(),
+            endpoint: endpoint.into(),
+            plan_id: ArcStr::from(String::from(repeated)),
+            raw_profile: ArcStr::from(long.clone()),
+            ..Default::default()
+        });
+    }
+    catalog.boxes[i].plans.push(Plan {
+        id: ArcStr::from(String::from(repeated)),
+        text: ArcStr::from(String::from("split:pos=1")),
+        ..Default::default()
+    });
+    let bindings = &catalog.boxes[i].bindings;
+    assert!(!std::ptr::eq(
+        bindings[0].plan_id.as_str().as_ptr(),
+        bindings[1].plan_id.as_str().as_ptr()
+    ));
+    catalog.intern_shared_strings();
+    let bindings = &catalog.boxes[i].bindings;
+    assert!(std::ptr::eq(
+        bindings[0].plan_id.as_str().as_ptr(),
+        bindings[1].plan_id.as_str().as_ptr()
+    ));
+    assert!(std::ptr::eq(
+        bindings[0].plan_id.as_str().as_ptr(),
+        catalog.boxes[i].plans[0].id.as_str().as_ptr()
+    ));
+    // Строки длиннее лимита не интернируются.
+    assert!(!std::ptr::eq(
+        bindings[0].raw_profile.as_str().as_ptr(),
+        bindings[1].raw_profile.as_str().as_ptr()
+    ));
+    assert_eq!(bindings[1].raw_profile.len(), 5000);
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn компактная_раскладка_структур() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<super::ArcStr>(), 8);
+            assert_eq!(std::mem::size_of::<super::Catalog>(), 128);
+            assert_eq!(std::mem::align_of::<super::Catalog>(), 8);
+            assert_eq!(std::mem::size_of::<super::BoxRecord>(), 104);
+            assert_eq!(std::mem::align_of::<super::BoxRecord>(), 8);
+            assert_eq!(std::mem::size_of::<super::Binding>(), 152);
+            assert_eq!(std::mem::align_of::<super::Binding>(), 8);
+            assert_eq!(std::mem::size_of::<super::Plan>(), 56);
+            assert_eq!(std::mem::align_of::<super::Plan>(), 8);
+            assert_eq!(std::mem::size_of::<super::GroupKey>(), 56);
+            assert_eq!(std::mem::align_of::<super::GroupKey>(), 8);
+            assert_eq!(std::mem::size_of::<super::DomainObservation>(), 96);
+            assert_eq!(std::mem::align_of::<super::DomainObservation>(), 8);
+            assert_eq!(std::mem::size_of::<super::Signal>(), 48);
+            assert_eq!(std::mem::align_of::<super::Signal>(), 8);
+            assert_eq!(std::mem::size_of::<super::NetworkWhitelist>(), 32);
+            assert_eq!(std::mem::align_of::<super::NetworkWhitelist>(), 8);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<super::ArcStr>(), 4);
+            assert_eq!(std::mem::size_of::<super::Catalog>(), 72);
+            assert_eq!(std::mem::align_of::<super::Catalog>(), 4);
+            assert_eq!(std::mem::size_of::<super::BoxRecord>(), 60);
+            assert_eq!(std::mem::align_of::<super::BoxRecord>(), 4);
+            assert_eq!(std::mem::size_of::<super::Binding>(), 96);
+            assert_eq!(std::mem::align_of::<super::Binding>(), 4);
+            assert_eq!(std::mem::size_of::<super::Plan>(), 36);
+            assert_eq!(std::mem::align_of::<super::Plan>(), 4);
+            assert_eq!(std::mem::size_of::<super::GroupKey>(), 40);
+            assert_eq!(std::mem::align_of::<super::GroupKey>(), 4);
+            assert_eq!(std::mem::size_of::<super::DomainObservation>(), 72);
+            assert_eq!(std::mem::align_of::<super::DomainObservation>(), 4);
+            assert_eq!(std::mem::size_of::<super::Signal>(), 32);
+            assert_eq!(std::mem::align_of::<super::Signal>(), 4);
+            assert_eq!(std::mem::size_of::<super::NetworkWhitelist>(), 20);
+            assert_eq!(std::mem::align_of::<super::NetworkWhitelist>(), 4);
+        }
+    }
 }
