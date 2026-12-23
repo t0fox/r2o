@@ -895,11 +895,19 @@ impl NamePlans {
         plan.tls_record_split.as_ref().map(|record| record.endpoint)
     }
 
+    fn maybe_trim_exact_lru(&mut self) -> bool {
+        if self.exact_lru.len() > self.exact_usage().saturating_mul(4).saturating_add(256) {
+            self.rebuild_exact_lru();
+            true
+        } else {
+            false
+        }
+    }
+
     fn push_exact_lru(&mut self, used: u64, generation: u64, victim: ExactVictim) {
         // Если порог превышен, rebuild уже включил текущую запись в кучу:
         // она к этому моменту присутствует в соответствующей таблице.
-        if self.exact_lru.len() > self.exact_usage().saturating_mul(4).saturating_add(256) {
-            self.rebuild_exact_lru();
+        if self.maybe_trim_exact_lru() {
             return;
         }
         self.exact_lru.push(ExactLruEntry {
@@ -1120,6 +1128,7 @@ impl NamePlans {
         let entry = self.plans.remove(key)?;
         self.index_plan_remove(key, &entry);
         self.release_plan_ref(&entry.plan);
+        self.maybe_trim_exact_lru();
         Some(entry)
     }
 
@@ -1210,6 +1219,7 @@ impl NamePlans {
         let entry = self.addr_plans.remove(key)?;
         self.index_addr_remove(key, &entry);
         self.release_plan_ref(&entry.plan);
+        self.maybe_trim_exact_lru();
         Some(entry)
     }
 
@@ -1229,6 +1239,7 @@ impl NamePlans {
         let entry = self.probes.remove(key)?;
         self.index_probe_remove(key, &entry);
         self.release_plan_ref(&entry.plan);
+        self.maybe_trim_exact_lru();
         Some(entry)
     }
 
@@ -1317,9 +1328,7 @@ impl NamePlans {
     }
 
     fn exact_victim(&mut self) -> Option<ExactVictim> {
-        if self.exact_lru.len() > self.exact_usage().saturating_mul(4).saturating_add(256) {
-            self.rebuild_exact_lru();
-        }
+        self.maybe_trim_exact_lru();
         loop {
             let front = self.exact_lru.peek()?;
             let current = match &front.victim {
@@ -2262,6 +2271,7 @@ impl NamePlans {
                 self.index_probe_remove(&key, &probe);
                 self.release_plan_ref(&probe.plan);
             }
+            self.maybe_trim_exact_lru();
             {
                 let plan_defs = &mut self.plan_defs;
                 for (_, probe) in self.voice_addr_probes.drain() {
@@ -13506,6 +13516,10 @@ mod tests {
             plans.insert_plan_entry(temporary.clone(), inst(simple(), 100 + index, 100 + index));
             plans.remove_plan_key(&temporary);
         }
+        assert!(
+            plans.exact_lru.len() <= plans.exact_usage() * 4 + 256 + 16,
+            "куча вытеснения должна подрезаться при массовом удалении"
+        );
         plans.insert_plan_entry(key("d.example"), inst(simple(), 900, 900));
         let victim = plans.exact_victim().expect("жертва существует");
         let victim_host = match victim {
