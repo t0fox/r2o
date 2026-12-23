@@ -1,5 +1,5 @@
 use crate::catalog::{CatalogError, DomainGroup, DomainObservation, DomainState, GroupKey};
-use crate::domain::{normalize, registrable_domain};
+use crate::domain::{normalize, registrable_domain_normalized};
 
 const BLOCKED: u8 = 1;
 const DIRECT_CLEAR: u8 = 2;
@@ -27,7 +27,7 @@ pub(crate) fn restore(state: &mut DomainState) -> Result<(), CatalogError> {
         let observation = &mut current_and_future[0];
         let name = normalize(&observation.name)
             .map_err(|_| CatalogError::new("invalid domain observation name"))?;
-        if registrable_domain(&name).is_none() {
+        if registrable_domain_normalized(&name).is_none() {
             return Err(CatalogError::new(
                 "domain observation has no known registrable domain",
             ));
@@ -110,7 +110,7 @@ pub(crate) fn learn(
     }
     let name = normalize(&observation.name)
         .map_err(|_| CatalogError::new("invalid domain observation name"))?;
-    if registrable_domain(&name).is_none() {
+    if registrable_domain_normalized(&name).is_none() {
         return Err(CatalogError::new(
             "domain observation has no known registrable domain",
         ));
@@ -361,7 +361,7 @@ fn rebuild(state: &mut DomainState) {
         if observation.evidence & BLOCKED == 0 {
             continue;
         }
-        let Some(base) = registrable_domain(&observation.name) else {
+        let Some(base) = registrable_domain_normalized(&observation.name) else {
             continue;
         };
         let mut best: Option<(String, u32, i64)> = None;

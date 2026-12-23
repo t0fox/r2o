@@ -22,12 +22,11 @@ fn rule_flags(rule: &str) -> u64 {
 /// части и неверное положение дефисов отклоняются: их нельзя безопасно
 /// использовать для группировки регистрируемых доменов.
 pub fn normalize(name: &str) -> Result<String, &'static str> {
-    let mut normalized = String::with_capacity(name.len());
-    normalize_into(name, |byte| {
-        normalized.push(char::from(byte));
-        true
-    })?;
-    Ok(normalized)
+    // Сначала проверяем длину и символы в стековом буфере: для невалидного
+    // или слишком длинного имени куча не выделяется вовсе.
+    let mut normalized = ArrayString::<253>::new();
+    normalize_into(name, |byte| normalized.try_push(char::from(byte)).is_ok())?;
+    Ok(normalized.to_string())
 }
 
 fn normalize_into(name: &str, mut push: impl FnMut(u8) -> bool) -> Result<(), &'static str> {
@@ -91,7 +90,9 @@ pub fn registrable_domain(name: &str) -> Option<String> {
     registrable_domain_normalized(&normalized)
 }
 
-fn registrable_domain_normalized(normalized: &str) -> Option<String> {
+/// Регистрируемый домен для уже нормализованного `normalize` имени:
+/// повторная проверка и нормализация не нужны.
+pub fn registrable_domain_normalized(normalized: &str) -> Option<String> {
     let mut starts = ArrayVec::<u8, 128>::new();
     starts.try_push(0).ok()?;
     for (index, byte) in normalized.bytes().enumerate() {
@@ -172,6 +173,7 @@ pub fn is_member(name: &str, suffix: &str) -> bool {
 mod tests {
     use super::{
         SCHED_DECOY, is_sched_decoy, is_telegram_tunnel_domain, normalize, registrable_domain,
+        registrable_domain_normalized,
     };
     use std::sync::LazyLock;
 
@@ -298,6 +300,28 @@ mod tests {
         ] {
             assert!(!is_telegram_tunnel_domain(name), "{name}");
         }
+    }
+
+    #[test]
+    fn нормализация_проверяет_длину_и_метки_до_выделения_строки() {
+        let max_name = "a".repeat(253);
+        assert_eq!(normalize(&max_name).unwrap(), max_name);
+        assert_eq!(
+            normalize(&format!("{max_name}.")).unwrap(),
+            max_name,
+            "одна завершающая точка снимается до проверки длины"
+        );
+        assert!(normalize(&"a".repeat(254)).is_err());
+        assert!(normalize(&format!("{}.example", "a".repeat(64))).is_err());
+        assert_eq!(normalize("EXAMPLE.COM").unwrap(), "example.com");
+        assert_eq!(
+            registrable_domain_normalized("www.example.com").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            registrable_domain("WWW.Example.COM.").as_deref(),
+            Some("example.com")
+        );
     }
 
     #[test]
