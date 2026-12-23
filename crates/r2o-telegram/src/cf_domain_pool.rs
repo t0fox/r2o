@@ -1,15 +1,18 @@
+use arc_swap::ArcSwap;
 use lru::LruCache;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::default_domains::{MIN_VALID_DOMAINS, fallback_domains, normalize_domain_pool};
+use crate::default_domains::{
+    MIN_VALID_DOMAINS, fallback_domains, normalize_domain, normalize_domain_pool,
+};
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
 /// C `D2K-CF-DOMAINS 1` и `TG_CF_CACHE_FILE_MAX`.
@@ -38,7 +41,7 @@ pub struct CfDomainPool {
     manual_domains: Vec<String>,
     enabled: bool,
     path: PathBuf,
-    current: RwLock<Arc<CfDomainSnapshot>>,
+    current: ArcSwap<CfDomainSnapshot>,
     update_lock: Mutex<()>,
     rate_limits: Mutex<LruCache<String, RateLimitState>>,
 }
@@ -61,11 +64,11 @@ impl CfDomainPool {
             manual_domains,
             enabled,
             path,
-            current: RwLock::new(Arc::new(CfDomainSnapshot {
+            current: ArcSwap::from_pointee(CfDomainSnapshot {
                 domains,
                 fetched_at,
                 generation: 0,
-            })),
+            }),
             update_lock: Mutex::new(()),
             rate_limits: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(RATE_LIMIT_CAPACITY).expect("ненулевая ёмкость LRU"),
@@ -74,12 +77,13 @@ impl CfDomainPool {
     }
 
     pub fn snapshot(&self) -> Arc<CfDomainSnapshot> {
-        Arc::clone(
-            &self
-                .current
-                .read()
-                .expect("повреждена блокировка снимка доменов Cloudflare"),
-        )
+        self.current.load_full()
+    }
+
+    /// Короткоживущий guard для синхронного чтения без клонирования Arc.
+    pub(crate) fn with_snapshot<R>(&self, read: impl FnOnce(&CfDomainSnapshot) -> R) -> R {
+        let snapshot = self.current.load();
+        read(snapshot.as_ref())
     }
 
     pub fn enabled(&self) -> bool {
@@ -110,18 +114,23 @@ impl CfDomainPool {
             }
             rate_limits.pop_lru();
         }
-        let mut state = rate_limits.pop_entry(domain).map_or_else(
-            || RateLimitState {
-                failures: 0,
-                until: now,
+        let (key, mut state) = rate_limits.pop_entry(domain).map_or_else(
+            || {
+                (
+                    domain.to_string(),
+                    RateLimitState {
+                        failures: 0,
+                        until: now,
+                    },
+                )
             },
-            |(_, state)| state,
+            |(key, state)| (key, state),
         );
         state.failures = state.failures.saturating_add(1);
         let exponent = u32::from(state.failures.saturating_sub(1).min(3));
         let seconds = (45_u64.saturating_mul(1 << exponent)).min(300);
         state.until = now + Duration::from_secs(seconds);
-        rate_limits.put(domain.to_string(), state);
+        rate_limits.put(key, state);
     }
 
     pub fn mark_available(&self, domain: &str) {
@@ -146,22 +155,20 @@ impl CfDomainPool {
             ));
         }
 
+        // Обновления сериализуются, чтобы чтение поколения и запись кэша
+        // не могли перемешаться между параллельными refresh.
         let _update = self
             .update_lock
             .lock()
             .expect("повреждена блокировка обновления доменов Cloudflare");
         write_cache_atomically(&self.path, fetched_at, &domains)?;
 
-        let previous_generation = self.snapshot().generation;
-        *self
-            .current
-            .write()
-            .expect("повреждена блокировка снимка доменов Cloudflare") =
-            Arc::new(CfDomainSnapshot {
-                domains: merge_domains(&self.manual_domains, &domains),
-                fetched_at,
-                generation: previous_generation.saturating_add(1),
-            });
+        let previous_generation = self.current.load().generation;
+        self.current.store(Arc::new(CfDomainSnapshot {
+            domains: merge_domains(&self.manual_domains, &domains),
+            fetched_at,
+            generation: previous_generation.saturating_add(1),
+        }));
         Ok(())
     }
 
@@ -278,7 +285,16 @@ fn encode_text_cache(fetched_at: u64, domains: &[String]) -> Vec<u8> {
 }
 
 fn merge_domains(manual: &[String], remote: &[String]) -> Vec<String> {
-    normalize_domain_pool(&manual.iter().chain(remote).cloned().collect::<Vec<_>>())
+    let mut seen = std::collections::HashSet::with_capacity(manual.len() + remote.len());
+    let mut merged = Vec::with_capacity(manual.len() + remote.len());
+    for domain in manual.iter().chain(remote) {
+        if let Some(domain) = normalize_domain(domain)
+            && seen.insert(domain.clone())
+        {
+            merged.push(domain);
+        }
+    }
+    merged
 }
 
 fn write_cache_atomically(path: &Path, fetched_at: u64, domains: &[String]) -> Result<(), String> {
@@ -336,6 +352,7 @@ fn write_cache_atomically(path: &Path, fetched_at: u64, domains: &[String]) -> R
 mod tests {
     use super::{CfDomainPool, RATE_LIMIT_CAPACITY};
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_TEST_PATH: AtomicUsize = AtomicUsize::new(0);
@@ -346,6 +363,76 @@ mod tests {
             std::process::id(),
             NEXT_TEST_PATH.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn снимок_доменов_разделяется_между_чтениями_и_обновляется_целиком() {
+        let path = cache_path();
+        let pool = CfDomainPool::new(Vec::new(), true, path.clone());
+        let first = pool.snapshot();
+        let second = pool.snapshot();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "чтения без обновления должны делить одно поколение снимка"
+        );
+
+        let refreshed = vec![
+            "delta.example.co.uk".to_string(),
+            "epsilon.example.co.uk".to_string(),
+            "zeta.example.co.uk".to_string(),
+        ];
+        pool.replace_remote(refreshed.clone(), 456).unwrap();
+        let third = pool.snapshot();
+
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.domains, refreshed);
+        assert_eq!(third.fetched_at, 456);
+        assert_eq!(third.generation, first.generation + 1);
+        assert_eq!(pool.with_snapshot(|snapshot| snapshot.fetched_at), 456);
+        assert_eq!(second.fetched_at, first.fetched_at);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn одновременные_обновления_доменов_не_теряют_поколение() {
+        let path = cache_path();
+        let pool = Arc::new(CfDomainPool::new(Vec::new(), true, path.clone()));
+        let initial_generation = pool.snapshot().generation;
+        let updates = [
+            vec![
+                "alpha.example.co.uk".to_string(),
+                "beta.example.co.uk".to_string(),
+                "gamma.example.co.uk".to_string(),
+            ],
+            vec![
+                "delta.example.co.uk".to_string(),
+                "epsilon.example.co.uk".to_string(),
+                "zeta.example.co.uk".to_string(),
+            ],
+        ];
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let handles: Vec<_> = updates
+            .into_iter()
+            .map(|domains| {
+                let pool = Arc::clone(&pool);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    pool.replace_remote(domains, 123).unwrap();
+                })
+            })
+            .collect();
+        barrier.wait();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(
+            pool.snapshot().generation,
+            initial_generation + 2,
+            "параллельные обновления должны увеличить поколение дважды"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

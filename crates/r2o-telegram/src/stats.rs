@@ -606,14 +606,18 @@ impl RuntimeStats {
 
     fn set_cooldown(&self, dc: u32, is_media: bool, transport: u32, failure_stage: u32, now: u64) {
         let mut cooldowns = self.route_cooldowns.lock().expect("route cooldowns заняты");
-        cooldowns.retain(|_, entry| entry.until_ms > now);
-        if cooldowns.len() >= MAX_ROUTE_COOLDOWNS
-            && !cooldowns.contains_key(&(dc, is_media, transport))
-        {
-            self.route_cooldowns_truncated
-                .store(true, Ordering::Release);
-            if let Some(first) = cooldowns.keys().next().copied() {
-                cooldowns.remove(&first);
+        // Полная очистка нужна только при заполнении таблицы; обычная запись
+        // не должна обходить все маршруты под Mutex.
+        if cooldowns.len() >= MAX_ROUTE_COOLDOWNS {
+            cooldowns.retain(|_, entry| entry.until_ms > now);
+            if cooldowns.len() >= MAX_ROUTE_COOLDOWNS
+                && !cooldowns.contains_key(&(dc, is_media, transport))
+            {
+                self.route_cooldowns_truncated
+                    .store(true, Ordering::Release);
+                if let Some(first) = cooldowns.keys().next().copied() {
+                    cooldowns.remove(&first);
+                }
             }
         }
         cooldowns.insert(
@@ -625,11 +629,10 @@ impl RuntimeStats {
         );
     }
 
-    fn clear_cooldown(&self, dc: u32, is_media: bool, transport: u32) {
-        self.route_cooldowns
-            .lock()
-            .expect("route cooldowns заняты")
-            .remove(&(dc, is_media, transport));
+    fn clear_cooldowns(&self, dc: u32, transport: u32) {
+        let mut cooldowns = self.route_cooldowns.lock().expect("route cooldowns заняты");
+        cooldowns.remove(&(dc, false, transport));
+        cooldowns.remove(&(dc, true, transport));
     }
 
     pub fn record_failure(&self, stage: &str) {
@@ -670,7 +673,11 @@ impl RuntimeStats {
                 .lock()
                 .expect("счётчики маршрутов заняты");
             if sessions.len() < MAX_COUNTER_KEYS || sessions.contains_key(&key) {
-                *sessions.entry(key.clone()).or_default() += 1;
+                if let Some(count) = sessions.get_mut(&key) {
+                    *count += 1;
+                } else {
+                    sessions.insert(key.clone(), 1);
+                }
             }
         }
         let millis = ttfb.as_millis().min(u128::from(u64::MAX)) as u64;
@@ -692,8 +699,7 @@ impl RuntimeStats {
                 if wss >= 2 {
                     self.cf_wss_responses.fetch_add(1, Ordering::Relaxed);
                 }
-                self.clear_cooldown(dc, false, wss);
-                self.clear_cooldown(dc, true, wss);
+                self.clear_cooldowns(dc, wss);
             }
             self.last_success_ms.store(now, Ordering::Release);
             self.last_success_dc.store(dc as usize, Ordering::Release);

@@ -1,12 +1,12 @@
+use arc_swap::ArcSwapOption;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -126,7 +126,8 @@ impl std::error::Error for RouteLookupError {}
 /// Кэш с резервной точной картой для первого запуска и offline-режима.
 pub struct DcMapStore {
     path: PathBuf,
-    snapshot: RwLock<Option<Arc<DcSnapshot>>>,
+    snapshot: ArcSwapOption<DcSnapshot>,
+    update_lock: Mutex<()>,
     refresh_requested: Notify,
 }
 
@@ -196,7 +197,8 @@ impl DcMapStore {
             });
         Self {
             path,
-            snapshot: RwLock::new(snapshot),
+            snapshot: ArcSwapOption::new(snapshot),
+            update_lock: Mutex::new(()),
             refresh_requested: Notify::new(),
         }
     }
@@ -204,26 +206,26 @@ impl DcMapStore {
     pub fn without_cache(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            snapshot: RwLock::new(None),
+            snapshot: ArcSwapOption::empty(),
+            update_lock: Mutex::new(()),
             refresh_requested: Notify::new(),
         }
     }
 
     pub fn current(&self) -> Option<Arc<DcSnapshot>> {
-        self.snapshot
-            .read()
-            .ok()
-            .and_then(|snapshot| snapshot.as_ref().map(Arc::clone))
+        self.snapshot.load_full()
     }
 
     /// Allow a firewall map pair outside the static CIDRs only for its published port.
     pub(crate) fn has_exact_endpoint(&self, destination: std::net::SocketAddr) -> bool {
-        self.current().is_some_and(|snapshot| {
-            unix_time().saturating_sub(snapshot.fetched_at) <= CACHE_MAX_AGE_SECS
-                && snapshot.endpoints.iter().any(|ep| {
-                    ep.address.to_canonical() == destination.ip() && ep.port == destination.port()
-                })
-        })
+        let snapshot = self.snapshot.load();
+        let Some(snapshot) = snapshot.as_ref() else {
+            return false;
+        };
+        unix_time().saturating_sub(snapshot.fetched_at) <= CACHE_MAX_AGE_SECS
+            && snapshot.endpoints.iter().any(|ep| {
+                ep.address.to_canonical() == destination.ip() && ep.port == destination.port()
+            })
     }
 
     /// Вернуть уникальные секреты точных TCP-only опций для разбора рукопожатия.
@@ -238,7 +240,8 @@ impl DcMapStore {
         original_port: u16,
         now: i64,
     ) -> Vec<Vec<u8>> {
-        let Some(snapshot) = self.current() else {
+        let guard = self.snapshot.load();
+        let Some(snapshot) = guard.as_ref() else {
             return Vec::new();
         };
         if original_port == 0 {
@@ -283,7 +286,8 @@ impl DcMapStore {
     }
 
     pub(crate) fn next_refresh_in(&self, now: i64, refresh_secs: u64) -> Duration {
-        self.current().map_or(Duration::ZERO, |cached| {
+        let snapshot = self.snapshot.load();
+        snapshot.as_ref().map_or(Duration::ZERO, |cached| {
             let age = now.saturating_sub(cached.fetched_at).max(0) as u64;
             let until_expiry = cached.config_expires.saturating_sub(now).max(0) as u64;
             Duration::from_secs(refresh_secs.saturating_sub(age).min(until_expiry))
@@ -357,11 +361,13 @@ impl DcMapStore {
         dc_hint: Option<u32>,
         allow_cdn: bool,
     ) -> Result<(DcEndpoint, RouteMapSource), RouteLookupError> {
-        if let Some(snapshot) = self.current()
+        // Guard живёт только на время синхронного поиска по неизменяемому снимку.
+        let guard = self.snapshot.load();
+        if let Some(snapshot) = guard.as_ref()
             && unix_time().saturating_sub(snapshot.fetched_at) <= CACHE_MAX_AGE_SECS
         {
             match lookup_endpoint_with_policy(
-                &snapshot,
+                snapshot,
                 address,
                 original_port,
                 media_hint,
@@ -412,7 +418,8 @@ impl DcMapStore {
     }
 
     pub(crate) fn mtproto_destination(&self, dc: u32, media: bool) -> Option<std::net::SocketAddr> {
-        if let Some(snapshot) = self.current()
+        let guard = self.snapshot.load();
+        if let Some(snapshot) = guard.as_ref()
             && unix_time().saturating_sub(snapshot.fetched_at) <= CACHE_MAX_AGE_SECS
             && let Some(endpoint) = snapshot
                 .endpoints
@@ -464,14 +471,16 @@ impl DcMapStore {
     /// Ошибка проверки или записи оставляет активную last-known-good карту нетронутой.
     pub fn install(&self, incoming: DcSnapshot, now: i64) -> Result<DcSnapshot, String> {
         validate_snapshot(&incoming, now)?;
+        // Сериализация нужна, чтобы merge, запись last-known-good и публикация
+        // нового поколения не перемешались с параллельным обновлением.
+        let _update = self
+            .update_lock
+            .lock()
+            .map_err(|_| "не удалось заблокировать карту DC".to_string())?;
         let previous = self.current();
         let merged = merge_optional(previous.as_deref(), &incoming, now)?;
         persist_snapshot(&self.path, previous.as_deref(), &merged)?;
-        let mut current = self
-            .snapshot
-            .write()
-            .map_err(|_| "не удалось заблокировать карту DC".to_string())?;
-        *current = Some(Arc::new(merged.clone()));
+        self.snapshot.store(Some(Arc::new(merged.clone())));
         Ok(merged)
     }
 }
@@ -895,7 +904,7 @@ mod tests {
     use std::net::IpAddr;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::{
         DcEndpoint, DcMapStore, DcSnapshot, RouteLookupError, endpoint_pairs, lookup_endpoint,
@@ -999,7 +1008,7 @@ mod tests {
         let mut snapshot = complete(primary_endpoints());
         let now = snapshot.fetched_at;
         snapshot.config_expires = now + 120;
-        *store.snapshot.write().unwrap() = Some(std::sync::Arc::new(snapshot));
+        store.snapshot.store(Some(std::sync::Arc::new(snapshot)));
         assert_eq!(store.next_refresh_in(now, 21_600).as_secs(), 120);
         assert_eq!(store.next_refresh_in(now + 90, 21_600).as_secs(), 30);
         assert!(store.refresh_due(now + 120, 21_600));
@@ -1129,6 +1138,96 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &next));
         assert_eq!(first.config_date, now);
         assert_eq!(next.config_date, now + 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn конкурентные_читатели_видят_целостное_поколение_снимка_карты() {
+        let directory = test_directory("concurrent-snapshot");
+        let store = Arc::new(DcMapStore::without_cache(directory.join("map.json")));
+        let base = unix_time();
+        store
+            .install(current_complete(primary_endpoints_at(base)), base)
+            .unwrap();
+
+        let stop = AtomicBool::new(false);
+        let read_count = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let reader_store = Arc::clone(&store);
+            let stop_flag = &stop;
+            let read_count = &read_count;
+            let barrier = &barrier;
+            let reader = scope.spawn(move || {
+                barrier.wait();
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let snapshot = reader_store
+                        .current()
+                        .expect("снимок должен быть опубликован");
+                    assert_eq!(snapshot.fetched_at, snapshot.config_date);
+                    assert_eq!(snapshot.config_expires, snapshot.config_date + 86_400);
+                    assert_eq!(snapshot.this_dc, 2);
+                    read_count.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            barrier.wait();
+            for step in 1..=30 {
+                let now = base + step;
+                let snapshot = current_complete(primary_endpoints_at(now));
+                store.install(snapshot, now).unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+        });
+        assert!(read_count.load(Ordering::Relaxed) > 0);
+        assert_eq!(store.current().unwrap().config_date, base + 30);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn одновременные_обновления_карты_не_теряют_изменения() {
+        let directory = test_directory("concurrent-install");
+        let store = Arc::new(DcMapStore::without_cache(directory.join("map.json")));
+        let now = unix_time();
+        let base = current_complete(primary_endpoints_at(now));
+        store.install(base.clone(), now).unwrap();
+
+        let mut first = base.clone();
+        first
+            .endpoints
+            .push(endpoint_at(2, "149.154.167.43", false, false, false, now));
+        let mut second = base;
+        second
+            .endpoints
+            .push(endpoint_at(2, "149.154.167.44", false, false, false, now));
+
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let handles: Vec<_> = [first, second]
+            .into_iter()
+            .map(|snapshot| {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.install(snapshot, now).unwrap();
+                })
+            })
+            .collect();
+        barrier.wait();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let current = store.current().unwrap();
+        for address in ["149.154.167.43", "149.154.167.44"] {
+            assert!(
+                current
+                    .endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.address == address.parse::<IpAddr>().unwrap()),
+                "потеряно изменение для {address}"
+            );
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 

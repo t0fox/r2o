@@ -152,6 +152,43 @@ fn cf_ip_attempts_skip_open_edges() {
 }
 
 #[test]
+fn cf_edge_preferences_истекают_и_ограничены_ёмкостью() {
+    let mut entries = new_cf_edge_preferred();
+    let now = Instant::now();
+    let ip = "192.0.2.10".parse().unwrap();
+    remember_cf_edge_at(&mut entries, "stale.example;route", ip, now);
+
+    assert_eq!(
+        cf_edge_confirmation_at(
+            &mut entries,
+            "stale.example;route",
+            now + CF_EDGE_PREFERENCE_TTL - Duration::from_millis(1),
+        ),
+        Some((ip, now))
+    );
+    assert_eq!(
+        cf_edge_confirmation_at(
+            &mut entries,
+            "stale.example;route",
+            now + CF_EDGE_PREFERENCE_TTL,
+        ),
+        None
+    );
+    assert!(entries.peek("stale.example;route").is_none());
+
+    for index in 0..=CF_EDGE_PREFERENCE_CAPACITY {
+        remember_cf_edge_at(&mut entries, &format!("edge-{index}.example"), ip, now);
+    }
+    assert_eq!(entries.len(), CF_EDGE_PREFERENCE_CAPACITY);
+    assert!(entries.peek("edge-0.example").is_none());
+    assert!(
+        entries
+            .peek(&format!("edge-{CF_EDGE_PREFERENCE_CAPACITY}.example"))
+            .is_some()
+    );
+}
+
+#[test]
 fn cf_ip_attempts_prioritize_a_recently_successful_edge_for_its_domain() {
     let domain = "recent-edge-preference.example";
     let route = "dc2-proxy";
@@ -170,7 +207,7 @@ fn cf_ip_attempts_prioritize_a_recently_successful_edge_for_its_domain() {
         .unwrap()
         .lock()
         .unwrap()
-        .remove(&format!("{domain};{route_scope}"));
+        .pop(&format!("{domain};{route_scope}"));
 }
 
 #[tokio::test]

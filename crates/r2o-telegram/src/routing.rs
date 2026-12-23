@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lru::LruCache;
 use tg_ws_proxy_rs::router::WorkerPort;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info, warn};
@@ -26,6 +28,7 @@ type DcRouteKey = (u32, bool, String);
 type WorkerRouteKey = (u32, bool, String, String);
 type CfProxyRouteKey = (u32, bool, String, String);
 const ROUTE_LATENCY_TTL: Duration = Duration::from_secs(120);
+const ROUTE_LATENCY_CAPACITY: usize = 512;
 
 #[derive(Clone, Copy)]
 struct RouteLatencySample {
@@ -34,25 +37,42 @@ struct RouteLatencySample {
     success: u16,
 }
 
-static ROUTE_LATENCIES: LazyLock<Mutex<HashMap<DcRouteKey, RouteLatencySample>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type RouteLatencies = LruCache<DcRouteKey, RouteLatencySample>;
+
+fn new_route_latencies() -> RouteLatencies {
+    LruCache::sparse(
+        NonZeroUsize::new(ROUTE_LATENCY_CAPACITY).expect("ненулевая ёмкость задержек маршрутов"),
+    )
+}
+
+static ROUTE_LATENCIES: LazyLock<Mutex<RouteLatencies>> =
+    LazyLock::new(|| Mutex::new(new_route_latencies()));
 
 fn update_route_latency(route_key: &DcRouteKey, latency: Option<Duration>) {
-    let now = std::time::Instant::now();
     let mut measurements = ROUTE_LATENCIES
         .lock()
         .expect("повреждена блокировка задержек маршрутов");
-    measurements.retain(|_, sample| now.duration_since(sample.measured_at) <= ROUTE_LATENCY_TTL);
-    if measurements.len() >= 512
-        && !measurements.contains_key(route_key)
-        && let Some(oldest) = measurements
-            .iter()
-            .min_by_key(|(_, sample)| sample.measured_at)
-            .map(|(key, _)| key.clone())
-    {
-        measurements.remove(&oldest);
+    update_route_latency_at(
+        &mut measurements,
+        route_key,
+        latency,
+        std::time::Instant::now(),
+    );
+}
+
+fn update_route_latency_at(
+    measurements: &mut RouteLatencies,
+    route_key: &DcRouteKey,
+    latency: Option<Duration>,
+    now: std::time::Instant,
+) {
+    while let Some((_, sample)) = measurements.peek_lru() {
+        if now.saturating_duration_since(sample.measured_at) <= ROUTE_LATENCY_TTL {
+            break;
+        }
+        measurements.pop_lru();
     }
-    let previous = measurements.get(route_key).copied();
+    let previous = measurements.peek(route_key).copied();
     let previous_success = previous.map_or(1024, |sample| sample.success);
     let observation = if latency.is_some() { 1024 } else { 0 };
     let micros = match (previous, latency) {
@@ -63,7 +83,7 @@ fn update_route_latency(route_key: &DcRouteKey, latency: Option<Duration>) {
         (Some(sample), None) => sample.micros,
         (None, None) => 0,
     };
-    measurements.insert(
+    measurements.put(
         route_key.clone(),
         RouteLatencySample {
             micros,
@@ -71,6 +91,26 @@ fn update_route_latency(route_key: &DcRouteKey, latency: Option<Duration>) {
             success: (previous_success * 3 + observation) / 4,
         },
     );
+}
+
+fn hedge_delay_from(
+    measurements: &mut RouteLatencies,
+    route_key: &DcRouteKey,
+    default: Duration,
+    now: std::time::Instant,
+) -> Duration {
+    let Some(sample) = measurements.peek(route_key).copied() else {
+        return default;
+    };
+    if now.saturating_duration_since(sample.measured_at) >= ROUTE_LATENCY_TTL {
+        measurements.pop(route_key);
+        return default;
+    }
+    if sample.micros == 0 {
+        return default;
+    }
+    let delay = sample.micros * u64::from(sample.success) / 1024;
+    Duration::from_micros(delay.clamp(25_000, 400_000))
 }
 
 enum RecoveryProbe {
@@ -249,8 +289,9 @@ pub(crate) fn confirm_route(feedback: &RouteFeedback, latency: Duration) {
             CF_PROXY_503_FAIL.clear(route_key);
             CF_PROXY_ROUTE_FAIL.clear(&feedback.dc_key);
             pool.mark_available(domain);
-            let domains = pool.snapshot();
-            remember_cf_proxy_success((*dc, feedback.dc_key.1), &domains.domains, domain);
+            pool.with_snapshot(|snapshot| {
+                remember_cf_proxy_success((*dc, feedback.dc_key.1), &snapshot.domains, domain);
+            });
         }
     }
 
@@ -646,14 +687,8 @@ impl<'a> Route<'a> {
 
     fn hedge_delay(&self, target: &str, default: Duration) -> Duration {
         let key = dc_route_key(self.dc, self.is_media, target);
-        let entries = ROUTE_LATENCIES.lock().unwrap();
-        entries
-            .get(&key)
-            .filter(|sample| sample.measured_at.elapsed() < ROUTE_LATENCY_TTL && sample.micros > 0)
-            .map_or(default, |sample| {
-                let delay = sample.micros * u64::from(sample.success) / 1024;
-                Duration::from_micros(delay.clamp(25_000, 400_000))
-            })
+        let mut entries = ROUTE_LATENCIES.lock().unwrap();
+        hedge_delay_from(&mut entries, &key, default, std::time::Instant::now())
     }
 }
 
@@ -1458,8 +1493,9 @@ mod tests {
         CF_PROXY_FAIL, CF_PROXY_OFFSET, CF_PROXY_ROUTE_FAIL, CF_PROXY_STICKY, CfCandidateFailure,
         CfFailureAction, HedgePermit, ROUTE_LATENCIES, Route, RouteFeedback, WsConnectResult,
         advance_cf_proxy_domain, cf_failure_action, cf_proxy_domain_order, first_wss_success,
-        race_candidates, record_mtproto_failure, record_mtproto_response,
-        remember_cf_proxy_success, should_stop_cf_proxy_race,
+        hedge_delay_from, new_route_latencies, race_candidates, record_mtproto_failure,
+        record_mtproto_response, remember_cf_proxy_success, should_stop_cf_proxy_race,
+        update_route_latency_at,
     };
     use crate::config::Config;
     use crate::outbound::OutboundConnector;
@@ -1471,6 +1507,54 @@ mod tests {
     use std::time::Duration;
 
     static HEDGE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn задержки_маршрутов_истекают_по_ttl_и_ограничены_ёмкостью() {
+        let mut measurements = new_route_latencies();
+        let now = std::time::Instant::now();
+        let key = (2, false, "149.154.167.51".to_string());
+        update_route_latency_at(
+            &mut measurements,
+            &key,
+            Some(Duration::from_millis(100)),
+            now,
+        );
+        assert_eq!(
+            hedge_delay_from(
+                &mut measurements,
+                &key,
+                Duration::from_millis(500),
+                now + Duration::from_millis(1),
+            ),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            hedge_delay_from(
+                &mut measurements,
+                &key,
+                Duration::from_millis(500),
+                now + super::ROUTE_LATENCY_TTL,
+            ),
+            Duration::from_millis(500)
+        );
+        assert!(measurements.peek(&key).is_none());
+
+        for index in 0..=super::ROUTE_LATENCY_CAPACITY {
+            let key = (index as u32, false, format!("192.0.2.{index}"));
+            update_route_latency_at(
+                &mut measurements,
+                &key,
+                Some(Duration::from_millis(50)),
+                now,
+            );
+        }
+        assert_eq!(measurements.len(), super::ROUTE_LATENCY_CAPACITY);
+        assert!(
+            measurements
+                .peek(&(0, false, "192.0.2.0".to_string()))
+                .is_none()
+        );
+    }
 
     #[test]
     fn повторное_медиа_соединение_учитывает_ответ_только_своего_worker() {
@@ -1988,7 +2072,7 @@ mod tests {
         );
         CF_PROXY_FAIL.clear(&cf_route);
         CF_PROXY_STICKY.lock().unwrap().remove(&(dc, true));
-        ROUTE_LATENCIES.lock().unwrap().remove(&route);
+        ROUTE_LATENCIES.lock().unwrap().pop(&route);
     }
 
     #[test]

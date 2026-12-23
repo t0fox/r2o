@@ -16,11 +16,13 @@
 //!
 //! Сертификаты TLS всегда проверяются по встроенному хранилищу WebPKI.
 
+use lru::LruCache;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -308,7 +310,7 @@ type CfEdgeRouteKey = (IpAddr, String, String);
 
 static CF_EDGE_TLS_FAIL: CooldownMap<CfEdgeRouteKey> = CooldownMap::new();
 static CF_EDGE_MTPROTO_FAIL: CooldownMap<CfEdgeRouteKey> = CooldownMap::new();
-static CF_EDGE_PREFERRED: OnceLock<StdMutex<HashMap<String, (IpAddr, Instant)>>> = OnceLock::new();
+static CF_EDGE_PREFERRED: OnceLock<StdMutex<LruCache<String, (IpAddr, Instant)>>> = OnceLock::new();
 pub(crate) fn network_changed() {
     CF_EDGE_TLS_FAIL.clear_all();
     CF_EDGE_MTPROTO_FAIL.clear_all();
@@ -318,7 +320,14 @@ pub(crate) fn network_changed() {
 }
 
 const CF_EDGE_PREFERENCE_TTL: Duration = Duration::from_secs(120);
+const CF_EDGE_PREFERENCE_CAPACITY: usize = 256;
 const CF_EDGE_HEDGE_DELAY: Duration = Duration::from_millis(125);
+
+fn new_cf_edge_preferred() -> LruCache<String, (IpAddr, Instant)> {
+    LruCache::sparse(
+        NonZeroUsize::new(CF_EDGE_PREFERENCE_CAPACITY).expect("ненулевая ёмкость предпочтений CF"),
+    )
+}
 
 /// Настройки соединения с Cloudflare, общие для proxy, Worker и списка доменов.
 #[derive(Clone, Copy)]
@@ -371,11 +380,22 @@ fn preferred_cf_edge(domain: &str) -> Option<IpAddr> {
 }
 
 fn cf_edge_confirmation(key: &str) -> Option<(IpAddr, Instant)> {
-    let entries = CF_EDGE_PREFERRED.get()?.lock().unwrap();
-    entries
-        .get(key)
-        .copied()
-        .filter(|(_, remembered_at)| remembered_at.elapsed() < CF_EDGE_PREFERENCE_TTL)
+    let mut entries = CF_EDGE_PREFERRED.get()?.lock().unwrap();
+    cf_edge_confirmation_at(&mut entries, key, Instant::now())
+}
+
+fn cf_edge_confirmation_at(
+    entries: &mut LruCache<String, (IpAddr, Instant)>,
+    key: &str,
+    now: Instant,
+) -> Option<(IpAddr, Instant)> {
+    let (ip, remembered_at) = entries.peek(key).copied()?;
+    if now.saturating_duration_since(remembered_at) < CF_EDGE_PREFERENCE_TTL {
+        Some((ip, remembered_at))
+    } else {
+        entries.pop(key);
+        None
+    }
 }
 
 pub(crate) fn confirmed_cf_route(
@@ -405,23 +425,25 @@ pub(crate) fn confirmed_cf_route(
 
 fn remember_cf_edge(domain: &str, ip: IpAddr) {
     let mut entries = CF_EDGE_PREFERRED
-        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .get_or_init(|| StdMutex::new(new_cf_edge_preferred()))
         .lock()
         .unwrap();
-    let now = Instant::now();
-    entries.retain(|_, (_, remembered_at)| {
-        now.duration_since(*remembered_at) < CF_EDGE_PREFERENCE_TTL
-    });
-    if entries.len() >= 256
-        && !entries.contains_key(domain)
-        && let Some(oldest) = entries
-            .iter()
-            .min_by_key(|(_, (_, remembered_at))| *remembered_at)
-            .map(|(key, _)| key.clone())
-    {
-        entries.remove(&oldest);
+    remember_cf_edge_at(&mut entries, domain, ip, Instant::now());
+}
+
+fn remember_cf_edge_at(
+    entries: &mut LruCache<String, (IpAddr, Instant)>,
+    domain: &str,
+    ip: IpAddr,
+    now: Instant,
+) {
+    while let Some((_, (_, remembered_at))) = entries.peek_lru() {
+        if now.saturating_duration_since(*remembered_at) < CF_EDGE_PREFERENCE_TTL {
+            break;
+        }
+        entries.pop_lru();
     }
-    entries.insert(domain.to_string(), (ip, now));
+    entries.put(domain.to_string(), (ip, now));
 }
 
 pub(crate) fn ws_peer(ws: &TgWsStream) -> Option<SocketAddr> {
@@ -454,10 +476,10 @@ pub(crate) fn fail_cf_ws(host: &str, scope: &str, peer: SocketAddr, cooldown: Du
         let mut entries = entries.lock().unwrap();
         let key = format!("{host};{scope}");
         if entries
-            .get(&key)
+            .peek(&key)
             .is_some_and(|(preferred, _)| *preferred == peer.ip())
         {
-            entries.remove(&key);
+            entries.pop(&key);
         }
     }
     CF_EDGE_MTPROTO_FAIL.fail((peer.ip(), host.to_owned(), scope), cooldown);
@@ -969,7 +991,7 @@ async fn connect_cf_with_path_mode(
     opts: CfDialOpts<'_>,
 ) -> WsConnectResult {
     let route_scope = format!("{route_scope};tls={}", u8::from(use_tls));
-    let ips = if opts.cf_ips.is_empty() {
+    let ips: Arc<[IpAddr]> = if opts.cf_ips.is_empty() {
         match crate::cf_proxy_doh::resolve_cf_ips(domain, outbound, opts.ca_bundle).await {
             Ok(ips) => ips,
             Err(reason) => {
@@ -978,14 +1000,15 @@ async fn connect_cf_with_path_mode(
             }
         }
     } else {
-        opts.cf_ips.to_vec()
+        Arc::from(opts.cf_ips)
     };
     if ips.is_empty() {
         return WsConnectResult::DnsFailed(format!("DNS CF-хоста {domain} не вернул адресов"));
     }
 
     let ips = ips
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|ip| !CF_EDGE_MTPROTO_FAIL.active(&(*ip, domain.to_owned(), route_scope.clone())))
         .collect::<Vec<_>>();
     if ips.is_empty() {

@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -24,7 +24,7 @@ const DOH_TOTAL_TIMEOUT: Duration = Duration::from_secs(DOH_ENDPOINTS.len() as u
 const CF_DNS_TIMEOUT: Duration = Duration::from_millis(500);
 const CF_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CF_DNS_CACHE_ENTRIES: usize = 256;
-type CachedCfIpLists = LruCache<String, (Vec<IpAddr>, Instant)>;
+type CachedCfIpLists = LruCache<String, (Arc<[IpAddr]>, Instant)>;
 type CfDomainLocks = HashMap<String, Arc<AsyncMutex<()>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,34 +65,41 @@ pub(crate) struct DohTls {
     pub(crate) h2: Arc<rustls::ClientConfig>,
 }
 
-static DOH_TLS_CACHE: LazyLock<Mutex<HashMap<Option<PathBuf>, Result<Arc<DohTls>, String>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static DOH_TLS_DEFAULT: OnceLock<Result<Arc<DohTls>, String>> = OnceLock::new();
+static DOH_TLS_CACHE: LazyLock<Mutex<LruCache<PathBuf, Result<Arc<DohTls>, String>>>> =
+    LazyLock::new(|| {
+        Mutex::new(LruCache::sparse(
+            NonZeroUsize::new(8).expect("ненулевая ёмкость кэша TLS DoH"),
+        ))
+    });
+
+fn build_doh_tls(ca_bundle: Option<&Path>) -> Result<Arc<DohTls>, String> {
+    Ok(Arc::new(DohTls {
+        h1: build_doh_tls_config(ca_bundle, false)?,
+        h2: build_doh_tls_config(ca_bundle, true)?,
+    }))
+}
 
 pub(crate) fn doh_tls(ca_bundle: Option<&Path>) -> Result<Arc<DohTls>, String> {
-    let key = ca_bundle.map(Path::to_path_buf);
+    // Основной режим без пользовательского CA не требует ни PathBuf, ни Mutex.
+    let Some(path) = ca_bundle else {
+        return DOH_TLS_DEFAULT.get_or_init(|| build_doh_tls(None)).clone();
+    };
     let mut cache = DOH_TLS_CACHE.lock().expect("кэш TLS DoH повреждён");
-    if let Some(cached) = cache.get(&key) {
+    if let Some(cached) = cache.peek(path) {
         return cached.clone();
     }
-    if cache.len() >= 8 {
-        cache.clear();
-        cache.shrink_to(0);
-    }
-    let built = (|| {
-        Ok::<_, String>(Arc::new(DohTls {
-            h1: build_doh_tls_config(key.as_deref(), false)?,
-            h2: build_doh_tls_config(key.as_deref(), true)?,
-        }))
-    })();
-    cache.insert(key, built.clone());
+    let built = build_doh_tls(Some(path));
+    cache.put(path.to_path_buf(), built.clone());
     built
 }
 
-static CF_IP_LIST_CACHE: LazyLock<Mutex<CachedCfIpLists>> = LazyLock::new(|| {
-    Mutex::new(LruCache::sparse(
-        NonZeroUsize::new(MAX_CF_DNS_CACHE_ENTRIES).expect("ненулевая ёмкость LRU"),
-    ))
-});
+fn new_cf_ip_cache() -> CachedCfIpLists {
+    LruCache::sparse(NonZeroUsize::new(MAX_CF_DNS_CACHE_ENTRIES).expect("ненулевая ёмкость LRU"))
+}
+
+static CF_IP_LIST_CACHE: LazyLock<Mutex<CachedCfIpLists>> =
+    LazyLock::new(|| Mutex::new(new_cf_ip_cache()));
 static CF_IP_LOCKS: LazyLock<Mutex<CfDomainLocks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(test)]
@@ -109,7 +116,17 @@ pub(crate) async fn resolve_cf_ips(
     domain: &str,
     outbound: &OutboundConnector,
     ca_bundle: Option<&Path>,
-) -> Result<Vec<IpAddr>, String> {
+) -> Result<Arc<[IpAddr]>, String> {
+    // Горячий путь повторного запроса не должен создавать строки и трогать
+    // TLS-профиль, если адреса уже лежат в кэше.
+    if !valid_domain(domain) {
+        return Err(format!(
+            "не удалось разрешить CF-хост {domain} через системный DNS и DoH"
+        ));
+    }
+    if let Some(ips) = cached_cf_ips(domain) {
+        return Ok(ips);
+    }
     let system_domain = domain.to_string();
     let doh_domain = domain.to_string();
     // Как C: при недоступном CA/TLS DoH просто не используется, а системный
@@ -150,13 +167,14 @@ where
         doh_lookup,
     )
     .await
+    .map(|ips| ips.to_vec())
 }
 
 async fn resolve_cf_ips_with_status<S, SFut, D, DFut>(
     domain: &str,
     system_lookup: S,
     doh_lookup: D,
-) -> Option<Vec<IpAddr>>
+) -> Option<Arc<[IpAddr]>>
 where
     S: FnOnce() -> SFut,
     SFut: Future<Output = SystemDnsLookup>,
@@ -200,6 +218,7 @@ where
         doh_timeout,
     )
     .await
+    .map(|ips| ips.to_vec())
 }
 
 async fn resolve_cf_ips_with_status_and_timeouts<S, SFut, D, DFut>(
@@ -208,7 +227,7 @@ async fn resolve_cf_ips_with_status_and_timeouts<S, SFut, D, DFut>(
     doh_lookup: D,
     system_timeout: Duration,
     doh_timeout: Duration,
-) -> Option<Vec<IpAddr>>
+) -> Option<Arc<[IpAddr]>>
 where
     S: FnOnce() -> SFut,
     SFut: Future<Output = SystemDnsLookup>,
@@ -250,7 +269,8 @@ where
     if ips.is_empty() {
         return None;
     }
-    cache_cf_ips(domain, ips.clone(), CF_DNS_CACHE_TTL);
+    let ips: Arc<[IpAddr]> = ips.into();
+    cache_cf_ips(domain, Arc::clone(&ips), CF_DNS_CACHE_TTL);
     Some(ips)
 }
 
@@ -315,9 +335,17 @@ fn domain_resolution_lock(domain: &str) -> Arc<AsyncMutex<()>> {
     let mut locks = CF_IP_LOCKS
         .lock()
         .expect("повреждена блокировка списка DNS Cloudflare");
-    retain_active_domain_locks(&mut locks);
+    acquire_domain_lock(&mut locks, domain)
+}
+
+fn acquire_domain_lock(locks: &mut CfDomainLocks, domain: &str) -> Arc<AsyncMutex<()>> {
     if let Some(lock) = locks.get(domain) {
         return Arc::clone(lock);
+    }
+    // Полная очистка неактивных блокировок нужна только у предела таблицы,
+    // чтобы обычный lookup не обходил все домены под Mutex.
+    if locks.len() >= MAX_CF_DNS_CACHE_ENTRIES {
+        retain_active_domain_locks(locks);
     }
     let lock = Arc::new(AsyncMutex::new(()));
     if locks.len() < MAX_CF_DNS_CACHE_ENTRIES {
@@ -333,13 +361,13 @@ fn retain_active_domain_locks(locks: &mut CfDomainLocks) {
     }
 }
 
-fn cached_cf_ips(domain: &str) -> Option<Vec<IpAddr>> {
+fn cached_cf_ips(domain: &str) -> Option<Arc<[IpAddr]>> {
     let now = Instant::now();
     let mut cache = CF_IP_LIST_CACHE
         .lock()
         .expect("повреждена блокировка кэша списка DNS Cloudflare");
     match cache.peek(domain) {
-        Some((ips, expires_at)) if now < *expires_at => Some(ips.clone()),
+        Some((ips, expires_at)) if now < *expires_at => Some(Arc::clone(ips)),
         Some(_) => {
             cache.pop(domain);
             None
@@ -348,11 +376,14 @@ fn cached_cf_ips(domain: &str) -> Option<Vec<IpAddr>> {
     }
 }
 
-fn cache_cf_ips(domain: &str, ips: Vec<IpAddr>, ttl: Duration) {
+fn cache_cf_ips(domain: &str, ips: impl Into<Arc<[IpAddr]>>, ttl: Duration) {
     let now = Instant::now();
+    let ips = ips.into();
     let mut cache = CF_IP_LIST_CACHE
         .lock()
         .expect("повреждена блокировка кэша списка DNS Cloudflare");
+    // Просроченные записи снимаются с начала очереди вытеснения без полного
+    // обхода таблицы; конкретная протухшая запись удаляется при чтении.
     while let Some((_, (_, expires_at))) = cache.peek_lru() {
         if now < *expires_at {
             break;
@@ -560,9 +591,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        CfDomainLocks, SystemDnsLookup, cache_cf_ips, cached_cf_ips, clear_cf_ip,
-        is_usable_edge_ip, resolve_cf_ips_with, resolve_cf_ips_with_status,
-        resolve_cf_ips_with_timeouts, retain_active_domain_locks, system_dns_error_result,
+        CfDomainLocks, MAX_CF_DNS_CACHE_ENTRIES, SystemDnsLookup, acquire_domain_lock,
+        cache_cf_ips, cached_cf_ips, clear_cf_ip, is_usable_edge_ip, new_cf_ip_cache,
+        resolve_cf_ips_with, resolve_cf_ips_with_status, resolve_cf_ips_with_timeouts,
+        retain_active_domain_locks, system_dns_error_result,
     };
 
     #[test]
@@ -583,6 +615,12 @@ mod tests {
         ));
         std::fs::write(&path, ca.serialize_pem().unwrap()).unwrap();
         assert!(super::validate_doh_ca_bundle(&path).is_ok());
+        let first = super::doh_tls(Some(&path)).unwrap();
+        let second = super::doh_tls(Some(&path)).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let first_default = super::doh_tls(None).unwrap();
+        let second_default = super::doh_tls(None).unwrap();
+        assert!(Arc::ptr_eq(&first_default, &second_default));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -649,6 +687,7 @@ mod tests {
         )
         .await;
         assert!(negative.is_none());
+        assert!(cached_cf_ips(negative_domain).is_none());
         assert_eq!(negative_doh_calls.load(Ordering::Relaxed), 0);
         output.push_str("system-negative=skip\n");
 
@@ -670,10 +709,11 @@ mod tests {
         )
         .await;
         assert_eq!(
-            transient,
-            Some(vec!["188.114.97.1".parse::<IpAddr>().unwrap()])
+            transient.as_deref(),
+            Some(["188.114.97.1".parse::<IpAddr>().unwrap()].as_slice())
         );
         assert_eq!(transient_doh_calls.load(Ordering::Relaxed), 1);
+        clear_cf_ip(transient_domain);
         output.push_str("system-transient=fallback\n");
 
         if let Some(path) = std::env::var_os("R2O_TELEGRAM_ROUTE_DNS_DIFF_OUTPUT") {
@@ -705,10 +745,35 @@ mod tests {
         ];
         cache_cf_ips(domain, addresses.to_vec(), Duration::from_secs(60));
 
-        assert_eq!(cached_cf_ips(domain), Some(addresses.to_vec()));
+        let first = cached_cf_ips(domain).expect("список адресов должен быть в кэше");
+        let second = cached_cf_ips(domain).expect("повторное чтение должно вернуть список");
+        assert_eq!(first.as_ref(), addresses.as_slice());
+        assert!(Arc::ptr_eq(&first, &second));
 
         clear_cf_ip(domain);
         assert!(cached_cf_ips(domain).is_none());
+    }
+
+    #[test]
+    fn cf_dns_cache_ограничен_256_записями() {
+        let mut cache = new_cf_ip_cache();
+        assert_eq!(cache.cap().get(), MAX_CF_DNS_CACHE_ENTRIES);
+        let expires_at = std::time::Instant::now() + Duration::from_secs(60);
+        for index in 0..=MAX_CF_DNS_CACHE_ENTRIES {
+            let domain = format!("kws2.capacity-{index}.example");
+            let addresses: Arc<[IpAddr]> = Arc::from([IpAddr::from([127, 0, 0, 1])]);
+            cache.put(domain, (addresses, expires_at));
+        }
+        assert_eq!(cache.len(), MAX_CF_DNS_CACHE_ENTRIES);
+        assert!(
+            cache.peek("kws2.capacity-0.example").is_none(),
+            "самая старая запись должна быть вытеснена"
+        );
+        assert!(
+            cache
+                .peek(&format!("kws2.capacity-{MAX_CF_DNS_CACHE_ENTRIES}.example"))
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -802,6 +867,10 @@ mod tests {
         let new_ip = "188.114.97.2".parse().unwrap();
         cache_cf_ips(domain, vec![old_ip], Duration::from_millis(1));
         tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            cached_cf_ips(domain).is_none(),
+            "просроченная запись должна немедленно удаляться при чтении"
+        );
 
         let result = resolve_cf_ips_with(
             domain,
@@ -813,7 +882,7 @@ mod tests {
         .await;
 
         assert_eq!(result, Some(vec![new_ip]));
-        assert_eq!(cached_cf_ips(domain), Some(vec![new_ip]));
+        assert_eq!(cached_cf_ips(domain).as_deref(), Some([new_ip].as_slice()));
         clear_cf_ip(domain);
     }
 
@@ -832,6 +901,30 @@ mod tests {
         assert!(!locks.contains_key("idle.example"));
         assert!(locks.contains_key("active.example"));
         drop(active_request);
+    }
+
+    #[test]
+    fn cf_dns_lock_cache_переиспользует_активную_блокировку_и_чистит_таблицу_у_предела() {
+        let mut locks = CfDomainLocks::new();
+        let first = acquire_domain_lock(&mut locks, "active.example");
+        let second = acquire_domain_lock(&mut locks, "active.example");
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(second);
+
+        for index in 0..MAX_CF_DNS_CACHE_ENTRIES {
+            locks.insert(
+                format!("idle-{index}.example"),
+                Arc::new(tokio::sync::Mutex::new(())),
+            );
+        }
+        let fresh = acquire_domain_lock(&mut locks, "fresh.example");
+
+        assert!(locks.contains_key("active.example"));
+        assert!(locks.contains_key("fresh.example"));
+        assert_eq!(locks.len(), 2);
+        assert!(locks.keys().all(|key| !key.starts_with("idle-")));
+        drop(first);
+        drop(fresh);
     }
 
     #[tokio::test]
@@ -857,5 +950,6 @@ mod tests {
         assert_eq!(first, Some(vec!["188.114.97.1".parse().unwrap()]));
         assert_eq!(second, Some(vec!["188.114.97.1".parse().unwrap()]));
         assert_eq!(system_calls.load(Ordering::Relaxed), 1);
+        clear_cf_ip(domain);
     }
 }

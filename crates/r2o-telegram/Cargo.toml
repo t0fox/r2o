@@ -84,6 +84,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Утилиты асинхронных потоков (SinkExt, StreamExt).
 futures-util = "0.3"
 libc = "0.2"
+arc-swap = { version = "1.7.1", default-features = false }
 lru = { version = "0.19.2", default-features = false }
 
 # Настройка TLS с обязательной проверкой сертификатов.

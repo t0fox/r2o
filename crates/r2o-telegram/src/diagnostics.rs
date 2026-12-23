@@ -381,14 +381,15 @@ fn route_specs(runtime: &Runtime) -> Vec<TargetRoutes> {
     let map = runtime.dc_map().current();
     let pool = runtime.cf_domain_pool();
     let configured = pool.manual_domains();
-    let snapshot = pool.snapshot();
-    let public: Vec<String> = snapshot
-        .domains
-        .iter()
-        .filter(|zone| !configured.contains(zone))
-        .take(8)
-        .cloned()
-        .collect();
+    let public: Vec<String> = pool.with_snapshot(|snapshot| {
+        snapshot
+            .domains
+            .iter()
+            .filter(|zone| !configured.contains(zone))
+            .take(8)
+            .cloned()
+            .collect()
+    });
     let mut targets = Vec::new();
 
     for is_media in [false, true] {
@@ -621,7 +622,7 @@ async fn probe_wss(
 ) -> RouteDiagnostic {
     let mut result = RouteDiagnostic::empty(spec.transport, spec.domain.clone(), None);
     let (ips, dns_ms) = if !runtime.cf_ips().is_empty() {
-        (runtime.cf_ips().to_vec(), None)
+        (Arc::from(runtime.cf_ips()), None)
     } else {
         result.selected_ip = None;
         let started = std::time::Instant::now();
@@ -644,7 +645,8 @@ async fn probe_wss(
     };
     result.dns_ms = dns_ms;
     let candidates = ips
-        .into_iter()
+        .iter()
+        .copied()
         .take(MAX_EDGE_ATTEMPTS)
         .map(|ip| ip.to_string())
         .collect::<Vec<_>>();

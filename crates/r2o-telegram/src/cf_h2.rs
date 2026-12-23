@@ -209,7 +209,7 @@ pub(crate) async fn connect(
     }
     let budget = runtime.stats().memory_budget();
     let host = format!("kws{dc}.{zone}");
-    let ips = if runtime.cf_ips().is_empty() {
+    let ips: Arc<[IpAddr]> = if runtime.cf_ips().is_empty() {
         tokio::time::timeout_at(
             deadline,
             crate::cf_proxy_doh::resolve_cf_ips(&host, runtime.outbound(), runtime.ca_bundle()),
@@ -218,9 +218,14 @@ pub(crate) async fn connect(
         .map_err(|_| MediaError::new("dns", "тайм-аут DNS для /api"))?
         .map_err(|error| MediaError::new("dns", error))?
     } else {
-        runtime.cf_ips().to_vec()
+        Arc::from(runtime.cf_ips())
     };
-    let candidates = ips.into_iter().take(3).map(|ip| ip.to_string()).collect();
+    let candidates = ips
+        .iter()
+        .copied()
+        .take(3)
+        .map(|ip| ip.to_string())
+        .collect();
     let (winner, failures) = race_ws_candidates(
         candidates,
         Duration::from_millis(125),
