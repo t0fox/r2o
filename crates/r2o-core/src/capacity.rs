@@ -67,6 +67,19 @@ impl CapacityRelease {
         capacity: usize,
         policy: CapacityPolicy,
     ) -> Option<usize> {
+        let target = target_capacity(len, policy);
+        self.observe_with_target(now, len, capacity, policy, target)
+    }
+
+    /// То же с явной целью, зависящей от вида коллекции.
+    pub fn observe_with_target(
+        &mut self,
+        now: Instant,
+        len: usize,
+        capacity: usize,
+        policy: CapacityPolicy,
+        target: usize,
+    ) -> Option<usize> {
         if capacity > self.last_capacity {
             // Рост означает новую нагрузку: отсчёт устойчивого простоя начинается заново.
             self.low_since = None;
@@ -77,7 +90,6 @@ impl CapacityRelease {
             return None;
         }
         let low = len.saturating_mul(policy.low_divisor) <= capacity;
-        let target = target_capacity(len, policy);
         if !low || target >= capacity {
             self.low_since = None;
             return None;
@@ -111,10 +123,13 @@ impl CapacityRelease {
     }
 }
 
+/// Цель для HashMap/HashSet с учётом округления корзин hashbrown.
 pub fn target_capacity(len: usize, policy: CapacityPolicy) -> usize {
-    let wanted = len
-        .saturating_mul(policy.target_factor)
-        .max(policy.min_reserve);
+    target_capacity_hash(len, policy)
+}
+
+pub fn target_capacity_hash(len: usize, policy: CapacityPolicy) -> usize {
+    let wanted = target_capacity_flat(len, policy);
     if wanted == 0 {
         return 0;
     }
@@ -130,6 +145,21 @@ pub fn target_capacity(len: usize, policy: CapacityPolicy) -> usize {
         .checked_next_power_of_two()
         .unwrap_or(usize::MAX / 2);
     buckets - buckets / 8
+}
+
+/// Цель для непрерывных массивов (Vec/VecDeque/слоты SlabMap): без округления
+/// до корзин HashMap, потому что иначе после сжатия остаётся лишний резерв.
+pub fn target_capacity_flat(len: usize, policy: CapacityPolicy) -> usize {
+    len.saturating_mul(policy.target_factor)
+        .max(policy.min_reserve)
+}
+
+pub fn target_capacity_vec(len: usize, policy: CapacityPolicy) -> usize {
+    target_capacity_flat(len, policy)
+}
+
+pub fn target_capacity_slab_slots(len: usize, policy: CapacityPolicy) -> usize {
+    target_capacity_flat(len, policy)
 }
 
 /// Адаптивно сжать HashMap, если коллекция давно мала и есть бюджет.
@@ -193,7 +223,9 @@ pub fn maintain_vec<T>(
     if budget.remaining() == 0 {
         return false;
     }
-    let Some(target) = release.observe(now, vec.len(), vec.capacity(), policy) else {
+    let target = target_capacity_vec(vec.len(), policy);
+    let Some(target) = release.observe_with_target(now, vec.len(), vec.capacity(), policy, target)
+    else {
         return false;
     };
     if !budget.take() {
@@ -214,7 +246,10 @@ pub fn maintain_vec_deque<T>(
     if budget.remaining() == 0 {
         return false;
     }
-    let Some(target) = release.observe(now, queue.len(), queue.capacity(), policy) else {
+    let target = target_capacity_vec(queue.len(), policy);
+    let Some(target) =
+        release.observe_with_target(now, queue.len(), queue.capacity(), policy, target)
+    else {
         return false;
     };
     if !budget.take() {
@@ -238,13 +273,17 @@ where
     if budget.remaining() == 0 {
         return false;
     }
-    let Some(target) = release.observe(now, map.len(), map.capacity(), policy) else {
+    let len = map.len();
+    let slot_target = target_capacity_slab_slots(len, policy);
+    let index_target = target_capacity_hash(len, policy);
+    let target = slot_target.max(index_target);
+    let Some(_) = release.observe_with_target(now, len, map.capacity(), policy, target) else {
         return false;
     };
     if !budget.take() {
         return false;
     }
-    map.try_compact(target)
+    map.try_compact_with_targets(index_target, slot_target)
 }
 
 /// Ограниченный бюджет операций обслуживания на один цикл.
@@ -436,6 +475,10 @@ mod tests {
         ));
         assert_eq!(map.capacity(), before);
 
+        let flat_target = super::target_capacity_flat(0, policy);
+        assert_eq!(target, 28);
+        assert_eq!(flat_target, 16);
+
         let mut slab = SlabMap::new();
         for key in 0..512_u32 {
             slab.insert(key, key);
@@ -457,6 +500,8 @@ mod tests {
             policy,
             &mut budget
         ));
+        assert_eq!(slab.index_capacity(), target);
+        assert_eq!(slab.slot_capacity(), flat_target);
         assert_eq!(slab.capacity(), target);
         let mut budget = MaintenanceBudget::new(1);
         let before = slab.allocated_bytes();
@@ -487,7 +532,7 @@ mod tests {
             policy,
             &mut budget
         ));
-        assert_eq!(vec.capacity(), target);
+        assert_eq!(vec.capacity(), flat_target);
         let before = vec.capacity();
         let mut budget = MaintenanceBudget::new(1);
         assert!(!maintain_vec(
@@ -517,7 +562,7 @@ mod tests {
             policy,
             &mut budget
         ));
-        assert_eq!(deque.capacity(), target);
+        assert_eq!(deque.capacity(), flat_target);
         let before = deque.capacity();
         let mut budget = MaintenanceBudget::new(1);
         assert!(!maintain_vec_deque(
