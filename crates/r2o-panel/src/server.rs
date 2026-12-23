@@ -1132,8 +1132,9 @@ fn parse_live_revision_string(raw: &[u8]) -> Option<String> {
     {
         return None;
     }
-    // Все байты выше проверены как ASCII graphic, поэтому UTF-8 заведомо корректен.
-    Some(unsafe { String::from_utf8_unchecked(inner.to_vec()) })
+    // Все байты выше проверены как ASCII graphic, поэтому UTF-8 корректен;
+    // безопасное преобразование сохраняет ту же проверку без unsafe.
+    String::from_utf8(inner.to_vec()).ok()
 }
 
 fn is_hex16_revision(revision: &str) -> bool {
@@ -1307,16 +1308,14 @@ fn parse_split_catalog(raw: &[u8]) -> Option<SplitCatalog> {
     let boxes_revision = parse_live_revision_string(top_level_raw_value(raw, "boxes_revision")?)?;
     let targets = parse_simple_u64(top_level_raw_value(raw, "targets")?)?;
     let boxes_raw = top_level_raw_value(raw, "boxes")?;
-    // Сырой фрагмент проверяем структурным сканером и сохраняем как RawValue,
-    // не строя дерево serde_json::Value для всего статического каталога.
-    if boxes_raw.first() != Some(&b'[') || scan_json_value(boxes_raw, 0) != Some(boxes_raw.len()) {
+    // Сырой фрагмент проверяет и принимает сам serde_json, без transmute
+    // между Arc<str> и Arc<RawValue>.
+    if boxes_raw.first() != Some(&b'[') {
         return None;
     }
-    let boxes_json = std::str::from_utf8(boxes_raw).ok()?.to_owned();
-    let boxes_text: Arc<str> = Arc::from(boxes_json);
-    // SAFETY: RawValue — прозрачная обёртка над str; структура массива
-    // проверена сканером, а файл сформирован атомарной записью контроллера.
-    let boxes = unsafe { std::mem::transmute::<Arc<str>, Arc<RawValue>>(boxes_text) };
+    let boxes_json = std::str::from_utf8(boxes_raw).ok()?;
+    let boxes_json = RawValue::from_string(boxes_json.to_owned()).ok()?;
+    let boxes: Arc<RawValue> = Arc::from(boxes_json);
     let boxes_state = live_revision_after_boxes(boxes.get().as_bytes());
     Some(SplitCatalog {
         revision,
@@ -5832,6 +5831,13 @@ mod http_tests {
         assert_eq!(catalog.boxes.get(), format!("[{raw_boxes}]"));
         assert_eq!(catalog.targets, 1);
         assert!(parse_split_catalog(br#"{"schema":1,"boxes":[broken]"#).is_none());
+        assert!(
+            parse_split_catalog(
+                br#"{"schema":1,"revision":"rev","boxes_revision":"boxes","targets":1,"boxes":[1,]}"#
+            )
+            .is_none(),
+            "некорректный JSON внутри boxes должен отклоняться serde_json"
+        );
 
         let boxes = Arc::from(RawValue::from_string("[]".into()).unwrap());
         let snapshot = Arc::new(LiveSnapshot {
