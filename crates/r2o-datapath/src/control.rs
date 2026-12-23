@@ -58,10 +58,13 @@ fn r2o_try_reserve<K: Eq + Hash, V>(map: &mut R2oMap<K, V>, additional: usize) -
     {
         let fail = R2O_FAIL_RESERVE_CALLS.with(|remaining| {
             let value = remaining.get();
-            if value != 0 {
-                remaining.set(value - 1);
+            if value == 0 {
+                false
+            } else if value == 1 {
+                remaining.set(0);
                 true
             } else {
+                remaining.set(value - 1);
                 false
             }
         });
