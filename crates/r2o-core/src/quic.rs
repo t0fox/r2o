@@ -1,5 +1,6 @@
 //! Ограниченная проверка и преобразование начальных пакетов QUIC.
 
+use crate::bitmap::Bitmap;
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit as BlockKeyInit};
 use aes_gcm::aead::{Aead, Payload};
@@ -15,6 +16,8 @@ const MAX_DATAGRAM: usize = 65_535;
 const MAX_CRYPTO_FRAMES: usize = 64;
 const MAX_INITIAL_DATAGRAMS: usize = 4;
 const MAX_CLIENT_HELLO: usize = 8192;
+const MAX_CLIENT_HELLO_WORDS: usize = MAX_CLIENT_HELLO / 64;
+const MAX_PACKET_WORDS: usize = (MAX_PACKET + 63) / 64;
 const R2O_QUIC_RTT_WAIT_FLOOR_MS: u32 = 1_500;
 const R2O_QUIC_RTT_WAIT_CEIL_MS: u32 = 6_000;
 const R2O_QUIC_DATA_BYTES: u64 = 32_768;
@@ -946,10 +949,10 @@ pub(crate) fn r2o_quic_initial_reseal_for_dcid(input: &[u8], new_dcid: &[u8]) ->
 /// Возвращает поток и карту заполненных байт; `None` — любая датаграмма
 /// не раскрылась или относится к другому полёту. C
 /// `d2k_quic_assembly_feed` в этом случае не меняет состояние сборки.
-fn r2o_quic_initial_crypto_stream(
+fn r2o_quic_initial_crypto_stream<const WORDS: usize>(
     datagrams: &[&[u8]],
     stream: &mut [u8],
-    seen: &mut [bool],
+    seen: &mut Bitmap<WORDS>,
 ) -> Option<()> {
     if datagrams.is_empty() || datagrams.len() > MAX_INITIAL_DATAGRAMS {
         return None;
@@ -976,6 +979,7 @@ fn r2o_quic_initial_crypto_stream(
 }
 
 pub const R2O_QUIC_ASSEMBLY_MAX: usize = 2048;
+const R2O_QUIC_ASSEMBLY_WORDS: usize = R2O_QUIC_ASSEMBLY_MAX / 64;
 
 /// Поточная сборка
 /// ClientHello из Initial-датаграмм одного полёта.
@@ -987,7 +991,7 @@ pub struct R2oQuicAssembly {
     largest_pn: u64,
     have_pn: bool,
     stream: [u8; R2O_QUIC_ASSEMBLY_MAX],
-    seen: [bool; R2O_QUIC_ASSEMBLY_MAX],
+    seen: Bitmap<R2O_QUIC_ASSEMBLY_WORDS>,
     crypto_end: u64,
 }
 
@@ -1011,7 +1015,7 @@ impl R2oQuicAssembly {
             largest_pn: 0,
             have_pn: false,
             stream: [0; R2O_QUIC_ASSEMBLY_MAX],
-            seen: [false; R2O_QUIC_ASSEMBLY_MAX],
+            seen: Bitmap::new(),
             crypto_end: 0,
         }
     }
@@ -1075,7 +1079,7 @@ impl R2oQuicAssembly {
         );
         *self = next;
 
-        let filled = self.seen.iter().take_while(|present| **present).count();
+        let filled = self.seen.filled_prefix();
         match find_client_hello_sni_prefix(&self.stream[..filled]) {
             Ok(Some((offset, length))) => self
                 .stream
@@ -1088,7 +1092,7 @@ impl R2oQuicAssembly {
     }
 
     pub fn complete(&self) -> bool {
-        if !self.active || self.seen.iter().take(4).any(|seen| !*seen) {
+        if !self.active || !self.seen.contains_prefix(4) {
             return false;
         }
         if self.stream[0] != 0x01 {
@@ -1102,11 +1106,11 @@ impl R2oQuicAssembly {
             return false;
         }
         let need = usize::try_from(total.min(R2O_QUIC_ASSEMBLY_MAX as u64)).unwrap_or(0);
-        self.seen.iter().take(need).all(|seen| *seen)
+        self.seen.contains_prefix(need)
     }
 
     pub fn filled(&self) -> usize {
-        self.seen.iter().take_while(|present| **present).count()
+        self.seen.filled_prefix()
     }
 
     pub fn crypto_end(&self) -> u64 {
@@ -1116,10 +1120,10 @@ impl R2oQuicAssembly {
 
 /// C `collect_crypto_frames` в буфер сборки: пишет занятые байты и двигает
 /// `crypto_end` даже за пределы буфера.
-fn r2o_quic_collect_crypto_frames_into(
+fn r2o_quic_collect_crypto_frames_into<const WORDS: usize>(
     plain: &[u8],
     stream: &mut [u8],
-    seen: &mut [bool],
+    seen: &mut Bitmap<WORDS>,
     crypto_end: &mut u64,
 ) {
     let mut cursor = 0;
@@ -1160,9 +1164,8 @@ fn r2o_quic_collect_crypto_frames_into(
                     let take = length.min(stream.len() - start);
                     for index in 0..take {
                         let position = start + index;
-                        if !seen[position] {
+                        if seen.insert(position) {
                             stream[position] = plain[cursor + index];
-                            seen[position] = true;
                         }
                     }
                 }
@@ -1199,11 +1202,11 @@ fn r2o_quic_collect_crypto_frames_into(
 /// ошибка разбора — «не обрезан» (0), как у C.
 pub fn r2o_quic_hello_incomplete(input: &[u8]) -> bool {
     let mut stream = [0u8; MAX_CLIENT_HELLO];
-    let mut seen = [false; MAX_CLIENT_HELLO];
+    let mut seen = Bitmap::<MAX_CLIENT_HELLO_WORDS>::new();
     if r2o_quic_initial_crypto_stream(&[input], &mut stream, &mut seen).is_none() {
         return false;
     }
-    let filled = seen.iter().take_while(|present| **present).count();
+    let filled = seen.filled_prefix();
     if filled < 4 || stream[0] != 0x01 {
         return false;
     }
@@ -1215,10 +1218,10 @@ pub fn r2o_quic_hello_incomplete(input: &[u8]) -> bool {
 /// Собрать ClientHello из Initial-датаграмм одного QUIC-полёта.
 pub fn r2o_quic_initial_client_hello_from_datagrams(datagrams: &[&[u8]]) -> Option<Vec<u8>> {
     let mut stream = [0; MAX_CLIENT_HELLO];
-    let mut seen = [false; MAX_CLIENT_HELLO];
+    let mut seen = Bitmap::<MAX_CLIENT_HELLO_WORDS>::new();
     r2o_quic_initial_crypto_stream(datagrams, &mut stream, &mut seen)?;
 
-    let filled = seen.iter().take_while(|present| **present).count();
+    let filled = seen.filled_prefix();
     if filled < 4 || stream[0] != 0x01 {
         return None;
     }
@@ -1241,10 +1244,10 @@ pub fn r2o_quic_initial_sni_prefix_result_from_datagrams(
     datagrams: &[&[u8]],
 ) -> Result<Option<Vec<u8>>, &'static str> {
     let mut stream = [0; MAX_CLIENT_HELLO];
-    let mut seen = [false; MAX_CLIENT_HELLO];
+    let mut seen = Bitmap::<MAX_CLIENT_HELLO_WORDS>::new();
     r2o_quic_initial_crypto_stream(datagrams, &mut stream, &mut seen)
         .ok_or("QUIC Initial не раскрылся или относится к другому полёту")?;
-    let filled = seen.iter().take_while(|present| **present).count();
+    let filled = seen.filled_prefix();
     let Some((offset, length)) = find_client_hello_sni_prefix(&stream[..filled])? else {
         return Ok(None);
     };
@@ -1652,7 +1655,11 @@ pub fn r2o_quic_initial_sni_from_datagrams(datagrams: &[&[u8]]) -> Option<Vec<u8
         .flatten()
 }
 
-fn collect_initial_crypto_frames(plain: &[u8], stream: &mut [u8], seen: &mut [bool]) {
+fn collect_initial_crypto_frames<const WORDS: usize>(
+    plain: &[u8],
+    stream: &mut [u8],
+    seen: &mut Bitmap<WORDS>,
+) {
     let mut cursor = 0;
     while cursor < plain.len() {
         match plain[cursor] {
@@ -1690,9 +1697,8 @@ fn collect_initial_crypto_frames(plain: &[u8], stream: &mut [u8], seen: &mut [bo
                     let take = length.min(stream.len() - start);
                     for index in 0..take {
                         let position = start + index;
-                        if !seen[position] {
+                        if seen.insert(position) {
                             stream[position] = plain[cursor + index];
-                            seen[position] = true;
                         }
                     }
                 }
@@ -1788,7 +1794,7 @@ fn open_initial_crypto(input: &[u8]) -> Result<OpenedInitial, QuicSplitError> {
     }
 
     let mut stream = [0u8; MAX_PACKET];
-    let mut seen = [false; MAX_PACKET];
+    let mut seen = Bitmap::<MAX_PACKET_WORDS>::new();
     for frame in &frames {
         let start = usize::try_from(frame.offset).map_err(|_| QuicSplitError::Invalid)?;
         if start >= MAX_PACKET {
@@ -1797,13 +1803,12 @@ fn open_initial_crypto(input: &[u8]) -> Result<OpenedInitial, QuicSplitError> {
         let take = frame.len.min(MAX_PACKET - start);
         for index in 0..take {
             let pos = start + index;
-            if !seen[pos] {
+            if seen.insert(pos) {
                 stream[pos] = plain[frame.data_offset + index];
-                seen[pos] = true;
             }
         }
     }
-    let filled = seen.iter().take_while(|value| **value).count();
+    let filled = seen.filled_prefix();
     Ok(OpenedInitial {
         header,
         keys,

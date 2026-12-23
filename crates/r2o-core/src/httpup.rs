@@ -497,16 +497,13 @@ fn parse_plan_request(input: &[u8]) -> Option<Request<'_>> {
     }
     let first_end = find_crlf(input, 0)?;
     let first = &input[..first_end];
-    let first_space = first.iter().position(|&byte| byte == b' ')?;
+    let first_space = memchr::memchr(b' ', first)?;
     let method = &first[..first_space];
     if method.is_empty() || method.len() > 20 || !method.iter().all(u8::is_ascii_uppercase) {
         return None;
     }
     let target_start = first_space + 1;
-    let second_space = first[target_start..]
-        .iter()
-        .position(|&byte| byte == b' ')?
-        + target_start;
+    let second_space = memchr::memchr(b' ', &first[target_start..])? + target_start;
     let target = &first[target_start..second_space];
     if target.first() != Some(&b'/') {
         return None;
@@ -546,7 +543,7 @@ fn parse_plan_request(input: &[u8]) -> Option<Request<'_>> {
         {
             boundary_known = false;
         }
-        let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+        let Some(colon) = memchr::memchr(b':', line) else {
             boundary_known = false;
             continue;
         };
@@ -592,7 +589,7 @@ fn parse_plan_request(input: &[u8]) -> Option<Request<'_>> {
 
     let mut host = host?;
     let host_start = host_start?;
-    if let Some(colon) = host.iter().position(|&byte| byte == b':') {
+    if let Some(colon) = memchr::memchr(b':', host) {
         if &host[colon..] != b":80" {
             return None;
         }
@@ -649,11 +646,7 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
 }
 
 fn find_crlf(input: &[u8], start: usize) -> Option<usize> {
-    input
-        .get(start..)?
-        .windows(2)
-        .position(|pair| pair == b"\r\n")?
-        .checked_add(start)
+    memchr::memmem::find(input.get(start..)?, b"\r\n")?.checked_add(start)
 }
 
 fn valid_dns_host(host: &[u8]) -> bool {
@@ -726,10 +719,15 @@ fn parse_location_host(value: &[u8]) -> Option<Vec<u8>> {
     } else {
         return None;
     };
-    let end = authority
-        .iter()
-        .position(|&byte| matches!(byte, b'/' | b'?' | b'#' | b':'))
-        .unwrap_or(authority.len());
+    let end = match (
+        memchr::memchr3(b'/', b'?', b'#', authority),
+        memchr::memchr(b':', authority),
+    ) {
+        (Some(first), Some(second)) => first.min(second),
+        (Some(first), None) => first,
+        (None, Some(second)) => second,
+        (None, None) => authority.len(),
+    };
     let host = &authority[..end];
     valid_dns_host(host).then(|| host.to_vec())
 }

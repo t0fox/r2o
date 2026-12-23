@@ -638,7 +638,7 @@ struct DohHeaders {
 }
 
 fn doh_header_end(data: &[u8]) -> Option<usize> {
-    data.windows(4).position(|window| window == b"\r\n\r\n")
+    memchr::memmem::find(data, b"\r\n\r\n")
 }
 
 fn trim_http_value(value: &[u8]) -> &[u8] {
@@ -770,10 +770,7 @@ fn doh_decode_chunked(raw: &[u8], body: &mut [u8]) -> Result<Option<usize>, ()> 
             if position + 2 <= raw.len() && raw[position] == b'\r' && raw[position + 1] == b'\n' {
                 return Ok(Some(used));
             }
-            if raw[position..]
-                .windows(4)
-                .any(|window| window == b"\r\n\r\n")
-            {
+            if memchr::memmem::find(&raw[position..], b"\r\n\r\n").is_some() {
                 return Ok(Some(used));
             }
             return Ok(None);

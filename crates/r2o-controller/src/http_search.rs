@@ -675,13 +675,13 @@ fn parse_status_line(head: &[u8]) -> Option<u16> {
 
 /// Значение первого поля заголовка без завершающих пробелов, как C scanner.
 fn response_header<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    let end = head.windows(4).position(|window| window == b"\r\n\r\n")? + 2;
+    let end = memchr::memmem::find(head, b"\r\n\r\n")? + 2;
     for raw_line in head[..end].split(|byte| *byte == b'\n').skip(1) {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
             break;
         }
-        let Some(separator) = line.iter().position(|byte| *byte == b':') else {
+        let Some(separator) = memchr::memchr(b':', line) else {
             continue;
         };
         if name.eq_ignore_ascii_case(&line[..separator]) {
@@ -874,7 +874,7 @@ fn read_crlf_line(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 fn parse_response_head(head: &[u8]) -> Option<ParsedResponseHead> {
-    let end = head.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
+    let end = memchr::memmem::find(head, b"\r\n\r\n")? + 4;
     let mut lines = head[..end - 2].split(|byte| *byte == b'\n');
     let status_line = lines.next()?.strip_suffix(b"\r")?;
     if status_line.len() < 12
@@ -1282,10 +1282,7 @@ pub fn plan_poison_specs(text: &str) -> Vec<String> {
                     if line_length + 1 < MAX_FAKE_LINE {
                         line.push(b' ');
                     }
-                    if line
-                        .windows(reference.len())
-                        .any(|window| window == reference.as_bytes())
-                    {
+                    if memchr::memmem::find(&line, reference.as_bytes()).is_some() {
                         is_fake = true;
                         break;
                     }
@@ -1496,7 +1493,7 @@ pub fn judge(host: Option<&[u8]>, head: &[u8], rtt_us: i64, reply_us: i64) -> An
         || !matches!(head[9], b'1'..=b'5')
         || !head[10].is_ascii_digit()
         || !head[11].is_ascii_digit()
-        || !head.windows(4).any(|window| window == b"\r\n\r\n")
+        || memchr::memmem::find(head, b"\r\n\r\n").is_none()
     {
         return Answer::Garbage;
     }

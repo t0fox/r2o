@@ -866,7 +866,7 @@ fn http_ready(bytes: &[u8; CAPTURE_BYTES], contiguous: usize, high: usize) -> Re
     if r2o_core::httpup::request_host_range(input).is_some() {
         return Ok(true);
     }
-    if input.windows(4).any(|window| window == b"\r\n\r\n") {
+    if memchr::memmem::find(input, b"\r\n\r\n").is_some() {
         return Err(());
     }
     Ok(false)

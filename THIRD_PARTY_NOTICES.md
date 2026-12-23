@@ -56,7 +56,7 @@ Rust-алгоритмы прокси и его тестовые сценарии
 
 ## Компактные структуры и зависимости Cargo
 
-Для оптимизации памяти добавлены прямые зависимости `compact_str` 0.10.0 (MIT), `arcstr` 1.2.0 (Apache-2.0 OR MIT OR Zlib), `thin-vec` 0.2.21 (MIT OR Apache-2.0), `smallvec` 1.15.2 (MIT OR Apache-2.0), `bitflags` 2.13.2 (MIT OR Apache-2.0) и `slab` 0.4.12 (MIT). Точные версии и контрольные суммы закреплены в [Cargo.lock](Cargo.lock); сведения о лицензиях этих и остальных зависимостей Cargo собираются скриптом [scripts/cargo-release-notices.py](scripts/cargo-release-notices.py) при подготовке выпуска.
+Для оптимизации памяти, поиска и кэширования добавлены прямые зависимости `compact_str` 0.10.0 (MIT), `arcstr` 1.2.0 (Apache-2.0 OR MIT OR Zlib), `thin-vec` 0.2.21 (MIT OR Apache-2.0), `smallvec` 1.15.2 (MIT OR Apache-2.0), `bitflags` 2.13.2 (MIT OR Apache-2.0), `slab` 0.4.12 (MIT), `fst` 0.4.7 (Unlicense OR MIT), `lru` 0.19.2 (MIT), `arrayvec` 0.7.8 (MIT OR Apache-2.0) и `memchr` 2 (Unlicense OR MIT). Точные версии и контрольные суммы закреплены в [Cargo.lock](Cargo.lock); сведения о лицензиях этих и остальных зависимостей Cargo собираются скриптом [scripts/cargo-release-notices.py](scripts/cargo-release-notices.py) при подготовке выпуска.
 
 ## Cloudflare Worker для Telegram
 

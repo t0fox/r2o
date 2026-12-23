@@ -841,7 +841,7 @@ impl HoldTable {
                 // Request_prefix не разобрал запрос.
                 self.http80.unparsed = self.http80.unparsed.saturating_add(1);
             }
-            if !complete && payload.windows(4).any(|window| window == b"\r\n\r\n") {
+            if !complete && memchr::memmem::find(payload, b"\r\n\r\n").is_some() {
                 // Заголовок уже целиком пришёл, но request-line негоден:
                 // C сразу ставит DONE и считает unparsed.
                 self.http80.unparsed = self.http80.unparsed.saturating_add(1);

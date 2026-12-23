@@ -13,9 +13,12 @@ r2o-panel = { path = "../r2o-panel" }
 r2o-telegram = { path = "../r2o-telegram" }
 base64 = "0.22"
 arcstr = { version = "1.2.0", default-features = false, features = ["std", "serde"] }
+arrayvec = { version = "0.7.8", default-features = false }
 bitflags = { version = "2.13.2", default-features = false }
 compact_str = { version = "0.10.0", default-features = false, features = ["std", "serde"] }
+fst = { version = "0.4.7", default-features = false }
 libc = "0.2"
+lru = { version = "0.19.2", default-features = false }
 memchr = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 hpke = { version = "0.14.1", default-features = false, features = ["alloc", "getrandom", "x25519", "aes"] }
@@ -40,6 +43,9 @@ rcgen = "0.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "r2o-test-invalid-finished"] }
 proptest = "1.12.0"
 tls-parser = "0.12.2"
+
+[build-dependencies]
+fst = { version = "0.4.7", default-features = false }
 
 [[bin]]
 name = "r2o-controller"

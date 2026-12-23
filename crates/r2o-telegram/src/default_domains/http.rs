@@ -343,13 +343,11 @@ where
 }
 
 fn header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
+    memchr::memmem::find(buf, b"\r\n\r\n").map(|pos| pos + 4)
 }
 
 fn http_header_count(headers: &[u8]) -> usize {
-    headers.windows(2).filter(|w| *w == b"\r\n").count()
+    memchr::memmem::find_iter(headers, b"\r\n").count()
 }
 
 fn is_chunked(headers: &[httparse::Header<'_>]) -> bool {
@@ -412,7 +410,7 @@ where
 
     loop {
         let line_end = loop {
-            if let Some(rel) = body[pos..].windows(2).position(|w| w == b"\r\n") {
+            if let Some(rel) = memchr::memmem::find(&body[pos..], b"\r\n") {
                 break pos + rel;
             }
             read_more(reader, &mut body, MAX_BODY_BYTES).await?;
@@ -457,7 +455,7 @@ where
     let trailer_start = pos;
     loop {
         let line_end = loop {
-            if let Some(rel) = body[pos..].windows(2).position(|w| w == b"\r\n") {
+            if let Some(rel) = memchr::memmem::find(&body[pos..], b"\r\n") {
                 break pos + rel;
             }
             if body.len().saturating_sub(trailer_start) >= MAX_HEADER_BYTES {

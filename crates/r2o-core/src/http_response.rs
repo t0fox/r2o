@@ -325,7 +325,7 @@ impl HttpResponseParser {
             };
             let line_end = cursor + relative_end;
             let line = &self.header[cursor..line_end];
-            if let Some(colon) = line.iter().position(|byte| *byte == b':') {
+            if let Some(colon) = memchr::memchr(b':', line) {
                 let name = &line[..colon];
                 let value = trim_ascii_whitespace(&line[colon + 1..]);
                 if span_eq_ascii_ci(name, b"content-length") {
@@ -476,10 +476,7 @@ impl HttpResponseParser {
                 self.complete = true;
             }
         } else {
-            let end = self.line[..len]
-                .iter()
-                .position(|byte| *byte == b';')
-                .unwrap_or(len);
+            let end = memchr::memchr(b';', &self.line[..len]).unwrap_or(len);
             if end == 0 {
                 self.body_error = Some("chunked: пустой размер чанка");
                 self.halted = true;
@@ -548,7 +545,7 @@ fn is_hr_token(byte: u8) -> bool {
 /// Двоеточие, непустое token-имя и допустимые байты
 /// значения (управляющие отвергаются, TAB разрешён, DEL отвергается).
 fn valid_hr_field(line: &[u8]) -> bool {
-    let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+    let Some(colon) = memchr::memchr(b':', line) else {
         return false;
     };
     if colon == 0 || !line[..colon].iter().all(|byte| is_hr_token(*byte)) {
@@ -617,7 +614,7 @@ fn parse_status_line(bytes: &[u8]) -> Option<(usize, u16)> {
 }
 
 fn find_crlf(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(2).position(|window| window == b"\r\n")
+    memchr::memmem::find(bytes, b"\r\n")
 }
 
 fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
@@ -717,10 +714,7 @@ fn valid_hr_extensions(bytes: &[u8]) -> bool {
 }
 
 fn parse_chunk_size(line: &[u8]) -> Option<u64> {
-    let digits = line
-        .iter()
-        .position(|byte| matches!(byte, b';' | b' ' | b'\t'))
-        .unwrap_or(line.len());
+    let digits = memchr::memchr3(b';', b' ', b'\t', line).unwrap_or(line.len());
     if digits == 0 || !valid_hr_extensions(&line[digits..]) {
         return None;
     }

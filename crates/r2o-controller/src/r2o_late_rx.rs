@@ -1,9 +1,11 @@
 use crate::{discovery::DiscoveryTarget, fetch::FetchOptions};
+use lru::LruCache;
 use r2o_core::control::{
     HelloEvent, R2oTcpFinRetryEvent, R2oTcpRstAfterAppEvent, R2oTcpSilenceEvent, R2oTcpStallEvent,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 const R2O_LATE_RX_CACHE_CAPACITY: usize = 128;
@@ -52,10 +54,22 @@ impl R2oLateRxInput {
     }
 }
 
-#[derive(Default)]
 pub struct R2oLateRxCache {
-    entries: HashMap<[u8; r2o_core::control::KEY_LEN], (HelloEvent, Instant)>,
-    voice_resets: HashMap<(DiscoveryTarget, IpAddr), VoiceReset>,
+    entries: LruCache<[u8; r2o_core::control::KEY_LEN], (HelloEvent, Instant)>,
+    voice_resets: LruCache<(DiscoveryTarget, IpAddr), VoiceReset>,
+}
+
+impl Default for R2oLateRxCache {
+    fn default() -> Self {
+        Self {
+            entries: LruCache::sparse(
+                NonZeroUsize::new(R2O_LATE_RX_CACHE_CAPACITY).expect("ненулевая ёмкость LRU"),
+            ),
+            voice_resets: LruCache::sparse(
+                NonZeroUsize::new(R2O_VOICE_RESET_HISTORY_CAPACITY).expect("ненулевая ёмкость LRU"),
+            ),
+        }
+    }
 }
 
 struct VoiceReset {
@@ -85,26 +99,25 @@ impl R2oLateRxCache {
             return false;
         };
 
-        self.voice_resets.retain(|_, observation| {
-            now.saturating_duration_since(observation.at) < R2O_LATE_RX_EXACT_TTL
-        });
+        while let Some((_, observation)) = self.voice_resets.peek_lru() {
+            if now.saturating_duration_since(observation.at) < R2O_LATE_RX_EXACT_TTL {
+                break;
+            }
+            self.voice_resets.pop_lru();
+        }
         let key = (target.clone(), client_ip);
-        if let Some(observation) = self.voice_resets.get_mut(&key) {
+        if let Some(observation) = self.voice_resets.peek(&key) {
             if observation.checked || observation.client_port == client_port {
                 return false;
             }
-            observation.checked = true;
-            observation.at = now;
+            if let Some(mut observation) = self.voice_resets.pop(&key) {
+                observation.checked = true;
+                observation.at = now;
+                self.voice_resets.put(key, observation);
+            }
             return true;
         }
-
-        if self.voice_resets.len() == R2O_VOICE_RESET_HISTORY_CAPACITY
-            && let Some(oldest) = self.voice_resets.iter().min_by_key(|(_, reset)| reset.at)
-        {
-            let oldest = oldest.0.clone();
-            self.voice_resets.remove(&oldest);
-        }
-        self.voice_resets.insert(
+        self.voice_resets.put(
             key,
             VoiceReset {
                 client_port,
@@ -118,7 +131,7 @@ impl R2oLateRxCache {
     /// Сохранить только пригодное TCP ClientHello для короткой парной RX-проверки.
     pub fn capture(&mut self, hello: &HelloEvent, now: Instant) -> bool {
         self.expire(now);
-        self.entries.remove(&hello.key);
+        self.entries.pop(&hello.key);
         let Some(shape) = hello.shape.filter(|shape| {
             matches!(
                 *shape,
@@ -167,17 +180,8 @@ impl R2oLateRxCache {
             tcp_has_timestamp: hello.tcp_has_timestamp,
             tcp_client_is_low: None,
         };
-        if self.entries.len() >= R2O_LATE_RX_CACHE_CAPACITY
-            && !self.entries.contains_key(&candidate.key)
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, captured))| *captured)
-                .map(|(key, _)| *key)
-        {
-            self.entries.remove(&oldest);
-        }
-        self.entries.insert(candidate.key, (candidate, now));
+        self.entries.pop(&candidate.key);
+        self.entries.put(candidate.key, (candidate, now));
         true
     }
 
@@ -249,7 +253,7 @@ impl R2oLateRxCache {
             mark,
         };
         options.validate().ok()?;
-        self.entries.remove(&key);
+        self.entries.pop(&key);
         Some(R2oLateRxInput {
             signal: LateRxSignal::Reset,
             planned: reset.planned,
@@ -365,7 +369,7 @@ impl R2oLateRxCache {
             return None;
         }
         self.expire(now);
-        let (hello, captured) = self.entries.get(&event.key)?;
+        let (hello, captured) = self.entries.peek(&event.key)?;
         if hello.key != event.key
             || now.saturating_duration_since(*captured) >= R2O_LATE_RX_EXACT_TTL
         {
@@ -384,7 +388,7 @@ impl R2oLateRxCache {
         planned: bool,
     ) -> Option<R2oLateRxInput> {
         self.expire(now);
-        let (hello, captured) = self.entries.remove(key)?;
+        let (hello, captured) = self.entries.pop(key)?;
         if hello.key != *key || now.saturating_duration_since(captured) >= R2O_LATE_RX_EXACT_TTL {
             return None;
         }
@@ -413,9 +417,12 @@ impl R2oLateRxCache {
     }
 
     fn expire(&mut self, now: Instant) {
-        self.entries.retain(|_, (_, captured)| {
-            now.saturating_duration_since(*captured) < R2O_LATE_RX_FALLBACK_TTL
-        });
+        while let Some((_, (_, captured))) = self.entries.peek_lru() {
+            if now.saturating_duration_since(*captured) < R2O_LATE_RX_FALLBACK_TTL {
+                break;
+            }
+            self.entries.pop_lru();
+        }
     }
 }
 

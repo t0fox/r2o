@@ -1,4 +1,5 @@
 pub mod addr;
+pub mod bitmap;
 pub mod capacity;
 pub mod cidr;
 pub mod control;

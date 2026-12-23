@@ -1,7 +1,9 @@
+use lru::LruCache;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -22,7 +24,7 @@ const DOH_TOTAL_TIMEOUT: Duration = Duration::from_secs(DOH_ENDPOINTS.len() as u
 const CF_DNS_TIMEOUT: Duration = Duration::from_millis(500);
 const CF_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CF_DNS_CACHE_ENTRIES: usize = 256;
-type CachedCfIpLists = HashMap<String, (Vec<IpAddr>, Instant)>;
+type CachedCfIpLists = LruCache<String, (Vec<IpAddr>, Instant)>;
 type CfDomainLocks = HashMap<String, Arc<AsyncMutex<()>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,8 +88,11 @@ pub(crate) fn doh_tls(ca_bundle: Option<&Path>) -> Result<Arc<DohTls>, String> {
     built
 }
 
-static CF_IP_LIST_CACHE: LazyLock<Mutex<CachedCfIpLists>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CF_IP_LIST_CACHE: LazyLock<Mutex<CachedCfIpLists>> = LazyLock::new(|| {
+    Mutex::new(LruCache::sparse(
+        NonZeroUsize::new(MAX_CF_DNS_CACHE_ENTRIES).expect("ненулевая ёмкость LRU"),
+    ))
+});
 static CF_IP_LOCKS: LazyLock<Mutex<CfDomainLocks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(test)]
@@ -95,7 +100,7 @@ fn clear_cf_ip(domain: &str) {
     CF_IP_LIST_CACHE
         .lock()
         .expect("повреждена блокировка кэша списка DNS Cloudflare")
-        .remove(domain);
+        .pop(domain);
 }
 
 /// Получить ограниченный набор IPv4/IPv6 адресов CF/Worker домена.
@@ -329,35 +334,32 @@ fn retain_active_domain_locks(locks: &mut CfDomainLocks) {
 }
 
 fn cached_cf_ips(domain: &str) -> Option<Vec<IpAddr>> {
+    let now = Instant::now();
     let mut cache = CF_IP_LIST_CACHE
         .lock()
         .expect("повреждена блокировка кэша списка DNS Cloudflare");
-    cache.retain(|_, (_, expires_at)| Instant::now() < *expires_at);
-    if cache.is_empty() {
-        cache.shrink_to(0);
+    match cache.peek(domain) {
+        Some((ips, expires_at)) if now < *expires_at => Some(ips.clone()),
+        Some(_) => {
+            cache.pop(domain);
+            None
+        }
+        None => None,
     }
-    cache.get(domain).map(|(ips, _)| ips.clone())
 }
 
 fn cache_cf_ips(domain: &str, ips: Vec<IpAddr>, ttl: Duration) {
+    let now = Instant::now();
     let mut cache = CF_IP_LIST_CACHE
         .lock()
         .expect("повреждена блокировка кэша списка DNS Cloudflare");
-    cache.retain(|_, (_, expires_at)| Instant::now() < *expires_at);
-    if cache.is_empty() {
-        cache.shrink_to(0);
-    }
-    while cache.len() >= MAX_CF_DNS_CACHE_ENTRIES && !cache.contains_key(domain) {
-        let Some(oldest) = cache
-            .iter()
-            .min_by_key(|(_, (_, expires_at))| *expires_at)
-            .map(|(key, _)| key.clone())
-        else {
+    while let Some((_, (_, expires_at))) = cache.peek_lru() {
+        if now < *expires_at {
             break;
-        };
-        cache.remove(&oldest);
+        }
+        cache.pop_lru();
     }
-    cache.insert(domain.to_string(), (ips, Instant::now() + ttl));
+    cache.put(domain.to_string(), (ips, now + ttl));
 }
 
 pub(crate) fn is_usable_edge_ip(ip: &IpAddr) -> bool {

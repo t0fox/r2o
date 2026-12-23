@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use lru::LruCache;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,7 +40,7 @@ pub struct CfDomainPool {
     path: PathBuf,
     current: RwLock<Arc<CfDomainSnapshot>>,
     update_lock: Mutex<()>,
-    rate_limits: Mutex<HashMap<String, RateLimitState>>,
+    rate_limits: Mutex<LruCache<String, RateLimitState>>,
 }
 
 struct RateLimitState {
@@ -66,7 +67,9 @@ impl CfDomainPool {
                 generation: 0,
             })),
             update_lock: Mutex::new(()),
-            rate_limits: Mutex::new(HashMap::new()),
+            rate_limits: Mutex::new(LruCache::sparse(
+                NonZeroUsize::new(RATE_LIMIT_CAPACITY).expect("ненулевая ёмкость LRU"),
+            )),
         }
     }
 
@@ -91,7 +94,7 @@ impl CfDomainPool {
         self.rate_limits
             .lock()
             .expect("повреждена блокировка ограничения частоты Cloudflare")
-            .get(domain)
+            .peek(domain)
             .is_some_and(|state| Instant::now() < state.until)
     }
 
@@ -101,37 +104,31 @@ impl CfDomainPool {
             .rate_limits
             .lock()
             .expect("повреждена блокировка ограничения частоты Cloudflare");
-        rate_limits
-            .retain(|_, state| now.saturating_duration_since(state.until) < RATE_LIMIT_HISTORY);
-        if rate_limits.is_empty() {
-            rate_limits.shrink_to(0);
+        while let Some((_, state)) = rate_limits.peek_lru() {
+            if now.saturating_duration_since(state.until) < RATE_LIMIT_HISTORY {
+                break;
+            }
+            rate_limits.pop_lru();
         }
-        if rate_limits.len() == RATE_LIMIT_CAPACITY
-            && !rate_limits.contains_key(domain)
-            && let Some(oldest) = rate_limits
-                .iter()
-                .min_by_key(|(_, state)| state.until)
-                .map(|(domain, _)| domain.clone())
-        {
-            rate_limits.remove(&oldest);
-        }
-        let state = rate_limits
-            .entry(domain.to_string())
-            .or_insert_with(|| RateLimitState {
+        let mut state = rate_limits.pop_entry(domain).map_or_else(
+            || RateLimitState {
                 failures: 0,
                 until: now,
-            });
+            },
+            |(_, state)| state,
+        );
         state.failures = state.failures.saturating_add(1);
         let exponent = u32::from(state.failures.saturating_sub(1).min(3));
         let seconds = (45_u64.saturating_mul(1 << exponent)).min(300);
         state.until = now + Duration::from_secs(seconds);
+        rate_limits.put(domain.to_string(), state);
     }
 
     pub fn mark_available(&self, domain: &str) {
         self.rate_limits
             .lock()
             .expect("повреждена блокировка ограничения частоты Cloudflare")
-            .remove(domain);
+            .pop(domain);
     }
 
     pub fn replace_remote(&self, domains: Vec<String>, fetched_at: u64) -> Result<(), String> {

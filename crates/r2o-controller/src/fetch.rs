@@ -1928,9 +1928,7 @@ pub fn r2o_http_read_response(reader: &mut impl Read) -> std::io::Result<R2oHttp
     let body_start = if headers.is_empty() {
         raw.len()
     } else {
-        raw.windows(headers.len())
-            .rposition(|window| window == headers)
-            .map_or(raw.len(), |start| start + headers.len())
+        memchr::memmem::rfind(&raw, headers).map_or(raw.len(), |start| start + headers.len())
     };
     let body_prefix = &raw[body_start.min(raw.len())..raw.len().min(body_start + 4096)];
     let location = header_value(headers, b"location")
@@ -2682,9 +2680,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         if !parser.is_invalid()
                             && !r2o_pending_overflow
                             && r2o_fetch_resource_scan_allowed(parser.status(), r2o_headers)
-                            && let Some(r2o_header_start) = r2o_pending_response
-                                .windows(r2o_headers.len())
-                                .rposition(|window| window == r2o_headers)
+                            && let Some(r2o_header_start) =
+                                memchr::memmem::rfind(&r2o_pending_response, r2o_headers)
                         {
                             let r2o_body_start = r2o_header_start + r2o_headers.len();
                             let mut r2o_tap = crate::r2o_resource::R2oResourceBodyTap::for_document(
@@ -2700,9 +2697,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                             && (400..=599).contains(&parser.status())
                             && r2o_fetch_body_encoding(r2o_headers)
                                 == crate::r2o_volume::R2oVolumeRxEncoding::Identity
-                            && let Some(r2o_header_start) = r2o_pending_response
-                                .windows(r2o_headers.len())
-                                .rposition(|window| window == r2o_headers)
+                            && let Some(r2o_header_start) =
+                                memchr::memmem::rfind(&r2o_pending_response, r2o_headers)
                         {
                             let r2o_body_start = r2o_header_start + r2o_headers.len();
                             let mut r2o_tap =
@@ -2715,9 +2711,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         if doh_query.is_some()
                             && !parser.is_invalid()
                             && !r2o_pending_overflow
-                            && let Some(r2o_header_start) = r2o_pending_response
-                                .windows(r2o_headers.len())
-                                .rposition(|window| window == r2o_headers)
+                            && let Some(r2o_header_start) =
+                                memchr::memmem::rfind(&r2o_pending_response, r2o_headers)
                         {
                             let r2o_body_start = r2o_header_start + r2o_headers.len();
                             let mut r2o_tap =
@@ -3157,7 +3152,7 @@ fn r2o_fetch_is_cloudflare_challenge(headers: &[u8]) -> bool {
     headers.split(|byte| *byte == b'\n').skip(1).any(|line| {
         line.strip_suffix(b"\r")
             .and_then(|line| {
-                let colon = line.iter().position(|byte| *byte == b':')?;
+                let colon = memchr::memchr(b':', line)?;
                 line[..colon]
                     .eq_ignore_ascii_case(b"cf-mitigated")
                     .then_some(trim_ascii(&line[colon + 1..]))
@@ -3925,7 +3920,7 @@ fn r2o_gateway_trim(value: &[u8]) -> &[u8] {
 }
 
 fn r2o_gateway_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+    memchr::memmem::find(buffer, b"\r\n\r\n")
 }
 
 fn r2o_gateway_header_value<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
@@ -6015,7 +6010,7 @@ mod tests {
                     break;
                 }
                 request.extend_from_slice(&buffer[..length]);
-                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                if let Some(header_end) = memchr::memmem::find(&request, b"\r\n\r\n") {
                     if content_length == 0
                         && let Some(header) = request[..header_end]
                             .split(|byte| *byte == b'\n')

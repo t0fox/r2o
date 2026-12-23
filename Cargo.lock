@@ -1017,6 +1017,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fst"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ab85b9b05e3978cc9a9cf8fea7f01b494e1a09ed3037e16ba39edc7a29eb61a"
+
+[[package]]
 name = "futures"
 version = "0.3.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1742,6 +1748,12 @@ name = "log"
 version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
+
+[[package]]
+name = "lru"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 
 [[package]]
 name = "lru-slab"
@@ -2712,16 +2724,19 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "arcstr",
+ "arrayvec",
  "base64 0.22.1",
  "bitflags 2.13.2",
  "bytes",
  "compact_str",
+ "fst",
  "h2",
  "h3",
  "h3-quinn",
  "hpke",
  "http",
  "libc",
+ "lru",
  "memchr",
  "proptest",
  "quinn",
@@ -2756,6 +2771,7 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "libc",
+ "memchr",
  "p256",
  "sha2 0.10.9",
  "smallvec",
@@ -2774,6 +2790,7 @@ dependencies = [
  "etherparse",
  "hashbrown",
  "libc",
+ "memchr",
  "proptest",
  "r2o-core",
  "serde_json",
@@ -2845,6 +2862,8 @@ dependencies = [
  "http",
  "httparse",
  "libc",
+ "lru",
+ "memchr",
  "r2o-core",
  "rand 0.9.5",
  "rcgen",

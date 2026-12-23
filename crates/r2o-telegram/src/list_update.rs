@@ -674,9 +674,7 @@ fn parse_response_head(head: &[u8]) -> Result<ParsedHead, String> {
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

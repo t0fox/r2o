@@ -414,16 +414,13 @@ fn r2o_resource_path_bytes_ok(path: &[u8]) -> bool {
     if path.len() >= 512 {
         return false;
     }
-    let (path, query) = path
-        .iter()
-        .position(|byte| *byte == b'?')
-        .map_or((path, None), |index| {
-            (&path[..index], Some(&path[index + 1..]))
-        });
+    let (path, query) = memchr::memchr(b'?', path).map_or((path, None), |index| {
+        (&path[..index], Some(&path[index + 1..]))
+    });
     if !path.starts_with(b"/")
         || path.starts_with(b"//")
-        || path.windows(4).any(|part| part == b"/../")
-        || path.windows(3).any(|part| part == b"/./")
+        || memchr::memmem::find(path, b"/../").is_some()
+        || memchr::memmem::find(path, b"/./").is_some()
     {
         return false;
     }
@@ -435,7 +432,7 @@ fn r2o_resource_path_bytes_ok(path: &[u8]) -> bool {
     }
     if r2o_stylesheet_path(path) {
         return query.is_none_or(|query| {
-            let Some(index) = query.iter().position(|byte| *byte == b'=') else {
+            let Some(index) = memchr::memchr(b'=', query) else {
                 return false;
             };
             let (key, version) = (&query[..index], &query[index + 1..]);
@@ -448,7 +445,7 @@ fn r2o_resource_path_bytes_ok(path: &[u8]) -> bool {
         });
     }
     query.is_none()
-        && !path.windows(2).any(|part| part == b"//")
+        && memchr::memmem::find(path, b"//").is_none()
         && path
             .rsplit(|byte| *byte == b'/')
             .next()

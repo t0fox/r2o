@@ -341,8 +341,9 @@ fn read_name(message: &[u8], offset: &mut usize) -> Result<String, DnsError> {
     let mut position = *offset;
     let mut jumped = false;
     let mut hops = 0;
-    let mut labels = Vec::new();
+    let mut name = String::with_capacity(64);
     let mut wire_len = 0_usize;
+    let mut label_count = 0_usize;
     loop {
         let byte = *message.get(position).ok_or(DnsError::Malformed)?;
         if byte == 0 {
@@ -385,10 +386,18 @@ fn read_name(message: &[u8], offset: &mut usize) -> Result<String, DnsError> {
         if label.contains('.') {
             return Err(DnsError::Malformed);
         }
-        labels.push(label.to_ascii_lowercase());
+        if label_count > 0 {
+            name.push('.');
+        }
+        name.extend(
+            label
+                .bytes()
+                .map(|byte| char::from(byte.to_ascii_lowercase())),
+        );
+        label_count += 1;
         position = label_end;
     }
-    Ok(labels.join("."))
+    Ok(name)
 }
 
 #[cfg(test)]

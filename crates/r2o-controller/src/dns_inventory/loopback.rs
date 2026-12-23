@@ -1,4 +1,5 @@
 use super::{Instance, same_upstream};
+use r2o_core::bitmap::Bitmap;
 use r2o_core::dns_config::{DNS_SERVICE_MAX, DnsService};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -29,8 +30,8 @@ impl Observation {
         services: &[DnsService],
         instances: &[Instance],
         same_inventory: bool,
-        observed: &mut [bool],
-        shared_observed: &mut [bool],
+        observed: &mut Bitmap<1>,
+        shared_observed: &mut Bitmap<1>,
     ) -> bool {
         if !same_inventory || self.socket.is_none() {
             self.clear();
@@ -65,10 +66,12 @@ impl Observation {
                 && let Ok(index) = self.listeners.binary_search_by_key(&listener, |row| row.0)
             {
                 match &self.listeners[index].1 {
-                    ListenerScope::Profile(profile) => observed[*profile] = true,
+                    ListenerScope::Profile(profile) => {
+                        observed.insert(*profile);
+                    }
                     ListenerScope::Shared(profiles) => {
                         for &profile in profiles {
-                            shared_observed[profile] = true;
+                            shared_observed.insert(profile);
                         }
                     }
                 }
@@ -278,6 +281,7 @@ fn dns_query_listener(packet: &[u8]) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use r2o_core::bitmap::Bitmap;
     use r2o_core::dns_config::dns_uri_parse;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -349,10 +353,10 @@ mod tests {
         let instances = super::super::procd_instances("dnsproxy", &response.to_string()).unwrap();
 
         let mut activity = Observation::default();
-        let mut observed = [false; 2];
-        let mut shared = [false; 2];
+        let mut observed = Bitmap::<1>::new();
+        let mut shared = Bitmap::<1>::new();
         assert!(activity.sample(&services, &instances, false, &mut observed, &mut shared));
-        assert_eq!(shared, [false; 2]);
+        assert_eq!(shared, super::super::r2o_service_mask(&[false; 2]));
         let wire = r2o_core::dns::build_a_query(73, "fixture.example").unwrap();
         for (proxy, ip) in [
             (proxy4, IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -364,10 +368,10 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             assert_eq!(proxy.recv(&mut [0; 128]).unwrap(), wire.len());
-            shared.fill(false);
+            shared.clear();
             assert!(activity.sample(&services, &instances, true, &mut observed, &mut shared));
-            assert_eq!(shared, [true; 2]);
-            assert_eq!(observed, [false; 2]);
+            assert_eq!(shared, super::super::r2o_service_mask(&[true; 2]));
+            assert_eq!(observed, super::super::r2o_service_mask(&[false; 2]));
         }
     }
 
@@ -424,10 +428,10 @@ mod tests {
         }
         let _dnsmasq = Dnsmasq(command.stdout(Stdio::null()).spawn().unwrap());
         let mut activity = Observation::default();
-        let mut observed = [false; 3];
-        let mut shared = [false; 3];
+        let mut observed = Bitmap::<1>::new();
+        let mut shared = Bitmap::<1>::new();
         assert!(activity.sample(&services, &instances, false, &mut observed, &mut shared));
-        assert_eq!(observed, [false; 3]);
+        assert_eq!(observed, super::super::r2o_service_mask(&[false; 3]));
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client.connect(address).unwrap();
         client
@@ -447,8 +451,13 @@ mod tests {
                 "dnsmasq не ответил на запрос к {domain}"
             );
             assert!(activity.sample(&services, &instances, true, &mut observed, &mut shared));
-            assert_eq!(observed, std::array::from_fn(|profile| profile <= index));
-            assert_eq!(shared, [false; 3]);
+            assert_eq!(
+                observed,
+                super::super::r2o_service_mask(&std::array::from_fn::<bool, 3, _>(
+                    |profile| profile <= index
+                ))
+            );
+            assert_eq!(shared, super::super::r2o_service_mask(&[false; 3]));
         }
         for responder in responders {
             responder.join().unwrap();
@@ -463,8 +472,8 @@ mod tests {
         let endpoint = proxy.local_addr().unwrap();
         let instances = [instance(endpoint, &services[1])];
         let mut activity = Observation::default();
-        let mut observed = [false; 3];
-        let mut shared = [false; 3];
+        let mut observed = Bitmap::<1>::new();
+        let mut shared = Bitmap::<1>::new();
         assert!(activity.sample(&services, &instances, false, &mut observed, &mut shared));
         let mut tcp = TcpStream::connect(endpoint).unwrap();
         let _server = proxy.accept().unwrap();
@@ -474,11 +483,14 @@ mod tests {
         frame[4] |= 0x80;
         tcp.write_all(&frame).unwrap();
         assert!(activity.sample(&services, &instances, true, &mut observed, &mut shared));
-        assert_eq!(observed, [false; 3]);
+        assert_eq!(observed, super::super::r2o_service_mask(&[false; 3]));
         frame[4] &= 0x7f;
         tcp.write_all(&frame).unwrap();
         assert!(activity.sample(&services, &instances, true, &mut observed, &mut shared));
-        assert_eq!(observed, [false, true, false]);
-        assert_eq!(shared, [false; 3]);
+        assert_eq!(
+            observed,
+            super::super::r2o_service_mask(&[false, true, false])
+        );
+        assert_eq!(shared, super::super::r2o_service_mask(&[false; 3]));
     }
 }

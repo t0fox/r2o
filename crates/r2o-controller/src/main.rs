@@ -110,7 +110,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[cfg(unix)]
+fn r2o_sparse_lru<K: Eq + std::hash::Hash, V>(capacity: usize) -> LruCache<K, V> {
+    LruCache::sparse(NonZeroUsize::new(capacity).expect("ненулевая ёмкость LRU"))
+}
+
+#[cfg(unix)]
+use lru::LruCache;
+#[cfg(unix)]
 use r2o_controller::portable_atomic::R2oAtomicU64;
+#[cfg(unix)]
+use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3535,12 +3544,8 @@ impl R2oDnsServices {
         if self.services != snapshot.services {
             self.set_services(snapshot.services);
         }
-        for (index, (active, observed)) in snapshot
-            .active
-            .into_iter()
-            .zip(snapshot.observed)
-            .enumerate()
-        {
+        for (index, active) in snapshot.active.into_iter().enumerate() {
+            let observed = snapshot.observed.contains(index);
             let sent = snapshot
                 .requests_sent
                 .get(index)
@@ -3572,11 +3577,11 @@ impl R2oDnsServices {
             };
             self.update_dns_evidence(index, active, evidence, true, snapshot.journal_available);
             let live = &mut self.live[index];
-            live.parallel = snapshot.parallel.get(index).copied().unwrap_or(false);
+            live.parallel = snapshot.parallel.contains(index);
             live.requests_sent = sent;
             live.shared_listener_seen_at =
                 if active == Some(true) && snapshot.passive_activity_available {
-                    if snapshot.shared_listener_observed.get(index) == Some(&true) {
+                    if snapshot.shared_listener_observed.contains(index) {
                         Some(wall.max(1))
                     } else {
                         live.shared_listener_seen_at.filter(|seen| {
@@ -10515,9 +10520,10 @@ impl R2oQuicNamedCache {
         snapshot: &[u8],
         now: std::time::Instant,
     ) {
-        self.prune(now);
-        self.named
-            .retain(|(host, addr, _, _)| host != name || *addr != server);
+        self.named.retain(|(host, addr, _, seen)| {
+            now.saturating_duration_since(*seen) <= R2O_QUIC_NAMED_TTL
+                && (host != name || *addr != server)
+        });
         if self.named.len() == R2O_QUIC_NAMED_SLOTS {
             self.named.pop_front();
         }
@@ -18820,18 +18826,14 @@ const R2O_DISCOVERY_ECH_CHALLENGE_TTL: std::time::Duration =
 
 #[cfg(unix)]
 struct R2oEchChallengeCache {
-    entries: Vec<Option<(String, std::time::Instant)>>,
-    next: usize,
+    entries: LruCache<String, std::time::Instant>,
 }
 
 #[cfg(unix)]
 impl Default for R2oEchChallengeCache {
     fn default() -> Self {
         Self {
-            entries: std::iter::repeat_with(|| None)
-                .take(R2O_DISCOVERY_ECH_CHALLENGE_CAPACITY)
-                .collect(),
-            next: 0,
+            entries: r2o_sparse_lru(R2O_DISCOVERY_ECH_CHALLENGE_CAPACITY),
         }
     }
 }
@@ -18840,16 +18842,14 @@ impl Default for R2oEchChallengeCache {
 impl R2oEchChallengeCache {
     fn contains(&self, name: &str, now: std::time::Instant) -> bool {
         self.entries
-            .iter()
-            .flatten()
-            .any(|(cached, expires_at)| cached == name && *expires_at > now)
+            .peek(name)
+            .is_some_and(|expires_at| *expires_at > now)
     }
 
     fn active_names(&self, now: std::time::Instant) -> HashSet<String> {
         self.entries
             .iter()
-            .flatten()
-            .filter(|(_, expires_at)| *expires_at > now)
+            .filter(|(_, expires_at)| **expires_at > now)
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -18858,8 +18858,7 @@ impl R2oEchChallengeCache {
         if self.contains(name, now) {
             return;
         }
-        self.entries[self.next] = Some((name.to_owned(), expires_at));
-        self.next = (self.next + 1) % self.entries.len();
+        self.entries.put(name.to_owned(), expires_at);
     }
 }
 
@@ -19104,14 +19103,30 @@ fn r2o_handshake_endpoints(
 
 /// Evidence is shared by connections to one server endpoint from the same client IP.
 #[cfg(unix)]
-#[derive(Default)]
 struct R2oCleanHandshakeCache {
-    entries: VecDeque<(String, u8, u8, R2oHandshakeEndpoints, std::time::Instant)>,
-    release: CapacityRelease,
+    entries: LruCache<(String, u8, u8, R2oHandshakeEndpoints), std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl Default for R2oCleanHandshakeCache {
+    fn default() -> Self {
+        Self {
+            entries: r2o_sparse_lru(R2O_CLEAN_HANDSHAKE_CAPACITY),
+        }
+    }
 }
 
 #[cfg(unix)]
 impl R2oCleanHandshakeCache {
+    fn prune(&mut self, now: std::time::Instant) {
+        while let Some((_, seen)) = self.entries.peek_lru() {
+            if now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL {
+                break;
+            }
+            self.entries.pop_lru();
+        }
+    }
+
     fn note(
         &mut self,
         name: &str,
@@ -19120,38 +19135,13 @@ impl R2oCleanHandshakeCache {
         endpoints: R2oHandshakeEndpoints,
         now: std::time::Instant,
     ) {
-        self.entries.retain(|(_, _, _, _, seen)| {
-            now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL
-        });
-        if let Some((_, _, _, _, seen)) = self.entries.iter_mut().find(
-            |(entry_name, entry_transport, entry_family, entry_endpoints, _)| {
-                entry_name == name
-                    && *entry_transport == transport
-                    && *entry_family == family
-                    && *entry_endpoints == endpoints
-            },
-        ) {
-            *seen = now;
-            return;
-        }
-        if self.entries.len() == R2O_CLEAN_HANDSHAKE_CAPACITY {
-            self.entries.pop_front();
-        }
+        self.prune(now);
         self.entries
-            .push_back((name.to_owned(), transport, family, endpoints, now));
+            .put((name.to_owned(), transport, family, endpoints), now);
     }
 
-    fn maintain(&mut self, now: std::time::Instant, budget: &mut MaintenanceBudget) {
-        self.entries.retain(|(_, _, _, _, seen)| {
-            now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL
-        });
-        maintain_vec_deque(
-            &mut self.entries,
-            &mut self.release,
-            now,
-            CapacityPolicy::CACHE,
-            budget,
-        );
+    fn maintain(&mut self, now: std::time::Instant) {
+        self.prune(now);
     }
 
     fn r2o_recent(
@@ -19162,15 +19152,10 @@ impl R2oCleanHandshakeCache {
         endpoints: R2oHandshakeEndpoints,
         now: std::time::Instant,
     ) -> bool {
-        self.entries.iter().any(
-            |(entry_name, entry_transport, entry_family, entry_endpoints, seen)| {
-                entry_name == name
-                    && *entry_transport == transport
-                    && *entry_family == family
-                    && *entry_endpoints == endpoints
-                    && now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL
-            },
-        )
+        let key = (name.to_owned(), transport, family, endpoints);
+        self.entries
+            .peek(&key)
+            .is_some_and(|seen| now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL)
     }
 }
 
@@ -19189,78 +19174,71 @@ fn r2o_suspect_clean_handshake_suppressed(
 }
 
 #[cfg(unix)]
-#[derive(Default)]
 struct R2oTcpHelloCache {
-    entries: HashMap<[u8; r2o_core::control::KEY_LEN], (HelloEvent, std::time::Instant)>,
-    by_endpoint: HashMap<
+    entries: LruCache<[u8; r2o_core::control::KEY_LEN], (HelloEvent, std::time::Instant)>,
+    by_endpoint: LruCache<
         std::net::SocketAddr,
         (
             r2o_controller::discovery::DiscoveryTarget,
             std::time::Instant,
         ),
     >,
-    entries_release: CapacityRelease,
-    by_endpoint_release: CapacityRelease,
+}
+
+#[cfg(unix)]
+impl Default for R2oTcpHelloCache {
+    fn default() -> Self {
+        Self {
+            entries: r2o_sparse_lru(R2O_TCP_HELLO_CAPACITY),
+            by_endpoint: r2o_sparse_lru(R2O_TCP_HELLO_CAPACITY),
+        }
+    }
 }
 
 #[cfg(unix)]
 impl R2oTcpHelloCache {
-    fn maintain(&mut self, now: std::time::Instant, budget: &mut MaintenanceBudget) {
-        self.entries
-            .retain(|_, (_, seen)| now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL);
-        self.by_endpoint
-            .retain(|_, (_, seen)| now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL);
-        maintain_hash_map(
-            &mut self.entries,
-            &mut self.entries_release,
-            now,
-            CapacityPolicy::CACHE,
-            budget,
-        );
-        maintain_hash_map(
-            &mut self.by_endpoint,
-            &mut self.by_endpoint_release,
-            now,
-            CapacityPolicy::CACHE,
-            budget,
-        );
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        while let Some((_, (_, seen))) = self.entries.peek_lru() {
+            if now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL {
+                break;
+            }
+            self.entries.pop_lru();
+        }
+        while let Some((_, (_, seen))) = self.by_endpoint.peek_lru() {
+            if now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL {
+                break;
+            }
+            self.by_endpoint.pop_lru();
+        }
+    }
+
+    fn maintain(&mut self, now: std::time::Instant, _budget: &mut MaintenanceBudget) {
+        self.prune_expired(now);
     }
 
     fn note_endpoint(&mut self, hello: &HelloEvent, now: std::time::Instant) {
         if let Some(target) = r2o_controller::discovery::DiscoveryTarget::syn_hint(hello)
             && let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>()
         {
-            self.by_endpoint.retain(|_, (_, seen)| {
-                now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL
-            });
-            if self.by_endpoint.len() >= R2O_TCP_HELLO_CAPACITY
-                && let Some(oldest) = self
-                    .by_endpoint
-                    .iter()
-                    .min_by_key(|(_, (_, seen))| *seen)
-                    .map(|(key, _)| *key)
-            {
-                self.by_endpoint.remove(&oldest);
+            while let Some((_, (_, seen))) = self.by_endpoint.peek_lru() {
+                if now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL {
+                    break;
+                }
+                self.by_endpoint.pop_lru();
             }
-            self.by_endpoint.insert(endpoint, (target, now));
+            self.by_endpoint.put(endpoint, (target, now));
         }
     }
 
     fn note(&mut self, hello: HelloEvent, now: std::time::Instant) {
         self.note_endpoint(&hello, now);
-        self.entries
-            .retain(|_, (_, seen)| now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL);
-        if self.entries.len() >= R2O_TCP_HELLO_CAPACITY
-            && !self.entries.contains_key(&hello.key)
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, seen))| *seen)
-                .map(|(key, _)| *key)
-        {
-            self.entries.remove(&oldest);
+        while let Some((_, (_, seen))) = self.entries.peek_lru() {
+            if now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL {
+                break;
+            }
+            self.entries.pop_lru();
         }
-        self.entries.insert(hello.key, (hello, now));
+        self.entries.put(hello.key, (hello, now));
     }
 
     fn target_for_endpoint(
@@ -19268,7 +19246,7 @@ impl R2oTcpHelloCache {
         endpoint: std::net::SocketAddr,
         now: std::time::Instant,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
-        let (target, seen) = self.by_endpoint.get(&endpoint)?;
+        let (target, seen) = self.by_endpoint.peek(&endpoint)?;
         (now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL).then(|| target.clone())
     }
 
@@ -19278,7 +19256,7 @@ impl R2oTcpHelloCache {
         key: &[u8; r2o_core::control::KEY_LEN],
         now: std::time::Instant,
     ) -> Option<String> {
-        let (hello, seen) = self.entries.get(key)?;
+        let (hello, seen) = self.entries.peek(key)?;
         if now.saturating_duration_since(*seen) > R2O_CLEAN_HANDSHAKE_TTL {
             return None;
         }
@@ -19295,7 +19273,7 @@ impl R2oTcpHelloCache {
         key: &[u8; r2o_core::control::KEY_LEN],
         now: std::time::Instant,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
-        let (hello, seen) = self.entries.get(key)?;
+        let (hello, seen) = self.entries.peek(key)?;
         if now.saturating_duration_since(*seen) > R2O_CLEAN_HANDSHAKE_TTL {
             return None;
         }
@@ -19307,7 +19285,7 @@ impl R2oTcpHelloCache {
         event: &control::ClientTlsEvent,
         now: std::time::Instant,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
-        let (hello, seen) = self.entries.get(&event.key)?;
+        let (hello, seen) = self.entries.peek(&event.key)?;
         if event.target_digest == [0; 16]
             || now.saturating_duration_since(*seen) > R2O_CLEAN_HANDSHAKE_TTL
         {
@@ -19340,7 +19318,7 @@ impl R2oTcpHelloCache {
         {
             return None;
         }
-        let (hello, seen) = self.entries.get(key)?;
+        let (hello, seen) = self.entries.peek(key)?;
         if now.saturating_duration_since(*seen) > R2O_CLEAN_HANDSHAKE_TTL {
             return None;
         }
@@ -19349,10 +19327,17 @@ impl R2oTcpHelloCache {
 }
 
 #[cfg(unix)]
-#[derive(Default)]
 struct R2oRecentTcpNameCache {
-    entries: Vec<Option<([u8; r2o_core::control::KEY_LEN], String, std::time::Instant)>>,
-    next: usize,
+    entries: LruCache<[u8; r2o_core::control::KEY_LEN], (String, std::time::Instant)>,
+}
+
+#[cfg(unix)]
+impl Default for R2oRecentTcpNameCache {
+    fn default() -> Self {
+        Self {
+            entries: r2o_sparse_lru(R2O_RECENT_TCP_NAME_CAPACITY),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -19370,34 +19355,18 @@ impl R2oRecentTcpNameCache {
             return;
         };
 
-        if let Some((_, seen_name, seen_at)) = self
-            .entries
-            .iter_mut()
-            .flatten()
-            .find(|(key, _, _)| key == &hello.key)
-        {
+        if let Some((seen_name, seen_at)) = self.entries.peek_mut(&hello.key) {
             *seen_name = name;
             *seen_at = now;
             return;
         }
-
-        let entry = Some((hello.key, name, now));
-        if self.entries.len() < R2O_RECENT_TCP_NAME_CAPACITY {
-            self.entries.push(entry);
-        } else {
-            self.entries[self.next] = entry;
-            self.next = (self.next + 1) % R2O_RECENT_TCP_NAME_CAPACITY;
-        }
+        self.entries.put(hello.key, (name, now));
     }
 
     /// C `recall` (`sched.c:1864-1869`): точное имя по ключу потока из кольца
     /// 512; срок не проверяется — запись живёт до вытеснения.
     fn recall(&self, key: &[u8; r2o_core::control::KEY_LEN]) -> Option<&str> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|(entry_key, _, _)| entry_key == key)
-            .map(|(_, name, _)| name.as_str())
+        self.entries.peek(key).map(|(name, _)| name.as_str())
     }
 
     fn ech_witness_names(
@@ -19410,8 +19379,8 @@ impl R2oRecentTcpNameCache {
         };
         self.entries
             .iter()
-            .flatten()
-            .filter_map(|(key, name, seen_at)| {
+            .rev()
+            .filter_map(|(key, (name, seen_at))| {
                 if now.saturating_duration_since(*seen_at) > R2O_RECENT_TCP_NAME_TTL
                     || key[0] != target.family
                 {
@@ -36407,7 +36376,7 @@ impl ControlClient {
                         r2o_now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL
                     });
                     tcp_hello_names.maintain(r2o_now, &mut maintenance_budget);
-                    clean_handshakes.maintain(r2o_now, &mut maintenance_budget);
+                    clean_handshakes.maintain(r2o_now);
                     maintain_hash_map(
                         &mut pending_http_searches,
                         &mut pending_http_searches_release,
@@ -40710,7 +40679,7 @@ impl ControlClient {
                         // Не отдаём первичный пакет семейному переносу или повторному подбору.
                         quic_snapshots.remove(&hello.key);
                         if hello.key[37] == 6 {
-                            tcp_hello_names.entries.remove(&hello.key);
+                            tcp_hello_names.entries.pop(&hello.key);
                             tcp_hello_names.note_endpoint(&hello, std::time::Instant::now());
                         }
                         continue;
@@ -49095,11 +49064,11 @@ mod tests {
         let snapshot = |active, observed, journal_available| Snapshot {
             services: vec![resolver.clone()],
             active: vec![active],
-            parallel: vec![false],
-            observed: vec![observed],
+            parallel: super::dns_inventory::r2o_service_mask(&[false]),
+            observed: super::dns_inventory::r2o_service_mask(&[observed]),
             requests_sent: vec![],
             passive_activity_available: false,
-            shared_listener_observed: vec![],
+            shared_listener_observed: super::dns_inventory::r2o_service_mask(&[]),
             journal_available,
             keep_observed: true,
         };
@@ -49151,11 +49120,11 @@ mod tests {
             Some(Snapshot {
                 services: vec![],
                 active: vec![],
-                parallel: vec![],
-                observed: vec![],
+                parallel: super::dns_inventory::r2o_service_mask(&[]),
+                observed: super::dns_inventory::r2o_service_mask(&[]),
                 requests_sent: vec![],
                 passive_activity_available: false,
-                shared_listener_observed: vec![],
+                shared_listener_observed: super::dns_inventory::r2o_service_mask(&[]),
                 journal_available: true,
                 keep_observed: false,
             }),
@@ -49173,11 +49142,11 @@ mod tests {
         let snapshot = |active, observed, same_inventory| super::dns_inventory::Snapshot {
             services: vec![resolver.clone()],
             active: vec![Some(active)],
-            parallel: vec![false],
-            observed: vec![false],
+            parallel: super::dns_inventory::r2o_service_mask(&[false]),
+            observed: super::dns_inventory::r2o_service_mask(&[false]),
             requests_sent: vec![],
             passive_activity_available: true,
-            shared_listener_observed: vec![observed],
+            shared_listener_observed: super::dns_inventory::r2o_service_mask(&[observed]),
             journal_available: false,
             keep_observed: same_inventory,
         };
@@ -49210,11 +49179,11 @@ mod tests {
         let snapshot = |counts: [u64; 3]| super::dns_inventory::Snapshot {
             services: services.to_vec(),
             active: vec![Some(true); 3],
-            parallel: vec![false; 3],
-            observed: vec![false; 3],
+            parallel: super::dns_inventory::r2o_service_mask(&[false; 3]),
+            observed: super::dns_inventory::r2o_service_mask(&[false; 3]),
             requests_sent: counts.map(Some).to_vec(),
             passive_activity_available: false,
-            shared_listener_observed: vec![],
+            shared_listener_observed: super::dns_inventory::r2o_service_mask(&[]),
             journal_available: false,
             keep_observed: true,
         };
@@ -49261,11 +49230,11 @@ mod tests {
                 Some(super::dns_inventory::Snapshot {
                     services: vec![service],
                     active: vec![Some(true)],
-                    parallel: vec![false],
-                    observed: vec![true],
+                    parallel: super::dns_inventory::r2o_service_mask(&[false]),
+                    observed: super::dns_inventory::r2o_service_mask(&[true]),
                     requests_sent: vec![],
                     passive_activity_available: false,
-                    shared_listener_observed: vec![],
+                    shared_listener_observed: super::dns_inventory::r2o_service_mask(&[]),
                     journal_available: true,
                     keep_observed: true,
                 }),
@@ -49366,11 +49335,11 @@ mod tests {
                     Some(super::dns_inventory::Snapshot {
                         services: vec![service.clone()],
                         active: vec![Some(true)],
-                        parallel: vec![false],
-                        observed: vec![false],
+                        parallel: super::dns_inventory::r2o_service_mask(&[false]),
+                        observed: super::dns_inventory::r2o_service_mask(&[false]),
                         requests_sent: vec![],
                         passive_activity_available: false,
-                        shared_listener_observed: vec![],
+                        shared_listener_observed: super::dns_inventory::r2o_service_mask(&[]),
                         journal_available: false,
                         keep_observed: true,
                     }),
@@ -49415,11 +49384,11 @@ mod tests {
             Some(super::dns_inventory::Snapshot {
                 services: vec![resolver],
                 active: vec![Some(true)],
-                parallel: vec![false],
-                observed: vec![true],
+                parallel: super::dns_inventory::r2o_service_mask(&[false]),
+                observed: super::dns_inventory::r2o_service_mask(&[true]),
                 requests_sent: vec![],
                 passive_activity_available: false,
-                shared_listener_observed: vec![],
+                shared_listener_observed: super::dns_inventory::r2o_service_mask(&[]),
                 journal_available: true,
                 keep_observed: true,
             }),
@@ -63573,7 +63542,7 @@ mod tests {
         };
         let now = std::time::Instant::now();
         let mut cache = super::R2oTcpHelloCache::default();
-        cache.by_endpoint.insert(server, (target.clone(), now));
+        cache.by_endpoint.put(server, (target.clone(), now));
         assert!(
             cache
                 .target_for_endpoint(server, now + std::time::Duration::from_secs(120))
@@ -63583,6 +63552,57 @@ mod tests {
             cache
                 .target_for_endpoint(server, now + std::time::Duration::from_secs(601))
                 .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn заполненный_кэш_endpoint_обновляет_существующий_без_вытеснения() {
+        use r2o_core::control::{HelloEvent, SHAPE_MODERN};
+        let hello = |index: u16, host: &str| {
+            let mut key = [0_u8; KEY_LEN];
+            key[0] = 4;
+            key[1..5].copy_from_slice(&[192, 0, 2, 10]);
+            key[17..21].copy_from_slice(&[198, 51, 100, index as u8]);
+            key[33..35].copy_from_slice(&40_000_u16.to_be_bytes());
+            key[35..37].copy_from_slice(&443_u16.to_be_bytes());
+            key[37] = 6;
+            HelloEvent {
+                key,
+                host: Some(host.as_bytes().to_vec()),
+                shape: Some(SHAPE_MODERN),
+                r2o_wire_len: None,
+                quic_snapshot: None,
+                tcp_has_timestamp: None,
+                tcp_client_is_low: Some(true),
+            }
+        };
+        let now = std::time::Instant::now();
+        let mut cache = super::R2oTcpHelloCache::default();
+        for index in 1..=super::R2O_TCP_HELLO_CAPACITY as u16 {
+            cache.note_endpoint(&hello(index, &format!("h{index}.example.com")), now);
+        }
+        assert_eq!(cache.by_endpoint.len(), super::R2O_TCP_HELLO_CAPACITY);
+        let first: std::net::SocketAddr = "198.51.100.1:443".parse().unwrap();
+        assert!(
+            cache
+                .target_for_endpoint(first, now + std::time::Duration::from_secs(1))
+                .is_some()
+        );
+        cache.note_endpoint(&hello(5, "updated.example.com"), now);
+        assert_eq!(cache.by_endpoint.len(), super::R2O_TCP_HELLO_CAPACITY);
+        assert!(
+            cache
+                .target_for_endpoint(first, now + std::time::Duration::from_secs(1))
+                .is_some()
+        );
+        let updated: std::net::SocketAddr = "198.51.100.5:443".parse().unwrap();
+        assert_eq!(
+            cache
+                .target_for_endpoint(updated, now)
+                .expect("обновлённая цель")
+                .host,
+            "updated.example.com"
         );
     }
 
@@ -74082,7 +74102,7 @@ group_block_proven: false,
         let mut hello_cache = super::R2oTcpHelloCache::default();
         hello_cache
             .by_endpoint
-            .insert(server, (target.clone(), Instant::now()));
+            .put(server, (target.clone(), Instant::now()));
         let event = r2o_core::control::R2oTcpSynEvent {
             key: super::r2o_ask_flow_key("192.0.2.10".parse().unwrap(), 52_000, server),
             client_is_low: true,

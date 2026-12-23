@@ -448,10 +448,7 @@ pub(crate) fn https_certificate_name_matches(der: &[u8], host: &str) -> Option<b
         Err(_) => Vec::new(),
     };
 
-    for (offset, window) in der.windows(SUBJECT_ALT_NAME_OID.len()).enumerate() {
-        if window != SUBJECT_ALT_NAME_OID {
-            continue;
-        }
+    for offset in memchr::memmem::find_iter(der, &SUBJECT_ALT_NAME_OID) {
         let Some(mut value_offset) = offset.checked_add(SUBJECT_ALT_NAME_OID.len()) else {
             continue;
         };

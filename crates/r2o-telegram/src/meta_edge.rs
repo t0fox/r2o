@@ -183,7 +183,7 @@ impl MetaTls {
                 conn.read_tls(&mut &wire[..read]).ok()?;
                 conn.process_new_packets().ok()?;
             }
-            let end = buffer[..used].iter().position(|&byte| byte == b'\n')?;
+            let end = memchr::memchr(b'\n', &buffer[..used])?;
             let line = std::str::from_utf8(&buffer[..end]).ok()?.trim_end();
             let (version, status) = line.split_once(' ')?;
             if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {

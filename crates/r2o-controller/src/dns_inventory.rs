@@ -2,6 +2,7 @@ mod activity;
 #[cfg(target_os = "linux")]
 mod loopback;
 
+use r2o_core::bitmap::Bitmap;
 use r2o_core::dns_config::{self, DNS_SERVICE_MAX, DnsService, dns_uri_parse};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
@@ -15,13 +16,25 @@ use super::{r2o_ndmc_path, r2o_read_dns_config_file, r2o_read_ndmc_output, r2o_r
 pub(super) struct Snapshot {
     pub services: Vec<DnsService>,
     pub active: Vec<Option<bool>>,
-    pub parallel: Vec<bool>,
+    pub parallel: Bitmap<1>,
     pub journal_available: bool,
     pub passive_activity_available: bool,
     pub keep_observed: bool,
-    pub observed: Vec<bool>,
-    pub shared_listener_observed: Vec<bool>,
+    pub observed: Bitmap<1>,
+    pub shared_listener_observed: Bitmap<1>,
     pub requests_sent: Vec<Option<u64>>,
+}
+
+/// Упаковать до 64 признаков сервисов DNS в одну битовую карту.
+#[cfg(test)]
+pub(super) fn r2o_service_mask(values: &[bool]) -> Bitmap<1> {
+    let mut mask = Bitmap::new();
+    for (index, value) in values.iter().enumerate() {
+        if *value {
+            mask.insert(index);
+        }
+    }
+    mask
 }
 
 #[derive(Default)]
@@ -56,19 +69,18 @@ impl Inventory {
             self.services.clone_from(&services);
             self.instances = instances;
         }
-        let parallel = services
-            .iter()
-            .map(|service| {
-                self.instances
-                    .iter()
-                    .any(|instance| instance.parallel && instance.matches(service))
-            })
-            .collect();
-        let mut observed = vec![false; services.len()];
-        #[cfg(target_os = "linux")]
-        let mut shared_listener_observed = vec![false; services.len()];
-        #[cfg(not(target_os = "linux"))]
-        let shared_listener_observed = Vec::new();
+        let mut parallel = Bitmap::<1>::new();
+        for (index, service) in services.iter().enumerate() {
+            if self
+                .instances
+                .iter()
+                .any(|instance| instance.parallel && instance.matches(service))
+            {
+                parallel.insert(index);
+            }
+        }
+        let mut observed = Bitmap::<1>::new();
+        let mut shared_listener_observed = Bitmap::<1>::new();
         #[cfg(target_os = "linux")]
         let passive_activity_available = openwrt
             && self.loopback.sample(
@@ -93,7 +105,7 @@ impl Inventory {
                                         .then_some(self.instances.as_slice()),
                                 )
                             {
-                                observed[index] = true;
+                                observed.insert(index);
                             }
                         }
                     }
