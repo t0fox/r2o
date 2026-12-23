@@ -7355,6 +7355,40 @@ mod tests {
     }
 
     #[test]
+    fn plan_defs_flush_ограничивает_число_проверок_за_вызов() {
+        let mut defs = super::PlanDefs::default();
+        let mut temporary = Vec::new();
+        for index in 0..16_u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&index.to_le_bytes());
+            id[15] = 0x3C;
+            let plan = Arc::new(Plan {
+                id,
+                ..Plan::default()
+            });
+            let wire = index.to_be_bytes();
+            defs.insert(id, u64::from(index) + 1, &wire, Arc::clone(&plan));
+            temporary.push(Arc::clone(&plan));
+            defs.release_if_unused(&plan);
+        }
+        assert_eq!(defs.deferred.len(), 16);
+        assert_eq!(defs.flush_deferred_bounded(4), 4);
+        assert_eq!(
+            defs.deferred.len(),
+            16,
+            "живые временные владельцы остаются в очереди"
+        );
+        drop(temporary);
+        assert_eq!(defs.flush_deferred_bounded(3), 3);
+        assert_eq!(
+            defs.len(),
+            13,
+            "за вызов проверяется не больше заданного лимита"
+        );
+        assert_eq!(defs.deferred.len(), 13);
+    }
+
+    #[test]
     fn plan_defs_deferred_overflow_stress_1024_временных_arc() {
         let mut defs = super::PlanDefs::default();
         let mut temporary = Vec::with_capacity(1024);
