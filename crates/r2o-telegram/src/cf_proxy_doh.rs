@@ -65,13 +65,14 @@ pub(crate) struct DohTls {
     pub(crate) h2: Arc<rustls::ClientConfig>,
 }
 
+type DohTlsCache = LruCache<PathBuf, Result<Arc<DohTls>, String>>;
+
 static DOH_TLS_DEFAULT: OnceLock<Result<Arc<DohTls>, String>> = OnceLock::new();
-static DOH_TLS_CACHE: LazyLock<Mutex<LruCache<PathBuf, Result<Arc<DohTls>, String>>>> =
-    LazyLock::new(|| {
-        Mutex::new(LruCache::sparse(
-            NonZeroUsize::new(8).expect("ненулевая ёмкость кэша TLS DoH"),
-        ))
-    });
+static DOH_TLS_CACHE: LazyLock<Mutex<DohTlsCache>> = LazyLock::new(|| {
+    Mutex::new(LruCache::sparse(
+        NonZeroUsize::new(8).expect("ненулевая ёмкость кэша TLS DoH"),
+    ))
+});
 
 fn build_doh_tls(ca_bundle: Option<&Path>) -> Result<Arc<DohTls>, String> {
     Ok(Arc::new(DohTls {

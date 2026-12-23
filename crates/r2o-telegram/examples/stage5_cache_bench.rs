@@ -173,14 +173,14 @@ fn dns_cache_write_old(inserts: usize) -> Duration {
     let started = Instant::now();
     for (index, key) in inserts_keys.iter().enumerate() {
         cache.retain(|_, (_, expires_at)| Instant::now() < *expires_at);
-        if cache.len() >= MAX_ENTRIES && !cache.contains_key(key) {
-            if let Some(oldest) = cache
+        if cache.len() >= MAX_ENTRIES
+            && !cache.contains_key(key)
+            && let Some(oldest) = cache
                 .iter()
                 .min_by_key(|(_, (_, expires_at))| *expires_at)
                 .map(|(key, _)| key.clone())
-            {
-                cache.remove(&oldest);
-            }
+        {
+            cache.remove(&oldest);
         }
         let _ = cache.insert(
             key.clone(),

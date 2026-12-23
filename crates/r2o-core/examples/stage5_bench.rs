@@ -134,9 +134,7 @@ fn benchmark_bitmap(iterations: usize) {
     let mut accumulator = 0_usize;
     for _ in 0..iterations {
         let mut seen = [false; BITS];
-        for item in &mut seen {
-            *item = true;
-        }
+        seen.fill(true);
         let prefix = seen.iter().take_while(|value| **value).count();
         accumulator ^= black_box(prefix);
     }

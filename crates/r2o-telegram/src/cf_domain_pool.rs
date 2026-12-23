@@ -114,18 +114,15 @@ impl CfDomainPool {
             }
             rate_limits.pop_lru();
         }
-        let (key, mut state) = rate_limits.pop_entry(domain).map_or_else(
-            || {
-                (
-                    domain.to_string(),
-                    RateLimitState {
-                        failures: 0,
-                        until: now,
-                    },
-                )
-            },
-            |(key, state)| (key, state),
-        );
+        let (key, mut state) = rate_limits.pop_entry(domain).unwrap_or_else(|| {
+            (
+                domain.to_string(),
+                RateLimitState {
+                    failures: 0,
+                    until: now,
+                },
+            )
+        });
         state.failures = state.failures.saturating_add(1);
         let exponent = u32::from(state.failures.saturating_sub(1).min(3));
         let seconds = (45_u64.saturating_mul(1 << exponent)).min(300);
