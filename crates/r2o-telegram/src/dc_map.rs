@@ -1146,9 +1146,14 @@ mod tests {
         let directory = test_directory("concurrent-snapshot");
         let store = Arc::new(DcMapStore::without_cache(directory.join("map.json")));
         let base = unix_time();
-        store
-            .install(current_complete(primary_endpoints_at(base)), base)
-            .unwrap();
+        let snapshot_at = |now: i64| {
+            let mut snapshot = current_complete(primary_endpoints_at(now));
+            snapshot.fetched_at = now;
+            snapshot.config_date = now;
+            snapshot.config_expires = now + 86_400;
+            snapshot
+        };
+        store.install(snapshot_at(base), base).unwrap();
 
         let stop = AtomicBool::new(false);
         let read_count = AtomicUsize::new(0);
@@ -1173,8 +1178,7 @@ mod tests {
             barrier.wait();
             for step in 1..=30 {
                 let now = base + step;
-                let snapshot = current_complete(primary_endpoints_at(now));
-                store.install(snapshot, now).unwrap();
+                store.install(snapshot_at(now), now).unwrap();
             }
             stop.store(true, Ordering::Relaxed);
             reader.join().unwrap();
