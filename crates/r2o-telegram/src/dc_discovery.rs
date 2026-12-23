@@ -305,21 +305,19 @@ async fn bridge_ws_byte_stream(stream: DuplexStream, ws: TgWsStream, framed: boo
 
         let (mut decrypt, mut encrypt) = direct_stream_ciphers(&init);
         let mut splitter = MsgSplitter::new(ProtoTag::Intermediate);
-        let mut buffer = if framed {
-            vec![0u8; 16 * 1024]
-        } else {
-            Vec::new()
-        };
+        // Один буфер чтения на соединение; сообщению WSS передаётся только
+        // точная копия фактически прочитанного фрагмента.
+        let mut buffer = vec![0u8; 16 * 1024];
         loop {
             if !framed {
-                let mut frame = Vec::with_capacity(16 * 1024);
                 let length = reader
-                    .read_buf(&mut frame)
+                    .read(&mut buffer)
                     .await
                     .map_err(|error| format!("ошибка чтения bootstrap-запроса: {error}"))?;
                 if length == 0 {
                     break;
                 }
+                let frame = buffer[..length].to_vec();
                 upload_sink
                     .lock()
                     .await

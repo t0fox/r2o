@@ -33349,6 +33349,16 @@ impl ControlInput {
                 }
                 if self.0.len() >= length + 4 {
                     let mut packet = self.0.split_to(length + 4);
+                    // Маленький кадр не должен делить большой блок с только
+                    // что разобранным крупным кадром в хвосте буфера.
+                    if length + 4 > 16 * 1024 {
+                        if self.0.is_empty() {
+                            self.0 = bytes::BytesMut::new();
+                        } else {
+                            let tail = self.0.split_to(self.0.len());
+                            self.0 = bytes::BytesMut::from(&tail[..]);
+                        }
+                    }
                     let kind = u16::from_be_bytes([packet[4], packet[5]]);
                     bytes::Buf::advance(&mut packet, 6);
                     return Ok(ControlRead::Frame(Frame {

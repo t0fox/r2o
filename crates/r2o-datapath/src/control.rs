@@ -32,7 +32,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 type R2oMap<K, V> = HashBrownMap<K, V, RandomState>;
@@ -229,6 +229,10 @@ struct PlanDefEntry {
     plan: Arc<Plan>,
 }
 
+/// Предел отложенных проверок освобождения. При переполнении выполняется
+/// редкий полный обход только оставшихся определений.
+const MAX_DEFERRED_PLAN_RELEASES: usize = 256;
+
 /// Кэш общих разобранных планов. Кроме арки хранит исходные wire-байты:
 /// хеш служит только быстрым отбором кандидата, а совпадение содержимого
 /// проверяется побайтно, поэтому коллизия XXH3 не смешивает разные планы.
@@ -236,6 +240,10 @@ struct PlanDefEntry {
 struct PlanDefs {
     by_id: R2oMap<[u8; 16], Vec<PlanDefEntry>>,
     len: usize,
+    /// Слабые ссылки на определения, которые на момент удаления привязки
+    /// ещё кем-то удерживались. Проверяются повторно без влияния на счётчик
+    /// сильных ссылок: временный владелец не должен навсегда оставлять план.
+    deferred: VecDeque<Weak<Plan>>,
 }
 
 impl PlanDefs {
@@ -260,6 +268,7 @@ impl PlanDefs {
 
     fn clear(&mut self) {
         self.by_id.clear();
+        self.deferred.clear();
         self.len = 0;
     }
 
@@ -285,26 +294,77 @@ impl PlanDefs {
         self.len += 1;
     }
 
-    /// Удаляет запись, если кроме кэша на план больше никто не ссылается.
-    /// Вызывается точечно после снятия или замены привязки, без полного обхода.
-    fn release_if_unused(&mut self, plan: &Arc<Plan>) {
-        if Arc::strong_count(plan) != 2 {
-            return;
-        }
+    /// Удаляет запись по указателю на план, если она ещё есть в кэше.
+    fn remove_plan(&mut self, plan: &Arc<Plan>) -> bool {
         let Some(entries) = self.by_id.get_mut(&plan.id) else {
-            return;
+            return false;
         };
         let Some(index) = entries
             .iter()
             .position(|entry| Arc::ptr_eq(&entry.plan, plan))
         else {
-            return;
+            return false;
         };
         entries.swap_remove(index);
         self.len -= 1;
         if entries.is_empty() {
             self.by_id.remove(&plan.id);
         }
+        true
+    }
+
+    /// Удаляет запись, если кроме кэша на план больше никто не ссылается.
+    /// Вызывается точечно после снятия или замены привязки, без полного обхода.
+    /// Если временный владелец ещё держит Arc, запись попадёт в отложенную
+    /// проверку и будет освобождена после исчезновения лишней ссылки.
+    fn release_if_unused(&mut self, plan: &Arc<Plan>) {
+        let count = Arc::strong_count(plan);
+        if count == 2 {
+            self.remove_plan(plan);
+            return;
+        }
+        if count > 2 {
+            if self.deferred.len() >= MAX_DEFERRED_PLAN_RELEASES {
+                self.flush_deferred();
+                if self.deferred.len() >= MAX_DEFERRED_PLAN_RELEASES {
+                    self.retain_cache_only();
+                    self.deferred.clear();
+                }
+            }
+            self.deferred.push_back(Arc::downgrade(plan));
+        }
+    }
+
+    /// Повторно освобождает определения, чьи временные владельцы уже ушли.
+    fn flush_deferred(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let mut pending = VecDeque::with_capacity(self.deferred.len());
+        while let Some(weak) = self.deferred.pop_front() {
+            let Some(plan) = weak.upgrade() else {
+                continue;
+            };
+            // Осталась только ссылка кэша и локальная ссылка от upgrade.
+            if Arc::strong_count(&plan) == 2 {
+                self.remove_plan(&plan);
+            } else {
+                pending.push_back(weak);
+            }
+        }
+        self.deferred = pending;
+    }
+
+    /// Редкий аварийный обход при переполнении очереди отложенных проверок:
+    /// удаляет только записи, на которые никто, кроме кэша, не ссылается.
+    fn retain_cache_only(&mut self) {
+        let mut len = 0usize;
+        self.by_id.retain(|_, entries| {
+            entries.retain(|entry| Arc::strong_count(&entry.plan) > 1);
+            len += entries.len();
+            !entries.is_empty()
+        });
+        self.len = len;
     }
 }
 
@@ -622,6 +682,7 @@ impl NamePlans {
     }
 
     fn parse_plan_cached(&mut self, bytes: &[u8]) -> Result<Arc<Plan>, PlanError> {
+        self.plan_defs.flush_deferred();
         let key = plan_wire_key(bytes);
         if let Some((id, hash)) = key
             && let Some(plan) = self.plan_defs.get(&id, hash, bytes)
@@ -637,6 +698,7 @@ impl NamePlans {
 
     fn release_plan_ref(&mut self, plan: &Arc<Plan>) {
         self.plan_defs.release_if_unused(plan);
+        self.plan_defs.flush_deferred();
     }
 
     fn family_slot(family: u8) -> Option<usize> {
@@ -1059,6 +1121,7 @@ impl NamePlans {
     }
 
     pub fn handle(&mut self, frame: &Frame) -> Ack {
+        self.plan_defs.flush_deferred();
         if frame.kind == control::COMMAND_INSTALL_CATALOG_BINDING {
             return self.install_catalog_binding(&frame.body);
         }
@@ -5599,6 +5662,16 @@ impl ControlServer {
             }
             let kind = u16::from_be_bytes([self.input[4], self.input[5]]);
             let mut packet = self.input.split_to(frame_len);
+            // Крупный кадр не должен оставлять маленьким кадрам в очереди
+            // хвост своего большого блока: отделяем остаток чтения.
+            if frame_len > 16 * 1024 {
+                if self.input.is_empty() {
+                    self.input = BytesMut::new();
+                } else {
+                    let tail = self.input.split_to(self.input.len());
+                    self.input = BytesMut::from(&tail[..]);
+                }
+            }
             packet.advance(6);
             frames.push(Frame {
                 kind,
@@ -5806,10 +5879,11 @@ fn canonical_area_name(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::{
         AddrProbePlan, ControlServer, InstalledPlan, NamePlanKey, NamePlans, NameProbeKey,
-        ProbePlan, VoiceProbeKey, VoiceProbePlan,
+        ProbePlan, R2oMap, VoiceProbeKey, VoiceProbePlan,
     };
+    use bytes::Bytes;
     use r2o_core::control::BindingContext;
-    use r2o_core::plan::Plan;
+    use r2o_core::plan::{PROTO_HTTP, Plan};
     use std::io::Write;
     use std::os::unix::fs::FileTypeExt;
     use std::sync::Arc;
@@ -5918,7 +5992,7 @@ mod tests {
         SHAPE_VOICE, encode_delete_addr, encode_set_addr, encode_set_voice_addr,
         encode_set_voice_addr_probe,
     };
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -7023,6 +7097,389 @@ mod tests {
                 .handle(&delete_name_frame("second.example", SHAPE_MODERN, 4))
                 .ok
         );
+        assert!(plans.plan_defs.is_empty());
+    }
+
+    #[test]
+    fn plan_defs_deferred_cleanup_handles_temporary_owners() {
+        let id = [0x73; 16];
+        let mut plans = NamePlans::default();
+        let mut temporary = Vec::new();
+        for round in 0..64u8 {
+            let host = format!("owner{round}.example");
+            let key = NamePlanKey {
+                host: host.clone(),
+                family: 4,
+                shape: SHAPE_MODERN,
+            };
+            let first = tls_plan_records_with_payload(id, (round | 1).max(1));
+            assert!(
+                plans
+                    .handle(&set_name_with_records(&host, SHAPE_MODERN, 4, &first))
+                    .ok
+            );
+            temporary.push(Arc::clone(&plans.plans[&key].plan));
+
+            // Замена с тем же id и другим содержимым при удерживаемой старой версии.
+            let second = tls_plan_records_with_payload(id, (round.wrapping_add(1) | 1).max(1));
+            assert!(
+                plans
+                    .handle(&set_name_with_records(&host, SHAPE_MODERN, 4, &second))
+                    .ok
+            );
+            temporary.push(Arc::clone(&plans.plans[&key].plan));
+            assert!(plans.handle(&delete_name_frame(&host, SHAPE_MODERN, 4)).ok);
+            assert!(!plans.plans.contains_key(&key));
+            // Пока временный владелец жив, определение нельзя безопасно удалить.
+            assert!(!plans.plan_defs.is_empty());
+        }
+        // После исчезновения посторонних Arc следующая команда дочищает кэш.
+        temporary.clear();
+        let _ = plans.handle(&Frame {
+            kind: 0xffff,
+            body: Bytes::new(),
+        });
+        assert!(plans.plan_defs.is_empty());
+        assert_eq!(plans.plan_defs.len(), 0);
+
+        // Вытеснение LRU при временном владельце не оставляет мёртвых записей.
+        let mut small = NamePlans::with_capacity(3);
+        for index in 0..8u8 {
+            let host = format!("evict{index}.example");
+            let records = tls_plan_records_with_payload(id, index | 1);
+            assert!(
+                small
+                    .handle(&set_name_with_records(&host, SHAPE_MODERN, 4, &records))
+                    .ok
+            );
+        }
+        let temp = Arc::clone(&small.plans.values().next().unwrap().plan);
+        small.plan_defs.release_if_unused(&temp);
+        small.plan_defs.flush_deferred();
+        drop(temp);
+        let _ = small.handle(&Frame {
+            kind: 0xffff,
+            body: Bytes::new(),
+        });
+        assert_eq!(
+            small.plan_defs.len(),
+            small.plan_defs.by_id.values().map(Vec::len).sum::<usize>()
+        );
+    }
+
+    fn http_plan_records(id: [u8; 16]) -> Vec<u8> {
+        let mut bytes = plan_header(11, 2);
+        bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
+        bytes.extend_from_slice(&id);
+        bytes.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, PROTO_HTTP]);
+        bytes
+    }
+
+    fn assert_candidate_indexes(plans: &NamePlans) {
+        let mut tls = [0u32; 2];
+        let mut quic = [0u32; 2];
+        let mut http = [0u32; 2];
+        let mut http_ports = R2oMap::default();
+        let mut tls_ports = R2oMap::default();
+        let mut generic_ports = R2oMap::default();
+        let mut endpoint_ports = R2oMap::default();
+        let mut addr_presence = R2oMap::default();
+        let mut addr_shapes = R2oMap::default();
+
+        for (key, entry) in &plans.plans {
+            if let Some(slot) = NamePlans::family_slot(key.family) {
+                if NamePlans::tls_plan_candidate(key, entry) {
+                    tls[slot] += 1;
+                }
+                if key.shape == SHAPE_HTTP {
+                    http[slot] += 1;
+                }
+                if key.shape == SHAPE_QUIC {
+                    quic[slot] += 1;
+                }
+            }
+        }
+        for (key, entry) in &plans.suffix_plans {
+            if let Some(slot) = NamePlans::family_slot(key.family) {
+                if NamePlans::tls_suffix_candidate(key, entry) {
+                    tls[slot] += 1;
+                }
+                if key.transport == 17 && key.shape == SHAPE_QUIC {
+                    quic[slot] += 1;
+                }
+            }
+        }
+        for (key, entry) in &plans.addr_plans {
+            let family = key.address.family();
+            let candidate = NamePlans::tls_addr_candidate(key.shape, &entry.plan);
+            if let Some(slot) = NamePlans::family_slot(family) {
+                if candidate {
+                    tls[slot] += 1;
+                }
+                if key.shape == SHAPE_QUIC {
+                    quic[slot] += 1;
+                }
+            }
+            *addr_presence.entry(key.address).or_insert(0) += 1;
+            if candidate && key.shape < 16 {
+                *addr_shapes.entry(key.address).or_insert(0) |= 1u16 << key.shape;
+            }
+        }
+        for (key, probe) in &plans.probes {
+            if key.name.shape == SHAPE_HTTP {
+                *http_ports
+                    .entry((key.name.family, key.source_port))
+                    .or_insert(0) += 1;
+            }
+            if !NamePlans::probe_tls_stream(key, probe) {
+                continue;
+            }
+            if let Some(slot) = NamePlans::family_slot(key.name.family)
+                && !key.name.host.starts_with('@')
+            {
+                tls[slot] += 1;
+            }
+            if key.source_port != 0 {
+                *tls_ports
+                    .entry((key.name.family, key.source_port))
+                    .or_insert(0) += 1;
+                match key.name.host.parse::<SocketAddr>() {
+                    Ok(endpoint) => {
+                        *endpoint_ports
+                            .entry((key.name.family, key.source_port, endpoint))
+                            .or_insert(0) += 1;
+                    }
+                    Err(_) => {
+                        *generic_ports
+                            .entry((key.name.family, key.source_port))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        assert_eq!(plans.tls_candidate_total, tls);
+        assert_eq!(plans.quic_candidate_total, quic);
+        assert_eq!(plans.http_plan_total, http);
+        assert_eq!(plans.http_probe_ports, http_ports);
+        assert_eq!(plans.tls_probe_ports, tls_ports);
+        assert_eq!(plans.tls_probe_generic_ports, generic_ports);
+        assert_eq!(plans.tls_probe_endpoint_ports, endpoint_ports);
+        assert_eq!(plans.addr_presence, addr_presence);
+        assert_eq!(plans.addr_tls_shapes, addr_shapes);
+        assert_eq!(
+            plans.plan_defs.len(),
+            plans.plan_defs.by_id.values().map(Vec::len).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn randomized_indexes_match_full_traversal() {
+        let mut plans = NamePlans::with_capacity(12);
+        let mut seed = 0x6a09_e667_f3bc_c909_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+        let hosts = ["a.example", "sub.a.example", "198.51.100.9:443"];
+        let areas = ["example", "example.net"];
+        let addresses = [
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)),
+            IpAddr::V6("2001:db8::10".parse().unwrap()),
+        ];
+        let shapes = [SHAPE_MODERN, SHAPE_LEGACY, SHAPE_HTTP, SHAPE_QUIC];
+        let families = [4u8, 6u8];
+
+        for step in 0..1500u16 {
+            let family = families[next() % families.len()];
+            let shape = shapes[next() % shapes.len()];
+            let host = hosts[next() % hosts.len()];
+            let id = [((next() % 4) + 1) as u8; 16];
+            let payload = ((step % 3) + 1) as u8;
+            let tls_records = tls_plan_records_with_payload(id, payload);
+            let quic_records = quic_plan_records(id);
+            let http_records = http_plan_records(id);
+            let records = match shape {
+                SHAPE_QUIC => &quic_records,
+                SHAPE_HTTP => &http_records,
+                _ => &tls_records,
+            };
+            let operation = next() % 11;
+            match operation {
+                0 | 1 => {
+                    let _ = plans.handle(&set_name_with_records(host, shape, family, records));
+                }
+                2 => {
+                    let _ = plans.handle(&delete_name_frame(host, shape, family));
+                }
+                3 => {
+                    let suffix = areas[next() % areas.len()];
+                    let area_shape = if next() % 2 == 0 {
+                        SHAPE_MODERN
+                    } else {
+                        SHAPE_QUIC
+                    };
+                    let area_records = if area_shape == SHAPE_QUIC {
+                        &quic_records
+                    } else {
+                        &tls_records
+                    };
+                    if let Ok(raw) =
+                        control::encode_set_suffix(suffix, area_shape, family, area_records)
+                        && let Ok(mut frame) = control::read_frame(&mut std::io::Cursor::new(raw))
+                    {
+                        let mut body = frame.body.to_vec();
+                        body.extend_from_slice(&[0; 16]);
+                        frame.body = body.into();
+                        let _ = plans.handle(&frame);
+                    }
+                }
+                4 => {
+                    let suffix = areas[next() % areas.len()];
+                    let area_shape = if next() % 2 == 0 {
+                        SHAPE_MODERN
+                    } else {
+                        SHAPE_QUIC
+                    };
+                    let transport = if area_shape == SHAPE_QUIC { 17 } else { 6 };
+                    if let Ok(raw) =
+                        control::encode_delete_suffix(suffix, transport, area_shape, family)
+                        && let Ok(frame) = control::read_frame(&mut std::io::Cursor::new(raw))
+                    {
+                        let _ = plans.handle(&frame);
+                    }
+                }
+                5 => {
+                    let address = addresses[next() % addresses.len()];
+                    let addr_shape = match next() % 3 {
+                        0 => SHAPE_QUIC,
+                        1 => SHAPE_HTTP,
+                        _ => SHAPE_MODERN,
+                    };
+                    let addr_records = match addr_shape {
+                        SHAPE_QUIC => &quic_records,
+                        SHAPE_HTTP => &http_records,
+                        _ => &tls_records,
+                    };
+                    if let Ok(raw) = encode_set_addr(address, addr_shape, addr_records)
+                        && let Ok(frame) = control::read_frame(&mut std::io::Cursor::new(raw))
+                    {
+                        let _ = plans.handle(&frame);
+                    }
+                }
+                6 => {
+                    let address = addresses[next() % addresses.len()];
+                    let addr_shape = match next() % 3 {
+                        0 => SHAPE_QUIC,
+                        1 => SHAPE_HTTP,
+                        _ => SHAPE_MODERN,
+                    };
+                    if let Ok(raw) = encode_delete_addr(address, addr_shape)
+                        && let Ok(frame) = control::read_frame(&mut std::io::Cursor::new(raw))
+                    {
+                        let _ = plans.handle(&frame);
+                    }
+                }
+                7 => {
+                    let probe_shape = if next() % 3 == 0 {
+                        SHAPE_HTTP
+                    } else {
+                        SHAPE_MODERN
+                    };
+                    let probe_host = if probe_shape == SHAPE_HTTP {
+                        hosts[next() % 2]
+                    } else {
+                        let index = next() % hosts.len();
+                        hosts[index]
+                    };
+                    let port = if next() % 2 == 0 { 40_000 } else { 40_001 };
+                    let trial = [((step % 250) + 1) as u8; 16];
+                    let probe_records = if probe_shape == SHAPE_HTTP {
+                        &http_records
+                    } else {
+                        &tls_records
+                    };
+                    if let Ok(raw) = control::encode_set_name_probe(
+                        probe_host,
+                        probe_shape,
+                        family,
+                        port,
+                        probe_records,
+                        trial,
+                    ) && let Ok(frame) = control::read_frame(&mut std::io::Cursor::new(raw))
+                    {
+                        let _ = plans.handle(&frame);
+                    }
+                }
+                8 => {
+                    let source = SocketAddr::new(addresses[0], 41000 + (next() % 4) as u16);
+                    let destination = SocketAddr::new(addresses[0], 30_000 + (next() % 3) as u16);
+                    let trial = [((step % 250) + 1) as u8; 16];
+                    if let Ok(raw) = control::encode_set_addr_probe(
+                        source,
+                        destination,
+                        60_000,
+                        &quic_records,
+                        trial,
+                    ) && let Ok(frame) = control::read_frame(&mut std::io::Cursor::new(raw))
+                    {
+                        let _ = plans.handle(&frame);
+                    }
+                }
+                9 => {
+                    if next() % 4 == 0 {
+                        plans.clear_probes();
+                    }
+                }
+                _ => {
+                    if next() % 3 == 0 {
+                        plans.prune_expired_probes(Instant::now() + Duration::from_secs(1_000_000));
+                    }
+                }
+            }
+            assert_eq!(plans.tls_candidate_total, {
+                let mut expected = [0u32; 2];
+                for (key, entry) in &plans.plans {
+                    if let Some(slot) = NamePlans::family_slot(key.family)
+                        && NamePlans::tls_plan_candidate(key, entry)
+                    {
+                        expected[slot] += 1;
+                    }
+                }
+                for (key, entry) in &plans.suffix_plans {
+                    if let Some(slot) = NamePlans::family_slot(key.family)
+                        && NamePlans::tls_suffix_candidate(key, entry)
+                    {
+                        expected[slot] += 1;
+                    }
+                }
+                for (key, entry) in &plans.addr_plans {
+                    if let Some(slot) = NamePlans::family_slot(key.address.family())
+                        && NamePlans::tls_addr_candidate(key.shape, &entry.plan)
+                    {
+                        expected[slot] += 1;
+                    }
+                }
+                for (key, probe) in &plans.probes {
+                    if NamePlans::probe_tls_stream(key, probe)
+                        && let Some(slot) = NamePlans::family_slot(key.name.family)
+                        && !key.name.host.starts_with('@')
+                    {
+                        expected[slot] += 1;
+                    }
+                }
+                expected
+            });
+            assert_candidate_indexes(&plans);
+        }
+        let _ = plans.handle(&Frame {
+            kind: COMMAND_CLEAR,
+            body: Bytes::new(),
+        });
+        assert_candidate_indexes(&plans);
         assert!(plans.plan_defs.is_empty());
     }
 
