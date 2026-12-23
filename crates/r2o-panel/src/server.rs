@@ -1,13 +1,13 @@
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -1067,44 +1067,247 @@ fn diagnostics_control(dir: &Path, action: &str) -> std::io::Result<()> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct LiveFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Clone)]
+struct CachedLiveStatus {
+    stamp: LiveFileStamp,
+    value: Arc<Value>,
+    revision: Option<String>,
+    boxes_revision: Option<String>,
+}
+
+#[derive(Clone)]
+struct CachedLiveBoxes {
+    stamp: LiveFileStamp,
+    boxes_revision: Option<String>,
+    boxes: Arc<Vec<Value>>,
+}
+
+#[derive(Default)]
+struct LiveFileCache {
+    status: HashMap<PathBuf, CachedLiveStatus>,
+    catalog: HashMap<PathBuf, CachedLiveBoxes>,
+}
+
+fn live_file_cache() -> &'static Mutex<LiveFileCache> {
+    static CACHE: OnceLock<Mutex<LiveFileCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LiveFileCache::default()))
+}
+
+fn live_split_catalog_path(path: &Path) -> PathBuf {
+    path.with_extension("catalog.json")
+}
+
+fn live_split_status_path(path: &Path) -> PathBuf {
+    path.with_extension("status.json")
+}
+
+fn read_live_stamped(path: &Path, limit: usize) -> Option<(Vec<u8>, LiveFileStamp)> {
+    let (bytes, metadata) = read_regular_file_with_metadata(path, limit).ok()?;
+    Some((
+        bytes,
+        LiveFileStamp {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        },
+    ))
+}
+
+fn read_split_status(path: &Path) -> Option<CachedLiveStatus> {
+    let status_path = live_split_status_path(path);
+    let catalog_path = live_split_catalog_path(path);
+    if !catalog_path.is_file() {
+        return None;
+    }
+    let (bytes, stamp) = read_live_stamped(&status_path, LIVE_STATUS_MAX)?;
+    {
+        let cache = live_file_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.status.get(&status_path)
+            && cached.stamp == stamp
+            && cached.revision.is_some()
+        {
+            return Some(cached.clone());
+        }
+    }
+    let mut value: Value = serde_json::from_slice(&bytes).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let revision = value
+        .get("revision")
+        .and_then(Value::as_str)
+        .map(str::to_owned)?;
+    let boxes_revision = value
+        .get("boxes_revision")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(object) = value.as_object_mut() {
+        for key in ["schema", "revision", "boxes_revision"] {
+            object.remove(key);
+        }
+        object.entry("boxes").or_insert(Value::Null);
+    }
+    let cached = CachedLiveStatus {
+        stamp,
+        value: Arc::new(value),
+        revision: Some(revision),
+        boxes_revision,
+    };
+    let mut cache = live_file_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.status.len() >= 64 {
+        cache.status.clear();
+    }
+    cache.status.insert(status_path, cached.clone());
+    Some(cached)
+}
+
+fn read_split_boxes(path: &Path) -> Option<CachedLiveBoxes> {
+    let catalog_path = live_split_catalog_path(path);
+    let (bytes, stamp) = read_live_stamped(&catalog_path, LIVE_STATUS_MAX)?;
+    {
+        let cache = live_file_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.catalog.get(&catalog_path)
+            && cached.stamp == stamp
+        {
+            return Some(cached.clone());
+        }
+    }
+    let mut value: Value = serde_json::from_slice(&bytes).ok()?;
+    let object = value.as_object_mut()?;
+    let boxes_revision = object
+        .get("boxes_revision")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let boxes = match object.remove("boxes")? {
+        Value::Array(boxes) => boxes,
+        _ => return None,
+    };
+    let cached = CachedLiveBoxes {
+        stamp,
+        boxes_revision,
+        boxes: Arc::new(boxes),
+    };
+    let mut cache = live_file_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.catalog.len() >= 32 {
+        cache.catalog.clear();
+    }
+    cache.catalog.insert(catalog_path, cached.clone());
+    Some(cached)
+}
+
+fn load_split_boxes(path: &Path, expected_boxes_revision: Option<&str>) -> Option<Arc<Vec<Value>>> {
+    let cached = read_split_boxes(path)?;
+    if expected_boxes_revision.is_some()
+        && cached.boxes_revision.as_deref() != expected_boxes_revision
+    {
+        return None;
+    }
+    Some(cached.boxes)
+}
+
+struct LoadedLive {
+    value: Value,
+    revision: Option<String>,
+    boxes_revision: Option<String>,
+    mtime: Option<u64>,
+    split: bool,
+}
+
+fn load_live_snapshot(path: &Path) -> Option<LoadedLive> {
+    if let Some(status) = read_split_status(path) {
+        let legacy_mtime = fs::metadata(path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        let split_is_current = match (legacy_mtime, status.stamp.modified) {
+            (Some(legacy), Some(split)) => split >= legacy,
+            _ => true,
+        };
+        if split_is_current {
+            let mtime = status
+                .stamp
+                .modified
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs());
+            return Some(LoadedLive {
+                value: (*status.value).clone(),
+                revision: status.revision,
+                boxes_revision: status.boxes_revision,
+                mtime,
+                split: true,
+            });
+        }
+    }
+    let bytes = read_regular_file(path, LIVE_STATUS_MAX).ok()?;
+    let revision = catalog_revision(&bytes);
+    let mtime = fs::metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    Some(LoadedLive {
+        value,
+        revision,
+        boxes_revision: None,
+        mtime,
+        split: false,
+    })
+}
+
 fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
-    let live_bytes = read_regular_file(&config.live_path, LIVE_STATUS_MAX).ok();
-    let mut live_revision = live_bytes.as_deref().and_then(catalog_revision);
-    let mut live = live_bytes
-        .as_deref()
-        .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
-        .filter(Value::is_object);
-    drop(live_bytes);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
     let engine_pid = pid_path_running(&config.engine_pid_path).or_else(|| {
         config
             .engine_pid_fallback
             .as_deref()
             .and_then(pid_path_running)
     });
-    if let Some(snapshot) = &mut live {
-        normalize_dns_profiles(snapshot);
-    }
     let controller_running = pid_path_running(&config.controller_pid_path).is_some()
         || config
             .controller_pid_fallback
             .as_deref()
             .and_then(pid_path_running)
             .is_some();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
+
+    let primary = load_live_snapshot(&config.live_path);
+    let primary_split = primary.as_ref().is_some_and(|loaded| loaded.split);
+    let primary_mtime = primary.as_ref().and_then(|loaded| loaded.mtime);
+    let primary_boxes_revision = primary
+        .as_ref()
+        .and_then(|loaded| loaded.boxes_revision.clone());
+    let mut live_revision = primary.as_ref().and_then(|loaded| loaded.revision.clone());
+    let mut live = primary.map(|loaded| {
+        let mut value = loaded.value;
+        normalize_dns_profiles(&mut value);
+        value
+    });
+
     for path in &config.live_extra_paths {
-        let Ok(extra_bytes) = read_regular_file(path, BODY_MAX) else {
+        let Some(extra) = load_live_snapshot(path) else {
             continue;
         };
-        let Ok(mut extra @ Value::Object(_)) = serde_json::from_slice::<Value>(&extra_bytes) else {
-            continue;
-        };
-        let extra_mtime = fs::metadata(path)
-            .ok()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .map(|modified| modified.as_secs());
+        let extra_split = extra.split;
+        let extra_revision = extra.revision;
+        let extra_boxes_revision = extra.boxes_revision;
+        let extra_mtime = extra.mtime;
         let extra_fresh = extra_mtime.is_some_and(|modified| {
             let within_window = if modified > now {
                 modified - now <= 5
@@ -1114,34 +1317,41 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
             let after_engine = engine_pid.is_none_or(|(_, started)| modified >= started);
             within_window && after_engine
         });
-        if extra_fresh && extra.get("linked").and_then(Value::as_bool) == Some(true) {
-            if let Some(live) = &mut live {
-                let use_extra_catalog = extra["confirms"].as_u64().unwrap_or(0)
-                    > live["confirms"].as_u64().unwrap_or(0)
-                    || extra["targets"].as_u64().unwrap_or(0)
-                        > live["targets"].as_u64().unwrap_or(0);
-                if use_extra_catalog {
-                    // Если массивы взяты из разных файлов, пока не используем общую ревизию.
-                    live_revision = if extra.get("boxes").is_some() && extra.get("groups").is_some()
-                    {
-                        catalog_revision(&extra_bytes)
-                    } else {
-                        None
-                    };
+        if !extra_fresh {
+            continue;
+        }
+        let mut extra_value = extra.value;
+        if extra_value.get("linked").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if let Some(live) = &mut live {
+            let use_extra_catalog = extra_value["confirms"].as_u64().unwrap_or(0)
+                > live["confirms"].as_u64().unwrap_or(0)
+                || extra_value["targets"].as_u64().unwrap_or(0)
+                    > live["targets"].as_u64().unwrap_or(0);
+            if use_extra_catalog {
+                let has_catalog = extra_split
+                    || (extra_value.get("boxes").is_some() && extra_value.get("groups").is_some());
+                if has_catalog {
+                    live_revision = extra_revision;
+                    if extra_split && extra_value.get("boxes").is_none_or(Value::is_null) {
+                        if let Some(boxes) = load_split_boxes(path, extra_boxes_revision.as_deref())
+                        {
+                            extra_value["boxes"] = Value::Array((*boxes).clone());
+                        } else {
+                            live_revision = None;
+                        }
+                    }
+                } else {
+                    live_revision = None;
                 }
-                drop(extra_bytes);
-                normalize_dns_profiles(&mut extra);
-                merge_live_snapshot(live, &mut extra, use_extra_catalog);
             }
+            normalize_dns_profiles(&mut extra_value);
+            merge_live_snapshot(live, &mut extra_value, use_extra_catalog);
         }
     }
-    let live_mtime = live
-        .as_ref()
-        .and_then(|_| fs::metadata(&config.live_path).ok())
-        .and_then(|m| m.modified().ok())
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|modified| modified.as_secs());
-    let live_fresh = live_mtime.is_some_and(|modified| {
+
+    let live_fresh = primary_mtime.is_some_and(|modified| {
         let within_window = if modified > now {
             modified - now <= 5
         } else {
@@ -1152,12 +1362,12 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
     });
     let have_catalog = live
         .as_ref()
-        .and_then(|v| v.get("catalog_at"))
+        .and_then(|value| value.get("catalog_at"))
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
+        .is_some_and(|value| !value.is_empty());
     let linked = live
         .as_ref()
-        .and_then(|v| v.get("linked"))
+        .and_then(|value| value.get("linked"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
         && live_fresh
@@ -1166,12 +1376,21 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
     let (mut knowledge, revision, unchanged) = match live {
         Some(mut value) => {
             let revision = live_revision;
-            let unchanged = revision
-                .as_ref()
-                .is_some_and(|r| query.strip_prefix("catalog_revision=") == Some(r.as_str()));
+            let unchanged = revision.as_ref().is_some_and(|revision| {
+                query.strip_prefix("catalog_revision=") == Some(revision.as_str())
+            });
             if let Some(object) = value.as_object_mut() {
                 if object.contains_key("linked") {
                     object.insert("linked".into(), Value::Bool(linked));
+                }
+                if !monitor
+                    && !unchanged
+                    && primary_split
+                    && object.get("boxes").is_none_or(Value::is_null)
+                    && let Some(boxes) =
+                        load_split_boxes(&config.live_path, primary_boxes_revision.as_deref())
+                {
+                    object.insert("boxes".into(), Value::Array((*boxes).clone()));
                 }
                 if unchanged {
                     for key in ["boxes", "groups"] {
@@ -1187,6 +1406,7 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
         }
         None => unavailable_knowledge(),
     };
+
     // Build the overview from counters, not a redacted copy of a live report.
     // Unknown fields, host names, configuration and per-process IDs stay private.
     let mut snapshot = snapshot(config, linked, have_catalog, monitor);
@@ -4808,6 +5028,139 @@ mod http_tests {
         assert!(started.elapsed() < Duration::from_millis(1800));
         server.join().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn split_live_files_preserve_status_contract_and_cache_catalog() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("r2o-split-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live4 = root.join("live4.json");
+        let live6 = root.join("live6.json");
+        let config = Config {
+            live_path: live4.clone(),
+            live_extra_paths: vec![live6.clone()],
+            config_path: root.join("config"),
+            state_dir: root.join("state"),
+            manager_root: root.clone(),
+            ..Config::default()
+        };
+        let write_split =
+            |live: &Path, boxes: Value, revision: &str, boxes_revision: &str, searches: Value| {
+                let catalog_path = super::live_split_catalog_path(live);
+                let status_path = super::live_split_status_path(live);
+                fs::write(
+                    &catalog_path,
+                    json!({
+                        "schema": 1,
+                        "revision": revision,
+                        "boxes_revision": boxes_revision,
+                        "linked": true,
+                        "link_note": "",
+                        "catalog_at": "catalog.json",
+                        "boxes": boxes,
+                        "targets": 1,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                fs::write(
+                    &status_path,
+                    json!({
+                        "schema": 1,
+                        "revision": revision,
+                        "boxes_revision": boxes_revision,
+                        "linked": true,
+                        "link_note": "",
+                        "catalog_at": "catalog.json",
+                        "groups": [],
+                        "searches": searches,
+                        "measurements": {"active": 0},
+                        "autopick": {"datapath_events": 4},
+                        "targets": 1,
+                        "confirms": 3,
+                        "probes_used": 1,
+                        "client_unfit": 0,
+                        "dns_services": [],
+                        "recipes": {"state": "disabled"},
+                        "dns_source_status": "unknown",
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            };
+        write_split(
+            &live4,
+            json!([{"bindings": [{"target": "example.com"}]}]),
+            "rev1",
+            "boxes-rev1",
+            json!([{"target": "active.example"}]),
+        );
+
+        let full = super::api_status(&config, "", false);
+        assert_eq!(full.status, 200);
+        let data: Value = serde_json::from_slice(&full.body).unwrap();
+        assert_eq!(data["catalog_revision"], "rev1");
+        assert_eq!(data["catalog_unchanged"], false);
+        assert_eq!(
+            data["knowledge"]["boxes"][0]["bindings"][0]["target"],
+            "example.com"
+        );
+        assert_eq!(data["knowledge"]["groups"], json!([]));
+        assert_eq!(data["knowledge"]["confirms"], 3);
+        assert_eq!(data["knowledge"]["searches"][0]["target"], "active.example");
+        assert_eq!(data["knowledge"]["recipes"]["state"], "disabled");
+        assert!(data["knowledge"].get("schema").is_none());
+        assert!(data["knowledge"].get("revision").is_none());
+        assert!(data["knowledge"].get("boxes_revision").is_none());
+
+        let unchanged = super::api_status(&config, "catalog_revision=rev1", false);
+        let data: Value = serde_json::from_slice(&unchanged.body).unwrap();
+        assert_eq!(data["catalog_revision"], "rev1");
+        assert_eq!(data["catalog_unchanged"], true);
+        assert_eq!(data["knowledge"]["boxes"], Value::Null);
+        assert_eq!(data["knowledge"]["groups"], Value::Null);
+
+        let monitor = super::api_status(&config, "", true);
+        let data: Value = serde_json::from_slice(&monitor.body).unwrap();
+        assert_eq!(data["snapshot"]["monitor_only"], true);
+        assert_eq!(data["knowledge"]["confirms"], 3);
+        assert!(data["knowledge"].get("boxes").is_none());
+
+        write_split(
+            &live4,
+            json!([{"bindings": [{"target": "second.example"}]}]),
+            "rev2",
+            "boxes-rev2",
+            json!([]),
+        );
+        let changed = super::api_status(&config, "catalog_revision=rev1", false);
+        let data: Value = serde_json::from_slice(&changed.body).unwrap();
+        assert_eq!(data["catalog_revision"], "rev2");
+        assert_eq!(data["catalog_unchanged"], false);
+        assert_eq!(
+            data["knowledge"]["boxes"][0]["bindings"][0]["target"],
+            "second.example"
+        );
+
+        // Старый путь остаётся доступным для прежнего контроллера и отката.
+        fs::remove_file(super::live_split_status_path(&live4)).unwrap();
+        fs::remove_file(super::live_split_catalog_path(&live4)).unwrap();
+        fs::write(
+            &live4,
+            json!({"linked": true, "boxes": [{"id": "legacy"}], "groups": [], "targets": 1})
+                .to_string(),
+        )
+        .unwrap();
+        let legacy = super::api_status(&config, "", false);
+        let data: Value = serde_json::from_slice(&legacy.body).unwrap();
+        assert_eq!(data["knowledge"]["boxes"][0]["id"], "legacy");
+        assert!(data.get("catalog_revision").is_some());
+
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

@@ -34543,6 +34543,7 @@ impl ControlClient {
                 .ok()
         });
         let mut live_written_at = None;
+        let mut live_cache = r2o_controller::live::LiveSnapshotCache::default();
         let mut rtc_wildcard_scan_at = std::time::Instant::now();
         let mut rtc_media_clients = HashMap::<std::net::Ipv4Addr, std::time::Instant>::new();
         let mut pending_candidate_acks: HashMap<[u8; 16], PendingTcpCandidateAck> = HashMap::new();
@@ -35428,37 +35429,37 @@ impl ControlClient {
                                     detail: area.detail.clone(),
                                 })
                                 .collect::<Vec<_>>();
-                            let result = r2o_controller::live::snapshot_with_areas_and_dns(
-                                catalog,
-                                catalog_path,
-                                &active_groups,
-                                searches,
-                                measurements,
-                                discovery_status,
-                                &live_areas,
-                                &dns_services.services,
-                                &dns_services.live,
-                                &dns_services.tasks,
-                            )
-                            .and_then(|mut value| {
-                                value["recipes"] = match outcome_stats.as_ref() {
-                                    Some(outcomes) => {
-                                        let snapshot = {
-                                            let outcomes = outcomes
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                            r2o_controller::live::ExperienceSnapshot::capture(
-                                                &outcomes,
-                                                r2o_outcome_wall_time(),
-                                            )
-                                        };
-                                        snapshot.into_json(catalog)
-                                    }
-                                    None => r2o_controller::live::recipes_disabled(),
-                                };
-                                value["dns_source_status"] = serde_json::json!(dns_source_status);
-                                writer.publish(value)
-                            });
+                            let recipes = match outcome_stats.as_ref() {
+                                Some(outcomes) => {
+                                    let snapshot = {
+                                        let outcomes = outcomes
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        r2o_controller::live::ExperienceSnapshot::capture(
+                                            &outcomes,
+                                            r2o_outcome_wall_time(),
+                                        )
+                                    };
+                                    snapshot.into_json(catalog)
+                                }
+                                None => r2o_controller::live::recipes_disabled(),
+                            };
+                            let result = live_cache
+                                .snapshot_payload(
+                                    catalog,
+                                    catalog_path,
+                                    &active_groups,
+                                    searches,
+                                    measurements,
+                                    discovery_status,
+                                    &live_areas,
+                                    &dns_services.services,
+                                    &dns_services.live,
+                                    &dns_services.tasks,
+                                    recipes,
+                                    dns_source_status,
+                                )
+                                .and_then(|payload| writer.publish_payload(payload));
                             if let Err(error) = result {
                                 eprintln!("живое состояние панели не записано: {error}");
                             }
