@@ -23,6 +23,189 @@ pub const FINGERPRINT_METHOD: i32 = 2;
 static NEXT_DONOR_IMPORT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ATOMIC_REPLACEMENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Дешёвый структурный отпечаток без JSON-сериализации и выделений памяти.
+/// Используется только для инвалидации внутренних кэшей, не для внешних
+/// ревизий и не для проверки целостности.
+#[derive(Clone, Copy)]
+pub(crate) struct R2oFingerprint(u64);
+
+impl R2oFingerprint {
+    pub(crate) const fn new() -> Self {
+        Self(14_695_981_039_346_656_037)
+    }
+
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+        self.0 = self.0.wrapping_mul(1_099_511_628_211);
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(1_099_511_628_211);
+        }
+        self.0 ^= bytes.len() as u64;
+        self.0 = self.0.wrapping_mul(1_099_511_628_211);
+    }
+
+    pub(crate) fn u8(&mut self, value: u8) {
+        self.bytes(&[value]);
+    }
+
+    pub(crate) fn bool(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+
+    pub(crate) fn u16(&mut self, value: u16) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    pub(crate) fn u32(&mut self, value: u32) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    pub(crate) fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    pub(crate) fn i32(&mut self, value: i32) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    pub(crate) fn i64(&mut self, value: i64) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    pub(crate) fn opt_i64(&mut self, value: Option<i64>) {
+        match value {
+            Some(value) => {
+                self.bool(true);
+                self.i64(value);
+            }
+            None => self.bool(false),
+        }
+    }
+
+    pub(crate) fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+impl BoxRecord {
+    fn fingerprint(&self, hash: &mut R2oFingerprint) {
+        hash.bytes(self.id.as_bytes());
+        hash.i64(self.created);
+        hash.i64(self.updated);
+        hash.i32(self.fingerprint.method);
+        hash.u64(self.fingerprint.signals.len() as u64);
+        for signal in &self.fingerprint.signals {
+            hash.bytes(signal.kind.as_bytes());
+            hash.u8(signal.ttl);
+            hash.i32(signal.ttl_delta);
+            hash.u8(signal.tos);
+            hash.u16(signal.ipid);
+            hash.i32(signal.volume);
+            hash.i32(signal.seen);
+            hash.i32(signal.packets);
+        }
+        hash.u64(self.plans.len() as u64);
+        for plan in &self.plans {
+            hash.bytes(plan.id.as_bytes());
+            hash.bytes(plan.proto.as_bytes());
+            hash.bytes(plan.text.as_bytes());
+            hash.i64(plan.added);
+            hash.i32(plan.successes);
+            hash.bool(plan.enabled);
+        }
+        hash.u64(self.bindings.len() as u64);
+        for binding in &self.bindings {
+            hash.bytes(binding.kind.as_bytes());
+            hash.bytes(binding.target.as_bytes());
+            hash.bytes(binding.plan_id.as_bytes());
+            hash.i32(binding.level);
+            hash.i64(binding.confirmed);
+            hash.i32(binding.successes);
+            hash.bool(binding.enabled);
+            hash.u16(binding.port);
+            hash.bytes(binding.endpoint.as_bytes());
+            hash.u16(binding.dns_query_bytes);
+            hash.bytes(binding.raw_profile.as_bytes());
+            hash.u8(binding.transport);
+            hash.u8(binding.family);
+            hash.u8(binding.shape);
+            hash.u8(binding.tcp_profile);
+            hash.u8(binding.verified_by);
+            hash.u8(binding.input);
+            hash.bytes(binding.probe_path.as_bytes());
+            hash.bytes(binding.ech_origin.as_bytes());
+            hash.opt_i64(binding.recheck_since);
+            // recheck_mono намеренно не входит в отпечаток: это служебная
+            // монотонная отметка процесса, не влияющая на live-снимок.
+            hash.u8(binding.budget);
+        }
+    }
+}
+
+impl GroupKey {
+    fn fingerprint(&self, hash: &mut R2oFingerprint) {
+        hash.u8(self.transport);
+        hash.u8(self.family);
+        hash.u8(self.shape);
+        hash.bytes(self.probe_path.as_bytes());
+        hash.bytes(self.ech_origin.as_bytes());
+        hash.u64(self.network_id);
+        hash.u16(self.client_profile);
+        hash.u32(self.cluster_id);
+        hash.u32(self.cluster_id_legacy);
+    }
+}
+
+impl Catalog {
+    /// Отпечаток `boxes` для инвалидации статического live-кэша без
+    /// повторной сериализации всего дерева привязок на каждом обновлении.
+    pub fn boxes_fingerprint(&self) -> u64 {
+        let mut hash = R2oFingerprint::new();
+        hash.u64(self.boxes.len() as u64);
+        for record in &self.boxes {
+            record.fingerprint(&mut hash);
+        }
+        hash.finish()
+    }
+
+    /// Отпечаток доменных групп и наблюдений для кэша live-групп.
+    pub fn domain_state_fingerprint(&self) -> u64 {
+        let mut hash = R2oFingerprint::new();
+        let Some(state) = &self.domain_state else {
+            hash.bool(false);
+            return hash.finish();
+        };
+        hash.bool(true);
+        hash.bool(state.frozen);
+        hash.bool(state.disabled);
+        hash.opt_i64(state.disabled_at);
+        hash.u64(state.groups.len() as u64);
+        for group in &state.groups {
+            hash.bytes(group.suffix.as_bytes());
+            hash.bytes(group.plan_id.as_bytes());
+            group.key.fingerprint(&mut hash);
+            hash.u32(group.evidence_count);
+            hash.i64(group.at);
+            hash.i64(group.last_success);
+            hash.u8(group.source);
+        }
+        hash.u64(state.observations.len() as u64);
+        for observation in &state.observations {
+            hash.bytes(observation.name.as_bytes());
+            hash.bytes(observation.plan_id.as_bytes());
+            observation.key.fingerprint(&mut hash);
+            hash.u8(observation.evidence);
+            hash.i64(observation.at);
+            hash.u8(observation.source);
+            hash.u8(observation.verified_by);
+            hash.u16(observation.cost_ms);
+            hash.u8(observation.probes);
+            hash.i64(observation.last_success);
+        }
+        hash.finish()
+    }
+}
+
 struct CatalogFileWriter<W> {
     inner: W,
     remaining: u64,

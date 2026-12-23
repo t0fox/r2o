@@ -2797,6 +2797,7 @@ dependencies = [
  "pbkdf2 0.12.2",
  "qrcodegen",
  "r2o-core",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",

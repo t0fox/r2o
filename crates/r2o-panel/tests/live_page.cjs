@@ -1,7 +1,7 @@
 "use strict";
 const { strict: assert } = require("node:assert");
 const { test } = require("node:test");
-const { livePage } = require("../assets/panel.js");
+const { livePage, adoptCatalogResponse } = require("../assets/panel.js");
 
 const jobs = Array.from({ length: 30 }, (_, i) => ({
   target: "host" + (i + 1) + ".example", family: 4, ip: "192.0.2." + (i + 1), transport: 6, port: 443,
@@ -31,6 +31,55 @@ test("фильтры ищут по всем страницам, включая I
   assert.equal(view.page, 0);
   assert.equal(view.total, 0);
 });
+test("пустой или неполный каталог не закрепляет ошибочную ревизию", () => {
+  const boxes = [{ id: "box-1" }];
+  const groups = [{ suffix: "example" }];
+  const previous = {
+    catalog_revision: "rev1",
+    knowledge: { linked: true, boxes, groups, searches: [] },
+  };
+  const unchanged = {
+    catalog_revision: "rev1",
+    catalog_unchanged: true,
+    knowledge: { boxes: null, groups: null, searches: [{ target: "new.example" }] },
+  };
+  const adopted = adoptCatalogResponse(previous, unchanged);
+  assert.equal(adopted.catalogRevision, "rev1");
+  assert.deepEqual(adopted.knowledge.boxes, boxes);
+  assert.deepEqual(adopted.knowledge.groups, groups);
+  assert.equal(adopted.knowledge.searches[0].target, "new.example");
+
+  const emptyPrevious = {
+    catalog_revision: "rev1",
+    knowledge: { linked: true, boxes: null, groups: null, searches: [] },
+  };
+  assert.throws(() => adoptCatalogResponse(emptyPrevious, unchanged), /catalog cache mismatch/);
+  assert.throws(
+    () => adoptCatalogResponse(previous, { ...unchanged, catalog_revision: "rev2" }),
+    /catalog cache mismatch/,
+  );
+  assert.throws(
+    () => adoptCatalogResponse(previous, {
+      catalog_revision: "rev2",
+      catalog_unchanged: false,
+      knowledge: { boxes: null, groups: [], searches: [] },
+    }),
+    /catalog missing/,
+  );
+  const fresh = adoptCatalogResponse(previous, {
+    catalog_revision: "rev2",
+    catalog_unchanged: false,
+    knowledge: { boxes: [boxes[0]], groups: [groups[0]], searches: [] },
+  });
+  assert.equal(fresh.catalogRevision, "rev2");
+  assert.equal(fresh.knowledge.boxes.length, 1);
+  const monitor = adoptCatalogResponse(previous, {
+    snapshot: { monitor_only: true },
+    knowledge: { linked: true },
+  });
+  assert.equal(monitor.catalogRevision, null);
+});
+
 test("при изменении количества задач открытая цель остаётся на экране", () => {
   const job = jobs[24];
   const open = JSON.stringify([job.target, job.family, job.transport, job.ip, job.port]);

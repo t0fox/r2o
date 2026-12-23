@@ -6,21 +6,25 @@ TARGET=${2:?не задан Rust target}
 TARGET_DIR=${CARGO_TARGET_DIR:?не задан каталог сборки}
 shift 2
 
+target_env=$(printf '%s' "$TARGET" | tr '[:lower:]-' '[:upper:]_')
+eval "panel_flags=\${CARGO_TARGET_${target_env}_RUSTFLAGS:-}"
 if [ "$TARGET" = mipsel-unknown-linux-musl ]; then
     export CARGO_PROFILE_PANEL_COMPACT_OPT_LEVEL="${CARGO_PROFILE_PANEL_COMPACT_OPT_LEVEL:-z}"
     # В путях panic оставляем модуль, файл и строку без повторяющихся
     # абсолютных каталогов rustup и Cargo на машине сборки.
     rust_src=$(rustc +"$NIGHTLY" --print sysroot)/lib/rustlib/src/rust/library
-    flags=${CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS:-}
-    # Дополнительная оптимизация MIR уменьшает код MIPS без потери
-    # номеров строк в сообщениях об ошибках и адресов стека.
-    flags="$flags -Zmir-opt-level=3 --remap-path-prefix=$rust_src=rust"
+    # Дополнительная оптимизация MIR уменьшает код MIPS; проверено
+    # на nightly-2026-10-17 с контролем размера ELF.
+    panel_flags="$panel_flags -Zmir-opt-level=3 --remap-path-prefix=$rust_src=rust"
     for registry in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/index.crates.io-*; do
         [ -d "$registry" ] || continue
-        flags="$flags --remap-path-prefix=$registry=deps"
+        panel_flags="$panel_flags --remap-path-prefix=$registry=deps"
     done
-    export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$flags"
 fi
+# Для статических сборок панели убираем из сообщений о панике только
+# встроенные пути и номера строк: это уменьшает ELF производственных ABI,
+# не меняя штатные ответы API, CLI и журналы работы панели.
+export "CARGO_TARGET_${target_env}_RUSTFLAGS=${panel_flags:+$panel_flags }-Zlocation-detail=none"
 
 # В аварийном отчёте остаются адреса кадров. Панель не возит с собой
 # разбор DWARF для символизации адресов при панике.

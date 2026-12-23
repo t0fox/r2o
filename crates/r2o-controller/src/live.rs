@@ -1,4 +1,6 @@
-use crate::catalog::{Binding, Catalog, CatalogError, DomainGroup, DomainObservation};
+use crate::catalog::{
+    Binding, Catalog, CatalogError, DomainGroup, DomainObservation, R2oFingerprint,
+};
 use crate::discovery::outcomes::{Diagnostics, Outcomes, PlanFamily, plan_key, program_key};
 use crate::discovery::plan_model::{PlanModel, decode_tag};
 use serde::Serialize;
@@ -334,17 +336,13 @@ impl From<&DomainGroup> for LiveGroupKey {
     }
 }
 
-fn group_plan_available(catalog: &Catalog, group: &DomainGroup) -> bool {
+fn group_plan_available(available: &HashSet<(&str, &str)>, group: &DomainGroup) -> bool {
     let proto = if group.key.transport == 17 {
         "quic"
     } else {
         "tls"
     };
-    catalog.boxes.iter().any(|box_record| {
-        box_record.plans.iter().any(|plan| {
-            plan.enabled && !plan.text.is_empty() && plan.id == group.plan_id && plan.proto == proto
-        })
-    })
+    available.contains(&(group.plan_id.as_str(), proto))
 }
 
 fn desired_exception(
@@ -649,6 +647,15 @@ fn live_groups(
     areas: &[LiveAreaState],
 ) -> Vec<Value> {
     catalog.domain_state.as_ref().map(|state| {
+        // Один проход по планам вместо полного поиска по коробкам для каждой группы.
+        let mut available_plans = HashSet::new();
+        for record in &catalog.boxes {
+            for plan in &record.plans {
+                if plan.enabled && !plan.text.is_empty() {
+                    available_plans.insert((plan.id.as_str(), plan.proto.as_str()));
+                }
+            }
+        }
         state.groups.iter().map(|group| {
             let evidence = state.observations.iter().filter(|observation| group_evidence(group, observation))
                 .map(|observation| Value::String(observation.name.clone())).collect::<Vec<_>>();
@@ -673,7 +680,7 @@ fn live_groups(
             let mut active = false;
             let mut possibly_active = false;
             let mut remove_pending = false;
-            if !group_plan_available(catalog, group) {
+            if !group_plan_available(&available_plans, group) {
                 install_state = "rejected";
                 install_reason = "plan_unavailable".into();
             } else if let Some(area) = areas.iter().find(|area| {
@@ -1288,11 +1295,40 @@ fn r2o_live_dns_services(
     live: &[DnsServiceLive],
     tasks: &[DnsTask],
 ) -> Vec<Value> {
+    // Индекс известных планов строится один раз на снимок вместо полного
+    // обхода всех коробок и привязок для каждой DNS-службы.
+    let mut known_plans = HashMap::<(&str, u8, u8), &str>::new();
+    for record in &catalog.boxes {
+        for binding in &record.bindings {
+            if binding.enabled && binding.recheck_since.is_none() {
+                let transport = if binding.transport == 0 {
+                    6
+                } else {
+                    binding.transport
+                };
+                let family = if binding.family == 0 {
+                    4
+                } else {
+                    binding.family
+                };
+                known_plans
+                    .entry((binding.target.as_str(), transport, family))
+                    .or_insert(binding.plan_id.as_str());
+            }
+        }
+    }
     services
         .iter()
         .enumerate()
         .map(|(index, service)| {
-            let state = live.get(index).cloned().unwrap_or_default();
+            let default_state;
+            let state = match live.get(index) {
+                Some(state) => state,
+                None => {
+                    default_state = DnsServiceLive::default();
+                    &default_state
+                }
+            };
             let resolved_ip = if state.ip.is_empty() {
                 if service.host.parse::<std::net::IpAddr>().is_ok() {
                     service.host.clone()
@@ -1309,26 +1345,9 @@ fn r2o_live_dns_services(
             } else {
                 &service.sni
             };
-            let known_plan_id = catalog
-                .boxes
-                .iter()
-                .flat_map(|box_record| &box_record.bindings)
-                .find(|binding| {
-                    binding.enabled
-                        && binding.recheck_since.is_none()
-                        && binding.target == *target
-                        && (if binding.transport == 0 {
-                            6
-                        } else {
-                            binding.transport
-                        }) == transport
-                        && (if binding.family == 0 {
-                            4
-                        } else {
-                            binding.family
-                        }) == family
-                })
-                .map(|binding| binding.plan_id.clone())
+            let known_plan_id = known_plans
+                .get(&(target.as_str(), transport, family))
+                .map(|plan_id| (*plan_id).to_owned())
                 .unwrap_or_default();
             let detected_reason = if state.activity_tracked {
                 ""
@@ -1547,12 +1566,12 @@ fn r2o_live_dns_services(
             if let Some(rtt) = recovered.map_or(state.answer_rtt_ms, |proof| proof.rtt_ms) {
                 row["answer_rtt_ms"] = json!(rtt);
             }
-            if let Some(failure) = state.failure.filter(|_| recovered.is_none()) {
+            if let Some(failure) = state.failure.clone().filter(|_| recovered.is_none()) {
                 row["failure"] = json!(failure.as_str());
             }
             if state.activity_tracked {
                 let mut profile = json!({
-                    "profile_id": state.profile_id.unwrap_or_else(|| service.profile_id()),
+                    "profile_id": state.profile_id.clone().unwrap_or_else(|| service.profile_id()),
                     "connections": [],
                 });
                 let fields = row.as_object_mut().expect("DNS connection object");
@@ -1622,7 +1641,7 @@ struct LiveStatusFile<'a> {
     catalog_at: &'a str,
     groups: &'a [Value],
     searches: &'a [Value],
-    measurements: &'a Value,
+    measurements: &'a RawValue,
     autopick: &'a Value,
     targets: u64,
     confirms: u64,
@@ -1634,23 +1653,23 @@ struct LiveStatusFile<'a> {
 }
 
 /// Полный legacy-снимок live вместе с метаданными разделённых файлов.
-/// `boxes` хранится как сырой JSON, чтобы периодическая публикация не
-/// пересобирала и не сериализовала заново привязки каталога.
+/// `boxes` и `measurements` хранятся как сырой JSON, чтобы периодическая
+/// публикация не пересобирала и не сериализовала заново тяжёлые части.
 #[derive(Serialize)]
 pub struct LiveSnapshotPayload {
     linked: bool,
     link_note: &'static str,
     catalog_at: String,
     boxes: Arc<RawValue>,
-    groups: Vec<Value>,
+    groups: Arc<[Value]>,
     searches: Vec<Value>,
-    measurements: Value,
+    measurements: Arc<RawValue>,
     autopick: Value,
     targets: u64,
     confirms: u64,
     probes_used: u64,
     client_unfit: u64,
-    dns_services: Vec<Value>,
+    dns_services: Arc<[Value]>,
     recipes: Value,
     dns_source_status: String,
     #[serde(skip)]
@@ -1681,15 +1700,15 @@ impl LiveSnapshotPayload {
             linked: self.linked,
             link_note: self.link_note,
             catalog_at: &self.catalog_at,
-            groups: &self.groups,
+            groups: self.groups.as_ref(),
             searches: &self.searches,
-            measurements: &self.measurements,
+            measurements: self.measurements.as_ref(),
             autopick: &self.autopick,
             targets: self.targets,
             confirms: self.confirms,
             probes_used: self.probes_used,
             client_unfit: self.client_unfit,
-            dns_services: &self.dns_services,
+            dns_services: self.dns_services.as_ref(),
             recipes: &self.recipes,
             dns_source_status: &self.dns_source_status,
         }
@@ -1746,16 +1765,78 @@ fn revision_with_groups(boxes_state: u64, groups: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+fn live_groups_fingerprint(
+    catalog: &Catalog,
+    active_groups: &HashSet<LiveGroupKey>,
+    areas: &[LiveAreaState],
+    boxes_fingerprint: u64,
+) -> u64 {
+    let mut hash = R2oFingerprint::new();
+    hash.u64(boxes_fingerprint);
+    hash.u64(catalog.domain_state_fingerprint());
+    hash.u64(active_groups.len() as u64);
+    for group in active_groups {
+        hash.bytes(group.suffix.as_bytes());
+        hash.bytes(group.plan_id.as_bytes());
+        hash.u8(group.transport);
+        hash.u8(group.family);
+        hash.u8(group.shape);
+        hash.bytes(group.probe_path.as_bytes());
+        hash.bytes(group.ech_origin.as_bytes());
+        hash.u64(group.network_id);
+        hash.u16(group.client_profile);
+    }
+    hash.u64(areas.len() as u64);
+    for area in areas {
+        hash.u8(area.kind);
+        hash.bytes(area.name.as_bytes());
+        hash.u8(area.transport);
+        hash.u8(area.shape);
+        hash.u8(area.family);
+        match &area.plan_id {
+            Some(plan_id) => {
+                hash.bool(true);
+                hash.bytes(plan_id.as_bytes());
+            }
+            None => hash.bool(false),
+        }
+        hash.bool(area.confirmed);
+        hash.bool(area.maybe_active);
+        hash.bool(area.remove_pending);
+        hash.bool(area.permanent);
+        hash.u32(area.retry_count);
+        hash.bytes(area.reason.as_bytes());
+        hash.u32(area.reason_code);
+        hash.bytes(area.detail.as_bytes());
+    }
+    hash.finish()
+}
+
 #[derive(Default)]
 pub struct LiveSnapshotCache {
     boxes_key: Option<u64>,
+    boxes_fingerprint: Option<u64>,
+    boxes_generation: u64,
     boxes_revision: String,
     boxes_raw: Option<Arc<RawValue>>,
     boxes_state: u64,
     targets: u64,
+    groups_fingerprint: Option<u64>,
+    groups_generation: u64,
+    groups: Option<Arc<[Value]>>,
+    groups_bytes: Vec<u8>,
+    revision: String,
 }
 
 impl LiveSnapshotCache {
+    pub fn boxes_generation(&self) -> u64 {
+        self.boxes_generation
+    }
+
+    pub fn groups_generation(&self) -> u64 {
+        self.groups_generation
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn snapshot_payload(
         &mut self,
@@ -1763,7 +1844,7 @@ impl LiveSnapshotCache {
         catalog_path: &Path,
         active_groups: &HashSet<LiveGroupKey>,
         searches: Vec<Value>,
-        measurements: Value,
+        measurements: Box<RawValue>,
         discovery_status: DiscoveryStatus,
         areas: &[LiveAreaState],
         dns_services: &[r2o_core::dns_config::DnsService],
@@ -1772,44 +1853,63 @@ impl LiveSnapshotCache {
         recipes: Value,
         dns_source_status: &str,
     ) -> Result<LiveSnapshotPayload, CatalogError> {
-        let key = boxes_revision(catalog)?;
-        if self.boxes_key != Some(key) || self.boxes_raw.is_none() {
+        let boxes_fingerprint = catalog.boxes_fingerprint();
+        let mut revision_dirty = false;
+        if self.boxes_fingerprint != Some(boxes_fingerprint) || self.boxes_raw.is_none() {
+            // Полная сериализация выполняется только после фактического
+            // изменения структуры boxes, а не на каждом двухсекундном снимке.
+            let key = boxes_revision(catalog)?;
             let (boxes, targets) = live_boxes(catalog)?;
             let boxes_json = serde_json::to_string(&boxes).map_err(|error| {
                 CatalogError::new(format!("сериализация live-привязок: {error}"))
             })?;
             let raw = RawValue::from_string(boxes_json)
                 .map_err(|error| CatalogError::new(format!("кэш live-привязок: {error}")))?;
+            let raw: Arc<RawValue> = Arc::from(raw);
             let boxes_state = revision_after_boxes(raw.get().as_bytes());
             self.boxes_revision = format!("{key:016x}");
-            self.boxes_raw = Some(Arc::from(raw));
+            self.boxes_raw = Some(raw);
             self.boxes_state = boxes_state;
             self.targets = targets;
             self.boxes_key = Some(key);
+            self.boxes_fingerprint = Some(boxes_fingerprint);
+            self.boxes_generation = self.boxes_generation.wrapping_add(1);
+            revision_dirty = true;
         }
-        let groups = live_groups(catalog, active_groups, areas);
-        let groups_bytes = serde_json::to_vec(&groups)
-            .map_err(|error| CatalogError::new(format!("сериализация live-групп: {error}")))?;
-        let revision = revision_with_groups(self.boxes_state, &groups_bytes);
+        let groups_fingerprint =
+            live_groups_fingerprint(catalog, active_groups, areas, boxes_fingerprint);
+        if self.groups_fingerprint != Some(groups_fingerprint) || self.groups.is_none() {
+            let groups = live_groups(catalog, active_groups, areas);
+            let groups_bytes = serde_json::to_vec(&groups)
+                .map_err(|error| CatalogError::new(format!("сериализация live-групп: {error}")))?;
+            self.groups = Some(Arc::from(groups));
+            self.groups_bytes = groups_bytes;
+            self.groups_fingerprint = Some(groups_fingerprint);
+            self.groups_generation = self.groups_generation.wrapping_add(1);
+            revision_dirty = true;
+        }
+        if revision_dirty || self.revision.len() != 16 {
+            self.revision = revision_with_groups(self.boxes_state, &self.groups_bytes);
+        }
         let dns_services = r2o_live_dns_services(catalog, dns_services, dns_live, dns_tasks);
         Ok(LiveSnapshotPayload {
             linked: true,
             link_note: "",
             catalog_at: catalog_path.to_string_lossy().into_owned(),
             boxes: Arc::clone(self.boxes_raw.as_ref().expect("boxes cache initialized")),
-            groups,
+            groups: Arc::clone(self.groups.as_ref().expect("groups cache initialized")),
             searches,
-            measurements,
+            measurements: Arc::from(measurements),
             autopick: discovery_status.autopick,
             targets: self.targets,
             confirms: discovery_status.confirms,
             probes_used: discovery_status.probes_used,
             client_unfit: discovery_status.client_unfit,
-            dns_services,
+            dns_services: Arc::from(dns_services),
             recipes,
             dns_source_status: dns_source_status.to_owned(),
             boxes_revision: self.boxes_revision.clone(),
-            revision,
+            revision: self.revision.clone(),
         })
     }
 }
@@ -1825,6 +1925,16 @@ pub struct SnapshotWriter {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
+fn snapshot_digest(bytes: &[u8]) -> (u64, usize) {
+    (fnv_update(FNV_OFFSET, bytes), bytes.len())
+}
+
+fn touch_live_file(path: &Path) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    let times = fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+    file.set_times(times)
+}
+
 impl SnapshotWriter {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let (wake, receiver) = mpsc::sync_channel(1);
@@ -1833,7 +1943,9 @@ impl SnapshotWriter {
         let worker = std::thread::Builder::new()
             .name("r2o-live".into())
             .spawn(move || {
-                let mut written_boxes_revision: Option<String> = None;
+                let mut written_revision: Option<String> = None;
+                let mut written_status: Option<(u64, usize)> = None;
+                let mut written_legacy: Option<(u64, usize)> = None;
                 while receiver.recv().is_ok() {
                     let snapshot = queue.lock().unwrap().take();
                     let Some(snapshot) = snapshot else { continue };
@@ -1847,10 +1959,14 @@ impl SnapshotWriter {
                             let catalog_path = split_catalog_path(&path);
                             let status_path = split_status_path(&path);
                             let result = (|| -> Result<(), CatalogError> {
-                                if written_boxes_revision.as_deref()
-                                    != Some(payload.boxes_revision.as_str())
-                                    || !catalog_path.is_file()
-                                {
+                                // Каталог переписывается при смене полной
+                                // ревизии (boxes+groups), а не только boxes:
+                                // иначе поле revision в статическом файле
+                                // расходится со статусом после смены групп.
+                                let catalog_rewritten = written_revision.as_deref()
+                                    != Some(payload.revision.as_str())
+                                    || !catalog_path.is_file();
+                                if catalog_rewritten {
                                     let bytes = serde_json::to_vec(&payload.catalog_file())
                                         .map_err(|error| {
                                             CatalogError::new(format!(
@@ -1858,23 +1974,53 @@ impl SnapshotWriter {
                                             ))
                                         })?;
                                     write_bytes_atomic(&catalog_path, &bytes)?;
-                                    written_boxes_revision = Some(payload.boxes_revision.clone());
+                                    written_revision = Some(payload.revision.clone());
                                 }
+
+                                let status_bytes = serde_json::to_vec(&payload.status_file())
+                                    .map_err(|error| {
+                                        CatalogError::new(format!(
+                                            "сериализация live-статуса: {error}"
+                                        ))
+                                    })?;
+                                let status_digest = snapshot_digest(&status_bytes);
+                                let mut status_unchanged =
+                                    written_status == Some(status_digest) && status_path.is_file();
+                                if status_unchanged && touch_live_file(&status_path).is_err() {
+                                    status_unchanged = false;
+                                }
+                                if !status_unchanged {
+                                    write_bytes_atomic(&status_path, &status_bytes)?;
+                                    written_status = Some(status_digest);
+                                }
+
+                                // Если статус и каталог не изменились, полный
+                                // legacy-снимок не пересобираем и не пишем:
+                                // обновляем только mtime для старых клиентов.
+                                if !catalog_rewritten
+                                    && status_unchanged
+                                    && written_legacy.is_some()
+                                    && path.is_file()
+                                    && touch_live_file(&path).is_ok()
+                                {
+                                    return Ok(());
+                                }
+
                                 let bytes =
                                     serde_json::to_vec(payload.as_ref()).map_err(|error| {
                                         CatalogError::new(format!(
                                             "сериализация live-снимка: {error}"
                                         ))
                                     })?;
+                                let legacy_digest = snapshot_digest(&bytes);
+                                if written_legacy == Some(legacy_digest)
+                                    && path.is_file()
+                                    && touch_live_file(&path).is_ok()
+                                {
+                                    return Ok(());
+                                }
                                 write_bytes_atomic(&path, &bytes)?;
-                                let bytes = serde_json::to_vec(&payload.status_file()).map_err(
-                                    |error| {
-                                        CatalogError::new(format!(
-                                            "сериализация live-статуса: {error}"
-                                        ))
-                                    },
-                                )?;
-                                write_bytes_atomic(&status_path, &bytes)?;
+                                written_legacy = Some(legacy_digest);
                                 Ok(())
                             })();
                             if let Err(error) = result {
@@ -2043,7 +2189,9 @@ fn signal_human(kind: &str, volume: i32, ttl: u8, ttl_delta: i32, tos: u8, ipid:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{Binding, BoxRecord, DomainState, Fingerprint, Plan, Signal};
+    use crate::catalog::{
+        Binding, BoxRecord, DomainGroup, DomainState, Fingerprint, GroupKey, Plan, Signal,
+    };
 
     fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
         ExperienceSnapshot::capture(outcomes, now).into_json(catalog)
@@ -4913,13 +5061,21 @@ mod tests {
         cache: &mut super::LiveSnapshotCache,
         catalog: &Catalog,
     ) -> super::LiveSnapshotPayload {
+        build_split_payload_for(cache, catalog, &HashSet::new())
+    }
+
+    fn build_split_payload_for(
+        cache: &mut super::LiveSnapshotCache,
+        catalog: &Catalog,
+        active_groups: &HashSet<LiveGroupKey>,
+    ) -> super::LiveSnapshotPayload {
         cache
             .snapshot_payload(
                 catalog,
                 Path::new("/state/catalog.json"),
-                &HashSet::new(),
+                active_groups,
                 vec![json!({"target": "search.example"})],
-                json!({"active": 0}),
+                serde_json::value::to_raw_value(&json!({"active": 0})).unwrap(),
                 DiscoveryStatus {
                     confirms: 3,
                     probes_used: 1,
@@ -4941,10 +5097,15 @@ mod tests {
         let catalog = split_test_catalog("example.com");
         let mut cache = super::LiveSnapshotCache::default();
         let first = build_split_payload(&mut cache, &catalog);
+        assert_eq!(cache.boxes_generation(), 1);
+        assert_eq!(cache.groups_generation(), 1);
         let second = build_split_payload(&mut cache, &catalog);
         assert_eq!(first.revision, second.revision);
         assert_eq!(first.boxes_revision, second.boxes_revision);
         assert!(Arc::ptr_eq(&first.boxes, &second.boxes));
+        assert!(Arc::ptr_eq(&first.groups, &second.groups));
+        assert_eq!(cache.boxes_generation(), 1);
+        assert_eq!(cache.groups_generation(), 1);
         assert_eq!(first.revision.len(), 16);
         assert_eq!(first.targets, 1);
 
@@ -4988,11 +5149,21 @@ mod tests {
         assert_ne!(third.revision, first.revision);
         assert_ne!(third.boxes_revision, first.boxes_revision);
         assert!(!Arc::ptr_eq(&third.boxes, &first.boxes));
+        assert_eq!(cache.boxes_generation(), 2);
+        assert_eq!(cache.groups_generation(), 2);
         let value: Value = serde_json::from_slice(&serde_json::to_vec(&third).unwrap()).unwrap();
         assert_eq!(
             value["boxes"][0]["bindings"][0]["target"],
             "changed.example"
         );
+
+        // Изменение структурного поля привязки тоже инвалидирует кэш.
+        let mut edited = changed.clone();
+        edited.boxes[0].bindings[0].target = "edited.example".into();
+        let fourth = build_split_payload(&mut cache, &edited);
+        assert_ne!(fourth.revision, third.revision);
+        assert_ne!(fourth.boxes_revision, third.boxes_revision);
+        assert_eq!(cache.boxes_generation(), 3);
     }
 
     #[test]
@@ -5039,6 +5210,98 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 3);
 
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(status_path).unwrap();
+        std::fs::remove_file(catalog_path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn snapshot_writer_refreshes_catalog_revision_when_groups_change() {
+        let directory = std::env::temp_dir().join(format!(
+            "r2o-live-groups-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("live4.json");
+        let status_path = super::split_status_path(&path);
+        let catalog_path = super::split_catalog_path(&path);
+        let mut catalog = split_test_catalog("example.com");
+        let group = DomainGroup {
+            suffix: "example.com".into(),
+            plan_id: "plan-1".into(),
+            key: GroupKey {
+                transport: 6,
+                family: 4,
+                shape: 1,
+                ..GroupKey::default()
+            },
+            evidence_count: 1,
+            ..DomainGroup::default()
+        };
+        let active_key = LiveGroupKey::from(&group);
+        catalog.domain_state = Some(DomainState {
+            groups: vec![group],
+            ..DomainState::default()
+        });
+        let mut cache = super::LiveSnapshotCache::default();
+        let first = build_split_payload_for(&mut cache, &catalog, &HashSet::new());
+        let first_revision = first.revision.clone();
+        let boxes_revision = first.boxes_revision.clone();
+        assert_ne!(
+            first_revision,
+            build_split_payload_for(
+                &mut super::LiveSnapshotCache::default(),
+                &catalog,
+                &HashSet::from([active_key.clone()])
+            )
+            .revision
+        );
+
+        let writer = super::SnapshotWriter::new(path.clone()).unwrap();
+        writer.publish_payload(first).unwrap();
+        let wait_for = |predicate: &dyn Fn(&str, &str) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                let catalog = std::fs::read_to_string(&catalog_path).unwrap_or_default();
+                let status = std::fs::read_to_string(&status_path).unwrap_or_default();
+                if predicate(&catalog, &status) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("live-снимок не опубликован вовремя");
+        };
+        wait_for(&|catalog, status| {
+            catalog.contains(&format!("\"revision\":\"{first_revision}\""))
+                && status.contains(&format!("\"revision\":\"{first_revision}\""))
+        });
+
+        let second = build_split_payload_for(&mut cache, &catalog, &HashSet::from([active_key]));
+        let second_revision = second.revision.clone();
+        assert_ne!(second_revision, first_revision);
+        assert_eq!(second.boxes_revision, boxes_revision);
+        writer.publish_payload(second).unwrap();
+        wait_for(&|catalog, status| {
+            catalog.contains(&format!("\"revision\":\"{second_revision}\""))
+                && status.contains(&format!("\"revision\":\"{second_revision}\""))
+        });
+        drop(writer);
+
+        let catalog_file: Value =
+            serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+        let status: Value = serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(catalog_file["revision"], second_revision);
+        assert_eq!(status["revision"], second_revision);
+        assert_eq!(catalog_file["boxes_revision"], boxes_revision);
+        assert_eq!(
+            catalog_file["boxes"][0]["bindings"][0]["target"],
+            "example.com"
+        );
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(status_path).unwrap();
         std::fs::remove_file(catalog_path).unwrap();
