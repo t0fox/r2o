@@ -389,11 +389,9 @@ fn read_name(message: &[u8], offset: &mut usize) -> Result<String, DnsError> {
         if label_count > 0 {
             name.push('.');
         }
-        name.extend(
-            label
-                .bytes()
-                .map(|byte| char::from(byte.to_ascii_lowercase())),
-        );
+        let label_start = name.len();
+        name.push_str(label);
+        name[label_start..].make_ascii_lowercase();
         label_count += 1;
         position = label_end;
     }
@@ -422,6 +420,49 @@ mod tests {
             wire.extend_from_slice(value);
         }
         wire
+    }
+
+    #[test]
+    fn read_name_сохраняет_utf8_и_нижний_регистр_ascii() {
+        let mut wire = vec![3];
+        wire.extend_from_slice(b"WWW");
+        let utf8 = "тест".as_bytes();
+        wire.push(utf8.len() as u8);
+        wire.extend_from_slice(utf8);
+        wire.push(0);
+        let mut offset = 0;
+        assert_eq!(read_name(&wire, &mut offset).unwrap(), "www.тест");
+        assert_eq!(offset, wire.len());
+    }
+
+    #[test]
+    fn read_name_проверяет_предел_длины_dns() {
+        fn name_wire_bytes(labels: &[&[u8]]) -> Vec<u8> {
+            let mut wire = Vec::new();
+            for label in labels {
+                wire.push(label.len() as u8);
+                wire.extend_from_slice(label);
+            }
+            wire.push(0);
+            wire
+        }
+        let max_label = vec![b'A'; 63];
+        let last_label = vec![b'B'; 61];
+        let valid = name_wire_bytes(&[&max_label, &max_label, &max_label, &last_label]);
+        let mut offset = 0;
+        let name = read_name(&valid, &mut offset).unwrap();
+        assert_eq!(name.len(), 253);
+        assert_eq!(offset, valid.len());
+        assert!(name.bytes().all(|byte| !byte.is_ascii_uppercase()));
+
+        let too_long = name_wire_bytes(&[&max_label, &max_label, &max_label, &max_label]);
+        let mut offset = 0;
+        assert_eq!(read_name(&too_long, &mut offset), Err(DnsError::Malformed));
+
+        let too_long_label = vec![b'a'; 64];
+        let invalid = name_wire_bytes(&[&too_long_label]);
+        let mut offset = 0;
+        assert_eq!(read_name(&invalid, &mut offset), Err(DnsError::Malformed));
     }
 
     #[test]

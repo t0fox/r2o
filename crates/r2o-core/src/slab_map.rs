@@ -29,20 +29,16 @@ struct IndexEntry {
 
 enum Slot<V> {
     Occupied { generation: u32, value: V },
-    Vacant { generation: u32, next: usize },
+    Vacant { next: usize },
 }
 
-impl<V> Slot<V> {
-    fn generation(&self) -> u32 {
-        match self {
-            Self::Occupied { generation, .. } | Self::Vacant { generation, .. } => *generation,
+fn next_generation(counter: &mut u32) -> u32 {
+    loop {
+        *counter = counter.wrapping_add(1);
+        if *counter != 0 {
+            return *counter;
         }
     }
-}
-
-fn next_generation(generation: u32) -> u32 {
-    let next = generation.wrapping_add(1);
-    if next == 0 { 1 } else { next }
 }
 
 /// Вспомогательная ошибка нехватки памяти для вычислений размеров.
@@ -58,7 +54,8 @@ pub struct SlabMap<K, V> {
     index: HashMap<K, IndexEntry>,
     slots: Vec<Slot<V>>,
     free: Option<usize>,
-    len: usize,
+    len: u32,
+    generation_counter: u32,
 }
 
 impl<K, V> Default for SlabMap<K, V> {
@@ -68,6 +65,7 @@ impl<K, V> Default for SlabMap<K, V> {
             slots: Vec::new(),
             free: None,
             len: 0,
+            generation_counter: 0,
         }
     }
 }
@@ -81,7 +79,7 @@ where
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -124,10 +122,14 @@ where
         }
         let len = self.slots.len();
         let wanted = len.checked_add(additional).ok_or_else(oom)?;
+        if wanted > u32::MAX as usize {
+            return Err(oom());
+        }
         // Плавный рост снижает пиковую копию при массовом создании потоков.
         let target = wanted
             .max(INITIAL_SLOT_GROWTH)
-            .max(len.saturating_add(len / 3).saturating_add(1));
+            .max(len.saturating_add(len / 3).saturating_add(1))
+            .min(u32::MAX as usize);
         self.slots.try_reserve_exact(target.saturating_sub(len))?;
         Ok(())
     }
@@ -137,18 +139,54 @@ where
         if additional == 0 {
             return Ok(());
         }
-        let needed = self.len.checked_add(additional).ok_or_else(oom)?;
+        let len = self.len as usize;
+        let needed = len.checked_add(additional).ok_or_else(oom)?;
+        if needed > u32::MAX as usize {
+            return Err(oom());
+        }
         let index_additional = needed.saturating_sub(self.index.len());
         if index_additional != 0 {
             self.index.try_reserve(index_additional)?;
         }
         // Свободные слоты переиспользуются; новый слот нужен только при их нехватке.
-        let free_slots = self.slots.len().saturating_sub(self.len);
+        let free_slots = self.slots.len().saturating_sub(len);
         let need_new_slots = additional.saturating_sub(free_slots);
         if need_new_slots != 0 {
             self.try_grow_slots(need_new_slots)?;
         }
         Ok(())
+    }
+
+    fn allocate_slot(&mut self, value: V) -> (u32, u32) {
+        let generation = next_generation(&mut self.generation_counter);
+        if let Some(index) = self.free.take() {
+            let vacant = mem::replace(&mut self.slots[index], Slot::Vacant { next: usize::MAX });
+            match vacant {
+                Slot::Vacant { next } => {
+                    self.free = if next == usize::MAX { None } else { Some(next) };
+                    self.slots[index] = Slot::Occupied { generation, value };
+                    (index as u32, generation)
+                }
+                Slot::Occupied {
+                    generation: old_generation,
+                    value: old,
+                } => {
+                    self.slots[index] = Slot::Occupied {
+                        generation: old_generation,
+                        value: old,
+                    };
+                    self.free = Some(index);
+                    panic!("список свободных слотов повреждён");
+                }
+            }
+        } else {
+            let index = self.slots.len();
+            if index > u32::MAX as usize {
+                panic!("переполнение слотов таблицы");
+            }
+            self.slots.push(Slot::Occupied { generation, value });
+            (index as u32, generation)
+        }
     }
 
     fn slot_value(&self, entry: IndexEntry) -> Option<&V> {
@@ -225,45 +263,12 @@ where
             }
             // Устаревшая запись индекса не должна мешать новой вставке.
             self.index.remove(&key);
+            self.len = self.len.saturating_sub(1);
         }
         self.try_reserve(1)?;
-        let (slot, generation) = if let Some(index) = self.free.take() {
-            let vacant = mem::replace(
-                &mut self.slots[index],
-                Slot::Vacant {
-                    generation: 0,
-                    next: usize::MAX,
-                },
-            );
-            match vacant {
-                Slot::Vacant { generation, next } => {
-                    self.free = if next == usize::MAX { None } else { Some(next) };
-                    let generation = next_generation(generation);
-                    self.slots[index] = Slot::Occupied { generation, value };
-                    (index as u32, generation)
-                }
-                Slot::Occupied {
-                    generation,
-                    value: old,
-                } => {
-                    self.slots[index] = Slot::Occupied {
-                        generation,
-                        value: old,
-                    };
-                    return Err(oom());
-                }
-            }
-        } else {
-            let index = self.slots.len();
-            if index > u32::MAX as usize {
-                return Err(oom());
-            }
-            let generation = 1;
-            self.slots.push(Slot::Occupied { generation, value });
-            (index as u32, generation)
-        };
+        let (slot, generation) = self.allocate_slot(value);
         self.index.insert(key, IndexEntry { slot, generation });
-        self.len += 1;
+        self.len = self.len.saturating_add(1);
         Ok(None)
     }
 
@@ -278,72 +283,43 @@ where
     where
         F: FnOnce() -> V,
     {
-        let mut entry = self
+        let entry = self
             .index
             .get(&key)
             .copied()
             .filter(|entry| self.slot_value(*entry).is_some());
-        if entry.is_none() {
-            if self.index.contains_key(&key) {
-                self.index.remove(&key);
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                if self.index.contains_key(&key) {
+                    self.index.remove(&key);
+                    self.len = self.len.saturating_sub(1);
+                }
+                self.try_reserve(1)
+                    .expect("не удалось зарезервировать слот таблицы");
+                let value = make();
+                let (slot, generation) = self.allocate_slot(value);
+                let new_entry = IndexEntry { slot, generation };
+                self.index.insert(key, new_entry);
+                self.len = self.len.saturating_add(1);
+                new_entry
             }
-            self.try_reserve(1)
-                .expect("не удалось зарезервировать слот таблицы");
-            let value = make();
-            let (slot, generation) = if let Some(index) = self.free.take() {
-                let vacant = mem::replace(
-                    &mut self.slots[index],
-                    Slot::Vacant {
-                        generation: 0,
-                        next: usize::MAX,
-                    },
-                );
-                match vacant {
-                    Slot::Vacant { generation, next } => {
-                        self.free = if next == usize::MAX { None } else { Some(next) };
-                        let generation = next_generation(generation);
-                        self.slots[index] = Slot::Occupied { generation, value };
-                        (index as u32, generation)
-                    }
-                    Slot::Occupied {
-                        generation,
-                        value: old,
-                    } => {
-                        self.slots[index] = Slot::Occupied {
-                            generation,
-                            value: old,
-                        };
-                        panic!("список свободных слотов повреждён");
-                    }
-                }
-            } else {
-                let index = self.slots.len();
-                if index > u32::MAX as usize {
-                    panic!("переполнение слотов таблицы");
-                }
-                let generation = 1;
-                self.slots.push(Slot::Occupied { generation, value });
-                (index as u32, generation)
-            };
-            let new_entry = IndexEntry { slot, generation };
-            self.index.insert(key, new_entry);
-            self.len += 1;
-            entry = Some(new_entry);
-        }
-        self.slot_value_mut(entry.expect("слот только что создан"))
-            .expect("занятый слот доступен")
+        };
+        self.slot_value_mut(entry).expect("занятый слот доступен")
     }
 
     fn release_slot(&mut self, entry: IndexEntry) -> Option<V> {
         let slot = self.slots.get_mut(entry.slot as usize)?;
-        if slot.generation() != entry.generation {
+        let matches = matches!(
+            slot,
+            Slot::Occupied { generation, .. } if *generation == entry.generation
+        );
+        if !matches {
             return None;
         }
-        let generation = next_generation(entry.generation);
         let old = mem::replace(
             slot,
             Slot::Vacant {
-                generation,
                 next: self.free.unwrap_or(usize::MAX),
             },
         );
@@ -368,9 +344,7 @@ where
         self.index.clear();
         self.free = None;
         for index in 0..self.slots.len() {
-            let generation = next_generation(self.slots[index].generation());
             self.slots[index] = Slot::Vacant {
-                generation,
                 next: self.free.unwrap_or(usize::MAX),
             };
             self.free = Some(index);
@@ -387,6 +361,7 @@ where
             slots,
             free,
             len,
+            generation_counter: _,
         } = self;
         index.retain(|key, entry| {
             let Some(slot) = slots.get_mut(entry.slot as usize) else {
@@ -401,9 +376,7 @@ where
             if keep(key, value) {
                 return true;
             }
-            let generation = next_generation(*generation);
             *slot = Slot::Vacant {
-                generation,
                 next: free.unwrap_or(usize::MAX),
             };
             *free = Some(entry.slot as usize);
@@ -440,20 +413,23 @@ where
     /// значения получают новые поколения, поэтому старые токены становятся
     /// недействительными.
     pub fn try_compact(&mut self, min_capacity: usize) -> bool {
-        if self.len > u32::MAX as usize {
-            return false;
-        }
-        let target = min_capacity.max(self.len);
-        if self.len == 0 && target == 0 {
+        let len_usize = self.len as usize;
+        if len_usize == 0 && min_capacity == 0 {
             self.index = HashMap::new();
             self.slots = Vec::new();
             self.free = None;
+            // Счётчик поколений не сбрасывается: иначе после сжатия пустой
+            // таблицы старые токены совпали бы с первыми новыми слотами.
             return true;
+        }
+        let target = min_capacity.max(len_usize);
+        if target > u32::MAX as usize {
+            return false;
         }
         if self.slots.capacity() <= target
             && self.index.capacity() <= target
             && self.free.is_none()
-            && self.slots.len() == self.len
+            && self.slots.len() == len_usize
         {
             return true;
         }
@@ -470,22 +446,21 @@ where
             slots,
             free,
             len,
+            generation_counter,
         } = self;
         for (key, entry) in index.drain() {
             let Some(slot) = slots.get_mut(entry.slot as usize) else {
                 continue;
             };
-            if slot.generation() != entry.generation {
+            let matches = matches!(
+                slot,
+                Slot::Occupied { generation, .. } if *generation == entry.generation
+            );
+            if !matches {
                 continue;
             }
-            let generation = next_generation(entry.generation);
-            let old = mem::replace(
-                slot,
-                Slot::Vacant {
-                    generation,
-                    next: usize::MAX,
-                },
-            );
+            let generation = next_generation(generation_counter);
+            let old = mem::replace(slot, Slot::Vacant { next: usize::MAX });
             let Slot::Occupied { value, .. } = old else {
                 continue;
             };
@@ -499,10 +474,11 @@ where
                 },
             );
         }
+        let new_len = new_index.len() as u32;
         *index = new_index;
         *slots = new_slots;
         *free = None;
-        *len = index.len();
+        *len = new_len;
         true
     }
 
@@ -577,6 +553,55 @@ mod tests {
         map.insert(2_u32, "two");
         assert_eq!(map.get(&2), Some(&"two"));
         assert_eq!(map.get_by_token(token), None);
+    }
+
+    #[test]
+    fn очистка_сжатие_и_повторное_заполнение_не_возвращают_устаревшие_токены() {
+        let mut map = SlabMap::new();
+        map.insert(1_u32, "one");
+        let token_before_clear = map.token_for(&1).expect("токен");
+        map.clear();
+        assert!(map.try_compact(0));
+        map.insert(2_u32, "two");
+        assert_eq!(
+            map.get_by_token(token_before_clear),
+            None,
+            "первый слот после сжатия пустой таблицы не должен совпасть со старым токеном"
+        );
+
+        let mut map = SlabMap::new();
+        for key in 0..64_u32 {
+            map.insert(key, key * 3);
+        }
+        for key in (0..64_u32).step_by(2) {
+            map.remove(&key);
+        }
+        let stale: Vec<_> = map.keys().filter_map(|key| map.token_for(key)).collect();
+        assert!(map.try_compact(8));
+        for token in &stale {
+            assert_eq!(map.get_by_token(*token), None);
+        }
+        let after_compact: Vec<_> = map.keys().filter_map(|key| map.token_for(key)).collect();
+        assert!(map.try_compact(16));
+        for token in &after_compact {
+            assert_eq!(map.get_by_token(*token), None);
+        }
+
+        // Повторные сжатия с перемещением и добавлением значений не должны
+        // делать валидным какой-либо ранее выданный токен для другого слота.
+        let mut live = Vec::new();
+        for round in 0..32_u32 {
+            let key = 1000 + round;
+            map.insert(key, key * 5);
+            live.extend(map.keys().filter_map(|key| map.token_for(key)));
+            assert!(map.try_compact(8));
+            for token in &live {
+                assert_eq!(map.get_by_token(*token), None);
+            }
+            live.clear();
+            map.clear();
+            assert!(map.try_compact(0));
+        }
     }
 
     #[test]

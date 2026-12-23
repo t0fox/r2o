@@ -2543,6 +2543,7 @@ mod app {
                         })
                     });
                 }
+                name_plans.maintain_plan_defs();
                 udp_sessions.expire(now);
                 let mut maintenance_budget = MaintenanceBudget::new(4);
                 tcp_sessions.maintain(now, &mut maintenance_budget);

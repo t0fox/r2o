@@ -47,6 +47,30 @@ fn r2o_set<K>() -> R2oSet<K> {
     R2oSet::with_hasher(RandomState::new())
 }
 
+#[cfg(test)]
+thread_local! {
+    static R2O_FAIL_RESERVE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn r2o_try_reserve<K: Eq + Hash, V>(map: &mut R2oMap<K, V>, additional: usize) -> bool {
+    #[cfg(test)]
+    {
+        let fail = R2O_FAIL_RESERVE_CALLS.with(|remaining| {
+            let value = remaining.get();
+            if value != 0 {
+                remaining.set(value - 1);
+                true
+            } else {
+                false
+            }
+        });
+        if fail {
+            return false;
+        }
+    }
+    map.try_reserve(additional).is_ok()
+}
+
 fn count_add<K: Eq + Hash>(map: &mut R2oMap<K, u32>, key: K) {
     *map.entry(key).or_insert(0) += 1;
 }
@@ -228,11 +252,16 @@ struct PlanDefEntry {
     hash: u64,
     wire: Box<[u8]>,
     plan: Arc<Plan>,
+    reclaim_pending: bool,
 }
 
-/// Предел отложенных проверок освобождения. При переполнении выполняется
-/// редкий полный обход только оставшихся определений.
+/// Предел очереди быстрых отложенных проверок освобождения.
 const MAX_DEFERRED_PLAN_RELEASES: usize = 256;
+/// Ограничение проверок за один вызов; очередь не обходится целиком.
+const MAX_DEFERRED_CHECKS_PER_FLUSH: usize = 256;
+const MAX_DEFERRED_CHECKS_PER_PARSE: usize = 16;
+const MAX_DEFERRED_CHECKS_PER_MAINTAIN: usize = 64;
+const MAX_DEFERRED_SWEEP_KEYS_PER_MAINTAIN: usize = 64;
 
 /// Кэш общих разобранных планов. Кроме арки хранит исходные wire-байты:
 /// хеш служит только быстрым отбором кандидата, а совпадение содержимого
@@ -245,6 +274,11 @@ struct PlanDefs {
     /// ещё кем-то удерживались. Проверяются повторно без влияния на счётчик
     /// сильных ссылок: временный владелец не должен навсегда оставлять план.
     deferred: VecDeque<Weak<Plan>>,
+    deferred_ids: R2oSet<usize>,
+    /// При переполнении быстрой очереди ключи попадают в фоновый обход,
+    /// который ограниченно проверяет записи с признаком `reclaim_pending`.
+    sweep_keys: VecDeque<[u8; 16]>,
+    sweep_key_set: R2oSet<[u8; 16]>,
 }
 
 impl PlanDefs {
@@ -270,6 +304,9 @@ impl PlanDefs {
     fn clear(&mut self) {
         self.by_id.clear();
         self.deferred.clear();
+        self.deferred_ids.clear();
+        self.sweep_keys.clear();
+        self.sweep_key_set.clear();
         self.len = 0;
     }
 
@@ -284,6 +321,7 @@ impl PlanDefs {
             hash,
             wire: wire.into(),
             plan,
+            reclaim_pending: false,
         };
         match self.by_id.get_mut(&id) {
             Some(entries) => entries.push(entry),
@@ -316,56 +354,132 @@ impl PlanDefs {
 
     /// Удаляет запись, если кроме кэша на план больше никто не ссылается.
     /// Вызывается точечно после снятия или замены привязки, без полного обхода.
-    /// Если временный владелец ещё держит Arc, запись попадёт в отложенную
-    /// проверку и будет освобождена после исчезновения лишней ссылки.
+    /// Если временный владелец ещё держит Arc, запись помечается для быстрой
+    /// или фоновой проверки и освобождается после исчезновения лишней ссылки.
     fn release_if_unused(&mut self, plan: &Arc<Plan>) {
         let count = Arc::strong_count(plan);
+        if count <= 1 {
+            return;
+        }
         if count == 2 {
             self.remove_plan(plan);
             return;
         }
-        if count > 2 {
-            if self.deferred.len() >= MAX_DEFERRED_PLAN_RELEASES {
-                self.flush_deferred();
-                if self.deferred.len() >= MAX_DEFERRED_PLAN_RELEASES {
-                    self.retain_cache_only();
-                    self.deferred.clear();
-                }
-            }
+        if !self.mark_reclaim_pending(plan) {
+            return;
+        }
+        let id = Arc::as_ptr(plan) as usize;
+        if self.deferred_ids.contains(&id) {
+            return;
+        }
+        if self.deferred.len() < MAX_DEFERRED_PLAN_RELEASES {
+            self.deferred_ids.insert(id);
             self.deferred.push_back(Arc::downgrade(plan));
+            return;
+        }
+        // Очередь заполнена временными владельцами: не очищаем её и не
+        // теряем новый план, а ставим ключ на ограниченный фоновый обход.
+        let key = plan.id;
+        if self.sweep_key_set.insert(key) {
+            self.sweep_keys.push_back(key);
         }
     }
 
-    /// Повторно освобождает определения, чьи временные владельцы уже ушли.
+    fn mark_reclaim_pending(&mut self, plan: &Arc<Plan>) -> bool {
+        let Some(entries) = self.by_id.get_mut(&plan.id) else {
+            return false;
+        };
+        let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| Arc::ptr_eq(&entry.plan, plan))
+        else {
+            return false;
+        };
+        entry.reclaim_pending = true;
+        true
+    }
+
+    fn contains_plan(&self, plan: &Arc<Plan>) -> bool {
+        self.by_id
+            .get(&plan.id)
+            .is_some_and(|entries| entries.iter().any(|entry| Arc::ptr_eq(&entry.plan, plan)))
+    }
+
+    /// Повторно освобождает ограниченное число определений из быстрой
+    /// очереди, не создавая промежуточную коллекцию.
     fn flush_deferred(&mut self) {
-        if self.deferred.is_empty() {
-            return;
-        }
-        let mut pending = VecDeque::with_capacity(self.deferred.len());
-        while let Some(weak) = self.deferred.pop_front() {
+        self.flush_deferred_bounded(MAX_DEFERRED_CHECKS_PER_FLUSH);
+    }
+
+    fn flush_deferred_bounded(&mut self, limit: usize) -> usize {
+        let checks = limit.min(self.deferred.len());
+        for _ in 0..checks {
+            let Some(weak) = self.deferred.pop_front() else {
+                break;
+            };
+            let id = weak.as_ptr() as usize;
             let Some(plan) = weak.upgrade() else {
+                self.deferred_ids.remove(&id);
                 continue;
             };
+            if !self.contains_plan(&plan) {
+                self.deferred_ids.remove(&id);
+                continue;
+            }
             // Осталась только ссылка кэша и локальная ссылка от upgrade.
             if Arc::strong_count(&plan) == 2 {
                 self.remove_plan(&plan);
+                self.deferred_ids.remove(&id);
             } else {
-                pending.push_back(weak);
+                self.deferred.push_back(weak);
             }
         }
-        self.deferred = pending;
+        checks
     }
 
-    /// Редкий аварийный обход при переполнении очереди отложенных проверок:
-    /// удаляет только записи, на которые никто, кроме кэша, не ссылается.
-    fn retain_cache_only(&mut self) {
-        let mut len = 0usize;
-        self.by_id.retain(|_, entries| {
-            entries.retain(|entry| Arc::strong_count(&entry.plan) > 1);
-            len += entries.len();
-            !entries.is_empty()
-        });
-        self.len = len;
+    /// Ограниченно проверяет ключи, вытесненные из быстрой очереди при
+    /// переполнении. Полные обходы таблицы здесь не выполняются.
+    fn sweep_pending_bounded(&mut self, limit: usize) -> usize {
+        let checks = limit.min(self.sweep_keys.len());
+        for _ in 0..checks {
+            let Some(key) = self.sweep_keys.pop_front() else {
+                break;
+            };
+            let mut still_pending = false;
+            let mut removed = 0usize;
+            let mut empty = false;
+            if let Some(entries) = self.by_id.get_mut(&key) {
+                entries.retain(|entry| {
+                    if !entry.reclaim_pending {
+                        return true;
+                    }
+                    if Arc::strong_count(&entry.plan) == 1 {
+                        removed += 1;
+                        false
+                    } else {
+                        still_pending = true;
+                        true
+                    }
+                });
+                empty = entries.is_empty();
+            }
+            self.len = self.len.saturating_sub(removed);
+            if empty {
+                self.by_id.remove(&key);
+            }
+            if still_pending {
+                self.sweep_keys.push_back(key);
+            } else {
+                self.sweep_key_set.remove(&key);
+            }
+        }
+        checks
+    }
+
+    /// Фоновая ограниченная очистка: вызывается из периодического обслуживания.
+    fn maintain(&mut self) {
+        self.flush_deferred_bounded(MAX_DEFERRED_CHECKS_PER_MAINTAIN);
+        self.sweep_pending_bounded(MAX_DEFERRED_SWEEP_KEYS_PER_MAINTAIN);
     }
 }
 
@@ -683,7 +797,8 @@ impl NamePlans {
     }
 
     fn parse_plan_cached(&mut self, bytes: &[u8]) -> Result<Arc<Plan>, PlanError> {
-        self.plan_defs.flush_deferred();
+        self.plan_defs
+            .flush_deferred_bounded(MAX_DEFERRED_CHECKS_PER_PARSE);
         let key = plan_wire_key(bytes);
         if let Some((id, hash)) = key
             && let Some(plan) = self.plan_defs.get(&id, hash, bytes)
@@ -699,7 +814,11 @@ impl NamePlans {
 
     fn release_plan_ref(&mut self, plan: &Arc<Plan>) {
         self.plan_defs.release_if_unused(plan);
-        self.plan_defs.flush_deferred();
+    }
+
+    /// Ограниченная фоновая очистка неиспользуемых определений планов.
+    pub fn maintain_plan_defs(&mut self) {
+        self.plan_defs.maintain();
     }
 
     fn family_slot(family: u8) -> Option<usize> {
@@ -907,15 +1026,75 @@ impl NamePlans {
         Some(entry)
     }
 
-    fn insert_addr_entry(&mut self, key: AddrPlanKey, entry: InstalledPlan) {
-        if let Some(old) = self.addr_plans.remove(&key) {
-            self.index_addr_remove(&key, &old);
-            self.release_plan_ref(&old.plan);
+    fn reserve_addr_entry(&mut self, key: &AddrPlanKey, plan: &Plan) -> bool {
+        if !self.addr_plans.contains_key(key) && !r2o_try_reserve(&mut self.addr_plans, 1) {
+            return false;
         }
+        if !self.addr_presence.contains_key(&key.address)
+            && !r2o_try_reserve(&mut self.addr_presence, 1)
+        {
+            return false;
+        }
+        let tls = Self::tls_addr_candidate(key.shape, plan);
+        if tls
+            && key.shape < 16
+            && !self.addr_tls_shapes.contains_key(&key.address)
+            && !r2o_try_reserve(&mut self.addr_tls_shapes, 1)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn reserve_probe_entry(&mut self, key: &NameProbeKey, plan: &Plan) -> bool {
+        if !self.probes.contains_key(key) && !r2o_try_reserve(&mut self.probes, 1) {
+            return false;
+        }
+        if key.name.shape == SHAPE_HTTP {
+            let index_key = (key.name.family, key.source_port);
+            if !self.http_probe_ports.contains_key(&index_key)
+                && !r2o_try_reserve(&mut self.http_probe_ports, 1)
+            {
+                return false;
+            }
+        }
+        if key.name.shape != SHAPE_HTTP && plan.stream_input() && key.source_port != 0 {
+            let port_key = (key.name.family, key.source_port);
+            if !self.tls_probe_ports.contains_key(&port_key)
+                && !r2o_try_reserve(&mut self.tls_probe_ports, 1)
+            {
+                return false;
+            }
+            match key.name.host.parse::<SocketAddr>() {
+                Ok(endpoint) => {
+                    let endpoint_key = (key.name.family, key.source_port, endpoint);
+                    if !self.tls_probe_endpoint_ports.contains_key(&endpoint_key)
+                        && !r2o_try_reserve(&mut self.tls_probe_endpoint_ports, 1)
+                    {
+                        return false;
+                    }
+                }
+                Err(_) => {
+                    if !self.tls_probe_generic_ports.contains_key(&port_key)
+                        && !r2o_try_reserve(&mut self.tls_probe_generic_ports, 1)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn insert_addr_entry(&mut self, key: AddrPlanKey, entry: InstalledPlan) {
         let family = key.address.family();
         let tls = Self::tls_addr_candidate(key.shape, &entry.plan);
         let quic = key.shape == SHAPE_QUIC;
-        self.addr_plans.insert(key, entry);
+        let old = self.addr_plans.insert(key, entry);
+        if let Some(old) = old {
+            self.index_addr_remove(&key, &old);
+            self.release_plan_ref(&old.plan);
+        }
         self.index_addr_insert_flags(key, family, tls, quic);
     }
 
@@ -1123,6 +1302,8 @@ impl NamePlans {
 
     pub fn handle(&mut self, frame: &Frame) -> Ack {
         self.plan_defs.flush_deferred();
+        self.plan_defs
+            .sweep_pending_bounded(MAX_DEFERRED_SWEEP_KEYS_PER_MAINTAIN);
         if frame.kind == control::COMMAND_INSTALL_CATALOG_BINDING {
             return self.install_catalog_binding(&frame.body);
         }
@@ -2609,13 +2790,15 @@ impl NamePlans {
             self.revision = self.revision.wrapping_add(1);
             return (true, control::ACK_OK);
         }
-        if !self.plans.contains_key(&key) && !self.make_room_exact() {
-            self.release_plan_ref(&plan);
-            return (false, control::ACK_NO_ROOM);
-        }
-        if self.plans.try_reserve(1).is_err() {
-            self.release_plan_ref(&plan);
-            return (false, control::ACK_NO_ROOM);
+        if !self.plans.contains_key(&key) {
+            if !r2o_try_reserve(&mut self.plans, 1) {
+                self.release_plan_ref(&plan);
+                return (false, control::ACK_NO_ROOM);
+            }
+            if !self.make_room_exact() {
+                self.release_plan_ref(&plan);
+                return (false, control::ACK_NO_ROOM);
+            }
         }
         let generation = self.next_generation();
         let last_used = Cell::new(self.next_plan_clock());
@@ -2755,11 +2938,11 @@ impl NamePlans {
         plan: Arc<Plan>,
         dns_query_len: u16,
     ) -> (bool, u8) {
-        if !self.addr_plans.contains_key(&key) && !self.make_room_exact() {
+        if !self.reserve_addr_entry(&key, &plan) {
             self.release_plan_ref(&plan);
             return (false, control::ACK_NO_ROOM);
         }
-        if self.addr_plans.try_reserve(1).is_err() {
+        if !self.addr_plans.contains_key(&key) && !self.make_room_exact() {
             self.release_plan_ref(&plan);
             return (false, control::ACK_NO_ROOM);
         }
@@ -3103,6 +3286,10 @@ impl NamePlans {
         // D2O `set_name_trial` снимает прежнюю пробную запись того же
         // (name, family, port) и того же транспорта (`probe_transport`).
         let transport = r2o_probe_transport(&plan, shape);
+        if !self.reserve_probe_entry(&key, &plan) {
+            self.release_plan_ref(&plan);
+            return (false, control::ACK_NO_ROOM);
+        }
         let removed: Vec<_> = self
             .probes
             .extract_if(|old, probe| {
@@ -3113,17 +3300,16 @@ impl NamePlans {
                     && r2o_probe_transport(&probe.plan, old.name.shape) == transport
             })
             .collect();
+        if !self.probes.contains_key(&key) && !self.make_room_exact() {
+            for (old_key, old_probe) in removed {
+                self.probes.insert(old_key, old_probe);
+            }
+            self.release_plan_ref(&plan);
+            return (false, control::ACK_NO_ROOM);
+        }
         for (old_key, old_probe) in removed {
             self.index_probe_remove(&old_key, &old_probe);
             self.release_plan_ref(&old_probe.plan);
-        }
-        if !self.probes.contains_key(&key) && !self.make_room_exact() {
-            self.release_plan_ref(&plan);
-            return (false, control::ACK_NO_ROOM);
-        }
-        if self.probes.try_reserve(1).is_err() {
-            self.release_plan_ref(&plan);
-            return (false, control::ACK_NO_ROOM);
         }
         let generation = self.next_generation();
         let last_used = Cell::new(self.next_plan_clock());
@@ -4331,10 +4517,10 @@ impl NamePlans {
             shape,
             port: 0,
         };
-        if !self.addr_plans.contains_key(&key) && !self.make_room_exact() {
+        if !self.reserve_addr_entry(&key, &plan) {
             return false;
         }
-        if self.addr_plans.try_reserve(1).is_err() {
+        if !self.addr_plans.contains_key(&key) && !self.make_room_exact() {
             return false;
         }
         let generation = self.next_generation();
@@ -7166,6 +7352,205 @@ mod tests {
             small.plan_defs.len(),
             small.plan_defs.by_id.values().map(Vec::len).sum::<usize>()
         );
+    }
+
+    #[test]
+    fn plan_defs_deferred_overflow_stress_1024_временных_arc() {
+        let mut defs = super::PlanDefs::default();
+        let mut temporary = Vec::with_capacity(1024);
+        for index in 0..1024_u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&index.to_le_bytes());
+            id[15] = 0x5A;
+            let wire = index.to_be_bytes();
+            let plan = Arc::new(Plan {
+                id,
+                ..Plan::default()
+            });
+            defs.insert(id, u64::from(index) + 1, &wire, Arc::clone(&plan));
+            temporary.push(Arc::clone(&plan));
+            defs.release_if_unused(&plan);
+            assert!(defs.deferred.len() <= super::MAX_DEFERRED_PLAN_RELEASES);
+        }
+        assert_eq!(defs.len(), 1024);
+        assert_eq!(defs.deferred.len(), super::MAX_DEFERRED_PLAN_RELEASES);
+        assert!(!defs.sweep_keys.is_empty());
+
+        temporary.clear();
+        let mut calls = 0_usize;
+        while !defs.is_empty() {
+            defs.maintain();
+            calls += 1;
+            assert!(
+                calls <= 64,
+                "фоновое обслуживание не завершилось: len={}",
+                defs.len()
+            );
+        }
+        assert!(
+            calls > 1,
+            "очистка обязана быть ограниченной по числу проверок"
+        );
+        assert!(defs.by_id.is_empty());
+        assert!(defs.deferred.is_empty());
+        assert!(defs.deferred_ids.is_empty());
+        assert!(defs.sweep_keys.is_empty());
+        assert!(defs.sweep_key_set.is_empty());
+
+        // Повторное освобождение одного временного плана не размножает очередь.
+        let mut dedup = super::PlanDefs::default();
+        let id = [0x91; 16];
+        let plan = Arc::new(Plan {
+            id,
+            ..Plan::default()
+        });
+        dedup.insert(id, 7, b"wire", Arc::clone(&plan));
+        let temporary = Arc::clone(&plan);
+        for _ in 0..8 {
+            dedup.release_if_unused(&plan);
+        }
+        assert_eq!(dedup.deferred.len(), 1);
+        assert_eq!(dedup.deferred_ids.len(), 1);
+        drop(plan);
+        drop(temporary);
+        dedup.maintain();
+        assert!(dedup.is_empty());
+    }
+
+    fn queue_reserve_failures(count: usize) {
+        super::R2O_FAIL_RESERVE_CALLS.with(|remaining| remaining.set(count));
+    }
+
+    #[test]
+    fn ошибка_резервирования_не_теряет_планы_индексы_и_ревизию() {
+        let mut plans = NamePlans::with_capacity(1);
+        assert!(plans.handle(&set_name("old.example")).ok);
+        let old_name_key = NamePlanKey {
+            host: "old.example".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let old_name_ptr = Arc::as_ptr(&plans.plans[&old_name_key].plan);
+        let old_name_generation = plans.plans[&old_name_key].generation;
+        let revision = plans.revision;
+        let name_totals = (
+            plans.tls_candidate_total,
+            plans.http_plan_total,
+            plans.quic_candidate_total,
+        );
+        queue_reserve_failures(1);
+        let ack = plans.handle(&set_name("new.example"));
+        assert!(!ack.ok);
+        assert_eq!(ack.reason, control::ACK_NO_ROOM);
+        assert!(plans.plans.contains_key(&old_name_key));
+        assert_eq!(Arc::as_ptr(&plans.plans[&old_name_key].plan), old_name_ptr);
+        assert_eq!(plans.plans[&old_name_key].generation, old_name_generation);
+        assert_eq!(plans.revision, revision);
+        assert_eq!(
+            (
+                plans.tls_candidate_total,
+                plans.http_plan_total,
+                plans.quic_candidate_total,
+            ),
+            name_totals
+        );
+        assert!(!plans.plans.keys().any(|key| key.host == "new.example"));
+        assert_candidate_indexes(&plans);
+
+        let old_address = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let old_addr_key = super::AddrPlanKey {
+            address: old_address.into(),
+            shape: SHAPE_MODERN,
+            port: 0,
+        };
+        for fail_at in 1..=3 {
+            let mut plans = NamePlans::default();
+            let old_command =
+                encode_set_addr(old_address, SHAPE_MODERN, &tls_plan_records([0x66; 16])).unwrap();
+            assert!(
+                plans
+                    .handle(&control::read_frame(&mut std::io::Cursor::new(old_command)).unwrap())
+                    .ok
+            );
+            let old_ptr = Arc::as_ptr(&plans.addr_plans[&old_addr_key].plan);
+            let old_generation = plans.addr_plans[&old_addr_key].generation;
+            let old_revision = plans.revision;
+            let old_counts = (
+                plans.tls_candidate_total,
+                plans.http_plan_total,
+                plans.quic_candidate_total,
+            );
+
+            let new_command = encode_set_addr(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)),
+                SHAPE_MODERN,
+                &tls_plan_records([0x67; 16]),
+            )
+            .unwrap();
+            queue_reserve_failures(fail_at);
+            let ack =
+                plans.handle(&control::read_frame(&mut std::io::Cursor::new(new_command)).unwrap());
+            assert!(!ack.ok, "fail_at={fail_at}");
+            assert_eq!(ack.reason, control::ACK_NO_ROOM);
+            assert!(plans.addr_plans.contains_key(&old_addr_key));
+            assert_eq!(Arc::as_ptr(&plans.addr_plans[&old_addr_key].plan), old_ptr);
+            assert_eq!(plans.addr_plans[&old_addr_key].generation, old_generation);
+            assert_eq!(plans.revision, old_revision);
+            assert_eq!(
+                (
+                    plans.tls_candidate_total,
+                    plans.http_plan_total,
+                    plans.quic_candidate_total,
+                ),
+                old_counts
+            );
+            assert_candidate_indexes(&plans);
+        }
+
+        let old_probe_key = NameProbeKey {
+            name: NamePlanKey {
+                host: "198.51.100.20:443".into(),
+                family: 4,
+                shape: SHAPE_MODERN,
+            },
+            source_port: 40_000,
+        };
+        for fail_at in 1..=3 {
+            let mut plans = NamePlans::default();
+            let old_frame =
+                endpoint_tls_probe_frame("198.51.100.20:443", 4, 40_000, [0x61; 16], [0x62; 16]);
+            assert!(plans.handle(&old_frame).ok);
+            let old_ptr = Arc::as_ptr(&plans.probes[&old_probe_key].plan);
+            let old_generation = plans.probes[&old_probe_key].generation;
+            let old_trial = plans.probes[&old_probe_key].trial_id;
+            let old_revision = plans.revision;
+            let old_counts = (
+                plans.tls_candidate_total,
+                plans.http_plan_total,
+                plans.quic_candidate_total,
+            );
+
+            let new_frame =
+                endpoint_tls_probe_frame("198.51.100.21:443", 4, 40_001, [0x63; 16], [0x64; 16]);
+            queue_reserve_failures(fail_at);
+            let ack = plans.handle(&new_frame);
+            assert!(!ack.ok, "fail_at={fail_at}");
+            assert_eq!(ack.reason, control::ACK_NO_ROOM);
+            assert!(plans.probes.contains_key(&old_probe_key));
+            assert_eq!(Arc::as_ptr(&plans.probes[&old_probe_key].plan), old_ptr);
+            assert_eq!(plans.probes[&old_probe_key].generation, old_generation);
+            assert_eq!(plans.probes[&old_probe_key].trial_id, old_trial);
+            assert_eq!(plans.revision, old_revision);
+            assert_eq!(
+                (
+                    plans.tls_candidate_total,
+                    plans.http_plan_total,
+                    plans.quic_candidate_total,
+                ),
+                old_counts
+            );
+            assert_candidate_indexes(&plans);
+        }
     }
 
     fn http_plan_records(id: [u8; 16]) -> Vec<u8> {
