@@ -2275,7 +2275,6 @@ impl NamePlans {
                 self.index_probe_remove(&key, &probe);
                 self.release_plan_ref(&probe.plan);
             }
-            self.maybe_trim_exact_lru();
             {
                 let plan_defs = &mut self.plan_defs;
                 for (_, probe) in self.voice_addr_probes.drain() {
@@ -2288,6 +2287,7 @@ impl NamePlans {
             cleared = true;
         }
         if cleared {
+            self.maybe_trim_exact_lru();
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -12055,6 +12055,32 @@ mod tests {
         assert_eq!(plans.r2o_plan_count(), 1);
         assert!(plans.find_exact(b"keep.test", 4, SHAPE_MODERN).is_some());
         assert!(plans.find_exact(b"deny.test", 4, SHAPE_QUIC).is_none());
+    }
+
+    #[test]
+    fn массовое_удаление_quic_deny_подрезает_кучу_вытеснения() {
+        let mut plans = NamePlans::with_capacity(2048);
+        let records = quic_deny_plan_records([0x44; 16]);
+        for index in 0..1000_u32 {
+            let host = format!("deny-{index:04}.test");
+            let mut body = vec![host.len() as u8];
+            body.extend_from_slice(host.as_bytes());
+            body.extend_from_slice(&[SHAPE_QUIC, 4]);
+            body.extend_from_slice(&records);
+            let ack = plans.handle(&Frame {
+                kind: COMMAND_SET_NAME,
+                body: body.into(),
+            });
+            assert!(ack.ok, "установка {index} отклонена: {}", ack.reason);
+        }
+        assert_eq!(plans.r2o_plan_count(), 1000);
+        assert!(plans.exact_lru.len() >= 1000);
+
+        plans.clear_probes();
+
+        assert_eq!(plans.r2o_plan_count(), 0);
+        assert!(plans.exact_lru.len() <= plans.exact_usage().saturating_mul(4).saturating_add(256));
+        assert!(plans.exact_lru.is_empty());
     }
 
     fn http_tcp_packet(host: &[u8], source_port: u16) -> Vec<u8> {

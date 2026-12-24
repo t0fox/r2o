@@ -71,28 +71,28 @@ impl CapacityRelease {
         self.observe_with_target(now, len, capacity, policy, target)
     }
 
-    /// То же с явной целью, зависящей от вида коллекции.
-    pub fn observe_with_target(
+    fn observe_ready(
         &mut self,
         now: Instant,
         len: usize,
         capacity: usize,
+        growth: usize,
         policy: CapacityPolicy,
-        target: usize,
-    ) -> Option<usize> {
-        if capacity > self.last_capacity {
+        excess: bool,
+    ) -> bool {
+        if growth > self.last_capacity {
             // Рост означает новую нагрузку: отсчёт устойчивого простоя начинается заново.
             self.low_since = None;
         }
-        self.last_capacity = capacity;
+        self.last_capacity = growth;
         if capacity == 0 || capacity <= policy.min_reserve {
             self.low_since = None;
-            return None;
+            return false;
         }
         let low = len.saturating_mul(policy.low_divisor) <= capacity;
-        if !low || target >= capacity {
+        if !low || !excess {
             self.low_since = None;
-            return None;
+            return false;
         }
         let since = match self.low_since {
             Some(since) => since,
@@ -102,18 +102,55 @@ impl CapacityRelease {
             }
         };
         if now.saturating_duration_since(since) < policy.hold {
-            return None;
+            return false;
         }
         if self
             .last_release
             .is_some_and(|last| now.saturating_duration_since(last) < policy.cooldown)
         {
-            return None;
+            return false;
         }
         self.last_release = Some(now);
         // Следующее сжатие потребует нового периода низкой нагрузки.
         self.low_since = Some(now);
+        true
+    }
+
+    /// То же с явной целью, зависящей от вида коллекции.
+    pub fn observe_with_target(
+        &mut self,
+        now: Instant,
+        len: usize,
+        capacity: usize,
+        policy: CapacityPolicy,
+        target: usize,
+    ) -> Option<usize> {
+        if !self.observe_ready(now, len, capacity, capacity, policy, target < capacity) {
+            return None;
+        }
         Some(target)
+    }
+
+    /// Проверка двух частей одной коллекции с отдельными целями:
+    /// превышение считается по каждой части, а не по их максимуму.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_with_separate_targets(
+        &mut self,
+        now: Instant,
+        len: usize,
+        first_capacity: usize,
+        second_capacity: usize,
+        policy: CapacityPolicy,
+        first_target: usize,
+        second_target: usize,
+    ) -> Option<(usize, usize)> {
+        let capacity = first_capacity.max(second_capacity);
+        let growth = first_capacity.saturating_add(second_capacity);
+        let excess = first_capacity > first_target || second_capacity > second_target;
+        if !self.observe_ready(now, len, capacity, growth, policy, excess) {
+            return None;
+        }
+        Some((first_target, second_target))
     }
 
     pub fn reset(&mut self) {
@@ -276,8 +313,15 @@ where
     let len = map.len();
     let slot_target = target_capacity_slab_slots(len, policy);
     let index_target = target_capacity_hash(len, policy);
-    let target = slot_target.max(index_target);
-    let Some(_) = release.observe_with_target(now, len, map.capacity(), policy, target) else {
+    let Some(_) = release.observe_with_separate_targets(
+        now,
+        len,
+        map.index_capacity(),
+        map.slot_capacity(),
+        policy,
+        index_target,
+        slot_target,
+    ) else {
         return false;
     };
     if !budget.take() {
@@ -573,5 +617,62 @@ mod tests {
             &mut budget
         ));
         assert_eq!(deque.capacity(), before);
+    }
+
+    #[test]
+    fn slab_map_сжимает_слоты_когда_индекс_уже_достиг_цели() {
+        use super::{maintain_slab_map, target_capacity_hash, target_capacity_slab_slots};
+        use crate::slab_map::SlabMap;
+
+        let start = Instant::now();
+        let policy = policy();
+        let mut map = SlabMap::new();
+        for key in 0..17_u32 {
+            map.insert(key, key);
+        }
+        map.clear();
+        let index_target = target_capacity_hash(0, policy);
+        let slot_target = target_capacity_slab_slots(0, policy);
+        assert_eq!(index_target, 28);
+        assert_eq!(slot_target, 16);
+        assert_eq!(map.index_capacity(), index_target);
+        assert_eq!(map.capacity(), index_target);
+        assert!(
+            map.slot_capacity() > slot_target,
+            "слоты должны превышать свою цель при индексе на цели"
+        );
+
+        let mut release = CapacityRelease::default();
+        let mut budget = MaintenanceBudget::new(1);
+        assert!(!maintain_slab_map(
+            &mut map,
+            &mut release,
+            start,
+            policy,
+            &mut budget
+        ));
+        assert_eq!(budget.remaining(), 1);
+        assert!(maintain_slab_map(
+            &mut map,
+            &mut release,
+            start + Duration::from_secs(10),
+            policy,
+            &mut budget
+        ));
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(map.index_capacity(), index_target);
+        assert_eq!(map.slot_capacity(), slot_target);
+
+        let before_bytes = map.allocated_bytes();
+        let mut budget = MaintenanceBudget::new(1);
+        assert!(!maintain_slab_map(
+            &mut map,
+            &mut release,
+            start + Duration::from_secs(120),
+            policy,
+            &mut budget
+        ));
+        assert_eq!(map.allocated_bytes(), before_bytes);
+        assert_eq!(budget.remaining(), 1);
     }
 }
