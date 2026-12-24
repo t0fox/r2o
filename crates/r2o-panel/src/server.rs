@@ -6326,7 +6326,7 @@ mod http_tests {
         drop(file);
 
         let stale = status_json(&config, "");
-        assert_eq!(stale["linked"], false);
+        assert_eq!(stale["knowledge"]["linked"], false);
         assert_eq!(stale["catalog_revision"], revision);
 
         let file = OpenOptions::new().write(true).open(&status_path).unwrap();
@@ -6334,7 +6334,7 @@ mod http_tests {
             .unwrap();
         drop(file);
         let linked = status_json(&config, &format!("catalog_revision={revision}"));
-        assert_eq!(linked["linked"], true);
+        assert_eq!(linked["knowledge"]["linked"], true);
         assert_eq!(linked["catalog_unchanged"], true);
         fs::remove_dir_all(root).unwrap();
     }
