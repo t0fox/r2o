@@ -7572,12 +7572,18 @@ mod tests {
             // Пока временный владелец жив, определение нельзя безопасно удалить.
             assert!(!plans.plan_defs.is_empty());
         }
-        // После исчезновения посторонних Arc следующая команда дочищает кэш.
+        // После исчезновения посторонних Arc следующие команды дочищают кэш
+        // ограниченными порциями отложенных проверок.
         temporary.clear();
-        let _ = plans.handle(&Frame {
-            kind: 0xffff,
-            body: Bytes::new(),
-        });
+        for _ in 0..32 {
+            if plans.plan_defs.is_empty() {
+                break;
+            }
+            let _ = plans.handle(&Frame {
+                kind: 0xffff,
+                body: Bytes::new(),
+            });
+        }
         assert!(plans.plan_defs.is_empty());
         assert_eq!(plans.plan_defs.len(), 0);
 

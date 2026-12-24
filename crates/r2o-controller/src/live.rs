@@ -5478,7 +5478,12 @@ mod tests {
         assert_eq!(retry.revision, second_revision);
         writer.publish_payload(retry).unwrap();
         wait_contains(&path, "second.example");
-        wait_contains(&path, &second_revision);
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("first.example"),
+            "повторная запись должна заменить устаревший полный снимок"
+        );
         drop(writer);
         std::fs::remove_dir_all(directory).unwrap();
     }
