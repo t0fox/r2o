@@ -320,6 +320,70 @@ impl FetchResult {
     }
 }
 
+/// Исход HTTPS-запроса после подтверждённого TLS. Отделяет подтверждённое
+/// отсутствие HTTP-ответа от исчерпания общего срока, частичного ответа,
+/// штатного HTTP-отказа и полного прикладного ответа.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum R2oHttpPostTlsOutcome {
+    /// TLS подтверждён, но HTTP-статуса, заголовков и тела не получено.
+    NoResponse,
+    /// Истёк общий срок проверки или сработал локальный предел — это не
+    /// подтверждённое отсутствие ответа сервера.
+    SlowOrLimited,
+    /// Получен HTTP-статус, но ответ неполный (обрыв/частичное тело).
+    Partial,
+    /// Получен полный HTTP-ответ, но не подтверждён как прикладной успех
+    /// (403/404/429/5xx, фильтр, challenge и т.п.).
+    HttpError,
+    /// Получен полный прикладной HTTP-ответ.
+    Complete,
+    /// TLS/имя не подтверждены либо это не HTTP-зонд.
+    NotAfterTls,
+}
+
+pub fn r2o_http_post_tls_outcome(result: &FetchResult) -> R2oHttpPostTlsOutcome {
+    if result.dns_probe.is_some() || result.tls.is_none() || result.peer_name_ok != Some(true) {
+        return R2oHttpPostTlsOutcome::NotAfterTls;
+    }
+    if result.r2o_volume_observation.local_limit
+        || result.reason.as_deref() == Some(R2O_DISCOVERY_EXCHANGE_DEADLINE)
+    {
+        return R2oHttpPostTlsOutcome::SlowOrLimited;
+    }
+    if result.status == 0 {
+        if !result.complete
+            && result.body_bytes == 0
+            && result.body_expected.is_none()
+            && !result.chunked
+            && !result.body_has_length
+        {
+            return R2oHttpPostTlsOutcome::NoResponse;
+        }
+        return R2oHttpPostTlsOutcome::Partial;
+    }
+    if !result.complete {
+        return R2oHttpPostTlsOutcome::Partial;
+    }
+    let body_complete = matches!(result.status, 101 | 204 | 304)
+        || result
+            .body_expected
+            .is_none_or(|expected| expected == result.body_bytes);
+    if result.application_verified
+        && body_complete
+        && !result.cloudflare_challenge
+        && result.ech_accepted.is_none_or(|accepted| accepted)
+        && !matches!(
+            result.http_outcome,
+            R2oFetchHttpOutcome::Blocked | R2oFetchHttpOutcome::LegalDenial
+        )
+        && (result.status == 101 || (200..400).contains(&result.status))
+    {
+        R2oHttpPostTlsOutcome::Complete
+    } else {
+        R2oHttpPostTlsOutcome::HttpError
+    }
+}
+
 /// Поля одного разобранного HTTP-ответа.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oHttpReadResponse {
@@ -5738,6 +5802,92 @@ mod tests {
             budget_note: None,
             r2o_resources: Vec::new(),
         }
+    }
+
+    #[test]
+    fn http_post_tls_outcome_separates_absence_slow_partial_errors_and_complete() {
+        let base = || {
+            let mut result =
+                response_for_classification(0, R2oFetchHttpOutcome::Neutral, false, false);
+            result.peer_name_ok = Some(true);
+            result.body_bytes = 0;
+            result.body_expected = None;
+            result.body_has_length = false;
+            result.reason = Some("срок ожидания HTTP-ответа истёк".into());
+            result
+        };
+
+        assert_eq!(
+            r2o_http_post_tls_outcome(&base()),
+            R2oHttpPostTlsOutcome::NoResponse
+        );
+        let mut closed = base();
+        closed.reason = Some("сервер закрыл соединение посреди тела".into());
+        assert_eq!(
+            r2o_http_post_tls_outcome(&closed),
+            R2oHttpPostTlsOutcome::NoResponse
+        );
+        let mut tls_only = base();
+        tls_only.handshake_verified = true;
+        assert_eq!(
+            r2o_http_post_tls_outcome(&tls_only),
+            R2oHttpPostTlsOutcome::NoResponse,
+            "успешный TLS без HTTP-ответа не становится полным подтверждением"
+        );
+        let mut no_name = base();
+        no_name.peer_name_ok = None;
+        assert_eq!(
+            r2o_http_post_tls_outcome(&no_name),
+            R2oHttpPostTlsOutcome::NotAfterTls
+        );
+        let mut limited = base();
+        limited.r2o_volume_observation.local_limit = true;
+        assert_eq!(
+            r2o_http_post_tls_outcome(&limited),
+            R2oHttpPostTlsOutcome::SlowOrLimited
+        );
+        let mut deadline = base();
+        deadline.reason = Some(super::R2O_DISCOVERY_EXCHANGE_DEADLINE.into());
+        assert_eq!(
+            r2o_http_post_tls_outcome(&deadline),
+            R2oHttpPostTlsOutcome::SlowOrLimited
+        );
+
+        let mut slow_ok =
+            response_for_classification(200, R2oFetchHttpOutcome::Positive, true, true);
+        slow_ok.peer_name_ok = Some(true);
+        slow_ok.body_bytes = 2;
+        slow_ok.body_expected = Some(2);
+        assert_eq!(
+            r2o_http_post_tls_outcome(&slow_ok),
+            R2oHttpPostTlsOutcome::Complete,
+            "медленный, но полный ответ — не отсутствие HTTP-ответа"
+        );
+        let mut partial = slow_ok.clone();
+        partial.complete = false;
+        partial.application_verified = false;
+        partial.body_bytes = 1;
+        assert_eq!(
+            r2o_http_post_tls_outcome(&partial),
+            R2oHttpPostTlsOutcome::Partial
+        );
+        for status in [403_u16, 404, 429, 500] {
+            let mut error = slow_ok.clone();
+            error.status = status;
+            error.application_verified = false;
+            assert_eq!(
+                r2o_http_post_tls_outcome(&error),
+                R2oHttpPostTlsOutcome::HttpError,
+                "{status}"
+            );
+        }
+        let mut blocked = slow_ok.clone();
+        blocked.application_verified = false;
+        blocked.http_outcome = R2oFetchHttpOutcome::Blocked;
+        assert_eq!(
+            r2o_http_post_tls_outcome(&blocked),
+            R2oHttpPostTlsOutcome::HttpError
+        );
     }
 
     #[test]

@@ -6462,11 +6462,76 @@ fn r2o_discovery_mark_partial_rx_inconclusive(
 }
 
 #[cfg(unix)]
+fn r2o_http_absence_path_ok(path: &str) -> bool {
+    path == "/" || r2o_controller::r2o_resource::r2o_resource_path_ok(path)
+}
+
+#[cfg(unix)]
+fn r2o_http_absence_target_ok(target: &r2o_controller::discovery::DiscoveryTarget) -> bool {
+    if target.is_excluded()
+        || target.host.is_empty()
+        || target.host.parse::<std::net::IpAddr>().is_ok()
+        || r2o_discovery_transport(target) != 6
+        || !matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY)
+        || !matches!(target.family, 4 | 6)
+    {
+        return false;
+    }
+    let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    endpoint.is_ipv4() == (target.family == 4) && endpoint.port() != 0
+}
+
+#[cfg(unix)]
+fn r2o_http_absent_same_task(
+    left: &r2o_controller::discovery::DiscoveryTarget,
+    right: &r2o_controller::discovery::DiscoveryTarget,
+) -> bool {
+    left.host == right.host
+        && left.endpoint == right.endpoint
+        && left.family == right.family
+        && r2o_discovery_transport(left) == r2o_discovery_transport(right)
+}
+
+#[cfg(unix)]
+fn r2o_http_absence_known_plans(
+    catalog: &Catalog,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+) -> Vec<u64> {
+    let mut known = Vec::new();
+    loop {
+        let batch =
+            r2o_controller::discovery::own_first_plans(catalog, target, false, None, &known, &[]);
+        if batch.is_empty() {
+            break;
+        }
+        let before = known.len();
+        for candidate in batch {
+            let key = r2o_controller::r2o_fallback::tried_key(&candidate.text);
+            if known.contains(&key) {
+                continue;
+            }
+            if known.len() >= R2O_DISCOVERY_HTTP_ABSENT_TRIED_CAP {
+                return known;
+            }
+            known.push(key);
+        }
+        if known.len() == before {
+            break;
+        }
+    }
+    known
+}
+
+#[cfg(unix)]
 fn r2o_discovery_settle_direct_http(
     outcome: &mut DiscoveryOutcome,
     rx: Option<&r2o_controller::fetch::R2oFetchVolumeRxResult>,
+    probe_path: Option<&str>,
 ) {
-    use r2o_controller::fetch::R2oFetchHttpOutcome;
+    use r2o_controller::fetch::{R2oFetchHttpOutcome, R2oHttpPostTlsOutcome};
+
     outcome.direct_http = None;
     if rx.is_some_and(|rx| rx.direct_complete) {
         r2o_discovery_meta_set(&outcome.target, true, outcome.target.shape);
@@ -6534,11 +6599,33 @@ fn r2o_discovery_settle_direct_http(
     {
         return;
     }
+    if let Some(first) = rx
+        .and_then(|rx| rx.first.as_ref())
+        .filter(|first| first.status == 0)
+        && r2o_controller::fetch::r2o_http_post_tls_outcome(first)
+            == R2oHttpPostTlsOutcome::NoResponse
+    {
+        outcome.direct_http = Some(DirectHttp {
+            status: 0,
+            complete: false,
+            kind: HttpDisposition::NoResponse,
+        });
+        if let Some(path) = probe_path.filter(|path| r2o_http_absence_path_ok(path)) {
+            r2o_discovery_meta_set_absent(&outcome.target, path, outcome.target.shape);
+        }
+    }
     outcome.retry_after = Some(R2O_DISCOVERY_INCOMPLETE_RETRY);
     if outcome.direct_http.is_none() {
         outcome
             .detail
             .push_str("; TLS прошёл, полный HTTP-ответ не подтверждён");
+    } else if outcome
+        .direct_http
+        .is_some_and(|http| http.kind == HttpDisposition::NoResponse)
+    {
+        outcome
+            .detail
+            .push_str("; TLS прошёл, HTTP-ответ не получен");
     }
     if let Some(rx) = rx.filter(|rx| !rx.reason.is_empty()) {
         outcome.detail.push_str(": ");
@@ -11003,6 +11090,7 @@ enum R2oFamilyRecoveryMode {
     Fast(std::time::Instant),
     PlanNews(std::time::Instant),
     RtcRecheck(std::time::Instant),
+    HttpRecheck(std::time::Instant),
 }
 
 #[cfg(unix)]
@@ -11976,6 +12064,14 @@ impl R2oFamilyRecoveryOutcome {
         {
             return R2oFamilyRecoveryDecision::Reclassify;
         }
+        if matches!(self.mode, R2oFamilyRecoveryMode::HttpRecheck(_)) {
+            let http_verified = self.result.as_ref().is_ok_and(r2o_named_https_verified);
+            return if http_verified && self.applied {
+                R2oFamilyRecoveryDecision::Verified
+            } else {
+                R2oFamilyRecoveryDecision::Reclassify
+            };
+        }
         r2o_family_recovery_decision(&self.result, self.applied)
     }
 }
@@ -12246,7 +12342,8 @@ impl R2oFamilyRecoveryWorker {
                 R2oFamilyRecoveryMode::Discovery => queued_at + R2O_FAMILY_RECOVERY_BUDGET,
                 R2oFamilyRecoveryMode::Fast(deadline)
                 | R2oFamilyRecoveryMode::PlanNews(deadline)
-                | R2oFamilyRecoveryMode::RtcRecheck(deadline) => deadline,
+                | R2oFamilyRecoveryMode::RtcRecheck(deadline)
+                | R2oFamilyRecoveryMode::HttpRecheck(deadline) => deadline,
             },
         });
         self.r2o_ensure_workers(self.active.len().min(R2O_FAMILY_RECOVERY_WORKERS));
@@ -12339,7 +12436,8 @@ fn r2o_family_recovery_failure_action(
         R2oFamilyRecoveryMode::Discovery => R2oFamilyRecoveryFailureAction::FullClassifier,
         R2oFamilyRecoveryMode::Fast(_)
         | R2oFamilyRecoveryMode::PlanNews(_)
-        | R2oFamilyRecoveryMode::RtcRecheck(_) => R2oFamilyRecoveryFailureAction::WaitForEvidence,
+        | R2oFamilyRecoveryMode::RtcRecheck(_)
+        | R2oFamilyRecoveryMode::HttpRecheck(_) => R2oFamilyRecoveryFailureAction::WaitForEvidence,
     }
 }
 
@@ -12349,6 +12447,18 @@ fn r2o_family_recovery_failure_action(
 #[cfg(unix)]
 fn r2o_family_probe_timed_out(error: Option<&str>) -> bool {
     error.is_some_and(|error| error.contains("истёк"))
+}
+
+#[cfg(unix)]
+fn r2o_family_recovery_result_label(
+    result: &Result<r2o_controller::fetch::FetchResult, String>,
+) -> String {
+    match result {
+        Ok(fetch) if fetch.status > 0 => format!("получен HTTP {}", fetch.status),
+        Ok(fetch) if fetch.tls.is_some() => "TLS прошёл, HTTP-ответ не получен".into(),
+        Ok(_) => "TLS не подтверждён".into(),
+        Err(_) => "семейная проба не завершилась".into(),
+    }
 }
 
 #[cfg(unix)]
@@ -13304,6 +13414,14 @@ fn r2o_family_recovery_run(
                 outcome.temporary_candidate = Some(candidate);
                 outcome.client_input = task.client_hello.is_some();
             }
+            return outcome;
+        }
+        if matches!(task.mode, R2oFamilyRecoveryMode::HttpRecheck(_))
+            && outcome
+                .result
+                .as_ref()
+                .is_ok_and(|fetch| fetch.status > 0 || fetch.complete || fetch.dns_probe.is_some())
+        {
             return outcome;
         }
         if deadline <= std::time::Instant::now() {
@@ -17702,6 +17820,7 @@ enum HttpDisposition {
     Incomplete,
     FilterEvidence,
     Challenge,
+    NoResponse,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -17719,6 +17838,7 @@ impl DirectHttp {
             HttpDisposition::Incomplete => "http-incomplete",
             HttpDisposition::FilterEvidence => "filter-evidence",
             HttpDisposition::Challenge => "http-challenge",
+            HttpDisposition::NoResponse => "http-no-response",
         }
     }
 
@@ -17779,10 +17899,11 @@ impl DiscoveryOutcome {
 /// C `task.vol.rx_direct_complete` и `task.asked_shape`. Ключ — цель, потому
 /// что worker и main loop разделены каналом исходов.
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct R2oDiscoveryMeta {
     rx_direct_complete: bool,
     asked_shape: u8,
+    absent_path: Option<String>,
 }
 
 #[cfg(unix)]
@@ -17809,6 +17930,26 @@ fn r2o_discovery_meta_set(
             R2oDiscoveryMeta {
                 rx_direct_complete,
                 asked_shape,
+                absent_path: None,
+            },
+        );
+}
+
+#[cfg(unix)]
+fn r2o_discovery_meta_set_absent(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    path: &str,
+    asked_shape: u8,
+) {
+    r2o_discovery_meta_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            target.clone(),
+            R2oDiscoveryMeta {
+                rx_direct_complete: false,
+                asked_shape,
+                absent_path: Some(path.to_owned()),
             },
         );
 }
@@ -18386,6 +18527,14 @@ const R2O_DISCOVERY_CLEAR_RETRY_SECOND: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
 #[cfg(unix)]
 const R2O_DISCOVERY_CLEAR_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Память о подтверждённом отсутствии HTTP-ответа после TLS: ограниченное
+/// кольцо целей и путей, TTL не дольше существующего максимального cooldown.
+#[cfg(unix)]
+const R2O_DISCOVERY_HTTP_ABSENT_CAPACITY: usize = 16;
+#[cfg(unix)]
+const R2O_DISCOVERY_HTTP_ABSENT_TRIED_CAP: usize = 64;
+#[cfg(unix)]
+const R2O_DISCOVERY_HTTP_ABSENT_TTL: std::time::Duration = R2O_DISCOVERY_CLEAR_RETRY_MAX;
 #[cfg(unix)]
 const R2O_DISCOVERY_INCOMPLETE_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
 /// C `partial_finish` → `cooldown_record(kind 2)`:
@@ -19529,6 +19678,7 @@ struct R2oDiscoverySearches {
     own_plan_history_release: CapacityRelease,
     run_checkpoints_release: CapacityRelease,
     exhausted_release: CapacityRelease,
+    http_absent_release: CapacityRelease,
     order_release: CapacityRelease,
     pending_reports_release: CapacityRelease,
     panel_results_release: CapacityRelease,
@@ -19540,6 +19690,7 @@ struct R2oDiscoverySearches {
         Arc<std::sync::Mutex<r2o_controller::classify::ClassifyCheckpoint>>,
     >,
     exhausted_tcp: VecDeque<R2oExhaustedTcp>,
+    http_absent: VecDeque<R2oHttpAbsentEntry>,
     order: VecDeque<R2oDiscoveryTaskKey>,
     pending_reports: VecDeque<serde_json::Value>,
     diagnostic_capture: Option<bool>,
@@ -19563,6 +19714,18 @@ struct R2oDiscoverySearches {
 #[cfg(unix)]
 struct R2oExhaustedTcp {
     target: r2o_controller::discovery::DiscoveryTarget,
+    until: std::time::Instant,
+    checked_generation: u64,
+    tried: Vec<u64>,
+}
+
+/// Подтверждённое отсутствие HTTP-ответа после успешного TLS для одного
+/// ресурса (host/endpoint/семейство + безопасный путь, без query и полного URL).
+/// Повторяется только при появлении нового поколения подтверждённых планов.
+#[cfg(unix)]
+struct R2oHttpAbsentEntry {
+    target: r2o_controller::discovery::DiscoveryTarget,
+    path: String,
     until: std::time::Instant,
     checked_generation: u64,
     tried: Vec<u64>,
@@ -19861,6 +20024,13 @@ impl R2oDiscoverySearches {
         maintain_vec_deque(
             &mut self.exhausted_tcp,
             &mut self.exhausted_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
+        maintain_vec_deque(
+            &mut self.http_absent,
+            &mut self.http_absent_release,
             now,
             CapacityPolicy::CACHE,
             budget,
@@ -20391,6 +20561,104 @@ impl R2oDiscoverySearches {
             .find(|entry| entry.checked_generation < self.confirms)?;
         entry.checked_generation = self.confirms;
         Some((entry.target.clone(), entry.tried.clone(), entry.until))
+    }
+
+    /// Запомнить подтверждённое отсутствие HTTP-ответа после TLS. Совместимые
+    /// планы, уже известные на этот момент, сразу считаются проверенными и не
+    /// повторяются при следующем подтверждении каталога.
+    fn remember_http_absent(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        path: &str,
+        known_plans: Vec<u64>,
+        now: std::time::Instant,
+    ) {
+        if !r2o_http_absence_target_ok(target) || !r2o_http_absence_path_ok(path) {
+            return;
+        }
+        let until = now + R2O_DISCOVERY_HTTP_ABSENT_TTL;
+        self.http_absent.retain(|entry| entry.until > now);
+        if let Some(entry) = self
+            .http_absent
+            .iter_mut()
+            .find(|entry| r2o_http_absent_same_task(&entry.target, target) && entry.path == path)
+        {
+            entry.target = target.clone();
+            entry.until = until;
+            return;
+        }
+        if self.http_absent.len() >= R2O_DISCOVERY_HTTP_ABSENT_CAPACITY {
+            self.http_absent.pop_front();
+        }
+        let mut tried = Vec::new();
+        for key in known_plans {
+            if tried.len() >= R2O_DISCOVERY_HTTP_ABSENT_TRIED_CAP {
+                break;
+            }
+            if !tried.contains(&key) {
+                tried.push(key);
+            }
+        }
+        self.http_absent.push_back(R2oHttpAbsentEntry {
+            target: target.clone(),
+            path: path.to_owned(),
+            until,
+            checked_generation: self.confirms,
+            tried,
+        });
+    }
+
+    fn forget_http_absent(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
+        self.http_absent
+            .retain(|entry| !r2o_http_absent_same_task(&entry.target, target));
+    }
+
+    fn next_http_absent(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<(
+        r2o_controller::discovery::DiscoveryTarget,
+        String,
+        Vec<u64>,
+        std::time::Instant,
+    )> {
+        self.http_absent.retain(|entry| entry.until > now);
+        let entry = self
+            .http_absent
+            .iter_mut()
+            .find(|entry| entry.checked_generation < self.confirms)?;
+        entry.checked_generation = self.confirms;
+        Some((
+            entry.target.clone(),
+            entry.path.clone(),
+            entry.tried.clone(),
+            entry.until,
+        ))
+    }
+
+    fn note_http_absent_tried(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        path: &str,
+        keys: &[u64],
+    ) -> bool {
+        let Some(index) = self.http_absent.iter().position(|entry| {
+            r2o_http_absent_same_task(&entry.target, target) && entry.path == path
+        }) else {
+            return true;
+        };
+        let entry = &mut self.http_absent[index];
+        for &key in keys {
+            if entry.tried.contains(&key) {
+                continue;
+            }
+            if entry.tried.len() >= R2O_DISCOVERY_HTTP_ABSENT_TRIED_CAP {
+                self.http_absent.remove(index);
+                return false;
+            }
+            entry.tried.push(key);
+        }
+        true
     }
 
     /// C `on_refused_foreign` (`sched.c:9920-9939`): запомнить план, который
@@ -26265,7 +26533,7 @@ group_block_proven: false,
             let direct_http_pending = r2o_discovery_volume_recovery_eligible(&outcome);
             if cancel.load(Ordering::Relaxed) {
                 if direct_http_pending {
-                    r2o_discovery_settle_direct_http(&mut outcome, None);
+                    r2o_discovery_settle_direct_http(&mut outcome, None, None);
                 }
                 return outcome;
             }
@@ -30877,6 +31145,7 @@ group_block_proven: false,
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&task_key);
+            self.r2o_forget_http_absence(&target);
         }
     }
 
@@ -31123,6 +31392,59 @@ group_block_proven: false,
         Some(outcome)
     }
 
+    fn r2o_observe_http_absence(&mut self, outcome: &DiscoveryOutcome, catalog: Option<&Catalog>) {
+        match outcome.direct_http {
+            Some(http) if http.kind == HttpDisposition::NoResponse => {
+                if outcome.queue_expired || outcome.direct_clear || outcome.plan_text.is_some() {
+                    return;
+                }
+                let Some(path) =
+                    r2o_discovery_meta_take(&outcome.target).and_then(|meta| meta.absent_path)
+                else {
+                    return;
+                };
+                if !r2o_http_absence_target_ok(&outcome.target) || !r2o_http_absence_path_ok(&path)
+                {
+                    return;
+                }
+                let known = catalog.map_or_else(Vec::new, |catalog| {
+                    r2o_http_absence_known_plans(catalog, &outcome.target)
+                });
+                self.searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remember_http_absent(&outcome.target, &path, known, std::time::Instant::now());
+            }
+            Some(_) => self.r2o_forget_http_absence(&outcome.target),
+            None if outcome.direct_clear || outcome.plan_text.is_some() => {
+                self.r2o_forget_http_absence(&outcome.target);
+            }
+            None => {}
+        }
+    }
+
+    fn r2o_forget_http_absence(&self, target: &r2o_controller::discovery::DiscoveryTarget) {
+        self.searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_http_absent(target);
+    }
+
+    /// Исход повторной HTTP-проверки: любой полученный HTTP-статус или полный
+    /// ответ снимает память об отсутствии, а молчание/TLS-ошибка оставляют её
+    /// до следующего нового плана или TTL.
+    fn r2o_note_http_recheck_failure(&self, outcome: &R2oFamilyRecoveryOutcome) {
+        if !matches!(outcome.mode, R2oFamilyRecoveryMode::HttpRecheck(_)) {
+            return;
+        }
+        let resolved = outcome.result.as_ref().is_ok_and(|fetch| {
+            fetch.status > 0 || fetch.complete || fetch.dns_probe.is_some() || fetch.tls.is_none()
+        });
+        if resolved {
+            self.r2o_forget_http_absence(&outcome.target);
+        }
+    }
+
     fn r2o_note_exhausted_tcp(
         &self,
         outcome: &DiscoveryOutcome,
@@ -31189,7 +31511,7 @@ group_block_proven: false,
                 searches.next_plan_news(now)
             };
             let Some((target, tried, until)) = next else {
-                return;
+                break;
             };
             if target.is_excluded() || r2o_is_ru_target(&target.host, &target.endpoint) {
                 continue;
@@ -31250,6 +31572,95 @@ group_block_proven: false,
                 }
                 println!(
                     "перепроверка {}: в каталоге появились новые совместимые планы",
+                    target.host
+                );
+                return;
+            }
+        }
+        self.r2o_schedule_http_absence_rechecks(catalog, family, mark);
+    }
+
+    /// После подтверждения нового плана повторно проверить ресурс, у которого
+    /// TLS уже проходил, а HTTP-ответ отсутствовал. Выбираются только планы,
+    /// ещё не проверенные для этого ресурса; задача идёт через существующий
+    /// семейный worker с ограниченным бюджетом и не создаёт новых потоков.
+    fn r2o_schedule_http_absence_rechecks(
+        &mut self,
+        catalog: &Catalog,
+        family: &mut R2oFamilyRecoveryWorker,
+        mark: Option<u32>,
+    ) {
+        if !family.active.is_empty() {
+            return;
+        }
+        loop {
+            let now = std::time::Instant::now();
+            let next = {
+                let mut searches = self
+                    .searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                searches.next_http_absent(now)
+            };
+            let Some((target, path, tried, until)) = next else {
+                return;
+            };
+            if target.is_excluded() || r2o_is_ru_target(&target.host, &target.endpoint) {
+                self.r2o_forget_http_absence(&target);
+                continue;
+            }
+            if !r2o_http_absence_path_ok(&path) {
+                self.r2o_forget_http_absence(&target);
+                continue;
+            }
+            if self.is_active(&target) || self.r2o_discovery_challenge_active(&target, now) {
+                continue;
+            }
+            if r2o_controller::discovery::has_covering_binding(catalog, &target)
+                || r2o_controller::discovery::has_usable_binding(catalog, &target)
+            {
+                self.r2o_forget_http_absence(&target);
+                continue;
+            }
+            let mut offered = Vec::new();
+            let candidates = r2o_controller::discovery::own_first_plans(
+                catalog,
+                &target,
+                false,
+                None,
+                &tried,
+                &[],
+            )
+            .into_iter()
+            .filter_map(|candidate| {
+                let plan_id = r2o_plan_wire_id(&candidate.text)?;
+                offered.push(r2o_controller::r2o_fallback::tried_key(&candidate.text));
+                Some(R2oFamilyRecoveryCandidate {
+                    prepared: None,
+                    plan_id,
+                    plan_text: candidate.text.to_string(),
+                    group_plan: false,
+                    probe_path: path.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                continue;
+            }
+            if family.queue_task(
+                target.clone(),
+                candidates,
+                mark,
+                false,
+                self.family_client_hello(&target),
+                R2oFamilyRecoveryMode::HttpRecheck(until.min(now + R2O_FAMILY_RECOVERY_BUDGET)),
+            ) {
+                self.searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .note_http_absent_tried(&target, &path, &offered);
+                println!(
+                    "перепроверка {}: новый план проверяет HTTP-ответ после успешного TLS",
                     target.host
                 );
                 return;
@@ -31449,9 +31860,18 @@ group_block_proven: false,
             .filter(|evidence| {
                 outcome.plan_text.as_deref().and_then(r2o_plan_wire_id) == Some(evidence.plan_id)
             });
-        if !outcome.direct_clear {
-            // Метаданные нужны только DIRECT_CLEAR; иначе ключ цели копил бы
-            // записи каждого классификатора.
+        if !outcome.direct_clear
+            && !matches!(
+                outcome.direct_http,
+                Some(DirectHttp {
+                    kind: HttpDisposition::NoResponse,
+                    ..
+                })
+            )
+        {
+            // Метаданные нужны только DIRECT_CLEAR и подтверждённому
+            // отсутствию HTTP-ответа; иначе ключ цели копил бы записи
+            // каждого классификатора.
             let _ = r2o_discovery_meta_take(&outcome.target);
         }
         if outcome.address_recheck_probes > 0 {
@@ -31794,6 +32214,11 @@ impl Drop for DiscoveryWorker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unfit_plans
+            .clear();
+        self.searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .http_absent
             .clear();
         // Каждому незакрытому поиску — один `shutdown` (активные, ждущие
         // очередь и ещё не закрытые watcher-записи), в порядке слотов задач.
@@ -32237,7 +32662,7 @@ fn r2o_discovery_volume_recovery(
                     outcome
                         .detail
                         .push_str(&format!("; объёмная проба пропущена: {error}"));
-                    r2o_discovery_settle_direct_http(outcome, None);
+                    r2o_discovery_settle_direct_http(outcome, None, Some(&key.probe_path));
                     return false;
                 }
             };
@@ -32290,7 +32715,7 @@ fn r2o_discovery_volume_recovery(
     });
 
     if !r2o_discovery_volume_cut(&search.tx, &search.rx) {
-        r2o_discovery_settle_direct_http(outcome, Some(&search.rx));
+        r2o_discovery_settle_direct_http(outcome, Some(&search.rx), Some(&search.key.probe_path));
         return false;
     }
 
@@ -36874,6 +37299,7 @@ impl ControlClient {
                 {
                     let target = outcome.target.clone();
                     let mut outcome = outcome;
+                    worker.r2o_observe_http_absence(&outcome, Some(&**catalog));
                     if let Some(meta) = &mut meta_traffic
                         && meta.pending.remove(&target).is_some()
                     {
@@ -37142,6 +37568,9 @@ impl ControlClient {
                     }
                     match decision {
                         R2oFamilyRecoveryDecision::Verified => {
+                            if let Some((worker, _, _, _)) = discovery.as_mut() {
+                                worker.r2o_forget_http_absence(&outcome.target);
+                            }
                             if let Some(worker) = &mut family_recovery {
                                 worker.complete(&outcome.target);
                             }
@@ -37155,6 +37584,18 @@ impl ControlClient {
                         R2oFamilyRecoveryDecision::Reclassify => {
                             if let Some(worker) = &mut family_recovery {
                                 worker.complete(&outcome.target);
+                            }
+                            if matches!(outcome.mode, R2oFamilyRecoveryMode::HttpRecheck(_)) {
+                                if let Some((worker, _, _, _)) = discovery.as_mut() {
+                                    worker.r2o_note_http_recheck_failure(&outcome);
+                                }
+                                println!(
+                                    "повторная HTTP-проверка {} завершилась: {}",
+                                    outcome.target.host,
+                                    r2o_family_recovery_result_label(&outcome.result)
+                                );
+                                std::io::stdout().flush()?;
+                                continue;
                             }
                             if r2o_family_recovery_failure_action(outcome.mode)
                                 == R2oFamilyRecoveryFailureAction::WaitForEvidence
@@ -67743,7 +68184,11 @@ mod tests {
             super::r2o_family_recovery_failure_action(Mode::Discovery),
             Action::FullClassifier
         );
-        for mode in [Mode::PlanNews(now), Mode::RtcRecheck(now)] {
+        for mode in [
+            Mode::PlanNews(now),
+            Mode::RtcRecheck(now),
+            Mode::HttpRecheck(now),
+        ] {
             assert_eq!(
                 super::r2o_family_recovery_failure_action(mode),
                 Action::WaitForEvidence
@@ -67909,6 +68354,45 @@ mod tests {
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         assert!(result.result.unwrap_err().contains("базовый вопрос"));
+        assert!(pending.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_recheck_does_not_require_base_block_question() {
+        let (commands, pending) = std::sync::mpsc::sync_channel(1);
+        let started = std::time::Instant::now();
+        let result = super::r2o_family_recovery_run(
+            super::R2oFamilyRecoveryTask {
+                target: r2o_controller::discovery::DiscoveryTarget {
+                    host: "http-recheck.example".into(),
+                    endpoint: "127.0.0.1:443".into(),
+                    family: 4,
+                    shape: SHAPE_MODERN,
+                    tcp_profile: 0,
+                },
+                candidates: vec![super::R2oFamilyRecoveryCandidate {
+                    prepared: None,
+                    plan_id: [3; 16],
+                    plan_text: "не должен компилироваться".into(),
+                    group_plan: false,
+                    probe_path: "/asset.js".into(),
+                }],
+                measure_mark: Some(0),
+                client_hello: None,
+                bootstrap: false,
+                mode: super::R2oFamilyRecoveryMode::HttpRecheck(
+                    started + super::R2O_FAMILY_RECOVERY_BUDGET,
+                ),
+                confirm_mark: Some(0),
+                queued_at: started,
+                deadline: started + super::R2O_FAMILY_RECOVERY_BUDGET,
+            },
+            &commands,
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let error = result.result.unwrap_err();
+        assert!(!error.contains("базовый вопрос"), "{error}");
         assert!(pending.try_recv().is_err());
     }
 
@@ -70914,6 +71398,7 @@ mod tests {
                 first: Some(first),
                 ..Default::default()
             }),
+            None,
         );
         outcome
     }
@@ -71099,6 +71584,7 @@ mod tests {
                 first: Some(first),
                 ..Default::default()
             }),
+            None,
         );
         let outcome = worker.r2o_complete_outcome(outcome);
         let key = super::r2o_discovery_failure_key(&target);
@@ -71762,6 +72248,518 @@ group_block_proven: false,
     }
 
     #[cfg(unix)]
+    fn r2o_test_family_worker_without_threads() -> super::R2oFamilyRecoveryWorker {
+        use std::sync::atomic::AtomicUsize;
+
+        let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
+        let (commands, _receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, outcomes) = std::sync::mpsc::sync_channel(1);
+        super::R2oFamilyRecoveryWorker {
+            jobs: std::sync::Arc::new((
+                std::sync::Mutex::new(std::collections::VecDeque::new()),
+                std::sync::Condvar::new(),
+            )),
+            outcome_sender: sender,
+            outcomes,
+            deferred_outcomes: std::collections::VecDeque::new(),
+            measurement_gate: gate,
+            trial_commands: commands,
+            wake: None,
+            confirm_mark: None,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            active: std::collections::HashMap::new(),
+            fast_attempted: std::collections::HashSet::new(),
+            worker_live: std::sync::Arc::new(AtomicUsize::new(super::R2O_FAMILY_RECOVERY_WORKERS)),
+            threads: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn r2o_test_http_absence_catalog(target: &DiscoveryTarget, plan_byte: u8) -> (Catalog, String) {
+        let mut catalog = Catalog::default();
+        let text = r2o_test_add_http_absence_plan(&mut catalog, target, plan_byte);
+        (catalog, text)
+    }
+
+    #[cfg(unix)]
+    fn r2o_test_add_http_absence_plan(
+        catalog: &mut Catalog,
+        target: &DiscoveryTarget,
+        plan_byte: u8,
+    ) -> String {
+        let id = format!("{plan_byte:02x}").repeat(16);
+        let text = format!(
+            "r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +{}\n",
+            plan_byte % 8
+        );
+        if catalog.boxes.is_empty() {
+            catalog
+                .boxes
+                .push(r2o_controller::catalog::BoxRecord::default());
+        }
+        let record = &mut catalog.boxes[0];
+        record.plans.push(r2o_controller::catalog::Plan {
+            id: id.clone().into(),
+            proto: "tls".into(),
+            text: text.clone().into(),
+            enabled: true,
+            successes: 3,
+            ..Default::default()
+        });
+        record.bindings.push(r2o_controller::catalog::Binding {
+            kind: "name".into(),
+            target: "source.example".into(),
+            plan_id: id.into(),
+            level: 3,
+            enabled: true,
+            transport: 6,
+            family: target.family,
+            shape: SHAPE_MODERN,
+            tcp_profile: target.tcp_profile(),
+            ..Default::default()
+        });
+        text
+    }
+
+    #[cfg(unix)]
+    fn r2o_test_http_absence_fetch(reason: &str) -> r2o_controller::fetch::FetchResult {
+        let mut fetch = r2o_test_fetch_result();
+        fetch.peer_name_ok = Some(true);
+        fetch.tls = Some("1.3");
+        fetch.status = 0;
+        fetch.http_outcome = r2o_controller::fetch::R2oFetchHttpOutcome::Neutral;
+        fetch.application_verified = false;
+        fetch.complete = false;
+        fetch.body_bytes = 0;
+        fetch.body_expected = None;
+        fetch.body_has_length = false;
+        fetch.chunked = false;
+        fetch.gzip = false;
+        fetch.reason = Some(reason.into());
+        fetch
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_http_absence_records_memory_and_rechecks_only_new_plan() {
+        use super::HttpDisposition::NoResponse;
+        use r2o_controller::fetch::R2oFetchVolumeRxResult;
+
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "cdn-memory.example.net".into(),
+            endpoint: "192.0.2.41:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let path = "/media/segment.mp4";
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        let (mut catalog, first_plan) = r2o_test_http_absence_catalog(&target, 1);
+        let first_key = r2o_controller::r2o_fallback::tried_key(&first_plan);
+
+        let mut outcome = super::r2o_own_first_exhausted_outcome(target.clone());
+        outcome.direct_clear = true;
+        super::r2o_discovery_settle_direct_http(
+            &mut outcome,
+            Some(&R2oFetchVolumeRxResult {
+                first: Some(r2o_test_http_absence_fetch(
+                    "срок ожидания HTTP-ответа истёк",
+                )),
+                ..Default::default()
+            }),
+            Some(path),
+        );
+        assert_eq!(outcome.direct_http.unwrap().kind, NoResponse);
+        assert!(!outcome.direct_clear);
+        assert_eq!(
+            outcome.retry_after,
+            Some(super::R2O_DISCOVERY_INCOMPLETE_RETRY)
+        );
+        assert!(outcome.detail.contains("HTTP-ответ не получен"));
+        worker.r2o_observe_http_absence(&outcome, Some(&catalog));
+        {
+            let searches = worker.searches.lock().unwrap();
+            assert_eq!(searches.http_absent.len(), 1);
+            let entry = &searches.http_absent[0];
+            assert_eq!(entry.target, target);
+            assert_eq!(entry.path, path);
+            assert_eq!(entry.tried, vec![first_key]);
+            assert_eq!(entry.checked_generation, searches.confirms);
+        }
+
+        // EOF после TLS обновляет тот же ресурс, не копит дубликат и не
+        // забывает уже известные планы.
+        let mut eof_outcome = super::r2o_own_first_exhausted_outcome(target.clone());
+        eof_outcome.direct_clear = true;
+        super::r2o_discovery_settle_direct_http(
+            &mut eof_outcome,
+            Some(&R2oFetchVolumeRxResult {
+                first: Some(r2o_test_http_absence_fetch(
+                    "сервер закрыл соединение посреди тела",
+                )),
+                ..Default::default()
+            }),
+            Some(path),
+        );
+        assert_eq!(eof_outcome.direct_http.unwrap().kind, NoResponse);
+        worker.r2o_observe_http_absence(&eof_outcome, Some(&catalog));
+        assert_eq!(worker.searches.lock().unwrap().http_absent.len(), 1);
+
+        let second_plan = r2o_test_add_http_absence_plan(&mut catalog, &target, 2);
+        let second_key = r2o_controller::r2o_fallback::tried_key(&second_plan);
+        worker.record_confirmation();
+        let mut family = r2o_test_family_worker_without_threads();
+        worker.r2o_schedule_plan_news(&catalog, &mut family, None);
+        assert!(family.active.contains_key(&target));
+        {
+            let (pending, _) = &*family.jobs;
+            let pending = pending.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            let task = &pending[0];
+            assert_eq!(task.target, target);
+            assert!(matches!(
+                task.mode,
+                super::R2oFamilyRecoveryMode::HttpRecheck(_)
+            ));
+            assert_eq!(task.candidates.len(), 1);
+            assert_eq!(task.candidates[0].probe_path, path);
+            assert_eq!(task.candidates[0].plan_text, second_plan);
+        }
+        {
+            let searches = worker.searches.lock().unwrap();
+            let entry = &searches.http_absent[0];
+            assert!(entry.tried.contains(&first_key));
+            assert!(entry.tried.contains(&second_key));
+        }
+
+        // Пока семейная задача активна или поколение подтверждений не
+        // изменилось, дубликат не ставится.
+        worker.r2o_schedule_plan_news(&catalog, &mut family, None);
+        assert_eq!(family.jobs.0.lock().unwrap().len(), 1);
+        family.active.remove(&target);
+        worker.record_confirmation();
+        worker.r2o_schedule_plan_news(&catalog, &mut family, None);
+        assert_eq!(
+            family.jobs.0.lock().unwrap().len(),
+            1,
+            "без нового совместимого плана повтор не ставится"
+        );
+
+        let third_plan = r2o_test_add_http_absence_plan(&mut catalog, &target, 3);
+        worker.record_confirmation();
+        worker.r2o_schedule_plan_news(&catalog, &mut family, None);
+        {
+            let (pending, _) = &*family.jobs;
+            let pending = pending.lock().unwrap();
+            assert_eq!(pending.len(), 2);
+            let task = &pending[1];
+            assert_eq!(task.candidates.len(), 1);
+            assert_eq!(task.candidates[0].plan_text, third_plan);
+            assert_eq!(task.candidates[0].probe_path, path);
+        }
+
+        // Полный HTTP-ответ при прямом проходе снимает память об отсутствии.
+        let mut success = super::r2o_own_first_exhausted_outcome(target.clone());
+        success.direct_clear = true;
+        let mut full = r2o_test_fetch_result();
+        full.peer_name_ok = Some(true);
+        super::r2o_discovery_settle_direct_http(
+            &mut success,
+            Some(&R2oFetchVolumeRxResult {
+                first: Some(full),
+                direct_complete: true,
+                ..Default::default()
+            }),
+            Some(path),
+        );
+        assert!(success.direct_clear);
+        worker.r2o_observe_http_absence(&success, Some(&catalog));
+        assert!(worker.searches.lock().unwrap().http_absent.is_empty());
+        let _ = super::r2o_discovery_meta_take(&target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_recheck_requires_full_http_not_tls_only_errors_or_partial() {
+        use super::{R2oFamilyRecoveryDecision as Decision, R2oFamilyRecoveryMode as Mode};
+
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "cdn-recheck.example.net".into(),
+            endpoint: "192.0.2.42:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let candidate = super::R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [0x11; 16],
+            plan_text: "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n".into(),
+            group_plan: false,
+            probe_path: "/media/segment.mp4".into(),
+        };
+        let mut outcome = super::R2oFamilyRecoveryOutcome {
+            target: target.clone(),
+            plan_id: candidate.plan_id,
+            result: Err("не проверялось".into()),
+            applied: true,
+            bootstrap: false,
+            mode: Mode::HttpRecheck(std::time::Instant::now()),
+            rtc_recheck_confirmed: false,
+            temporary_candidate: Some(candidate),
+            client_input: false,
+        };
+        let mut full = r2o_test_fetch_result();
+        full.peer_name_ok = Some(true);
+        outcome.result = Ok(full.clone());
+        assert_eq!(outcome.decision(), Decision::Verified);
+
+        // Успешный TLS-only (verified_tls_only) сам по себе не подтверждает
+        // получение HTTP-ответа.
+        let mut tls_only = r2o_test_http_absence_fetch("срок ожидания HTTP-ответа истёк");
+        tls_only.handshake_verified = true;
+        assert!(super::family_protocol_verified(&tls_only));
+        assert!(!super::r2o_named_https_verified(&tls_only));
+        outcome.result = Ok(tls_only);
+        assert_eq!(outcome.decision(), Decision::Reclassify);
+
+        let eof = r2o_test_http_absence_fetch("сервер закрыл соединение посреди тела");
+        outcome.result = Ok(eof.clone());
+        assert_eq!(outcome.decision(), Decision::Reclassify);
+
+        let mut partial = full.clone();
+        partial.complete = false;
+        partial.application_verified = false;
+        partial.body_bytes = 32;
+        partial.body_expected = Some(1024);
+        outcome.result = Ok(partial.clone());
+        assert_eq!(outcome.decision(), Decision::Reclassify);
+
+        for status in [403_u16, 404, 429] {
+            let mut error = full.clone();
+            error.status = status;
+            error.application_verified = false;
+            error.http_outcome = r2o_controller::fetch::R2oFetchHttpOutcome::Neutral;
+            outcome.result = Ok(error.clone());
+            assert_eq!(outcome.decision(), Decision::Reclassify, "{status}");
+        }
+
+        outcome.result = Ok(full.clone());
+        outcome.applied = false;
+        assert_eq!(outcome.decision(), Decision::Reclassify);
+        outcome.applied = true;
+        outcome.mode = Mode::Discovery;
+        assert_eq!(outcome.decision(), Decision::Verified);
+
+        // Исход повторной проверки сохраняет память только при молчании/TLS
+        // ошибке и снимает её после любого полученного HTTP-статуса.
+        let worker = r2o_test_discovery_worker_without_threads();
+        let (catalog, _) = r2o_test_http_absence_catalog(&target, 1);
+        worker.searches.lock().unwrap().remember_http_absent(
+            &target,
+            "/media/segment.mp4",
+            Vec::new(),
+            std::time::Instant::now(),
+        );
+        outcome.mode = Mode::HttpRecheck(std::time::Instant::now());
+        outcome.result = Ok(eof);
+        worker.r2o_note_http_recheck_failure(&outcome);
+        assert_eq!(worker.searches.lock().unwrap().http_absent.len(), 1);
+        outcome.result = Ok(partial);
+        worker.r2o_note_http_recheck_failure(&outcome);
+        assert!(worker.searches.lock().unwrap().http_absent.is_empty());
+        worker.searches.lock().unwrap().remember_http_absent(
+            &target,
+            "/media/segment.mp4",
+            Vec::new(),
+            std::time::Instant::now(),
+        );
+        let mut error = full;
+        error.status = 404;
+        error.application_verified = false;
+        outcome.result = Ok(error);
+        worker.r2o_note_http_recheck_failure(&outcome);
+        assert!(worker.searches.lock().unwrap().http_absent.is_empty());
+        let _ = catalog;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_absence_settle_distinguishes_slow_partial_and_http_errors() {
+        use super::HttpDisposition::{ApplicationRefused, FilterEvidence, Incomplete, NoResponse};
+        use r2o_controller::fetch::{R2oFetchHttpOutcome as Http, R2oFetchVolumeRxResult};
+
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "cdn-settle.example.net".into(),
+            endpoint: "192.0.2.43:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let path = "/app/image.webp";
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        let (catalog, _) = r2o_test_http_absence_catalog(&target, 1);
+
+        let observe = |worker: &mut super::DiscoveryWorker,
+                       first: r2o_controller::fetch::FetchResult,
+                       direct_complete: bool| {
+            let _ = super::r2o_discovery_meta_take(&target);
+            let mut outcome = super::r2o_own_first_exhausted_outcome(target.clone());
+            outcome.direct_clear = true;
+            super::r2o_discovery_settle_direct_http(
+                &mut outcome,
+                Some(&R2oFetchVolumeRxResult {
+                    first: Some(first),
+                    direct_complete,
+                    ..Default::default()
+                }),
+                Some(path),
+            );
+            worker.r2o_observe_http_absence(&outcome, Some(&catalog));
+            outcome
+        };
+
+        // Медленный сервер в пределах общего срока: полный ответ — успех,
+        // отсутствие памяти и без ложного срабатывания.
+        let mut slow = r2o_test_fetch_result();
+        slow.peer_name_ok = Some(true);
+        let outcome = observe(&mut worker, slow.clone(), true);
+        assert!(outcome.direct_clear);
+        assert!(outcome.direct_http.is_none());
+        assert!(worker.searches.lock().unwrap().http_absent.is_empty());
+
+        // Общий срок/локальный предел: не подтверждённое отсутствие ответа.
+        let mut limited =
+            r2o_test_http_absence_fetch("истёк общий срок сетевой проверки Discovery");
+        limited.r2o_volume_observation.local_limit = true;
+        let outcome = observe(&mut worker, limited, false);
+        assert!(outcome.direct_http.is_none());
+        assert_eq!(
+            outcome.retry_after,
+            Some(super::R2O_DISCOVERY_INCOMPLETE_RETRY)
+        );
+        assert!(worker.searches.lock().unwrap().http_absent.is_empty());
+        assert!(super::r2o_discovery_meta_take(&target).is_none());
+
+        // Частичный ответ: отдельный Incomplete, не отсутствие HTTP.
+        let mut partial = r2o_test_fetch_result();
+        partial.peer_name_ok = Some(true);
+        partial.complete = false;
+        partial.application_verified = false;
+        partial.body_bytes = 128;
+        partial.body_expected = Some(4096);
+        let outcome = observe(&mut worker, partial, false);
+        assert_eq!(outcome.direct_http.unwrap().kind, Incomplete);
+        assert_eq!(
+            outcome.retry_after,
+            Some(super::R2O_DISCOVERY_INCOMPLETE_RETRY)
+        );
+        assert!(worker.searches.lock().unwrap().http_absent.is_empty());
+
+        // Штатные HTTP-ошибки: полный ответ, не отсутствие HTTP и не успех.
+        for (status, http, expected) in [
+            (403_u16, Http::Neutral, ApplicationRefused),
+            (404, Http::Neutral, ApplicationRefused),
+            (429, Http::Neutral, ApplicationRefused),
+            (451, Http::LegalDenial, FilterEvidence),
+        ] {
+            let mut error = r2o_test_fetch_result();
+            error.peer_name_ok = Some(true);
+            error.status = status;
+            error.complete = true;
+            error.application_verified = false;
+            error.http_outcome = http;
+            let outcome = observe(&mut worker, error, false);
+            assert_eq!(outcome.direct_http.unwrap().kind, expected, "{status}");
+            assert_eq!(
+                outcome.retry_after,
+                Some(super::R2O_DISCOVERY_PARTIAL_FINISH_RETRY)
+            );
+            assert!(worker.searches.lock().unwrap().http_absent.is_empty());
+        }
+
+        // EOF после успешного TLS — подтверждённое отсутствие ответа.
+        let outcome = observe(
+            &mut worker,
+            r2o_test_http_absence_fetch("сервер закрыл соединение посреди тела"),
+            false,
+        );
+        assert_eq!(outcome.direct_http.unwrap().kind, NoResponse);
+        {
+            let searches = worker.searches.lock().unwrap();
+            assert_eq!(searches.http_absent.len(), 1);
+            assert_eq!(searches.http_absent[0].path, path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_absence_memory_is_bounded_expires_and_rejects_sensitive_paths() {
+        let target_at = |index: usize, host: String| DiscoveryTarget {
+            tcp_profile: 0,
+            host: host.into(),
+            endpoint: format!("192.0.2.{}:443", 10 + index % 200).into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let now = std::time::Instant::now();
+        let mut searches = super::R2oDiscoverySearches::default();
+        for index in 0..(super::R2O_DISCOVERY_HTTP_ABSENT_CAPACITY + 3) {
+            let target = target_at(index, format!("cdn{index}.example"));
+            let path = format!("/asset{index}.js");
+            searches.remember_http_absent(&target, &path, Vec::new(), now);
+        }
+        assert_eq!(
+            searches.http_absent.len(),
+            super::R2O_DISCOVERY_HTTP_ABSENT_CAPACITY
+        );
+        assert!(searches.http_absent.iter().all(|entry| entry.until > now));
+
+        let target = target_at(0, "fresh.example".into());
+        let mut single = super::R2oDiscoverySearches::default();
+        single.remember_http_absent(&target, "/asset.js", vec![5, 5, 6], now);
+        single.remember_http_absent(&target, "/asset.js", vec![7], now);
+        single.remember_http_absent(&target, "/other.js?token=secret", vec![8], now);
+        single.remember_http_absent(&target, "/../secret.js", vec![9], now);
+        assert_eq!(single.http_absent.len(), 1);
+        assert_eq!(single.http_absent[0].tried, [5, 6]);
+        assert_eq!(single.http_absent[0].path, "/asset.js");
+        assert!(
+            single.next_http_absent(now).is_none(),
+            "текущее поколение подтверждений уже учтено"
+        );
+        single.confirms += 1;
+        let next = single.next_http_absent(now).expect("новый план — повтор");
+        assert_eq!(next.0, target);
+        assert_eq!(next.1, "/asset.js");
+        assert_eq!(next.2, [5, 6]);
+        assert!(single.next_http_absent(now).is_none());
+        single.forget_http_absent(&target);
+        assert!(single.http_absent.is_empty());
+
+        let mut capped = super::R2oDiscoverySearches::default();
+        capped.remember_http_absent(
+            &target,
+            "/asset.js",
+            (0..super::R2O_DISCOVERY_HTTP_ABSENT_TRIED_CAP as u64).collect(),
+            now,
+        );
+        assert_eq!(
+            capped.http_absent[0].tried.len(),
+            super::R2O_DISCOVERY_HTTP_ABSENT_TRIED_CAP
+        );
+        assert!(!capped.note_http_absent_tried(&target, "/asset.js", &[9999]));
+        assert!(capped.http_absent.is_empty());
+
+        let mut expiring = super::R2oDiscoverySearches::default();
+        expiring.remember_http_absent(&target, "/asset.js", Vec::new(), now);
+        let expired =
+            now + super::R2O_DISCOVERY_HTTP_ABSENT_TTL + std::time::Duration::from_secs(1);
+        expiring.confirms += 1;
+        assert!(expiring.next_http_absent(expired).is_none());
+        assert!(expiring.http_absent.is_empty());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn direct_http_classification_distinguishes_complete_errors_and_partial_rx() {
         use super::HttpDisposition::*;
@@ -71796,6 +72794,7 @@ group_block_proven: false,
                     first: Some(first),
                     ..Default::default()
                 }),
+                None,
             );
             assert!(!outcome.direct_clear && outcome.plan_text.is_none());
             assert_eq!(outcome.direct_http.unwrap().kind, expected);
@@ -71836,6 +72835,7 @@ group_block_proven: false,
                 rx_unmeasured: true,
                 ..Default::default()
             }),
+            None,
         );
         assert!(!outcome.direct_clear);
         assert_eq!(
@@ -71852,6 +72852,7 @@ group_block_proven: false,
                 direct_complete: true,
                 ..Default::default()
             }),
+            None,
         );
         assert!(outcome.direct_clear);
         for endpoint in ["192.0.2.32:443", "192.0.2.31:8443"] {
