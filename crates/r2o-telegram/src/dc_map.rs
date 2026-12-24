@@ -18,6 +18,22 @@ const CACHE_MAX_OPTIONS: usize = 512;
 const CACHE_MAX_AGE_SECS: i64 = 90 * 24 * 60 * 60;
 const RETAIN_OLD_OPTION_SECS: i64 = 90 * 24 * 60 * 60;
 const FUTURE_CLOCK_TOLERANCE_SECS: i64 = 5 * 60;
+const DEFAULT_TRANSPARENT_CIDRS: [&str; 14] = [
+    "149.154.160.0/20",
+    "91.108.4.0/22",
+    "91.108.8.0/22",
+    "91.108.12.0/22",
+    "91.108.16.0/22",
+    "91.108.20.0/22",
+    "91.108.56.0/22",
+    "91.105.192.0/23",
+    "95.161.64.0/20",
+    "185.76.151.0/24",
+    "2001:67c:4e8::/48",
+    "2001:b28:f23c::/47",
+    "2001:b28:f23f::/48",
+    "2a0a:f280:203::/48",
+];
 
 static TEMP_FILE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
@@ -134,6 +150,16 @@ pub struct DcMapStore {
 /// Получить точные пары адрес/порт из проверенной карты для набора nft.
 /// Адреса CDN обслуживает только Worker с точным назначением.
 pub fn endpoint_pairs(snapshot: &DcSnapshot, allowed_ports: &[u16]) -> Vec<(IpAddr, u16)> {
+    endpoint_pairs_for_cidrs(snapshot, allowed_ports, &DEFAULT_TRANSPARENT_CIDRS)
+}
+
+/// Пары для правил перенаправления с той же политикой, что у прокси:
+/// вне разрешённых CIDR допустим только точный адрес из карты на порту 5222.
+pub fn endpoint_pairs_for_cidrs<C: AsRef<str>>(
+    snapshot: &DcSnapshot,
+    allowed_ports: &[u16],
+    allowed_cidrs: &[C],
+) -> Vec<(IpAddr, u16)> {
     let mut pairs = BTreeSet::new();
     for endpoint in &snapshot.endpoints {
         let ports = if endpoint.this_port_only {
@@ -141,14 +167,26 @@ pub fn endpoint_pairs(snapshot: &DcSnapshot, allowed_ports: &[u16]) -> Vec<(IpAd
         } else {
             allowed_ports.to_vec()
         };
+        let address = endpoint.address.to_canonical();
+        let inside = crate::transparent::is_telegram_destination_in(address, allowed_cidrs);
+        let exact_5222 = snapshot
+            .endpoints
+            .iter()
+            .any(|known| known.address.to_canonical() == address && known.port == 5222);
         for port in ports {
+            let accepted_outside = port == 5222
+                && exact_5222
+                && !crate::transparent::is_self_dial_destination(std::net::SocketAddr::new(
+                    address, port,
+                ));
             if !crate::transparent::supports_destination_port(port, allowed_ports)
                 || (port == 80 && (endpoint.this_port_only || endpoint.tcpo_only || endpoint.cdn))
                 || (endpoint.this_port_only && port != endpoint.port)
+                || (!inside && !accepted_outside)
             {
                 continue;
             }
-            pairs.insert((endpoint.address, port));
+            pairs.insert((address, port));
         }
     }
     pairs.into_iter().collect()
@@ -160,8 +198,18 @@ pub fn write_endpoint_manifest(
     snapshot: &DcSnapshot,
     allowed_ports: &[u16],
 ) -> Result<usize, String> {
+    write_endpoint_manifest_for_cidrs(path, snapshot, allowed_ports, &DEFAULT_TRANSPARENT_CIDRS)
+}
+
+/// То же с CIDR из настроек платформенного адаптера.
+pub fn write_endpoint_manifest_for_cidrs<C: AsRef<str>>(
+    path: &Path,
+    snapshot: &DcSnapshot,
+    allowed_ports: &[u16],
+    allowed_cidrs: &[C],
+) -> Result<usize, String> {
     validate_snapshot(snapshot, unix_time())?;
-    let pairs = endpoint_pairs(snapshot, allowed_ports);
+    let pairs = endpoint_pairs_for_cidrs(snapshot, allowed_ports, allowed_cidrs);
     if pairs.is_empty() {
         return Err("в проверенной карте DC нет допустимых пар IP и TCP-порта".to_string());
     }
@@ -907,8 +955,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::{
-        DcEndpoint, DcMapStore, DcSnapshot, RouteLookupError, endpoint_pairs, lookup_endpoint,
-        merge_snapshots, unix_time, validate_snapshot, write_endpoint_manifest,
+        DcEndpoint, DcMapStore, DcSnapshot, RouteLookupError, endpoint_pairs_for_cidrs,
+        lookup_endpoint, merge_snapshots, unix_time, validate_snapshot, write_endpoint_manifest,
     };
 
     fn endpoint(
@@ -1054,7 +1102,11 @@ mod tests {
         legacy_port.port = 80;
         endpoints.push(legacy_port);
 
-        let pairs = endpoint_pairs(&complete(endpoints), &[80, 443, 5222]);
+        let pairs = endpoint_pairs_for_cidrs(
+            &complete(endpoints),
+            &[80, 443, 5222],
+            &["149.154.160.0/20", "2001:db8::/32"],
+        );
         assert!(!pairs.contains(&("149.154.175.52".parse().unwrap(), 80)));
         assert!(pairs.contains(&("2001:db8::4".parse().unwrap(), 80)));
         assert!(pairs.contains(&("149.154.175.52".parse().unwrap(), 443)));
@@ -1066,6 +1118,38 @@ mod tests {
         assert!(pairs.contains(&("149.154.167.153".parse().unwrap(), 443)));
         assert!(pairs.contains(&("2001:db8::4".parse().unwrap(), 443)));
         assert!(!pairs.contains(&("149.154.167.155".parse().unwrap(), 80)));
+        assert!(pairs.len() <= 3 * 512);
+    }
+
+    #[test]
+    fn endpoint_pairs_outside_static_cidrs_follow_proxy_policy() {
+        let mut endpoints = primary_endpoints();
+        let mut flexible_443 = endpoint(2, "8.8.8.10", false, false, false);
+        flexible_443.tcpo_only = false;
+        flexible_443.secret = None;
+        let mut flexible_5222 = endpoint(2, "8.8.8.11", false, false, false);
+        flexible_5222.port = 5222;
+        flexible_5222.tcpo_only = false;
+        flexible_5222.secret = None;
+        let mut exact_5222 = endpoint(2, "8.8.8.12", false, false, true);
+        exact_5222.port = 5222;
+        exact_5222.tcpo_only = false;
+        exact_5222.secret = None;
+        endpoints.extend([flexible_443, flexible_5222, exact_5222]);
+        let pairs = endpoint_pairs_for_cidrs(
+            &complete(endpoints),
+            &[443, 5222],
+            &["149.154.160.0/20", "2001:67c:4e8::/48"],
+        );
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert!(pairs.contains(&(ip("149.154.160.1"), 443)));
+        assert!(pairs.contains(&(ip("149.154.160.1"), 5222)));
+        assert!(!pairs.contains(&(ip("8.8.8.10"), 443)));
+        assert!(!pairs.contains(&(ip("8.8.8.10"), 5222)));
+        assert!(!pairs.contains(&(ip("8.8.8.11"), 443)));
+        assert!(pairs.contains(&(ip("8.8.8.11"), 5222)));
+        assert!(!pairs.contains(&(ip("8.8.8.12"), 443)));
+        assert!(pairs.contains(&(ip("8.8.8.12"), 5222)));
     }
 
     #[test]

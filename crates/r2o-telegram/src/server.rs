@@ -362,20 +362,22 @@ pub async fn run_with_listen(
     if runtime.cf_domain_pool().enabled() {
         background_tasks.spawn(crate::cf_domain_pool::refresh_loop(Arc::clone(&runtime)));
     }
-    background_tasks.spawn(crate::dc_discovery::refresh_loop(
+    background_tasks.spawn(crate::dc_discovery::refresh_loop_with_cidrs(
         Arc::clone(&runtime),
         config.dc_map_refresh_secs,
         config.dc_map_endpoints_path.clone(),
         config.transparent_ports.clone(),
+        config.transparent_cidrs.clone(),
     ));
     if !config.transparent_ports.is_empty()
         && let Some(sync_path) =
             std::env::var_os("R2O_TG_DC_MAP_SYNC").map(std::path::PathBuf::from)
     {
-        background_tasks.spawn(crate::dc_discovery::periodic_platform_sync_loop(
+        background_tasks.spawn(crate::dc_discovery::periodic_platform_sync_loop_with_cidrs(
             Arc::clone(runtime.dc_map()),
             config.dc_map_endpoints_path.clone(),
             config.transparent_ports.clone(),
+            config.transparent_cidrs.clone(),
             sync_path,
         ));
     }

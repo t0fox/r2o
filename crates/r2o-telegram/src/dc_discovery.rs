@@ -20,7 +20,7 @@ use tungstenite::Message;
 
 use crate::config::default_dc_bootstrap_ips;
 use crate::crypto::ProtoTag;
-use crate::dc_map::{DcEndpoint, DcSnapshot, write_endpoint_manifest};
+use crate::dc_map::{DcEndpoint, DcSnapshot};
 use crate::routing::{RouteFeedback, confirm_route, reject_route};
 use crate::runtime::Runtime;
 use crate::splitter::MsgSplitter;
@@ -805,12 +805,30 @@ fn inflate_config_gzip(object: &[u8]) -> Result<Vec<u8>, String> {
     Ok(expanded)
 }
 
-/// Загружать официальную карту не чаще заданного интервала и не терять кэш при ошибке сети.
+/// Совместимая обёртка без явных CIDR: сохраняет прежнюю область перехвата.
 pub async fn refresh_loop(
     runtime: Arc<Runtime>,
     requested_interval: u64,
     endpoint_pairs_path: PathBuf,
     transparent_ports: Vec<u16>,
+) {
+    refresh_loop_with_cidrs(
+        runtime,
+        requested_interval,
+        endpoint_pairs_path,
+        transparent_ports,
+        vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
+    )
+    .await
+}
+
+/// Загружать официальную карту не чаще заданного интервала и не терять кэш при ошибке сети.
+pub(crate) async fn refresh_loop_with_cidrs(
+    runtime: Arc<Runtime>,
+    requested_interval: u64,
+    endpoint_pairs_path: PathBuf,
+    transparent_ports: Vec<u16>,
+    transparent_cidrs: Vec<String>,
 ) {
     let interval = requested_interval.clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS);
     let store = Arc::clone(runtime.dc_map());
@@ -822,6 +840,7 @@ pub async fn refresh_loop(
             &endpoint_pairs_path,
             &snapshot,
             &transparent_ports,
+            &transparent_cidrs,
             sync_path.clone(),
         )
         .await
@@ -864,6 +883,7 @@ pub async fn refresh_loop(
                             &endpoint_pairs_path,
                             &installed,
                             &transparent_ports,
+                            &transparent_cidrs,
                             sync_path.clone(),
                         )
                         .await
@@ -908,17 +928,41 @@ pub async fn refresh_loop(
     }
 }
 
-/// Каждые пять минут сверять карту DC с правилами платформы и повторять сбой.
+/// Совместимая обёртка без явных CIDR: сохраняет прежнюю область перехвата.
 pub async fn periodic_platform_sync_loop(
     store: Arc<crate::dc_map::DcMapStore>,
     endpoint_pairs_path: PathBuf,
     transparent_ports: Vec<u16>,
     sync_path: PathBuf,
 ) {
+    periodic_platform_sync_loop_with_cidrs(
+        store,
+        endpoint_pairs_path,
+        transparent_ports,
+        vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
+        sync_path,
+    )
+    .await
+}
+
+/// Каждые пять минут сверять карту DC с правилами платформы и повторять сбой.
+pub(crate) async fn periodic_platform_sync_loop_with_cidrs(
+    store: Arc<crate::dc_map::DcMapStore>,
+    endpoint_pairs_path: PathBuf,
+    transparent_ports: Vec<u16>,
+    transparent_cidrs: Vec<String>,
+    sync_path: PathBuf,
+) {
     loop {
         tokio::time::sleep(Duration::from_secs(PLATFORM_SYNC_RETRY_SECS)).await;
-        if let Err(error) =
-            platform_sync_tick(&store, &endpoint_pairs_path, &transparent_ports, &sync_path).await
+        if let Err(error) = platform_sync_tick(
+            &store,
+            &endpoint_pairs_path,
+            &transparent_ports,
+            &transparent_cidrs,
+            &sync_path,
+        )
+        .await
         {
             warn!("Не удалось повторно сверить пары Telegram DC: {error}");
         }
@@ -929,6 +973,7 @@ async fn platform_sync_tick(
     store: &crate::dc_map::DcMapStore,
     endpoint_pairs_path: &Path,
     transparent_ports: &[u16],
+    transparent_cidrs: &[String],
     sync_path: &Path,
 ) -> Result<usize, String> {
     if transparent_ports.is_empty() {
@@ -941,20 +986,27 @@ async fn platform_sync_tick(
         endpoint_pairs_path,
         &snapshot,
         transparent_ports,
+        transparent_cidrs,
         Some(sync_path.to_path_buf()),
     )
     .await
 }
 
-async fn write_manifest_and_sync(
+async fn write_manifest_and_sync<C: AsRef<str>>(
     endpoint_pairs_path: &Path,
     snapshot: &DcSnapshot,
     transparent_ports: &[u16],
+    transparent_cidrs: &[C],
     sync_path: Option<PathBuf>,
 ) -> Result<usize, String> {
     let _guard = PLATFORM_SYNC_LOCK.lock().await;
-    let count = write_endpoint_manifest(endpoint_pairs_path, snapshot, transparent_ports)
-        .map_err(|error| format!("манифест: {error}"))?;
+    let count = crate::dc_map::write_endpoint_manifest_for_cidrs(
+        endpoint_pairs_path,
+        snapshot,
+        transparent_ports,
+        transparent_cidrs,
+    )
+    .map_err(|error| format!("манифест: {error}"))?;
     sync_platform_adapter(sync_path)
         .await
         .map_err(|error| format!("синхронизация платформенного адаптера: {error}"))?;
@@ -1097,9 +1149,15 @@ mod tests {
         config.expires = (now + 86_400) as i32;
         let snapshot = config_to_snapshot(config).unwrap();
 
-        write_manifest_and_sync(&manifest, &snapshot, &[443, 5222], Some(path.clone()))
-            .await
-            .unwrap();
+        write_manifest_and_sync(
+            &manifest,
+            &snapshot,
+            &[443, 5222],
+            &["0.0.0.0/0", "::/0"],
+            Some(path.clone()),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             fs::read_to_string(format!("{}.args", path.display())).unwrap(),
             "sync-dc-map\n"
@@ -1115,10 +1173,16 @@ mod tests {
         permissions.set_mode(0o700);
         fs::set_permissions(&path, permissions).unwrap();
         assert!(
-            write_manifest_and_sync(&manifest, &snapshot, &[443], Some(path.clone()))
-                .await
-                .unwrap_err()
-                .contains("синхронизация платформенного адаптера")
+            write_manifest_and_sync(
+                &manifest,
+                &snapshot,
+                &[443],
+                &["0.0.0.0/0", "::/0"],
+                Some(path.clone()),
+            )
+            .await
+            .unwrap_err()
+            .contains("синхронизация платформенного адаптера")
         );
         assert!(fs::metadata(&manifest).is_ok());
         assert!(sync_platform_adapter(None).await.is_ok());
@@ -1176,14 +1240,26 @@ mod tests {
         let manifest = directory.join("пары.tsv");
         assert_eq!(super::PLATFORM_SYNC_RETRY_SECS, 300);
         assert!(
-            super::platform_sync_tick(&store, &manifest, &[443], &adapter)
-                .await
-                .is_err()
+            super::platform_sync_tick(
+                &store,
+                &manifest,
+                &[443],
+                &["0.0.0.0/0".to_string(), "::/0".to_string()],
+                &adapter
+            )
+            .await
+            .is_err()
         );
         assert!(
-            super::platform_sync_tick(&store, &manifest, &[443], &adapter)
-                .await
-                .is_ok()
+            super::platform_sync_tick(
+                &store,
+                &manifest,
+                &[443],
+                &["0.0.0.0/0".to_string(), "::/0".to_string()],
+                &adapter
+            )
+            .await
+            .is_ok()
         );
         assert_eq!(
             fs::read_to_string(format!("{}.calls", adapter.display())).unwrap(),

@@ -1123,6 +1123,7 @@ async fn connect_cf_with_path_mode(
 /// TLS подключается параллельно, если порт 80 не дал рабочий маршрут.
 const CF_PLAIN_TLS_HEDGE_DELAY: Duration = Duration::from_millis(500);
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_cf_with_path(
     domain: &str,
     path: &str,

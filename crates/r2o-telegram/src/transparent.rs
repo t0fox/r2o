@@ -87,7 +87,11 @@ pub fn destination_allowed(
 
 /// Проверить исходный IP по CIDR общей политики перехвата.
 pub fn is_telegram_destination(ip: IpAddr, cidrs: &[String]) -> bool {
-    cidrs.iter().any(|cidr| cidr_contains(cidr, ip))
+    is_telegram_destination_in(ip, cidrs)
+}
+
+pub(crate) fn is_telegram_destination_in<C: AsRef<str>>(ip: IpAddr, cidrs: &[C]) -> bool {
+    cidrs.iter().any(|cidr| cidr_contains(cidr.as_ref(), ip))
 }
 
 fn cidr_contains(cidr: &str, ip: IpAddr) -> bool {
