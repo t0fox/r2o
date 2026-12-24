@@ -732,6 +732,59 @@ async fn auto_сохраняет_ws_когда_tls_отклоняет_sni() {
     plain_server.await.unwrap();
 }
 
+#[tokio::test]
+async fn auto_сохраняет_http_429_при_исчерпании_бюджета_второго_транспорта() {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+    let first = async { WsConnectResult::HttpStatus(429) };
+    let second = async { std::future::pending::<WsConnectResult>().await };
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        race_cf_transports_until(first, second, Duration::from_millis(1), deadline),
+    )
+    .await
+    .expect("бюджет второго транспорта должен завершиться");
+    assert!(matches!(result, WsConnectResult::HttpStatus(429)));
+}
+
+#[tokio::test]
+async fn auto_предпочитает_успешный_второй_транспорт_после_429() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_hdr_async(
+            tcp,
+            |_request: &tungstenite::handshake::server::Request,
+             mut response: tungstenite::handshake::server::Response| {
+                response
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(ws);
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let first = async { WsConnectResult::HttpStatus(429) };
+    let second = async {
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let request = websocket_request("kws2.pool.example", "/apiws", true, false).unwrap();
+        let (ws, _) = plain_handshake_and_upgrade(tcp, request).await.unwrap();
+        WsConnectResult::Connected(ws, None)
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        race_cf_transports_until(first, second, Duration::from_millis(1), deadline),
+    )
+    .await
+    .expect("успешный транспорт должен уложиться в бюджет");
+    assert!(matches!(result, WsConnectResult::Connected(..)));
+    server.await.unwrap();
+}
+
 #[test]
 fn сбой_mtproto_не_отключает_другой_транспорт_и_другой_тип_трафика() {
     let host = "edge-recovery.example";

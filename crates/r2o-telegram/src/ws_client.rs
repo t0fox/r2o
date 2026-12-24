@@ -1129,11 +1129,13 @@ async fn connect_cf_with_path(
     route_scope: &str,
     request_binary_subprotocol: bool,
     timeout: Duration,
+    deadline: tokio::time::Instant,
     outbound: &OutboundConnector,
     opts: CfDialOpts<'_>,
 ) -> WsConnectResult {
     match opts.transport {
-        CfTransportMode::Tls => {
+        CfTransportMode::Tls => tokio::time::timeout_at(
+            deadline,
             connect_cf_with_path_mode(
                 domain,
                 path,
@@ -1143,10 +1145,12 @@ async fn connect_cf_with_path(
                 timeout,
                 outbound,
                 opts,
-            )
-            .await
-        }
-        CfTransportMode::Plain => {
+            ),
+        )
+        .await
+        .unwrap_or(WsConnectResult::TimedOut),
+        CfTransportMode::Plain => tokio::time::timeout_at(
+            deadline,
             connect_cf_with_path_mode(
                 domain,
                 path,
@@ -1156,9 +1160,10 @@ async fn connect_cf_with_path(
                 timeout,
                 outbound,
                 opts,
-            )
-            .await
-        }
+            ),
+        )
+        .await
+        .unwrap_or(WsConnectResult::TimedOut),
         CfTransportMode::Auto => {
             let plain = connect_cf_with_path_mode(
                 domain,
@@ -1184,19 +1189,54 @@ async fn connect_cf_with_path(
             let plain_proven =
                 preferred_cf_edge(&format!("{domain};{route_scope};tls=0")).is_some();
             if !plain_proven && (tls_proven || !request_binary_subprotocol) {
-                race_cf_transports(tls, plain, CF_PLAIN_TLS_HEDGE_DELAY).await
+                race_cf_transports_until(tls, plain, CF_PLAIN_TLS_HEDGE_DELAY, deadline).await
             } else {
-                race_cf_transports(plain, tls, CF_PLAIN_TLS_HEDGE_DELAY).await
+                race_cf_transports_until(plain, tls, CF_PLAIN_TLS_HEDGE_DELAY, deadline).await
             }
         }
     }
 }
 
+#[cfg(test)]
 async fn race_cf_transports(
     preferred: impl Future<Output = WsConnectResult>,
     backup: impl Future<Output = WsConnectResult>,
     delay: Duration,
 ) -> WsConnectResult {
+    race_cf_transports_until_opt(preferred, backup, delay, None).await
+}
+
+async fn race_cf_transports_until(
+    preferred: impl Future<Output = WsConnectResult>,
+    backup: impl Future<Output = WsConnectResult>,
+    delay: Duration,
+    deadline: tokio::time::Instant,
+) -> WsConnectResult {
+    race_cf_transports_until_opt(preferred, backup, delay, Some(deadline)).await
+}
+
+async fn race_cf_transports_until_opt(
+    preferred: impl Future<Output = WsConnectResult>,
+    backup: impl Future<Output = WsConnectResult>,
+    delay: Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> WsConnectResult {
+    let preferred = async {
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, preferred)
+                .await
+                .unwrap_or(WsConnectResult::TimedOut),
+            None => preferred.await,
+        }
+    };
+    let backup = async {
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, backup)
+                .await
+                .unwrap_or(WsConnectResult::TimedOut),
+            None => backup.await,
+        }
+    };
     tokio::pin!(preferred, backup);
     tokio::select! {
         first = &mut preferred => return cf_transport_result(first, backup).await,
@@ -1437,20 +1477,18 @@ pub(crate) async fn connect_cf_domain_with_outbound_opts(
         };
         let dial = || {
             let remaining = until.saturating_duration_since(tokio::time::Instant::now());
-            tokio::time::timeout_at(
+            connect_cf_with_path(
+                &host,
+                "/apiws",
+                &route_scope,
+                true,
+                remaining,
                 until,
-                connect_cf_with_path(
-                    &host,
-                    "/apiws",
-                    &route_scope,
-                    true,
-                    remaining,
-                    outbound,
-                    opts,
-                ),
+                outbound,
+                opts,
             )
         };
-        let result = dial().await.unwrap_or(WsConnectResult::TimedOut);
+        let result = dial().await;
         // Auto уже проверяет plain и TLS; повтор всего хоста только добавил бы
         // ещё один полный тайм-аут. Явный транспорт сохраняет прежний повтор.
         let result = if opts.transport != CfTransportMode::Auto
@@ -1463,7 +1501,7 @@ pub(crate) async fn connect_cf_domain_with_outbound_opts(
                 media_tag(is_media),
                 host
             );
-            match dial().await.unwrap_or(WsConnectResult::TimedOut) {
+            match dial().await {
                 WsConnectResult::Cooling => result,
                 retry => retry,
             }
@@ -1587,12 +1625,14 @@ pub(crate) async fn connect_cf_ws_for_dc_with_outbound_ordered(
     while let Some(domain) = attempts.next_domain() {
         debug!("DC{}{}: проверка WS через CF-домен {}", dc, media, domain);
         let route_scope = cf_proxy_scope(dc, is_media);
+        let deadline = tokio::time::Instant::now() + timeout;
         match connect_cf_with_path(
             &domain,
             "/apiws",
             &route_scope,
             true,
             timeout,
+            deadline,
             outbound,
             opts,
         )
@@ -1660,12 +1700,14 @@ pub(crate) async fn connect_cf_worker_ws_for_dc_with_outbound_opts(
         dc, media, dst, worker_domain
     );
 
+    let deadline = tokio::time::Instant::now() + timeout;
     connect_cf_with_path(
         worker_domain,
         &path,
         &route_scope,
         false,
         timeout,
+        deadline,
         outbound,
         opts,
     )

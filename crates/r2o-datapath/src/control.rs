@@ -2101,10 +2101,6 @@ impl NamePlans {
             Some(host) => self.find_in_domain_host(host, view.family, shape, 6),
             None => self.find_in_domain(sni, view.family, shape, 6),
         };
-        let shape_fits = match &sni_host {
-            Some(host) => self.find_shape_fits_host(host, view.family, shape),
-            None => self.find_shape_fits(sni, view.family, shape),
-        };
         let fallback_shape =
             fallback_shape.filter(|fallback| *fallback != shape && *fallback != bridge_shape);
         let plan = exact(shape)
@@ -2115,7 +2111,10 @@ impl NamePlans {
             })
             .or_else(|| fallback_shape.and_then(&exact))
             .or_else(|| exact(SHAPE_GRANDFATHER))
-            .or_else(|| shape_fits)
+            .or_else(|| match &sni_host {
+                Some(host) => self.find_shape_fits_host(host, view.family, shape),
+                None => self.find_shape_fits(sni, view.family, shape),
+            })
             .or_else(|| in_domain(shape))
             .or_else(|| {
                 (bridge_shape != shape)
@@ -2133,10 +2132,15 @@ impl NamePlans {
                 )?;
                 self.find_exact_host(&host, view.family, shape).or_else(|| {
                     self.plans.iter().find_map(|(key, entry)| {
-                        (key.host == host
+                        if key.host == host
                             && key.family == view.family
-                            && entry.plan.scoped_tls_target().is_some())
-                        .then(|| entry.selected(key.shape))
+                            && entry.plan.scoped_tls_target().is_some()
+                        {
+                            Self::touch(entry, self.next_plan_clock());
+                            Some(entry.selected(key.shape))
+                        } else {
+                            None
+                        }
                     })
                 })
             })
@@ -2157,7 +2161,19 @@ impl NamePlans {
                     self.find_addr_fallback(view.dst, Some(sni), view.family, bridge_shape, 6)
                 }
             })
-            .or_else(|| self.find_addr_shape_fits(view.dst, shape));
+            .or_else(|| {
+                if let Some(host) = sni_host.as_deref() {
+                    self.find_addr_fallback_shape_fits_host(
+                        view.dst,
+                        Some(host),
+                        view.family,
+                        shape,
+                        6,
+                    )
+                } else {
+                    self.find_addr_fallback_shape_fits(view.dst, Some(sni), view.family, shape, 6)
+                }
+            });
         if let Some(plan) = plan {
             return Some(plan);
         }
@@ -2896,10 +2912,10 @@ impl NamePlans {
             return (true, control::ACK_OK);
         }
         // C `set_name_family` для grandfather не заводит отдельную форму:
-        // обновляет уже измеренную запись имени (HTTP и grandfather не в счёт).
+        // обновляет уже измеренную TCP-запись имени (HTTP, grandfather,
+        // QUIC и VOICE не в счёт).
         if shape == SHAPE_GRANDFATHER
-            && let Some(existing) = self.find_name_skip(&key.host, key.family, true)
-            && existing.shape != SHAPE_GRANDFATHER
+            && let Some(existing) = self.find_measured_tcp_name(&key.host, key.family)
         {
             if let Some(endpoint) = Self::tls_record_endpoint(&plan)
                 && !self.tls_record_plans.contains_key(&endpoint)
@@ -4109,6 +4125,7 @@ impl NamePlans {
 
     /// C `find_name_skip`: первая постоянная запись имени любой формы;
     /// `skip_http` исключает HTTP-запись.
+    #[cfg(test)]
     fn find_name_skip(&self, host: &str, family: u8, skip_http: bool) -> Option<NamePlanKey> {
         let mut found = None;
         let mut count = 0usize;
@@ -4127,6 +4144,36 @@ impl NamePlans {
                                 && key.family == family
                                 && !(skip_http && key.shape == SHAPE_HTTP)
                         })
+                        .cloned();
+                }
+                found = Some(NamePlanKey {
+                    host: host.to_owned().into(),
+                    family,
+                    shape,
+                });
+            }
+        }
+        found
+    }
+
+    /// Совместимая измеренная TCP-запись имени для замены SHAPE_GRANDFATHER.
+    fn find_measured_tcp_name(&self, host: &str, family: u8) -> Option<NamePlanKey> {
+        let matches = |shape: u8| {
+            shape != SHAPE_HTTP && shape != SHAPE_GRANDFATHER && is_tcp_plan_shape(shape)
+        };
+        let mut found = None;
+        let mut count = 0usize;
+        for &shape in &PLAN_SHAPES {
+            if !matches(shape) {
+                continue;
+            }
+            if self.plan_entry(host, family, shape).is_some() {
+                count += 1;
+                if count > 1 {
+                    return self
+                        .plans
+                        .keys()
+                        .find(|key| key.host == host && key.family == family && matches(key.shape))
                         .cloned();
                 }
                 found = Some(NamePlanKey {
@@ -4742,6 +4789,22 @@ impl NamePlans {
         Some(entry.selected(matched_shape))
     }
 
+    fn addr_fallback_blocked_host(&self, host: &str, family: u8, shape: u8, transport: u8) -> bool {
+        self.name_has_transport_binding_host(host, family, transport)
+            || self.name_is_bypassed_host(host, family, shape, transport)
+            || shape == SHAPE_ECH_TCP
+                && self.name_is_bypassed_host(host, family, SHAPE_MODERN, transport)
+            || !r2o_shape_is_udp(shape) && self.name_has_any_binding_host(host, family)
+    }
+
+    fn addr_fallback_blocked(&self, name: &[u8], family: u8, shape: u8, transport: u8) -> bool {
+        self.name_has_transport_binding(name, family, shape, transport)
+            || self.name_is_bypassed(name, family, shape, transport)
+            || shape == SHAPE_ECH_TCP
+                && self.name_is_bypassed(name, family, SHAPE_MODERN, transport)
+            || !r2o_shape_is_udp(shape) && self.name_has_any_binding(name, family)
+    }
+
     fn find_addr_fallback(
         &self,
         address: Address,
@@ -4750,20 +4813,10 @@ impl NamePlans {
         shape: u8,
         transport: u8,
     ) -> Option<SelectedPlan<'_>> {
-        if let Some(name) = name {
-            if self.name_has_transport_binding(name, family, shape, transport)
-                || self.name_is_bypassed(name, family, shape, transport)
-                || shape == SHAPE_ECH_TCP
-                    && self.name_is_bypassed(name, family, SHAPE_MODERN, transport)
-            {
-                return None;
-            }
-            // C `find_target`: имя названо, и его план не подошёл по форме.
-            // Адресный fallback разрешён только при UDP-наблюдении; для TCP
-            // запись соседа по CDN брать нельзя (`plans.c:1190-1200`).
-            if !r2o_shape_is_udp(shape) && self.name_has_any_binding(name, family) {
-                return None;
-            }
+        if let Some(name) = name
+            && self.addr_fallback_blocked(name, family, shape, transport)
+        {
+            return None;
         }
         self.find_addr(address, shape)
     }
@@ -4776,19 +4829,44 @@ impl NamePlans {
         shape: u8,
         transport: u8,
     ) -> Option<SelectedPlan<'_>> {
-        if let Some(host) = host {
-            if self.name_has_transport_binding_host(host, family, transport)
-                || self.name_is_bypassed_host(host, family, shape, transport)
-                || shape == SHAPE_ECH_TCP
-                    && self.name_is_bypassed_host(host, family, SHAPE_MODERN, transport)
-            {
-                return None;
-            }
-            if !r2o_shape_is_udp(shape) && self.name_has_any_binding_host(host, family) {
-                return None;
-            }
+        if let Some(host) = host
+            && self.addr_fallback_blocked_host(host, family, shape, transport)
+        {
+            return None;
         }
         self.find_addr(address, shape)
+    }
+
+    fn find_addr_fallback_shape_fits(
+        &self,
+        address: Address,
+        name: Option<&[u8]>,
+        family: u8,
+        shape: u8,
+        transport: u8,
+    ) -> Option<SelectedPlan<'_>> {
+        if let Some(name) = name
+            && self.addr_fallback_blocked(name, family, shape, transport)
+        {
+            return None;
+        }
+        self.find_addr_shape_fits(address, shape)
+    }
+
+    fn find_addr_fallback_shape_fits_host(
+        &self,
+        address: Address,
+        host: Option<&str>,
+        family: u8,
+        shape: u8,
+        transport: u8,
+    ) -> Option<SelectedPlan<'_>> {
+        if let Some(host) = host
+            && self.addr_fallback_blocked_host(host, family, shape, transport)
+        {
+            return None;
+        }
+        self.find_addr_shape_fits(address, shape)
     }
 
     /// Есть ли у имени любая запись/суффикс в семействе (не только тот же
@@ -13677,5 +13755,177 @@ mod tests {
         assert!(!plans.has_tls_record_candidate(other, 44_444, true));
         plans.remove_plan_key(&key);
         assert!(!plans.has_tls_record_candidate(other, 0, false));
+    }
+
+    #[test]
+    fn grandfather_не_перезаписывает_quic_и_обратный_порядок() {
+        let quic_records = quic_plan_records([0x61; 16]);
+        let tcp_records = tls_plan_records([0x62; 16]);
+        let quic_key = |host: &str| NamePlanKey {
+            host: host.into(),
+            family: 4,
+            shape: SHAPE_QUIC,
+        };
+        let grandfather_key = |host: &str| NamePlanKey {
+            host: host.into(),
+            family: 4,
+            shape: SHAPE_GRANDFATHER,
+        };
+
+        let host = "mixed-quic-first.example";
+        let mut plans = NamePlans::default();
+        assert!(
+            plans
+                .handle(&set_name_with_records(host, SHAPE_QUIC, 4, &quic_records))
+                .ok
+        );
+        assert!(
+            plans
+                .handle(&set_name_with_records(
+                    host,
+                    SHAPE_GRANDFATHER,
+                    4,
+                    &tcp_records
+                ))
+                .ok
+        );
+        assert_eq!(plans.plans[&quic_key(host)].plan.id, [0x61; 16]);
+        assert_eq!(plans.plans[&quic_key(host)].plan.transport, 17);
+        assert_eq!(plans.plans[&grandfather_key(host)].plan.id, [0x62; 16]);
+        assert_eq!(plans.plans[&grandfather_key(host)].plan.transport, 6);
+
+        let host = "mixed-grandfather-first.example";
+        let mut plans = NamePlans::default();
+        assert!(
+            plans
+                .handle(&set_name_with_records(
+                    host,
+                    SHAPE_GRANDFATHER,
+                    4,
+                    &tcp_records
+                ))
+                .ok
+        );
+        assert!(
+            plans
+                .handle(&set_name_with_records(host, SHAPE_QUIC, 4, &quic_records))
+                .ok
+        );
+        assert_eq!(plans.plans[&quic_key(host)].plan.id, [0x61; 16]);
+        assert_eq!(plans.plans[&quic_key(host)].plan.transport, 17);
+        assert_eq!(plans.plans[&grandfather_key(host)].plan.id, [0x62; 16]);
+        assert_eq!(plans.plans[&grandfather_key(host)].plan.transport, 6);
+    }
+
+    #[test]
+    fn точное_совпадение_не_трогает_совместимый_план_из_кэша_вытеснения() {
+        let packet = tcp_tls_packet("hot.example");
+        let mut plans = NamePlans::with_capacity(3);
+        let seen = plans
+            .r2o_observed_tcp_shape(&packet, false)
+            .expect("наблюдённая TCP-форма");
+        assert_ne!(seen, SHAPE_GRANDFATHER);
+        let exact_key = NamePlanKey {
+            host: "hot.example".into(),
+            family: 4,
+            shape: seen,
+        };
+        let grandfather_key = NamePlanKey {
+            host: "hot.example".into(),
+            family: 4,
+            shape: SHAPE_GRANDFATHER,
+        };
+        let other_key = NamePlanKey {
+            host: "other.example".into(),
+            family: 4,
+            shape: seen,
+        };
+        let plan = |id: u8| {
+            Arc::new(Plan {
+                id: [id; 16],
+                proto: 1,
+                transport: 6,
+                ..Plan::default()
+            })
+        };
+        plans.insert_plan_entry(exact_key.clone(), inst(plan(1), 1, 1));
+        plans.insert_plan_entry(grandfather_key.clone(), inst(plan(2), 2, 2));
+        plans.insert_plan_entry(other_key.clone(), inst(plan(3), 3, 3));
+
+        let before = plans.plan_clock.get();
+        let selected = plans.select(&packet).expect("точный план");
+        assert_eq!(selected.plan().id, [1; 16]);
+        assert_eq!(
+            plans.plan_clock.get(),
+            before + 1,
+            "поиск shape_fits не должен трогать чужой план при точном совпадении"
+        );
+        assert_eq!(plans.plans[&exact_key].last_used.get(), before + 1);
+        assert_eq!(plans.plans[&grandfather_key].last_used.get(), 2);
+        assert_eq!(plans.plans[&other_key].last_used.get(), 3);
+    }
+
+    #[test]
+    fn tcp_order_fallback_обновляет_last_used_выбранного_плана() {
+        let endpoint: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let packet = tcp_tls_packet("scope.example");
+        let mut plans = NamePlans::default();
+        let seen = plans
+            .r2o_observed_tcp_shape(&packet, false)
+            .expect("наблюдённая TCP-форма");
+        let scoped_shape = if seen == SHAPE_LEGACY {
+            SHAPE_ECH_TCP
+        } else {
+            SHAPE_LEGACY
+        };
+        let host = control::tcp_order_plan_key(endpoint, b"scope.example").unwrap();
+        let mut plan = stream_input_tls_plan();
+        plan.id = [0x77; 16];
+        plan.tls_record_split = Some(Box::new(r2o_core::plan::TlsRecordSplit {
+            tail: 64,
+            endpoint,
+            host: "scope.example".into(),
+        }));
+        plans.has_tcp_order = true;
+        plans.set_tls_record_available(true);
+        let key = NamePlanKey {
+            host: host.into(),
+            family: 4,
+            shape: scoped_shape,
+        };
+        plans.insert_plan_entry(key.clone(), inst(Arc::new(plan), 1, 0));
+
+        let selected = plans.select(&packet).expect("scoped-план TCP Order");
+        assert_eq!(selected.plan().id, [0x77; 16]);
+        assert_eq!(
+            plans.plans[&key].last_used.get(),
+            1,
+            "резервный поиск TCP Order обязан обновлять last_used выбранной записи"
+        );
+        assert_eq!(plans.plan_clock.get(), 1);
+    }
+
+    #[test]
+    fn адресный_shape_fits_fallback_соблюдает_ограничения_именного_плана() {
+        let address = r2o_core::addr::Address::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+        let plan = Arc::new(Plan::parse_wire(&tls_plan_records([0x22; 16])).unwrap());
+        let mut plans = NamePlans::default();
+        plans.insert_addr_entry(
+            super::AddrPlanKey {
+                address,
+                shape: SHAPE_GRANDFATHER,
+                port: 0,
+            },
+            inst(plan, 1, 0),
+        );
+        let packet = tcp_tls_packet("named.example");
+        let selected = plans.select(&packet).expect("адресный fallback без имени");
+        assert_eq!(selected.plan().id, [0x22; 16]);
+
+        r2o_set_name(&mut plans, "named.example", SHAPE_LEGACY, [0x11; 16]);
+        assert!(
+            plans.select(&packet).is_none(),
+            "именная привязка должна запрещать адресный shape_fits fallback"
+        );
     }
 }
