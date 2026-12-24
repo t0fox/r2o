@@ -176,6 +176,7 @@ export STATE_DIR="$STATE" R2O_META_STATE_DIR="$STATE" R2O_MANAGER="$MANAGER"
 export R2O_META_BUNDLED_RANGES="$SCRIPT_DIR/files/meta-ranges.txt"
 export R2O_DIR="$ROOT" R2O_CONFIG="$CONF" R2O_RUN_DIR="$RUN" R2O_PPE_ADAPTER="$PPE_ADAPTER" \
     R2O_RUNTIME_DIR="$RUNTIME" R2O_FIREWALL="$FIREWALL" R2O_DNS_MODE="$MODE" \
+    TG_CIDRS4 TG_CIDRS6 \
     R2O_MEASUREMENT_LIMIT R2O_NDM_DNS_TTL R2O_KEENETIC_POLICY_TTL R2O_NDM_TRACE R2O_RCI_TOKEN_FILE \
     R2O_META_RANGES R2O_INSTAGRAM_SCHED_ATTEMPT DNS_DISCOVERY_ENDPOINTS
 
@@ -1207,36 +1208,57 @@ export_telegram_config() {
 telegram_lock() { service_lock "${1:-$RUN/telegram.lock}"; }
 telegram_unlock() { service_unlock; }
 
+service_lock_stale() {
+    owner=$(cat "$lock/pid" 2>/dev/null || true)
+    case "$owner" in
+        ''|*[!0-9]*)
+            now=$(date +%s 2>/dev/null || echo 0)
+            mtime=$(date -r "$lock" +%s 2>/dev/null || echo "$now")
+            [ $((now - mtime)) -gt 300 ] ;;
+        *) ! kill -0 "$owner" 2>/dev/null ;;
+    esac
+}
+
+service_reap_stale() {
+    now=$(date +%s 2>/dev/null || echo 0)
+    mtime=$(date -r "$lock.reap" +%s 2>/dev/null || echo "$now")
+    [ $((now - mtime)) -gt 300 ]
+}
+
 service_lock() {
     lock=$1
     mkdir -p "$RUN" 2>/dev/null || return 1
     attempt=0
     while ! mkdir "$lock" 2>/dev/null; do
-        owner=$(cat "$lock/pid" 2>/dev/null || true)
-        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
-            rm -f "$lock/pid"
-            rmdir "$lock" 2>/dev/null || true
-            continue
-        fi
-        now=$(date +%s 2>/dev/null || echo 0)
-        mtime=$(date -r "$lock" +%s 2>/dev/null || echo "$now")
-        age=$((now - mtime))
-        if [ "$age" -gt 300 ]; then
-            rm -f "$lock/pid"
-            rmdir "$lock" 2>/dev/null || true
-            continue
+        if service_lock_stale; then
+            if mkdir "$lock.reap" 2>/dev/null; then
+                if service_lock_stale; then
+                    rm -f "$lock/pid"
+                    rmdir "$lock" 2>/dev/null || true
+                fi
+                rmdir "$lock.reap" 2>/dev/null || true
+                if [ ! -e "$lock" ]; then continue; fi
+            elif service_reap_stale; then
+                rmdir "$lock.reap" 2>/dev/null || true
+            fi
         fi
         [ "$attempt" -lt 600 ] || return 1
         wait_tick || return 1
         attempt=$((attempt + wait_ticks))
     done
-    (umask 077; printf '%s\n' "$$" > "$lock/pid") 2>/dev/null || true
+    (umask 077; printf '%s\n' "$$" > "$lock/pid") 2>/dev/null || {
+        rmdir "$lock" 2>/dev/null || true
+        return 1
+    }
     return 0
 }
 
 service_unlock() {
-    rm -f "$lock/pid" 2>/dev/null || true
-    rmdir "$lock" 2>/dev/null || true
+    owner=$(cat "$lock/pid" 2>/dev/null || true)
+    if [ "$owner" = "$$" ]; then
+        rm -f "$lock/pid" 2>/dev/null || true
+        rmdir "$lock" 2>/dev/null || true
+    fi
 }
 
 telegram_stop_locked() {

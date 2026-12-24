@@ -32,8 +32,8 @@ if [ "${1:-}" != stop ]; then
 fi
 OUTBOUND_MARK=0x31
 OUTBOUND_COMMENT=r2o-tg-outbound
-CIDRS4="149.154.160.0/20 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.20.0/22 91.108.56.0/22 91.105.192.0/23 95.161.64.0/20 185.76.151.0/24"
-CIDRS6="2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280:203::/48"
+CIDRS4=${TG_CIDRS4:-"149.154.160.0/20 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.20.0/22 91.108.56.0/22 91.105.192.0/23 95.161.64.0/20 185.76.151.0/24"}
+CIDRS6=${TG_CIDRS6:-"2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280:203::/48"}
 
 # OpenWrt (25.12 без iptables вовсе): своя таблица nft, тот же выбор, что у
 # S99r2o — он экспортирует R2O_FW; удаление зовёт без него, тогда по системе.
@@ -174,6 +174,26 @@ nft_redirects_match() {
     '
 }
 
+nft_cidr_set_matches() {
+    cidr_set=$2
+    cidr_expected=$(printf '%s\n' "$3" | tr ' ' '\n' | sed '/^$/d' | sort)
+    cidr_listed=$(nft list set inet "$NFT_TABLE" "$cidr_set" 2>/dev/null) || return 1
+    cidr_actual=$(printf '%s\n' "$cidr_listed" | awk '
+        function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+        /elements[[:space:]]*=/ { reading = 1; sub(/^.*[{]/, "") }
+        reading {
+            line = $0
+            if (line ~ /[}]/) { sub(/[}].*/, "", line); reading = 0 }
+            count = split(line, entries, ",")
+            for (i = 1; i <= count; i++) {
+                entry = trim(entries[i])
+                if (entry != "") print entry
+            }
+        }
+    ' | sort)
+    [ "$cidr_expected" = "$cidr_actual" ]
+}
+
 nft_owned() {
     listed=$(nft list table inet "$NFT_TABLE" 2>/dev/null) || return 1
     printf '%s\n' "$listed" | grep -F -q 'comment "r2o-managed"' && return 0
@@ -195,6 +215,8 @@ nft_installed() {
         [ "$(printf '%s\n' "$listed" | grep -c "r2o-user-$USER_STAMP")" -eq "$USER_RULES" ] || return 1
     elif printf '%s\n' "$listed" | grep -q 'r2o-user-'; then return 1
     fi
+    nft_cidr_set_matches 4 tg4 "$CIDRS4" || return 1
+    nft_cidr_set_matches 6 tg6 "$CIDRS6" || return 1
     nft_redirects_match "$TCP_PORTS" || return 1
     [ "$(printf '%s\n' "$listed" | grep -c 'meta mark 0x0*31 return')" -eq 1 ] &&
         [ "$(printf '%s\n' "$listed" | grep -c 'reject with tcp reset')" -eq 0 ]
@@ -530,7 +552,7 @@ manifest_records() {
             next
         }
         {
-            if (pairs >= 1024 || NF != 2 || $2 !~ /^(80|443|5222)$/) {
+            if (pairs >= 1536 || NF != 2 || $2 !~ /^(80|443|5222)$/) {
                 invalid = 1
                 exit 1
             }
@@ -616,24 +638,43 @@ RUNTIME=${R2O_RUNTIME_DIR:-/tmp/r2o}
 umask 077
 mkdir -p "$RUNTIME"
 work=$RUNTIME/telegram-firewall.lock
-attempt=0
-while ! mkdir "$work" 2>/dev/null; do
+reap=$work.reap
+lock_stale() {
     pid=$(cat "$work/pid" 2>/dev/null) || pid=
     case "$pid" in
-        ''|*[!0-9]*) ;;
-        *) if ! kill -0 "$pid" 2>/dev/null && mkdir "$work/reap" 2>/dev/null; then
-               rm -f "$work/pid" "$work/error" "$work/current" "$work/result" \
-                   "$work/hooks" "$work/desired" "$work/expected-hooks" "$work/first" \
-                   "$work/current-rules" "$work/transaction" "$work/filter" "$work/rejects" "$work/nft-rules" "$work/marks"
-               rmdir "$work/reap"
-               if rmdir "$work" 2>/dev/null; then continue; fi
-           fi ;;
+        ''|*[!0-9]*)
+            now=$(date +%s 2>/dev/null || echo 0)
+            mtime=$(date -r "$work" +%s 2>/dev/null || echo "$now")
+            [ $((now - mtime)) -gt 300 ] ;;
+        *) ! kill -0 "$pid" 2>/dev/null ;;
     esac
+}
+reap_stale() {
+    now=$(date +%s 2>/dev/null || echo 0)
+    mtime=$(date -r "$reap" +%s 2>/dev/null || echo "$now")
+    [ $((now - mtime)) -gt 300 ]
+}
+attempt=0
+while ! mkdir "$work" 2>/dev/null; do
+    if lock_stale; then
+        if mkdir "$reap" 2>/dev/null; then
+            if lock_stale; then
+                rm -f "$work/pid" "$work/error" "$work/current" "$work/result" \
+                    "$work/hooks" "$work/desired" "$work/expected-hooks" "$work/first" \
+                    "$work/current-rules" "$work/transaction" "$work/filter" "$work/rejects" "$work/nft-rules" "$work/marks"
+                rmdir "$work" 2>/dev/null || true
+            fi
+            rmdir "$reap" 2>/dev/null || true
+            if [ ! -e "$work" ]; then continue; fi
+        elif reap_stale; then
+            rmdir "$reap" 2>/dev/null || true
+        fi
+    fi
     attempt=$((attempt + 1))
     [ "$attempt" -lt 30 ] || { echo "Telegram firewall: занята блокировка $work" >&2; exit 1; }
     sleep 0.1 2>/dev/null || sleep 1
 done
-trap 'rm -rf "$work"' EXIT
+trap 'if [ "$(cat "$work/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$work"; fi' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' "$$" > "$work/pid"
 

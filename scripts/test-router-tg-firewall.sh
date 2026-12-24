@@ -31,8 +31,19 @@ case "$1 ${2:-}" in
             /^}/ { out = "" }' "$2" ;;
     "list table") cat "$NFT_STATE/${3}_$4" 2>/dev/null || exit 1 ;;
     "list set")
-        [ -f "$NFT_STATE/last-transaction" ] || exit 1
-        elements=$(awk -v set="$5" '$1 == "add" && $2 == "element" && $5 == set { line=$0; sub(/^add element [^ ]+ [^ ]+ [^ ]+ [^ ]+ [{][[:space:]]*/, "", line); sub(/[[:space:]]*[}][[:space:]]*$/, "", line); print line }' "$NFT_STATE/last-transaction")
+        elements=$(awk -v set="$5" '
+            $0 ~ "^[[:space:]]*set " set " [{]" {
+                line = $0
+                if (line ~ /elements[[:space:]]*=[[:space:]]*[{]/) {
+                    sub(/^.*elements[[:space:]]*=[[:space:]]*[{][[:space:]]*/, "", line)
+                    sub(/[[:space:]]*[}][[:space:]]*;?[[:space:]]*[}][[:space:]]*$/, "", line)
+                    print line
+                }
+                exit
+            }' "$NFT_STATE/${3}_${4}" 2>/dev/null)
+        if [ -z "$elements" ] && [ -f "$NFT_STATE/last-transaction" ]; then
+            elements=$(awk -v set="$5" '$1 == "add" && $2 == "element" && $5 == set { line=$0; sub(/^add element [^ ]+ [^ ]+ [^ ]+ [^ ]+ [{][[:space:]]*/, "", line); sub(/[[:space:]]*[}][[:space:]]*$/, "", line); print line }' "$NFT_STATE/last-transaction")
+        fi
         # Пустой набор существует и не содержит строки elements.
         if [ -z "$elements" ]; then printf 'set %s { }\n' "$5"; exit 0; fi
         printf 'set %s { elements = { %s }; }\n' "$5" "$elements" ;;
@@ -67,6 +78,36 @@ for rule in \
     printf '%s\n' "$rules" | grep -qF "$rule" || fail "отсутствует перенаправление: $rule"
 done
 if table | grep -qF 'tcp dport 80 '; then fail "перехват порта 80 включён без настройки"; fi
+
+run_tg env TG_CIDRS4='198.51.100.0/24' TG_CIDRS6='2001:db8:1::/48' sh "$TG_FW" heal || fail "heal с настроенными TG_CIDRS завершился ошибкой"
+table | grep -qF '198.51.100.0/24' || fail "firewall не применил TG_CIDRS4"
+table | grep -qF '2001:db8:1::/48' || fail "firewall не применил TG_CIDRS6"
+if table | grep -qF '149.154.160.0/20'; then fail "firewall оставил старый диапазон CIDR"; fi
+run_tg sh "$TG_FW" heal || fail "heal с диапазонами по умолчанию завершился ошибкой"
+table | grep -qF '149.154.160.0/20' || fail "firewall не вернул диапазон по умолчанию"
+printf 'TG_CIDRS4="203.0.113.0/24"\nTG_CIDRS6="2001:db8:2::/48"\n' > "$TEMP/tg-cidrs-config"
+run_tg env R2O_CONFIG="$TEMP/tg-cidrs-config" sh "$TG_FW" heal || fail "firewall не прочитал TG_CIDRS из config"
+table | grep -qF '203.0.113.0/24' || fail "firewall не применил TG_CIDRS4 из config"
+run_tg sh "$TG_FW" heal || fail "heal после config CIDR завершился ошибкой"
+
+lock_dir="$TEMP/nft-runtime/telegram-firewall.lock"
+mkdir -p "$lock_dir"
+touch -t 200001010000 "$lock_dir"
+run_tg sh "$TG_FW" heal || fail "lock без PID не восстановился"
+[ ! -e "$lock_dir" ] || fail "устаревший lock без PID не удалён"
+mkdir -p "$lock_dir"
+printf 'not-a-pid\n' > "$lock_dir/pid"
+touch -t 200001010000 "$lock_dir"
+run_tg sh "$TG_FW" heal || fail "lock с повреждённым PID не восстановился"
+[ ! -e "$lock_dir" ] || fail "устаревший lock с повреждённым PID не удалён"
+mkdir -p "$lock_dir"
+printf '%s\n' "$$" > "$lock_dir/pid"
+touch -t 200001010000 "$lock_dir"
+if run_tg sh "$TG_FW" heal >/dev/null 2>&1; then
+    fail "lock живого владельца был принудительно снят"
+fi
+[ "$(cat "$lock_dir/pid")" = "$$" ] || fail "PID живого владельца lock изменён"
+rm -rf "$lock_dir"
 
 [ "$(run_tg env TG_TCP_PORTS='443 5222,80 80' sh "$TG_FW" ports)" = 443,5222,80 ]
 if run_tg env TG_TCP_PORTS='80 443' TG_PORT=80 sh "$TG_FW" heal 2>/dev/null; then fail "listener в списке перехвата"; fi
@@ -114,6 +155,32 @@ if run_tg env NFT_FAIL_TRANSACTION=1 R2O_TG_DC_MAP_ENDPOINTS_PATH="$MANIFEST" sh
     fail "отказ nft-транзакции не был передан вызывающему коду"
 fi
 cmp -s "$TEMP/nft/expected-transaction" "$TEMP/nft/last-transaction" || fail "отказ nft-транзакции удалил прежние пары"
+
+cp "$MANIFEST" "$TEMP/manifest.before-limit"
+awk 'BEGIN {
+    print "r2o-tg-dc-options-v1 1 1"
+    for (i = 0; i < 512; i++) {
+        ip = sprintf("149.154.%d.%d", 160 + int(i / 250), 1 + i % 250)
+        print ip, 443
+        print ip, 5222
+        print ip, 80
+    }
+}' > "$MANIFEST"
+run_tg env TG_TCP_PORTS='80 443 5222' R2O_TG_DC_MAP_ENDPOINTS_PATH="$MANIFEST" sh "$TG_FW" sync-dc-map || fail "манифест 512 адресов × 3 порта отклонён"
+awk 'BEGIN {
+    print "r2o-tg-dc-options-v1 1 1"
+    for (i = 0; i < 513; i++) {
+        ip = sprintf("149.154.%d.%d", 160 + int(i / 250), 1 + i % 250)
+        print ip, 443
+        print ip, 5222
+        print ip, 80
+    }
+}' > "$MANIFEST"
+if run_tg env TG_TCP_PORTS='80 443 5222' R2O_TG_DC_MAP_ENDPOINTS_PATH="$MANIFEST" sh "$TG_FW" sync-dc-map >/dev/null 2>&1; then
+    fail "манифест больше 512 адресов × 3 порта принят"
+fi
+cp "$TEMP/manifest.before-limit" "$MANIFEST"
+run_tg env TG_TCP_PORTS='80 443 5222' R2O_TG_DC_MAP_ENDPOINTS_PATH="$MANIFEST" sh "$TG_FW" sync-dc-map || fail "не удалось вернуть обычный манифест после проверки лимита"
 
 : > "$TEMP/nft/calls"
 run_tg sh "$TG_FW" heal || fail "проверка действующей таблицы завершилась ошибкой"
