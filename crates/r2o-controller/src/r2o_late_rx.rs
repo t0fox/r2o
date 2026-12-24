@@ -388,10 +388,13 @@ impl R2oLateRxCache {
         planned: bool,
     ) -> Option<R2oLateRxInput> {
         self.expire(now);
-        let (hello, captured) = self.entries.pop(key)?;
-        if hello.key != *key || now.saturating_duration_since(captured) >= R2O_LATE_RX_EXACT_TTL {
+        let valid = self.entries.peek(key).is_some_and(|(hello, captured)| {
+            hello.key == *key && now.saturating_duration_since(*captured) < R2O_LATE_RX_EXACT_TTL
+        });
+        if !valid {
             return None;
         }
+        let (hello, _) = self.entries.pop(key)?;
         let (_, ip, port) = r2o_server_endpoint(&hello.key, client_is_low)?;
         let host = r2o_cached_hello_host(&hello)?;
         let discovery_target = exact_rx_target(&hello, &host, ip, port)?;
@@ -639,6 +642,59 @@ mod tests {
         assert_eq!(input.options.ip.unwrap().to_string(), "2001:db8::20");
         assert_eq!(input.options.port, 443);
         assert!(input.options.tls12);
+    }
+
+    #[test]
+    fn просроченный_точный_поток_не_удаляется_до_проверки_и_не_делает_чужой_домен_единственным() {
+        let now = Instant::now();
+        let mut cache = R2oLateRxCache::default();
+        let mut first = hello(SHAPE_MODERN, true, Some(812));
+        first.host = Some(b"first.example".to_vec());
+        let mut second = hello(SHAPE_MODERN, true, Some(812));
+        second.key[33..35].copy_from_slice(&52_002u16.to_be_bytes());
+        second.host = Some(b"second.example".to_vec());
+        assert!(cache.capture(&first, now));
+        assert!(cache.capture(&second, now));
+
+        let later = now + Duration::from_secs(61);
+        let reset = R2oTcpRstAfterAppEvent {
+            key: first.key,
+            client_is_low: true,
+            planned: true,
+        };
+        assert!(
+            cache.take_for_rst(&reset, None, later).is_none(),
+            "точный ClientHello старше 60 секунд не используется"
+        );
+        assert!(
+            cache.take_for_rst_fallback(&reset, None, later).is_none(),
+            "первый домен должен оставаться конкурентом второго в fallback"
+        );
+
+        let mut single = R2oLateRxCache::default();
+        let only = hello(SHAPE_MODERN, true, Some(812));
+        assert!(single.capture(&only, now));
+        assert!(
+            single
+                .take_for_rst(&reset_for(&only), None, later)
+                .is_none()
+        );
+        assert_eq!(
+            single
+                .take_for_rst_fallback(&reset_for(&only), None, later)
+                .expect("свежий fallback-кандидат")
+                .options
+                .name,
+            "example.com"
+        );
+    }
+
+    fn reset_for(hello: &HelloEvent) -> R2oTcpRstAfterAppEvent {
+        R2oTcpRstAfterAppEvent {
+            key: hello.key,
+            client_is_low: true,
+            planned: true,
+        }
     }
 
     #[test]
