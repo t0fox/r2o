@@ -342,7 +342,8 @@ fn read_name(message: &[u8], offset: &mut usize) -> Result<String, DnsError> {
     let mut jumped = false;
     let mut hops = 0;
     let mut name = String::with_capacity(64);
-    let mut wire_len = 0_usize;
+    // Завершающий нулевой байт входит в предел DNS-имени 255 октетов.
+    let mut wire_len = 1_usize;
     let mut label_count = 0_usize;
     loop {
         let byte = *message.get(position).ok_or(DnsError::Malformed)?;
@@ -433,6 +434,12 @@ mod tests {
         let mut offset = 0;
         assert_eq!(read_name(&wire, &mut offset).unwrap(), "www.тест");
         assert_eq!(offset, wire.len());
+
+        let pointer_offset = wire.len();
+        wire.extend_from_slice(&[0xc0, 0]);
+        let mut offset = pointer_offset;
+        assert_eq!(read_name(&wire, &mut offset).unwrap(), "www.тест");
+        assert_eq!(offset, wire.len());
     }
 
     #[test]
@@ -447,17 +454,51 @@ mod tests {
             wire
         }
         let max_label = vec![b'A'; 63];
-        let last_label = vec![b'B'; 61];
-        let valid = name_wire_bytes(&[&max_label, &max_label, &max_label, &last_label]);
+        let label_255 = vec![b'B'; 61];
+        let valid = name_wire_bytes(&[&max_label, &max_label, &max_label, &label_255]);
+        assert_eq!(valid.len(), 255);
         let mut offset = 0;
         let name = read_name(&valid, &mut offset).unwrap();
         assert_eq!(name.len(), 253);
         assert_eq!(offset, valid.len());
         assert!(name.bytes().all(|byte| !byte.is_ascii_uppercase()));
 
-        let too_long = name_wire_bytes(&[&max_label, &max_label, &max_label, &max_label]);
+        let label_256 = vec![b'C'; 62];
+        let too_long_256 = name_wire_bytes(&[&max_label, &max_label, &max_label, &label_256]);
+        assert_eq!(too_long_256.len(), 256);
         let mut offset = 0;
-        assert_eq!(read_name(&too_long, &mut offset), Err(DnsError::Malformed));
+        assert_eq!(
+            read_name(&too_long_256, &mut offset),
+            Err(DnsError::Malformed)
+        );
+
+        let too_long_257 = name_wire_bytes(&[&max_label, &max_label, &max_label, &max_label]);
+        assert_eq!(too_long_257.len(), 257);
+        let mut offset = 0;
+        assert_eq!(
+            read_name(&too_long_257, &mut offset),
+            Err(DnsError::Malformed)
+        );
+
+        // Сжатое имя считает длину развёрнутого имени вместе с завершающим нулём.
+        for (target, accepted) in [
+            (&valid, true),
+            (&too_long_256, false),
+            (&too_long_257, false),
+        ] {
+            let mut message = target.clone();
+            let pointer_offset = message.len();
+            message.extend_from_slice(&[0xc0, 0]);
+            let mut offset = pointer_offset;
+            let result = read_name(&message, &mut offset);
+            if accepted {
+                let name = result.unwrap();
+                assert_eq!(name.len(), 253);
+                assert_eq!(offset, message.len());
+            } else {
+                assert_eq!(result, Err(DnsError::Malformed));
+            }
+        }
 
         let too_long_label = vec![b'a'; 64];
         let invalid = name_wire_bytes(&[&too_long_label]);

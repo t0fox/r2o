@@ -1519,6 +1519,50 @@ fn live_snapshot_weight(
     }
 }
 
+fn refresh_live_snapshot_modified(entry: &mut CachedLivePath) -> bool {
+    let Some(current) = entry.snapshot.as_ref().map(Arc::clone) else {
+        return false;
+    };
+    let split_modified = match (entry.catalog.as_ref(), entry.status.as_ref()) {
+        (Some(catalog), Some(status))
+            if Arc::ptr_eq(&current.dynamic, &status.dynamic)
+                && matches!(&current.boxes, BoxesFragment::Raw(raw) if Arc::ptr_eq(raw, &catalog.boxes)) =>
+        {
+            Some(entry.status_stamp.modified)
+        }
+        _ => None,
+    };
+    let source_modified = split_modified.or_else(|| match &entry.legacy {
+        Some(legacy) if Arc::ptr_eq(&current.dynamic, &legacy.dynamic) => {
+            Some(entry.legacy_stamp.modified)
+        }
+        _ => None,
+    });
+    let Some(modified) = source_modified else {
+        return false;
+    };
+    if current.modified == modified {
+        return false;
+    }
+    let last_good_same = entry
+        .last_good
+        .as_ref()
+        .is_some_and(|last_good| Arc::ptr_eq(last_good, &current));
+    let refreshed = Arc::new(LiveSnapshot {
+        dynamic: Arc::clone(&current.dynamic),
+        boxes: current.boxes.clone(),
+        include_boxes: current.include_boxes,
+        revision: current.revision.clone(),
+        modified,
+        weight: current.weight,
+    });
+    entry.snapshot = Some(Arc::clone(&refreshed));
+    if last_good_same {
+        entry.last_good = Some(refreshed);
+    }
+    true
+}
+
 fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
     let mut entry = {
         let mut cache = live_cache()
@@ -1537,13 +1581,19 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
         }
     };
     let mut changed = false;
+    let mut modified_changed = false;
     match read_live_component(&live_split_catalog_path(path), entry.catalog_stamp) {
         LiveComponentRead::Missing => {
             entry.catalog_stamp = LiveComponentStamp::default();
             entry.catalog = None;
             changed = true;
         }
-        LiveComponentRead::Unchanged(stamp) => entry.catalog_stamp = stamp,
+        LiveComponentRead::Unchanged(stamp) => {
+            if stamp.modified != entry.catalog_stamp.modified {
+                modified_changed = true;
+            }
+            entry.catalog_stamp = stamp;
+        }
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.catalog_stamp = stamp;
             entry.catalog = parse_split_catalog(&bytes);
@@ -1556,7 +1606,12 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
             entry.status = None;
             changed = true;
         }
-        LiveComponentRead::Unchanged(stamp) => entry.status_stamp = stamp,
+        LiveComponentRead::Unchanged(stamp) => {
+            if stamp.modified != entry.status_stamp.modified {
+                modified_changed = true;
+            }
+            entry.status_stamp = stamp;
+        }
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.status_stamp = stamp;
             entry.status = parse_split_status(&bytes);
@@ -1569,7 +1624,12 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
             entry.legacy = None;
             changed = true;
         }
-        LiveComponentRead::Unchanged(stamp) => entry.legacy_stamp = stamp,
+        LiveComponentRead::Unchanged(stamp) => {
+            if stamp.modified != entry.legacy_stamp.modified {
+                modified_changed = true;
+            }
+            entry.legacy_stamp = stamp;
+        }
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.legacy_stamp = stamp;
             entry.legacy = parse_legacy_live(&bytes);
@@ -1591,6 +1651,8 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
         entry.weight = live_snapshot_weight(snapshot.as_ref(), last_good.as_ref());
         entry.snapshot = snapshot;
         entry.last_good = last_good;
+    } else if modified_changed && refresh_live_snapshot_modified(&mut entry) {
+        entry.weight = live_snapshot_weight(entry.snapshot.as_ref(), entry.last_good.as_ref());
     }
     let snapshot = entry.snapshot.clone();
     let mut cache = live_cache()
@@ -5971,6 +6033,121 @@ mod http_tests {
         };
         assert!(Arc::ptr_eq(&first_raw, status_raw));
         assert_eq!(after_status.dynamic["searches"][0]["target"], "two");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_touch_refreshes_snapshot_modified_without_reparsing() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-touch-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let boxes = json!([{"id": "stable"}]);
+        let revision = write_consistent_split(&live, &boxes, &json!([{"target": "one"}]));
+        let catalog_path = super::live_split_catalog_path(&live);
+        let status_path = super::live_split_status_path(&live);
+        let old = SystemTime::now() - Duration::from_secs(20);
+        for path in [&catalog_path, &status_path] {
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+
+        let first = super::load_live_snapshot(&live).unwrap();
+        let old_mtime = fs::metadata(&status_path).unwrap().modified().unwrap();
+        assert_eq!(first.modified, Some(old_mtime));
+        assert_eq!(first.revision.as_deref(), Some(revision.as_str()));
+        let first_dynamic = Arc::clone(&first.dynamic);
+        let super::BoxesFragment::Raw(first_raw) = &first.boxes else {
+            panic!("ожидался RawValue каталога");
+        };
+        let first_raw = Arc::clone(first_raw);
+
+        let file = OpenOptions::new().write(true).open(&status_path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
+            .unwrap();
+        drop(file);
+
+        let after = super::load_live_snapshot(&live).unwrap();
+        let new_mtime = fs::metadata(&status_path).unwrap().modified().unwrap();
+        assert!(new_mtime > old_mtime);
+        assert_eq!(after.modified, Some(new_mtime));
+        assert!(
+            Arc::ptr_eq(&first_dynamic, &after.dynamic),
+            "touch без изменения содержимого не должен заново разбирать статус"
+        );
+        let super::BoxesFragment::Raw(after_raw) = &after.boxes else {
+            panic!("ожидался RawValue каталога");
+        };
+        assert!(Arc::ptr_eq(&first_raw, after_raw));
+        assert_eq!(after.dynamic["searches"][0]["target"], "one");
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let engine = Some((std::process::id(), 0));
+        assert!(!super::extra_is_fresh(
+            super::live_mtime(first.modified),
+            now,
+            engine
+        ));
+        assert!(super::extra_is_fresh(
+            super::live_mtime(after.modified),
+            now,
+            engine
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_status_stays_linked_after_16s_when_unchanged_file_is_touched() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-linked-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let mut config = panel_config(&root, live.clone());
+        config.engine_pid_path = root.join("engine.pid");
+        config.controller_pid_path = root.join("controller.pid");
+        let pid = std::process::id();
+        for path in [&config.engine_pid_path, &config.controller_pid_path] {
+            fs::write(path, format!("{pid}\n")).unwrap();
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(
+                fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(60)),
+            )
+            .unwrap();
+        }
+        let boxes = json!([{"id": "stable"}]);
+        let revision = write_consistent_split(&live, &boxes, &json!([]));
+        let status_path = super::live_split_status_path(&live);
+        let file = OpenOptions::new().write(true).open(&status_path).unwrap();
+        file.set_times(
+            fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(20)),
+        )
+        .unwrap();
+        drop(file);
+
+        let stale = status_json(&config, "");
+        assert_eq!(stale["linked"], false);
+        assert_eq!(stale["catalog_revision"], revision);
+
+        let file = OpenOptions::new().write(true).open(&status_path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
+            .unwrap();
+        drop(file);
+        let linked = status_json(&config, &format!("catalog_revision={revision}"));
+        assert_eq!(linked["linked"], true);
+        assert_eq!(linked["catalog_unchanged"], true);
         fs::remove_dir_all(root).unwrap();
     }
 

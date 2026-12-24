@@ -1944,6 +1944,7 @@ impl SnapshotWriter {
             .name("r2o-live".into())
             .spawn(move || {
                 let mut written_revision: Option<String> = None;
+                let mut written_boxes_revision: Option<String> = None;
                 let mut written_status: Option<(u64, usize)> = None;
                 let mut written_legacy: Option<(u64, usize)> = None;
                 while receiver.recv().is_ok() {
@@ -1959,12 +1960,16 @@ impl SnapshotWriter {
                             let catalog_path = split_catalog_path(&path);
                             let status_path = split_status_path(&path);
                             let result = (|| -> Result<(), CatalogError> {
-                                // Каталог переписывается при смене полной
-                                // ревизии (boxes+groups), а не только boxes:
-                                // иначе поле revision в статическом файле
-                                // расходится со статусом после смены групп.
+                                // Каталог переписывается при смене любой из двух
+                                // ревизий: revision охватывает boxes+groups, а
+                                // boxes_revision учитывает и поля привязки,
+                                // которые не попадают в live-снимок. Иначе поле
+                                // boxes_revision в статическом файле расходится
+                                // со статусом.
                                 let catalog_rewritten = written_revision.as_deref()
                                     != Some(payload.revision.as_str())
+                                    || written_boxes_revision.as_deref()
+                                        != Some(payload.boxes_revision.as_str())
                                     || !catalog_path.is_file();
                                 if catalog_rewritten {
                                     let bytes = serde_json::to_vec(&payload.catalog_file())
@@ -1975,6 +1980,7 @@ impl SnapshotWriter {
                                         })?;
                                     write_bytes_atomic(&catalog_path, &bytes)?;
                                     written_revision = Some(payload.revision.clone());
+                                    written_boxes_revision = Some(payload.boxes_revision.clone());
                                 }
 
                                 let status_bytes = serde_json::to_vec(&payload.status_file())
@@ -5298,6 +5304,7 @@ mod tests {
         assert_eq!(catalog_file["revision"], second_revision);
         assert_eq!(status["revision"], second_revision);
         assert_eq!(catalog_file["boxes_revision"], boxes_revision);
+        assert_eq!(status["boxes_revision"], boxes_revision);
         assert_eq!(
             catalog_file["boxes"][0]["bindings"][0]["target"],
             "example.com"
@@ -5306,5 +5313,75 @@ mod tests {
         std::fs::remove_file(status_path).unwrap();
         std::fs::remove_file(catalog_path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn snapshot_writer_rewrites_catalog_when_only_hidden_binding_fields_change() {
+        let directory = std::env::temp_dir().join(format!(
+            "r2o-live-hidden-fields-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("live4.json");
+        let status_path = super::split_status_path(&path);
+        let catalog_path = super::split_catalog_path(&path);
+        let mut catalog = split_test_catalog("example.com");
+        let mut cache = super::LiveSnapshotCache::default();
+        let first = build_split_payload(&mut cache, &catalog);
+        let revision = first.revision.clone();
+        let mut boxes_revision = first.boxes_revision.clone();
+        let writer = super::SnapshotWriter::new(path.clone()).unwrap();
+        writer.publish_payload(first).unwrap();
+        let wait_for = |revision: &str, boxes_revision: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                let catalog = std::fs::read_to_string(&catalog_path).unwrap_or_default();
+                let status = std::fs::read_to_string(&status_path).unwrap_or_default();
+                let revision_field = format!("\"revision\":\"{revision}\"");
+                let boxes_field = format!("\"boxes_revision\":\"{boxes_revision}\"");
+                if catalog.contains(&revision_field)
+                    && status.contains(&revision_field)
+                    && catalog.contains(&boxes_field)
+                    && status.contains(&boxes_field)
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("live-снимок не опубликован вовремя");
+        };
+        wait_for(&revision, &boxes_revision);
+
+        let mutations: [(&str, fn(&mut crate::catalog::Binding)); 4] = [
+            ("budget", |binding| binding.budget = 7),
+            ("input", |binding| binding.input = 3),
+            ("probe_path", |binding| {
+                binding.probe_path = "/probe".into();
+            }),
+            ("ech_origin", |binding| {
+                binding.ech_origin = "ech.example".into();
+            }),
+        ];
+        for (field, apply) in mutations {
+            apply(&mut catalog.boxes[0].bindings[0]);
+            let payload = build_split_payload(&mut cache, &catalog);
+            assert_eq!(
+                payload.revision, revision,
+                "{field}: revision не должен меняться"
+            );
+            assert_ne!(
+                payload.boxes_revision, boxes_revision,
+                "{field}: boxes_revision должен измениться"
+            );
+            boxes_revision = payload.boxes_revision.clone();
+            writer.publish_payload(payload).unwrap();
+            wait_for(&revision, &boxes_revision);
+        }
+        drop(writer);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
