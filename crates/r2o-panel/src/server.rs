@@ -32,6 +32,10 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPDATE_INSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
+#[cfg(test)]
+std::thread_local! {
+    static LEGACY_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[path = "cpu_history.rs"]
 mod cpu_history;
@@ -1206,6 +1210,17 @@ struct LegacyLive {
     revision: Option<String>,
 }
 
+#[derive(Default)]
+enum LegacyCache {
+    #[default]
+    Missing,
+    Unparsed {
+        revision_hint: Option<String>,
+    },
+    Parsed(LegacyLive),
+    Invalid,
+}
+
 #[derive(Clone)]
 enum BoxesFragment {
     Raw(Arc<RawValue>),
@@ -1250,7 +1265,7 @@ struct CachedLivePath {
     status_stamp: LiveComponentStamp,
     status: Option<SplitStatus>,
     legacy_stamp: LiveComponentStamp,
-    legacy: Option<LegacyLive>,
+    legacy: LegacyCache,
     snapshot: Option<Arc<LiveSnapshot>>,
     last_good: Option<Arc<LiveSnapshot>>,
     weight: usize,
@@ -1372,6 +1387,8 @@ fn parse_split_status(raw: &[u8]) -> Option<SplitStatus> {
 }
 
 fn parse_legacy_live(raw: &[u8]) -> Option<LegacyLive> {
+    #[cfg(test)]
+    LEGACY_PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut value: Value = serde_json::from_slice(raw).ok()?;
     let object = value.as_object_mut()?;
     let boxes = object.remove("boxes");
@@ -1482,27 +1499,123 @@ fn legacy_snapshot(legacy: &LegacyLive, legacy_stamp: LiveComponentStamp) -> Arc
     })
 }
 
-fn resolve_live_components(
-    split: Option<Arc<LiveSnapshot>>,
-    legacy: Option<Arc<LiveSnapshot>>,
-    last_good: Option<Arc<LiveSnapshot>>,
-) -> (Option<Arc<LiveSnapshot>>, Option<Arc<LiveSnapshot>>) {
-    match (split, legacy) {
-        (Some(split), Some(legacy)) => {
-            let same_revision = legacy.revision.is_some() && legacy.revision == split.revision;
-            let legacy_newer = matches!(
-                (legacy.modified, split.modified),
-                (Some(legacy_modified), Some(split_modified)) if legacy_modified > split_modified
-            );
-            if same_revision || !legacy_newer {
-                (Some(Arc::clone(&split)), Some(split))
-            } else {
-                (Some(legacy), Some(split))
-            }
+fn split_catalog_weight(catalog: &SplitCatalog) -> usize {
+    catalog
+        .boxes
+        .get()
+        .len()
+        .saturating_add(catalog.revision.len())
+        .saturating_add(catalog.boxes_revision.len())
+        .saturating_add(128)
+}
+
+fn split_status_weight(status: &SplitStatus, stamp: LiveComponentStamp) -> usize {
+    let groups = status.groups_raw.len();
+    let dynamic_raw = stamp.byte_len.saturating_sub(groups);
+    groups
+        .saturating_add(dynamic_raw.saturating_mul(2))
+        .saturating_add(status.revision.len())
+        .saturating_add(status.boxes_revision.len())
+        .saturating_add(128)
+}
+
+fn legacy_hint_weight(legacy: &LegacyCache) -> usize {
+    match legacy {
+        LegacyCache::Unparsed {
+            revision_hint: Some(hint),
+        } => hint.len().saturating_add(32),
+        _ => 0,
+    }
+}
+
+fn live_cache_entry_weight(entry: &CachedLivePath) -> usize {
+    let mut weight = live_snapshot_weight(entry.snapshot.as_ref(), entry.last_good.as_ref());
+    let split_snapshot = entry.snapshot.as_ref().filter(|snapshot| {
+        entry
+            .status
+            .as_ref()
+            .is_some_and(|status| Arc::ptr_eq(&snapshot.dynamic, &status.dynamic))
+    });
+    if let Some(catalog) = &entry.catalog {
+        let covered = split_snapshot.is_some_and(|snapshot| {
+            matches!(&snapshot.boxes, BoxesFragment::Raw(raw) if Arc::ptr_eq(raw, &catalog.boxes))
+        });
+        if !covered {
+            weight = weight.saturating_add(split_catalog_weight(catalog));
         }
-        (Some(split), None) => (Some(Arc::clone(&split)), Some(split)),
-        (None, Some(legacy)) => (Some(legacy), last_good),
-        (None, None) => (last_good.clone(), last_good),
+    }
+    if let Some(status) = &entry.status {
+        if split_snapshot.is_none() {
+            weight = weight.saturating_add(split_status_weight(status, entry.status_stamp));
+        }
+    }
+    weight.saturating_add(legacy_hint_weight(&entry.legacy))
+}
+
+fn legacy_revision_hint(raw: &[u8]) -> Option<String> {
+    let boxes = top_level_raw_value(raw, "boxes")?;
+    if boxes.first() != Some(&b'[') {
+        return None;
+    }
+    let groups = top_level_raw_value(raw, "groups")?;
+    if groups.first() != Some(&b'[') {
+        return None;
+    }
+    catalog_revision_from_parts(Some(boxes), Some(groups))
+}
+
+fn ensure_legacy_parsed(
+    path: &Path,
+    entry: &mut CachedLivePath,
+    pending: &mut Option<(LiveComponentStamp, Vec<u8>)>,
+) -> bool {
+    match &entry.legacy {
+        LegacyCache::Parsed(_) => return true,
+        LegacyCache::Missing | LegacyCache::Invalid => return false,
+        LegacyCache::Unparsed { .. } => {}
+    }
+    let bytes = if let Some((_, bytes)) = pending.take() {
+        bytes
+    } else {
+        let Ok((bytes, metadata, _)) = read_open_file(path, LIVE_STATUS_MAX) else {
+            entry.legacy_stamp = LiveComponentStamp::default();
+            entry.legacy = LegacyCache::Missing;
+            return false;
+        };
+        let stamp = LiveComponentStamp {
+            stamp: metadata_fingerprint(Some(&metadata)),
+            content_hash: live_fnv_update(LIVE_FNV_OFFSET, &bytes),
+            byte_len: bytes.len(),
+            modified: metadata.modified().ok(),
+        };
+        if stamp.content_hash != entry.legacy_stamp.content_hash
+            || stamp.byte_len != entry.legacy_stamp.byte_len
+        {
+            entry.legacy_stamp = stamp;
+            entry.legacy = LegacyCache::Unparsed {
+                revision_hint: legacy_revision_hint(&bytes),
+            };
+        } else {
+            entry.legacy_stamp = stamp;
+        }
+        bytes
+    };
+    match parse_legacy_live(&bytes) {
+        Some(legacy) => {
+            entry.legacy = LegacyCache::Parsed(legacy);
+            true
+        }
+        None => {
+            entry.legacy = LegacyCache::Invalid;
+            false
+        }
+    }
+}
+
+fn drop_parsed_legacy(entry: &mut CachedLivePath) {
+    if let LegacyCache::Parsed(legacy) = &entry.legacy {
+        let revision_hint = legacy.revision.clone();
+        entry.legacy = LegacyCache::Unparsed { revision_hint };
     }
 }
 
@@ -1533,7 +1646,7 @@ fn refresh_live_snapshot_modified(entry: &mut CachedLivePath) -> bool {
         _ => None,
     };
     let source_modified = split_modified.or_else(|| match &entry.legacy {
-        Some(legacy) if Arc::ptr_eq(&current.dynamic, &legacy.dynamic) => {
+        LegacyCache::Parsed(legacy) if Arc::ptr_eq(&current.dynamic, &legacy.dynamic) => {
             Some(entry.legacy_stamp.modified)
         }
         _ => None,
@@ -1580,13 +1693,15 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
             },
         }
     };
-    let mut changed = false;
+    let mut content_changed = false;
     let mut modified_changed = false;
+    let mut pending_legacy: Option<(LiveComponentStamp, Vec<u8>)> = None;
     match read_live_component(&live_split_catalog_path(path), entry.catalog_stamp) {
         LiveComponentRead::Missing => {
+            let had = entry.catalog.is_some() || entry.catalog_stamp.stamp != 0;
             entry.catalog_stamp = LiveComponentStamp::default();
             entry.catalog = None;
-            changed = true;
+            content_changed |= had;
         }
         LiveComponentRead::Unchanged(stamp) => {
             if stamp.modified != entry.catalog_stamp.modified {
@@ -1597,14 +1712,15 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.catalog_stamp = stamp;
             entry.catalog = parse_split_catalog(&bytes);
-            changed = true;
+            content_changed = true;
         }
     }
     match read_live_component(&live_split_status_path(path), entry.status_stamp) {
         LiveComponentRead::Missing => {
+            let had = entry.status.is_some() || entry.status_stamp.stamp != 0;
             entry.status_stamp = LiveComponentStamp::default();
             entry.status = None;
-            changed = true;
+            content_changed |= had;
         }
         LiveComponentRead::Unchanged(stamp) => {
             if stamp.modified != entry.status_stamp.modified {
@@ -1615,14 +1731,16 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.status_stamp = stamp;
             entry.status = parse_split_status(&bytes);
-            changed = true;
+            content_changed = true;
         }
     }
     match read_live_component(path, entry.legacy_stamp) {
         LiveComponentRead::Missing => {
+            let had =
+                !matches!(entry.legacy, LegacyCache::Missing) || entry.legacy_stamp.stamp != 0;
             entry.legacy_stamp = LiveComponentStamp::default();
-            entry.legacy = None;
-            changed = true;
+            entry.legacy = LegacyCache::Missing;
+            content_changed |= had;
         }
         LiveComponentRead::Unchanged(stamp) => {
             if stamp.modified != entry.legacy_stamp.modified {
@@ -1632,27 +1750,76 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
         }
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.legacy_stamp = stamp;
-            entry.legacy = parse_legacy_live(&bytes);
-            changed = true;
+            entry.legacy = LegacyCache::Unparsed {
+                revision_hint: legacy_revision_hint(&bytes),
+            };
+            pending_legacy = Some((stamp, bytes));
+            content_changed = true;
         }
     }
-    if changed {
+    if content_changed {
         let split = match (entry.catalog.as_ref(), entry.status.as_ref()) {
             (Some(catalog), Some(status)) => {
                 split_snapshot(catalog, status, entry.catalog_stamp, entry.status_stamp)
             }
             _ => None,
         };
-        let legacy = entry
-            .legacy
-            .as_ref()
-            .map(|value| legacy_snapshot(value, entry.legacy_stamp));
-        let (snapshot, last_good) = resolve_live_components(split, legacy, entry.last_good.take());
-        entry.weight = live_snapshot_weight(snapshot.as_ref(), last_good.as_ref());
-        entry.snapshot = snapshot;
-        entry.last_good = last_good;
-    } else if modified_changed && refresh_live_snapshot_modified(&mut entry) {
-        entry.weight = live_snapshot_weight(entry.snapshot.as_ref(), entry.last_good.as_ref());
+        if let Some(split) = split {
+            let mut selected_legacy = None;
+            let legacy_newer = matches!(
+                (entry.legacy_stamp.modified, split.modified),
+                (Some(legacy_modified), Some(split_modified)) if legacy_modified > split_modified
+            );
+            if legacy_newer && !matches!(entry.legacy, LegacyCache::Missing | LegacyCache::Invalid)
+            {
+                let hint_matches_split = match &entry.legacy {
+                    LegacyCache::Unparsed { revision_hint } => {
+                        revision_hint.as_deref() == split.revision.as_deref()
+                    }
+                    _ => false,
+                };
+                if !hint_matches_split {
+                    let _ = ensure_legacy_parsed(path, &mut entry, &mut pending_legacy);
+                    if let LegacyCache::Parsed(legacy) = &entry.legacy
+                        && legacy.revision.as_deref() != split.revision.as_deref()
+                    {
+                        selected_legacy = Some(legacy_snapshot(legacy, entry.legacy_stamp));
+                    }
+                }
+            }
+            if let Some(legacy) = selected_legacy {
+                entry.last_good = Some(Arc::clone(&split));
+                entry.snapshot = Some(legacy);
+            } else {
+                drop_parsed_legacy(&mut entry);
+                entry.last_good = Some(Arc::clone(&split));
+                entry.snapshot = Some(split);
+            }
+        } else {
+            let _ = ensure_legacy_parsed(path, &mut entry, &mut pending_legacy);
+            let legacy = match &entry.legacy {
+                LegacyCache::Parsed(value) => Some(legacy_snapshot(value, entry.legacy_stamp)),
+                _ => None,
+            };
+            match legacy {
+                Some(legacy) => {
+                    let last_good = entry.last_good.take();
+                    entry.snapshot = Some(legacy);
+                    entry.last_good = last_good;
+                }
+                None => {
+                    let last_good = entry.last_good.take();
+                    entry.snapshot = last_good.clone();
+                    entry.last_good = last_good;
+                }
+            }
+        }
+        entry.weight = live_cache_entry_weight(&entry);
+    } else if modified_changed {
+        let refreshed = refresh_live_snapshot_modified(&mut entry);
+        if refreshed || entry.snapshot.is_some() {
+            entry.weight = live_cache_entry_weight(&entry);
+        }
     }
     let snapshot = entry.snapshot.clone();
     let mut cache = live_cache()
@@ -4057,11 +4224,10 @@ fn read_open_file(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, fs::Me
     Ok((bytes, metadata, file))
 }
 
-fn catalog_revision(raw: &[u8]) -> Option<String> {
+fn catalog_revision_from_parts(boxes: Option<&[u8]>, groups: Option<&[u8]>) -> Option<String> {
     let mut hash = 14_695_981_039_346_656_037u64;
     let mut found = false;
-    for (index, key) in ["boxes", "groups"].iter().enumerate() {
-        let raw_value = top_level_raw_value(raw, key);
+    for (index, raw_value) in [boxes, groups].into_iter().enumerate() {
         hash ^= (index + 1) as u64;
         hash = hash.wrapping_mul(1_099_511_628_211);
         hash ^= raw_value.map_or(0, <[u8]>::len) as u64;
@@ -4075,6 +4241,13 @@ fn catalog_revision(raw: &[u8]) -> Option<String> {
         }
     }
     found.then(|| format!("{hash:016x}"))
+}
+
+fn catalog_revision(raw: &[u8]) -> Option<String> {
+    catalog_revision_from_parts(
+        top_level_raw_value(raw, "boxes"),
+        top_level_raw_value(raw, "groups"),
+    )
 }
 
 fn top_level_raw_value<'a>(raw: &'a [u8], wanted: &str) -> Option<&'a [u8]> {
@@ -5746,6 +5919,15 @@ mod http_tests {
         revision
     }
 
+    fn boxes_id(snapshot: &super::LiveSnapshot) -> String {
+        let value = match &snapshot.boxes {
+            super::BoxesFragment::Raw(raw) => serde_json::from_str(raw.get()).unwrap(),
+            super::BoxesFragment::Owned(value) => (**value).clone(),
+            super::BoxesFragment::Null => return "null".into(),
+        };
+        value[0]["id"].as_str().unwrap().to_owned()
+    }
+
     fn panel_config(root: &Path, live: PathBuf) -> Config {
         Config {
             live_path: live,
@@ -6148,6 +6330,207 @@ mod http_tests {
         let linked = status_json(&config, &format!("catalog_revision={revision}"));
         assert_eq!(linked["linked"], true);
         assert_eq!(linked["catalog_unchanged"], true);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_live_cache_skips_legacy_parse_for_100_status_updates() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-100-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let boxes = json!([{"id": "stable", "bindings": [{"target": "example.com"}]}]);
+        let groups = json!([]);
+        let revision = write_consistent_split(&live, &boxes, &json!([{"target": "search-000"}]));
+        let boxes_revision = format!(
+            "{:016x}",
+            live_fnv_update(LIVE_FNV_OFFSET, &serde_json::to_vec(&boxes).unwrap())
+        );
+        let legacy_header = format!(
+            r#"{{"linked":true,"boxes":{},"groups":{},"searches":"#,
+            serde_json::to_string(&boxes).unwrap(),
+            serde_json::to_string(&groups).unwrap()
+        );
+        super::LEGACY_PARSE_CALLS.with(|calls| calls.set(0));
+
+        let mut first_raw = None;
+        let mut stable_weight = None;
+        for index in 0..100_u32 {
+            let searches = json!([{"target": format!("search-{index:03}")}]);
+            fs::write(
+                super::live_split_status_path(&live),
+                split_status_body(&groups, &revision, &boxes_revision, &searches),
+            )
+            .unwrap();
+            let legacy = format!("{legacy_header}{}}}", searches);
+            fs::write(&live, legacy).unwrap();
+            let file = OpenOptions::new().write(true).open(&live).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
+                .unwrap();
+            drop(file);
+
+            let snapshot = super::load_live_snapshot(&live).unwrap();
+            assert_eq!(snapshot.revision.as_deref(), Some(revision.as_str()));
+            assert_eq!(
+                snapshot.dynamic["searches"][0]["target"],
+                format!("search-{index:03}")
+            );
+            let super::BoxesFragment::Raw(raw) = &snapshot.boxes else {
+                panic!("ожидался RawValue каталога");
+            };
+            match &first_raw {
+                Some(first) => assert!(Arc::ptr_eq(first, raw)),
+                None => first_raw = Some(Arc::clone(raw)),
+            }
+            let cache = super::live_cache().lock().unwrap();
+            let entry = cache.paths.get(&live).unwrap();
+            assert!(
+                matches!(
+                    &entry.legacy,
+                    super::LegacyCache::Unparsed {
+                        revision_hint: Some(hint)
+                    } if hint == &revision
+                ),
+                "legacy должен оставаться неразобранным при совпадающей ревизии"
+            );
+            match stable_weight {
+                Some(weight) => assert_eq!(entry.weight, weight),
+                None => stable_weight = Some(entry.weight),
+            }
+            assert!(entry.weight <= super::LIVE_CACHE_MAX_WEIGHT);
+        }
+        super::LEGACY_PARSE_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_live_cache_parses_legacy_only_as_fallback_and_accounts_weight() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-lazy-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let boxes1 = json!([{"id": "split-box-1"}]);
+        let boxes2 = json!([{"id": "split-box-2"}]);
+        let boxes3 = json!([{"id": "partial-box-3"}]);
+        let legacy_boxes = json!([{"id": "legacy-box"}]);
+        let groups = json!([]);
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let legacy_raw = format!(
+            r#"{{"linked":true,"boxes":{},"groups":{},"targets":1}}"#,
+            serde_json::to_string(&legacy_boxes).unwrap(),
+            serde_json::to_string(&groups).unwrap()
+        );
+        fs::write(&live, &legacy_raw).unwrap();
+        let file = OpenOptions::new().write(true).open(&live).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+
+        let rev1 = write_consistent_split(&live, &boxes1, &json!([]));
+        super::LEGACY_PARSE_CALLS.with(|calls| calls.set(0));
+        let first = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(first.revision.as_deref(), Some(rev1.as_str()));
+        assert_eq!(boxes_id(&first), "split-box-1");
+        super::LEGACY_PARSE_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        {
+            let cache = super::live_cache().lock().unwrap();
+            let entry = cache.paths.get(&live).unwrap();
+            assert!(matches!(entry.legacy, super::LegacyCache::Unparsed { .. }));
+        }
+
+        // Без split-файлов legacy разбирается лениво и остаётся fallback-снимком.
+        let catalog_path = super::live_split_catalog_path(&live);
+        let status_path = super::live_split_status_path(&live);
+        fs::remove_file(&catalog_path).unwrap();
+        fs::remove_file(&status_path).unwrap();
+        let fallback = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(boxes_id(&fallback), "legacy-box");
+        assert_eq!(
+            fallback.revision.as_deref(),
+            super::catalog_revision(legacy_raw.as_bytes()).as_deref()
+        );
+        super::LEGACY_PARSE_CALLS.with(|calls| assert_eq!(calls.get(), 1));
+        let fallback_weight = {
+            let cache = super::live_cache().lock().unwrap();
+            let entry = cache.paths.get(&live).unwrap();
+            assert!(matches!(entry.legacy, super::LegacyCache::Parsed(_)));
+            assert!(entry.last_good.is_some());
+            assert!(!Arc::ptr_eq(
+                entry.snapshot.as_ref().unwrap(),
+                entry.last_good.as_ref().unwrap()
+            ));
+            entry.weight
+        };
+
+        // Восстановленный согласованный split снова главнее и освобождает разобранный legacy.
+        let boxes_rev2 = format!(
+            "{:016x}",
+            live_fnv_update(LIVE_FNV_OFFSET, &serde_json::to_vec(&boxes2).unwrap())
+        );
+        let rev2 = split_revision_for(&boxes2, &groups);
+        fs::write(
+            &catalog_path,
+            split_catalog_body(&boxes2, &rev2, &boxes_rev2),
+        )
+        .unwrap();
+        fs::write(
+            &status_path,
+            split_status_body(&groups, &rev2, &boxes_rev2, &json!([])),
+        )
+        .unwrap();
+        let recovered = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(boxes_id(&recovered), "split-box-2");
+        super::LEGACY_PARSE_CALLS.with(|calls| assert_eq!(calls.get(), 1));
+        let recovered_weight = {
+            let cache = super::live_cache().lock().unwrap();
+            let entry = cache.paths.get(&live).unwrap();
+            assert!(matches!(entry.legacy, super::LegacyCache::Unparsed { .. }));
+            entry.weight
+        };
+        assert!(recovered_weight < fallback_weight);
+
+        // Частичное обновление оставляет неразобранные split-компоненты в весе кэша.
+        let boxes_rev3 = format!(
+            "{:016x}",
+            live_fnv_update(LIVE_FNV_OFFSET, &serde_json::to_vec(&boxes3).unwrap())
+        );
+        let rev3 = split_revision_for(&boxes3, &groups);
+        fs::write(
+            &catalog_path,
+            split_catalog_body(&boxes3, &rev3, &boxes_rev3),
+        )
+        .unwrap();
+        let partial = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(boxes_id(&partial), "legacy-box");
+        super::LEGACY_PARSE_CALLS.with(|calls| assert_eq!(calls.get(), 2));
+        {
+            let cache = super::live_cache().lock().unwrap();
+            let entry = cache.paths.get(&live).unwrap();
+            let snapshot = entry.snapshot.as_ref().unwrap();
+            let last_good = entry.last_good.as_ref().unwrap();
+            assert_ne!(boxes_id(snapshot), boxes_id(last_good));
+            assert!(boxes_id(snapshot) == "legacy-box");
+            assert!(boxes_id(last_good) == "split-box-2");
+            assert!(entry.catalog.is_some());
+            assert!(entry.status.is_some());
+            let expected = snapshot
+                .weight
+                .saturating_add(last_good.weight)
+                .saturating_add(super::split_catalog_weight(entry.catalog.as_ref().unwrap()))
+                .saturating_add(super::split_status_weight(
+                    entry.status.as_ref().unwrap(),
+                    entry.status_stamp,
+                ));
+            assert_eq!(entry.weight, expected);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

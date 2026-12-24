@@ -261,8 +261,9 @@ struct PlanDefEntry {
 
 /// Предел очереди быстрых отложенных проверок освобождения.
 const MAX_DEFERRED_PLAN_RELEASES: usize = 256;
-/// Ограничение проверок за один вызов; очередь не обходится целиком.
-const MAX_DEFERRED_CHECKS_PER_FLUSH: usize = 256;
+/// Ограничение проверок за один вызов команды; остаток разбирает
+/// периодическое обслуживание.
+const MAX_DEFERRED_CHECKS_PER_FLUSH: usize = 16;
 const MAX_DEFERRED_CHECKS_PER_PARSE: usize = 16;
 const MAX_DEFERRED_CHECKS_PER_MAINTAIN: usize = 64;
 const MAX_DEFERRED_SWEEP_KEYS_PER_MAINTAIN: usize = 64;
@@ -7622,6 +7623,49 @@ mod tests {
         drop(temporary);
         dedup.maintain();
         assert!(dedup.is_empty());
+    }
+
+    #[test]
+    fn handle_ограничивает_проверки_очереди_plan_defs_и_оставляет_остаток_фону() {
+        assert!((8..=16).contains(&super::MAX_DEFERRED_CHECKS_PER_FLUSH));
+        let mut plans = NamePlans::default();
+        let mut temporary = Vec::new();
+        for index in 0..128_u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&index.to_le_bytes());
+            id[15] = 0x6B;
+            let plan = Arc::new(Plan {
+                id,
+                ..Plan::default()
+            });
+            let wire = index.to_be_bytes();
+            plans
+                .plan_defs
+                .insert(id, u64::from(index) + 1, &wire, Arc::clone(&plan));
+            temporary.push(Arc::clone(&plan));
+            plans.plan_defs.release_if_unused(&plan);
+        }
+        assert_eq!(plans.plan_defs.len(), 128);
+        assert_eq!(plans.plan_defs.deferred.len(), 128);
+
+        temporary.clear();
+        let ack = plans.handle(&Frame {
+            kind: 0xffff,
+            body: Bytes::new(),
+        });
+        assert!(!ack.ok);
+        let removed = 128 - plans.plan_defs.len();
+        assert_eq!(removed, super::MAX_DEFERRED_CHECKS_PER_FLUSH);
+        assert_eq!(plans.plan_defs.deferred.len(), 128 - removed);
+
+        plans.maintain_plan_defs();
+        assert_eq!(
+            plans.plan_defs.len(),
+            (128 - removed).saturating_sub(super::MAX_DEFERRED_CHECKS_PER_MAINTAIN)
+        );
+        plans.maintain_plan_defs();
+        assert!(plans.plan_defs.is_empty());
+        assert!(plans.plan_defs.deferred.is_empty());
     }
 
     fn queue_reserve_failures(count: usize) {

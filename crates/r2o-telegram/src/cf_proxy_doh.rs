@@ -1,5 +1,5 @@
 use lru::LruCache;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
@@ -265,7 +265,8 @@ where
         IpAddr::V4(_) => 0,
         IpAddr::V6(_) => 1,
     });
-    ips.dedup();
+    let mut seen = HashSet::with_capacity(ips.len());
+    ips.retain(|ip| seen.insert(*ip));
     ips.truncate(8);
     if ips.is_empty() {
         return None;
@@ -808,6 +809,51 @@ mod tests {
             ]
         );
         assert_eq!(doh_calls.load(Ordering::Relaxed), 0);
+        clear_cf_ip(domain);
+    }
+
+    #[tokio::test]
+    async fn cf_dns_удаляет_неподрядные_дубликаты_до_ограничения_восьми() {
+        let v4: Vec<IpAddr> = (1..=8)
+            .map(|last| format!("104.21.75.{last}").parse().unwrap())
+            .collect();
+        let v6: Vec<IpAddr> = vec![
+            "2606:4700::1".parse().unwrap(),
+            "2606:4700::2".parse().unwrap(),
+        ];
+
+        let domain = "kws2.dedup-truncate.example";
+        clear_cf_ip(domain);
+        let raw = vec![
+            v6[0], v4[0], v4[1], v6[0], v4[0], v4[2], v4[1], v4[3], v4[2], v4[4], v4[3], v4[5],
+            v4[4], v4[6], v4[5], v4[7], v4[6], v4[7], v6[1], v6[0],
+        ];
+        let raw_for_lookup = raw.clone();
+        let result = resolve_cf_ips_with(
+            domain,
+            move || async move { Some(raw_for_lookup) },
+            || async {
+                panic!("пригодный системный DNS не должен вызывать DoH")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, v4);
+
+        let domain = "kws2.dedup-order.example";
+        clear_cf_ip(domain);
+        let raw = vec![v6[1], v4[0], v6[0], v4[0], v6[1], v4[1], v6[0]];
+        let raw_for_lookup = raw.clone();
+        let result = resolve_cf_ips_with(
+            domain,
+            move || async move { Some(raw_for_lookup) },
+            || async {
+                panic!("пригодный системный DNS не должен вызывать DoH")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, [v4[0], v4[1], v6[1], v6[0]]);
         clear_cf_ip(domain);
     }
 
