@@ -100,6 +100,50 @@ remove_integration_files() {
     done
 }
 
+remove_owned_temporaries() {
+    for directory in "$INIT_DIR" "$OPENWRT_INIT_DIR" "$NDM_DIR" "$ROOT"; do
+        integration_exists "$directory" || continue
+        integration_directory "$directory" || continue
+        for temporary in "$directory"/.r2o-integration.*; do
+            integration_regular "$temporary" || continue
+            rm -f "$temporary" || fail "не удалось удалить временный файл: $temporary"
+        done
+    done
+    ndm_root=${NDM_DIR%/*}
+    if integration_exists "$ndm_root" && integration_directory "$ndm_root"; then
+        for temporary in "$ndm_root"/.r2o-usb-rps.*; do
+            integration_regular "$temporary" || continue
+            rm -f "$temporary" || fail "не удалось удалить временный файл: $temporary"
+        done
+    fi
+    hosts_dir=${R2O_HOSTS_DIR:-/tmp/hosts}
+    if integration_exists "$hosts_dir" && integration_directory "$hosts_dir"; then
+        for temporary in "$hosts_dir"/.r2o-meta.*; do
+            integration_regular "$temporary" || continue
+            rm -f "$temporary" || fail "не удалось удалить временный файл: $temporary"
+        done
+    fi
+    staging_parent=${ROOT%/*}
+    [ -n "$staging_parent" ] || staging_parent=/
+    if integration_exists "$staging_parent" && integration_directory "$staging_parent"; then
+        for staging in "$staging_parent"/.r2o-install.*; do
+            integration_directory "$staging" || continue
+            [ "$staging" != "${R2O_ACTIVE_INSTALL_STAGING:-}" ] || continue
+            rm -rf "$staging" || fail "не удалось удалить временный каталог: $staging"
+        done
+    fi
+}
+
+remove_early_runtime() {
+    case "$RUNTIME_DIR" in
+        /*/r2o|/*/r2o-runtime) ;;
+        *) return 0 ;;
+    esac
+    integration_exists "$RUNTIME_DIR" || return 0
+    integration_directory "$RUNTIME_DIR" || return 0
+    rm -rf "$RUNTIME_DIR" || fail 'не удалось удалить временное состояние'
+}
+
 if ! integration_exists "$ROOT"; then
     # Старые деинсталляторы могли удалить каталог и оставить официальный init или hook.
     if [ "$ROOT" = /opt/r2o ]; then
@@ -110,11 +154,15 @@ if ! integration_exists "$ROOT"; then
                     detach_openwrt || fail 'не удалось снять службу R2O из procd'
                 fi
                 remove_integration_files
+                remove_owned_temporaries
+                remove_early_runtime
                 echo 'Оставшиеся официальные файлы интеграции R2O удалены'
                 exit 0
             fi
         done
     fi
+    remove_owned_temporaries
+    remove_early_runtime
     echo "Каталог установки R2O уже отсутствует: $ROOT"
     exit 0
 fi
@@ -226,6 +274,7 @@ if ! integration_regular "$STOP_MARKER"; then
 fi
 
 remove_integration_files
+remove_owned_temporaries
 
 [ ! -d "$RUNTIME_DIR" ] || rm -rf "$RUNTIME_DIR" || fail 'не удалось удалить временное состояние'
 # Сведения о принадлежности и завершённой остановке удаляются последними.

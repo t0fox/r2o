@@ -832,6 +832,8 @@ show_failed_install_logs() {
         for file in "$log_dir"/r2o-datapath*.log "$log_dir"/r2o-controller*.log "$log_dir/panel.log"; do
             [ -s "$file" ] && [ ! -L "$file" ] || continue
             printf 'r2o: журнал запуска %s (последние 80 строк, до отката):\n' "$file" >&2
+            key_lines=$(grep -E '^r2o-(platform|datapath|controller|panel):' "$file" | tail -n 20 || true)
+            [ -z "$key_lines" ] || printf '%s\n' "$key_lines" >&2
             tail -n 80 "$file" >&2 || true
             shown=1
         done
@@ -862,6 +864,7 @@ rollback_failed_install() {
     if [ -f "$new_uninstall" ] && [ ! -L "$new_uninstall" ]; then
         R2O_DIR=$ROOT R2O_INIT_DIR=$INIT_DIR R2O_OPENWRT_INIT_DIR=$OPENWRT_INIT_DIR \
             R2O_OPENWRT_RELEASE=$OPENWRT_RELEASE R2O_RUNTIME_DIR=$RUNTIME_DIR R2O_NDM_DIR=$NDM_DIR \
+            R2O_ACTIVE_INSTALL_STAGING=${DISK_TMP:-} \
             R2O_PLATFORM=$PLATFORM integration_run_adapter "$new_uninstall" --yes >/dev/null 2>&1 ||
             say 'не удалось автоматически очистить неудачную первую установку'
     fi
@@ -900,6 +903,10 @@ cleanup_incomplete_first_install() {
         done
         rmdir "$log_dir" 2>/dev/null || true
     fi
+    for item in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        rm -rf "$item"
+    done
     rmdir "$ROOT" 2>/dev/null || true
     say 'удалены файлы незавершённой первой установки; зависимости системы сохранены'
 }

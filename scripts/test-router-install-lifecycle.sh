@@ -389,6 +389,48 @@ sh "$ROOT/scripts/uninstall.sh" --yes
 [ ! -e "$INSTALL_ROOT" ] && [ ! -e "$NDM_DIR/001-r2o.sh" ]
 echo 'Проверены оставшийся официальный init, повтор установки, сбой firewall и удаление без активного каталога'
 
+# Отказ готовности после установки файлов интеграции должен откатить их
+# собственным trap адаптера, не оставляя shim, hook и pending-транзакцию.
+FAIL_ROOT=$TEMP/fail-opt/r2o
+FAIL_INIT=$TEMP/fail-init.d
+FAIL_NDM=$TEMP/fail-ndm
+FAIL_BUNDLE=$TEMP/fail-bundle
+APPLY_CONFIG=$TEMP/apply.conf
+mkdir -p "$FAIL_INIT" "$FAIL_NDM"
+printf 'MODE=apply\nTG_ENABLED=0\n' > "$APPLY_CONFIG"
+cp -R "$BUNDLE" "$FAIL_BUNDLE"
+cat > "$FAIL_BUNDLE/router/S99r2o.shim" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    start) echo 'readiness fixture failed' >&2; exit 23 ;;
+    update-health) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$FAIL_BUNDLE/router/S99r2o.shim"
+if PATH="$TEST_BIN:$PATH" \
+    R2O_DIR="$FAIL_ROOT" \
+    R2O_INIT_DIR="$FAIL_INIT" \
+    R2O_NDM_DIR="$FAIL_NDM" \
+    R2O_CONFIG="$APPLY_CONFIG" \
+    R2O_PLATFORM=local \
+        sh "$ROOT/router/install.sh" "$FAIL_BUNDLE" r2o-fail-readiness testhost \
+        >"$TEMP/fail-readiness.log" 2>&1; then
+    echo 'установка скрыла отказ готовности' >&2
+    exit 1
+fi
+grep -Fq 'readiness fixture failed' "$TEMP/fail-readiness.log" || {
+    echo 'ошибка запуска не показана при отказе готовности' >&2
+    cat "$TEMP/fail-readiness.log" >&2
+    exit 1
+}
+[ ! -e "$FAIL_INIT/S99r2o" ] || { echo 'отказ готовности оставил shim' >&2; exit 1; }
+[ ! -e "$FAIL_INIT/r2o-firewall-fw3-include.sh" ] ||
+    { echo 'отказ готовности оставил fw3 include' >&2; exit 1; }
+[ ! -e "$FAIL_NDM/001-r2o.sh" ] || { echo 'отказ готовности оставил NDM hook' >&2; exit 1; }
+[ ! -e "$FAIL_ROOT/.integration" ] || { echo 'отказ готовности оставил pending-транзакцию' >&2; exit 1; }
+echo 'Проверен откат файлов интеграции при отказе готовности'
+
 mkdir "$TEMP/foreign-root"
 printf 'данные владельца\n' > "$TEMP/foreign-root/config"
 ln -s "$TEMP/foreign-root" "$INSTALL_ROOT"

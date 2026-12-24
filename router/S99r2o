@@ -1639,8 +1639,14 @@ stop_failure() {
 update_health() {
     engine_components_running && queue_bound "$QUEUE4" && [ -S "$SOCK4" ] && [ -s "$RUNTIME/live4.json" ] \
         && { [ "$IPV6_ENABLED_RUNTIME" = 0 ] || { queue_bound "$QUEUE6" && [ -S "$SOCK6" ] && [ -s "$RUNTIME/live6.json" ]; }; } \
-        && "$FIREWALL" status \
-        && { [ -z "$PANEL_LISTEN" ] || "$MANAGER" update-ping-panel "$PANEL_LISTEN"; } \
+        || return 1
+    if ! "$FIREWALL" status; then
+        # NDM или сторонние правила могли изменить таблицы без события:
+        # будим согласование datapath, следующий health-запрос проверит результат.
+        "$FIREWALL" event >/dev/null 2>&1 || true
+        return 1
+    fi
+    { [ -z "$PANEL_LISTEN" ] || "$MANAGER" update-ping-panel "$PANEL_LISTEN"; } \
         && { ! telegram_configured || telegram_ready; } \
         && { ! meta_protection_enabled || meta_dns_scheduler_running; } \
         && update_scheduler_running

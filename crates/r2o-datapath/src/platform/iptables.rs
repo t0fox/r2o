@@ -942,6 +942,29 @@ fn nat(platform: &Platform, before: &Rules, listing: &str) -> Rules {
     rules
 }
 
+fn hash_state(kind: Kind, version: u8, table: &str, state: &Rules, hash: &mut Sha256) {
+    if kind != Kind::Keenetic {
+        hash.update(format!(
+            "{version}:{table}:{:?}:{:?}",
+            state.chains, state.hooks
+        ));
+        return;
+    }
+    // На Keenetic NDM и сторонние правила могут менять число чужих правил
+    // перед нашими hooks (например, в nat POSTROUTING). Отпечаток должен
+    // следить за составом и взаимным порядком правил R2O, а не за их
+    // абсолютными номерами; безопасные позиции проверяет verify_keenetic_rules.
+    hash.update(format!("{version}:{table}:{:?}", state.chains));
+    for (chain, rules) in &state.hooks {
+        hash.update(chain.as_bytes());
+        hash.update([0]);
+        for (_, rule) in rules {
+            hash.update(rule.as_bytes());
+            hash.update([0]);
+        }
+    }
+}
+
 pub(super) fn fingerprint(platform: &Platform, ipv6: bool, hash: &mut Sha256) -> Result<()> {
     for (version, table) in [(4, "mangle"), (4, "nat"), (6, "mangle")] {
         if version == 6 && !ipv6 {
@@ -951,10 +974,7 @@ pub(super) fn fingerprint(platform: &Platform, ipv6: bool, hash: &mut Sha256) ->
         if platform.kind == Kind::Keenetic {
             verify_keenetic_rules(platform, version, table, &state)?;
         }
-        hash.update(format!(
-            "{version}:{table}:{:?}:{:?}",
-            state.chains, state.hooks
-        ));
+        hash_state(platform.kind, version, table, &state, hash);
         if table == "mangle"
             && let Some(name) = used_set(&state, version)
         {
@@ -1716,5 +1736,43 @@ mod tests {
                 assert!(rules.iter().all(|rule| !rule.contains("--sports 8080 ")));
             }
         }
+    }
+    #[test]
+    fn keenetic_fingerprint_ignores_foreign_hook_positions() {
+        let mut state = Rules::default();
+        state.chains.insert(
+            "R2O_OUT".into(),
+            vec!["-j NFQUEUE --queue-num 2000 --queue-bypass".into()],
+        );
+        state
+            .hooks
+            .insert("POSTROUTING".into(), vec![(3, "-j R2O_OUT".into())]);
+        let mut shifted = Rules::default();
+        shifted.chains = state.chains.clone();
+        shifted
+            .hooks
+            .insert("POSTROUTING".into(), vec![(7, "-j R2O_OUT".into())]);
+
+        let mut first = Sha256::new();
+        hash_state(Kind::Keenetic, 4, "mangle", &state, &mut first);
+        let mut second = Sha256::new();
+        hash_state(Kind::Keenetic, 4, "mangle", &shifted, &mut second);
+        assert_eq!(first.finalize(), second.finalize());
+
+        let mut generic_first = Sha256::new();
+        hash_state(Kind::Linux, 4, "mangle", &state, &mut generic_first);
+        let mut generic_second = Sha256::new();
+        hash_state(Kind::Linux, 4, "mangle", &shifted, &mut generic_second);
+        assert_ne!(generic_first.finalize(), generic_second.finalize());
+
+        let mut changed = shifted;
+        changed
+            .hooks
+            .insert("POSTROUTING".into(), vec![(7, "-j R2O_IN".into())]);
+        let mut third = Sha256::new();
+        hash_state(Kind::Keenetic, 4, "mangle", &changed, &mut third);
+        let mut first = Sha256::new();
+        hash_state(Kind::Keenetic, 4, "mangle", &state, &mut first);
+        assert_ne!(first.finalize(), third.finalize());
     }
 }

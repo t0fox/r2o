@@ -350,6 +350,7 @@ case "$command_name" in
             mkdir -p "$root/log"
             printf '%s\n' 'R2O_TEST_DATAPATH_FAILURE_BEFORE_ROLLBACK' > "$root/log/r2o-datapath.log"
             printf '%s\n' 'R2O_TEST_SPLIT_FAILURE_BEFORE_ROLLBACK' > "$root/log/r2o-datapath4.log"
+            printf '%s\n' 'hidden leftover' > "$root/.r2o-hidden-leftover"
             exit 1
         fi
         printf '%s\n' "$architecture" > "$root/releases/$release/release-architecture"

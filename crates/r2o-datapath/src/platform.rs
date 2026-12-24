@@ -607,6 +607,15 @@ impl Platform {
         atomic(&self.run.join(RULES), &self.fingerprint(ipv6)?)
     }
 
+    fn apply_rules(&self, ipv6: bool, leases: &Leases, exclusions: &str) -> Result<()> {
+        match self.backend {
+            Backend::Iptables => {
+                iptables::with_retry(self.kind, || self.install(ipv6, leases, exclusions))
+            }
+            Backend::Nft => self.install(ipv6, leases, exclusions),
+        }
+    }
+
     fn ndm_dns_stale(&self) -> bool {
         self.ndm_dns
             .lock()
@@ -744,19 +753,14 @@ impl Platform {
         let retry_ppe =
             self.ppe_ports.is_some() && self.run.join("platform.offload-error").is_file();
         if start || desired != exclusions || !live || retry_ppe || self.status(ipv6).is_err() {
-            if start && self.backend == Backend::Iptables {
-                iptables::with_retry(self.kind, || self.install(ipv6, &leases, &desired))?;
-            } else {
-                self.install(ipv6, &leases, &desired)?;
-            }
+            self.apply_rules(ipv6, &leases, &desired)?;
             if desired != exclusions {
                 atomic(&exclusions_path, &desired)?;
             }
         }
-        if start && self.backend == Backend::Iptables {
-            iptables::with_retry(self.kind, || self.status(ipv6))?;
-        } else {
-            self.status(ipv6)?;
+        match self.backend {
+            Backend::Iptables => iptables::with_retry(self.kind, || self.status(ipv6))?,
+            Backend::Nft => self.status(ipv6)?,
         }
         if start {
             atomic(&active_path, "1\n")?;
@@ -930,7 +934,7 @@ impl Platform {
                     iptables::forget(endpoint)?;
                 }
                 if self.run.join(ACTIVE).exists() {
-                    self.install(ipv6, &leases, &exclusions)?;
+                    self.apply_rules(ipv6, &leases, &exclusions)?;
                 }
                 Ok(())
             }
@@ -945,7 +949,7 @@ impl Platform {
                     }
                     if self.run.join(ACTIVE).exists() {
                         let exclusions = optional(&self.run.join("dns-excl"))?.unwrap_or_default();
-                        self.install(ipv6, &old, &exclusions)?;
+                        self.apply_rules(ipv6, &old, &exclusions)?;
                     }
                 }
                 Ok(())
