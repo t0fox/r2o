@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2034 # wait_ticks читается service_lock, извлечённой из S99r2o
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
