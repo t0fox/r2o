@@ -22,7 +22,6 @@ serde = "1"
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10.9"
 subtle = "2"
-time = { version = "0.3", features = ["formatting"] }
 
 [build-dependencies]
 flate2 = "1.1"

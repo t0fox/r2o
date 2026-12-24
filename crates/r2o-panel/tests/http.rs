@@ -1411,6 +1411,18 @@ fn worker_targets_export_only_explicit_5222_addresses_from_the_current_map() {
     let stale = read();
     assert_eq!(stale["stale"], true);
     assert_eq!(stale["addresses"], serde_json::json!([]));
+
+    map["fetched_at"] = now.into();
+    let backup = temp.file("telegram-dc-map.json.last-good");
+    fs::write(&backup, map.to_string()).unwrap();
+    fs::write(&path, b"{broken").unwrap();
+    let recovered = read();
+    assert_eq!(
+        recovered["addresses"],
+        serde_json::json!(["149.154.175.102", "2001:67c:4e8::1"])
+    );
+    fs::write(&backup, b"{broken").unwrap();
+    assert!(read().is_null());
 }
 
 #[test]

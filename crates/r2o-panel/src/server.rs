@@ -12,7 +12,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const REQUEST_MAX: usize = 32 * 1024;
 const BODY_MAX: usize = 4 * 1024 * 1024;
@@ -1214,9 +1213,7 @@ struct LegacyLive {
 enum LegacyCache {
     #[default]
     Missing,
-    Unparsed {
-        revision_hint: Option<String>,
-    },
+    Unparsed(Option<u64>),
     Parsed(LegacyLive),
     Invalid,
 }
@@ -1414,6 +1411,41 @@ fn live_mtime(modified: Option<SystemTime>) -> Option<u64> {
         .map(|duration| duration.as_secs())
 }
 
+fn rfc3339_utc(seconds: u64, nanos: u32) -> Option<String> {
+    let days = (seconds / 86_400) as i64;
+    let day_seconds = seconds % 86_400;
+    let (hour, minute, second) = (
+        day_seconds / 3_600,
+        day_seconds % 3_600 / 60,
+        day_seconds % 60,
+    );
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+    let month = month_part + if month_part < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let mut text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    if nanos != 0 {
+        let mut fraction = format!("{nanos:09}");
+        while fraction.ends_with('0') {
+            fraction.pop();
+        }
+        text.push('.');
+        text.push_str(&fraction);
+    }
+    text.push('Z');
+    Some(text)
+}
+
 fn live_file_stamp(path: &Path) -> u64 {
     metadata_fingerprint(
         open_regular_file(path, LIVE_STATUS_MAX)
@@ -1499,35 +1531,6 @@ fn legacy_snapshot(legacy: &LegacyLive, legacy_stamp: LiveComponentStamp) -> Arc
     })
 }
 
-fn split_catalog_weight(catalog: &SplitCatalog) -> usize {
-    catalog
-        .boxes
-        .get()
-        .len()
-        .saturating_add(catalog.revision.len())
-        .saturating_add(catalog.boxes_revision.len())
-        .saturating_add(128)
-}
-
-fn split_status_weight(status: &SplitStatus, stamp: LiveComponentStamp) -> usize {
-    let groups = status.groups_raw.len();
-    let dynamic_raw = stamp.byte_len.saturating_sub(groups);
-    groups
-        .saturating_add(dynamic_raw.saturating_mul(2))
-        .saturating_add(status.revision.len())
-        .saturating_add(status.boxes_revision.len())
-        .saturating_add(128)
-}
-
-fn legacy_hint_weight(legacy: &LegacyCache) -> usize {
-    match legacy {
-        LegacyCache::Unparsed {
-            revision_hint: Some(hint),
-        } => hint.len().saturating_add(32),
-        _ => 0,
-    }
-}
-
 fn live_cache_entry_weight(entry: &CachedLivePath) -> usize {
     let mut weight = live_snapshot_weight(entry.snapshot.as_ref(), entry.last_good.as_ref());
     let split_snapshot = entry.snapshot.as_ref().filter(|snapshot| {
@@ -1536,23 +1539,30 @@ fn live_cache_entry_weight(entry: &CachedLivePath) -> usize {
             .as_ref()
             .is_some_and(|status| Arc::ptr_eq(&snapshot.dynamic, &status.dynamic))
     });
-    if let Some(catalog) = &entry.catalog {
-        let covered = split_snapshot.is_some_and(|snapshot| {
+    if let Some(catalog) = &entry.catalog
+        && !split_snapshot.is_some_and(|snapshot| {
             matches!(&snapshot.boxes, BoxesFragment::Raw(raw) if Arc::ptr_eq(raw, &catalog.boxes))
-        });
-        if !covered {
-            weight = weight.saturating_add(split_catalog_weight(catalog));
-        }
+        })
+    {
+        weight = weight
+            .saturating_add(catalog.boxes.get().len())
+            .saturating_add(256);
     }
-    if let Some(status) = &entry.status {
-        if split_snapshot.is_none() {
-            weight = weight.saturating_add(split_status_weight(status, entry.status_stamp));
-        }
+    if let Some(status) = &entry.status
+        && split_snapshot.is_none()
+    {
+        weight = weight
+            .saturating_add(status.groups_raw.len())
+            .saturating_add(entry.status_stamp.byte_len.saturating_mul(2))
+            .saturating_add(256);
     }
-    weight.saturating_add(legacy_hint_weight(&entry.legacy))
+    if let LegacyCache::Unparsed(Some(_)) = &entry.legacy {
+        weight = weight.saturating_add(40);
+    }
+    weight
 }
 
-fn legacy_revision_hint(raw: &[u8]) -> Option<String> {
+fn legacy_revision_hint(raw: &[u8]) -> Option<u64> {
     let boxes = top_level_raw_value(raw, "boxes")?;
     if boxes.first() != Some(&b'[') {
         return None;
@@ -1561,20 +1571,20 @@ fn legacy_revision_hint(raw: &[u8]) -> Option<String> {
     if groups.first() != Some(&b'[') {
         return None;
     }
-    catalog_revision_from_parts(Some(boxes), Some(groups))
+    catalog_revision_hash_from_parts(Some(boxes), Some(groups))
 }
 
 fn ensure_legacy_parsed(
     path: &Path,
     entry: &mut CachedLivePath,
-    pending: &mut Option<(LiveComponentStamp, Vec<u8>)>,
+    pending: &mut Option<Vec<u8>>,
 ) -> bool {
     match &entry.legacy {
         LegacyCache::Parsed(_) => return true,
         LegacyCache::Missing | LegacyCache::Invalid => return false,
-        LegacyCache::Unparsed { .. } => {}
+        LegacyCache::Unparsed(_) => {}
     }
-    let bytes = if let Some((_, bytes)) = pending.take() {
+    let bytes = if let Some(bytes) = pending.take() {
         bytes
     } else {
         let Ok((bytes, metadata, _)) = read_open_file(path, LIVE_STATUS_MAX) else {
@@ -1582,22 +1592,12 @@ fn ensure_legacy_parsed(
             entry.legacy = LegacyCache::Missing;
             return false;
         };
-        let stamp = LiveComponentStamp {
+        entry.legacy_stamp = LiveComponentStamp {
             stamp: metadata_fingerprint(Some(&metadata)),
             content_hash: live_fnv_update(LIVE_FNV_OFFSET, &bytes),
             byte_len: bytes.len(),
             modified: metadata.modified().ok(),
         };
-        if stamp.content_hash != entry.legacy_stamp.content_hash
-            || stamp.byte_len != entry.legacy_stamp.byte_len
-        {
-            entry.legacy_stamp = stamp;
-            entry.legacy = LegacyCache::Unparsed {
-                revision_hint: legacy_revision_hint(&bytes),
-            };
-        } else {
-            entry.legacy_stamp = stamp;
-        }
         bytes
     };
     match parse_legacy_live(&bytes) {
@@ -1614,8 +1614,11 @@ fn ensure_legacy_parsed(
 
 fn drop_parsed_legacy(entry: &mut CachedLivePath) {
     if let LegacyCache::Parsed(legacy) = &entry.legacy {
-        let revision_hint = legacy.revision.clone();
-        entry.legacy = LegacyCache::Unparsed { revision_hint };
+        let revision_hint = legacy
+            .revision
+            .as_deref()
+            .and_then(|revision| u64::from_str_radix(revision, 16).ok());
+        entry.legacy = LegacyCache::Unparsed(revision_hint);
     }
 }
 
@@ -1636,15 +1639,11 @@ fn refresh_live_snapshot_modified(entry: &mut CachedLivePath) -> bool {
     let Some(current) = entry.snapshot.as_ref().map(Arc::clone) else {
         return false;
     };
-    let split_modified = match (entry.catalog.as_ref(), entry.status.as_ref()) {
-        (Some(catalog), Some(status))
-            if Arc::ptr_eq(&current.dynamic, &status.dynamic)
-                && matches!(&current.boxes, BoxesFragment::Raw(raw) if Arc::ptr_eq(raw, &catalog.boxes)) =>
-        {
-            Some(entry.status_stamp.modified)
-        }
-        _ => None,
-    };
+    let split_modified = entry
+        .status
+        .as_ref()
+        .filter(|status| Arc::ptr_eq(&current.dynamic, &status.dynamic))
+        .map(|_| entry.status_stamp.modified);
     let source_modified = split_modified.or_else(|| match &entry.legacy {
         LegacyCache::Parsed(legacy) if Arc::ptr_eq(&current.dynamic, &legacy.dynamic) => {
             Some(entry.legacy_stamp.modified)
@@ -1694,21 +1693,14 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
         }
     };
     let mut content_changed = false;
-    let mut modified_changed = false;
-    let mut pending_legacy: Option<(LiveComponentStamp, Vec<u8>)> = None;
+    let mut pending_legacy: Option<Vec<u8>> = None;
     match read_live_component(&live_split_catalog_path(path), entry.catalog_stamp) {
         LiveComponentRead::Missing => {
-            let had = entry.catalog.is_some() || entry.catalog_stamp.stamp != 0;
             entry.catalog_stamp = LiveComponentStamp::default();
             entry.catalog = None;
-            content_changed |= had;
+            content_changed = true;
         }
-        LiveComponentRead::Unchanged(stamp) => {
-            if stamp.modified != entry.catalog_stamp.modified {
-                modified_changed = true;
-            }
-            entry.catalog_stamp = stamp;
-        }
+        LiveComponentRead::Unchanged(stamp) => entry.catalog_stamp = stamp,
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.catalog_stamp = stamp;
             entry.catalog = parse_split_catalog(&bytes);
@@ -1717,17 +1709,11 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
     }
     match read_live_component(&live_split_status_path(path), entry.status_stamp) {
         LiveComponentRead::Missing => {
-            let had = entry.status.is_some() || entry.status_stamp.stamp != 0;
             entry.status_stamp = LiveComponentStamp::default();
             entry.status = None;
-            content_changed |= had;
+            content_changed = true;
         }
-        LiveComponentRead::Unchanged(stamp) => {
-            if stamp.modified != entry.status_stamp.modified {
-                modified_changed = true;
-            }
-            entry.status_stamp = stamp;
-        }
+        LiveComponentRead::Unchanged(stamp) => entry.status_stamp = stamp,
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.status_stamp = stamp;
             entry.status = parse_split_status(&bytes);
@@ -1736,24 +1722,15 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
     }
     match read_live_component(path, entry.legacy_stamp) {
         LiveComponentRead::Missing => {
-            let had =
-                !matches!(entry.legacy, LegacyCache::Missing) || entry.legacy_stamp.stamp != 0;
             entry.legacy_stamp = LiveComponentStamp::default();
             entry.legacy = LegacyCache::Missing;
-            content_changed |= had;
+            content_changed = true;
         }
-        LiveComponentRead::Unchanged(stamp) => {
-            if stamp.modified != entry.legacy_stamp.modified {
-                modified_changed = true;
-            }
-            entry.legacy_stamp = stamp;
-        }
+        LiveComponentRead::Unchanged(stamp) => entry.legacy_stamp = stamp,
         LiveComponentRead::Changed(stamp, bytes) => {
             entry.legacy_stamp = stamp;
-            entry.legacy = LegacyCache::Unparsed {
-                revision_hint: legacy_revision_hint(&bytes),
-            };
-            pending_legacy = Some((stamp, bytes));
+            entry.legacy = LegacyCache::Unparsed(legacy_revision_hint(&bytes));
+            pending_legacy = Some(bytes);
             content_changed = true;
         }
     }
@@ -1773,8 +1750,14 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
             if legacy_newer && !matches!(entry.legacy, LegacyCache::Missing | LegacyCache::Invalid)
             {
                 let hint_matches_split = match &entry.legacy {
-                    LegacyCache::Unparsed { revision_hint } => {
-                        revision_hint.as_deref() == split.revision.as_deref()
+                    LegacyCache::Unparsed(Some(hint)) => {
+                        split.revision.as_deref().is_some_and(|revision| {
+                            is_hex16_revision(revision)
+                                && revision.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                                && u64::from_str_radix(revision, 16).ok() == Some(*hint)
+                        })
                     }
                     _ => false,
                 };
@@ -1787,39 +1770,25 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
                     }
                 }
             }
+            entry.last_good = Some(Arc::clone(&split));
             if let Some(legacy) = selected_legacy {
-                entry.last_good = Some(Arc::clone(&split));
                 entry.snapshot = Some(legacy);
             } else {
                 drop_parsed_legacy(&mut entry);
-                entry.last_good = Some(Arc::clone(&split));
                 entry.snapshot = Some(split);
             }
         } else {
             let _ = ensure_legacy_parsed(path, &mut entry, &mut pending_legacy);
-            let legacy = match &entry.legacy {
-                LegacyCache::Parsed(value) => Some(legacy_snapshot(value, entry.legacy_stamp)),
-                _ => None,
-            };
-            match legacy {
-                Some(legacy) => {
-                    let last_good = entry.last_good.take();
-                    entry.snapshot = Some(legacy);
-                    entry.last_good = last_good;
-                }
-                None => {
-                    let last_good = entry.last_good.take();
-                    entry.snapshot = last_good.clone();
-                    entry.last_good = last_good;
-                }
+            if let LegacyCache::Parsed(value) = &entry.legacy {
+                let legacy = legacy_snapshot(value, entry.legacy_stamp);
+                entry.snapshot = Some(legacy);
+            } else {
+                entry.snapshot = entry.last_good.clone();
             }
         }
         entry.weight = live_cache_entry_weight(&entry);
-    } else if modified_changed {
-        let refreshed = refresh_live_snapshot_modified(&mut entry);
-        if refreshed || entry.snapshot.is_some() {
-            entry.weight = live_cache_entry_weight(&entry);
-        }
+    } else {
+        let _ = refresh_live_snapshot_modified(&mut entry);
     }
     let snapshot = entry.snapshot.clone();
     let mut cache = live_cache()
@@ -2929,20 +2898,19 @@ fn snapshot(config: &Config, linked: bool, have_catalog: bool, monitor: bool) ->
         snapshot["telegram_status"] = status;
         return snapshot;
     }
-    let now = OffsetDateTime::now_utc();
-    let taken = now
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+    let now = SystemTime::now();
+    let (now_secs, now_nanos) = now
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| (duration.as_secs(), duration.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let taken = rfc3339_utc(now_secs, now_nanos).unwrap_or_else(|| "1970-01-01T00:00:00Z".into());
     let started = if config.started_epoch > 0 {
-        OffsetDateTime::from_unix_timestamp(config.started_epoch)
-            .ok()
-            .and_then(|v| v.format(&Rfc3339).ok())
-            .unwrap_or_else(|| "0001-01-01T00:00:00Z".into())
+        rfc3339_utc(config.started_epoch as u64, 0).unwrap_or_else(|| "0001-01-01T00:00:00Z".into())
     } else {
         "0001-01-01T00:00:00Z".into()
     };
     let uptime = if config.started_epoch > 0 {
-        now.unix_timestamp()
+        (now_secs as i64)
             .saturating_sub(config.started_epoch)
             .max(0) as u64
     } else {
@@ -3039,8 +3007,7 @@ fn snapshot(config: &Config, linked: bool, have_catalog: bool, monitor: bool) ->
                 .ok()
                 .and_then(|raw| meta_check_stage(&raw, pid));
             meta["check_stage"] = json!(stage);
-            meta["check_elapsed_seconds"] =
-                json!((now.unix_timestamp().max(0) as u64).saturating_sub(started));
+            meta["check_elapsed_seconds"] = json!(now_secs.saturating_sub(started));
         }
         meta["list_refresh_requested"] = json!(runtime.join("meta-list-refresh.request").is_file());
         if let Some(lists) =
@@ -3654,14 +3621,28 @@ where
 /// Read the daemon's validated dcOption cache, not the firewall manifest:
 /// the latter also expands port-flexible 443 entries to 5222.
 fn worker_5222_targets(state_dir: &Path) -> Option<Value> {
-    let bytes = read_regular_file(&state_dir.join("telegram-dc-map.json"), 1024 * 1024).ok()?;
-    let map: Value = serde_json::from_slice(&bytes).ok()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64);
+    for name in ["telegram-dc-map.json", "telegram-dc-map.json.last-good"] {
+        let path = state_dir.join(name);
+        let Ok(bytes) = read_regular_file(&path, 1024 * 1024) else {
+            continue;
+        };
+        if let Some(value) = parse_worker_5222_map(&bytes, now) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn parse_worker_5222_map(bytes: &[u8], now: i64) -> Option<Value> {
+    let map: Value = serde_json::from_slice(bytes).ok()?;
     if map["schema_version"] != 1 {
         return None;
     }
     let date = map["config_date"].as_i64()?;
     let fetched = map["fetched_at"].as_i64()?;
-    let now = OffsetDateTime::now_utc().unix_timestamp();
     if date <= 0 || fetched <= 0 || fetched > now + 300 || date > now + 300 {
         return None;
     }
@@ -4224,7 +4205,7 @@ fn read_open_file(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, fs::Me
     Ok((bytes, metadata, file))
 }
 
-fn catalog_revision_from_parts(boxes: Option<&[u8]>, groups: Option<&[u8]>) -> Option<String> {
+fn catalog_revision_hash_from_parts(boxes: Option<&[u8]>, groups: Option<&[u8]>) -> Option<u64> {
     let mut hash = 14_695_981_039_346_656_037u64;
     let mut found = false;
     for (index, raw_value) in [boxes, groups].into_iter().enumerate() {
@@ -4240,7 +4221,11 @@ fn catalog_revision_from_parts(boxes: Option<&[u8]>, groups: Option<&[u8]>) -> O
             }
         }
     }
-    found.then(|| format!("{hash:016x}"))
+    found.then_some(hash)
+}
+
+fn catalog_revision_from_parts(boxes: Option<&[u8]>, groups: Option<&[u8]>) -> Option<String> {
+    catalog_revision_hash_from_parts(boxes, groups).map(|hash| format!("{hash:016x}"))
 }
 
 fn catalog_revision(raw: &[u8]) -> Option<String> {
@@ -4708,6 +4693,27 @@ fn read_telegram_stats(path: &Path) -> Option<Value> {
 mod http_tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn rfc3339_utc_matches_expected_contract() {
+        assert_eq!(
+            super::rfc3339_utc(0, 0).as_deref(),
+            Some("1970-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            super::rfc3339_utc(951_782_400, 0).as_deref(),
+            Some("2000-02-29T00:00:00Z")
+        );
+        assert_eq!(
+            super::rfc3339_utc(1_709_210_096, 123_400_000).as_deref(),
+            Some("2024-02-29T12:34:56.1234Z")
+        );
+        assert_eq!(
+            super::rfc3339_utc(253_402_300_799, 0).as_deref(),
+            Some("9999-12-31T23:59:59Z")
+        );
+        assert_eq!(super::rfc3339_utc(253_402_300_800, 0), None);
+    }
 
     #[test]
     fn router_proxy_separates_monitoring_from_full_remote_access() {
@@ -6388,12 +6394,11 @@ mod http_tests {
             }
             let cache = super::live_cache().lock().unwrap();
             let entry = cache.paths.get(&live).unwrap();
+            let expected_hint = u64::from_str_radix(&revision, 16).unwrap();
             assert!(
                 matches!(
                     &entry.legacy,
-                    super::LegacyCache::Unparsed {
-                        revision_hint: Some(hint)
-                    } if hint == &revision
+                    super::LegacyCache::Unparsed(Some(hint)) if *hint == expected_hint
                 ),
                 "legacy должен оставаться неразобранным при совпадающей ревизии"
             );
@@ -6443,7 +6448,7 @@ mod http_tests {
         {
             let cache = super::live_cache().lock().unwrap();
             let entry = cache.paths.get(&live).unwrap();
-            assert!(matches!(entry.legacy, super::LegacyCache::Unparsed { .. }));
+            assert!(matches!(entry.legacy, super::LegacyCache::Unparsed(_)));
         }
 
         // Без split-файлов legacy разбирается лениво и остаётся fallback-снимком.
@@ -6492,7 +6497,7 @@ mod http_tests {
         let recovered_weight = {
             let cache = super::live_cache().lock().unwrap();
             let entry = cache.paths.get(&live).unwrap();
-            assert!(matches!(entry.legacy, super::LegacyCache::Unparsed { .. }));
+            assert!(matches!(entry.legacy, super::LegacyCache::Unparsed(_)));
             entry.weight
         };
         assert!(recovered_weight < fallback_weight);
@@ -6521,14 +6526,27 @@ mod http_tests {
             assert!(boxes_id(last_good) == "split-box-2");
             assert!(entry.catalog.is_some());
             assert!(entry.status.is_some());
+            let catalog_weight = entry
+                .catalog
+                .as_ref()
+                .unwrap()
+                .boxes
+                .get()
+                .len()
+                .saturating_add(256);
+            let status_weight = entry
+                .status
+                .as_ref()
+                .unwrap()
+                .groups_raw
+                .len()
+                .saturating_add(entry.status_stamp.byte_len.saturating_mul(2))
+                .saturating_add(256);
             let expected = snapshot
                 .weight
                 .saturating_add(last_good.weight)
-                .saturating_add(super::split_catalog_weight(entry.catalog.as_ref().unwrap()))
-                .saturating_add(super::split_status_weight(
-                    entry.status.as_ref().unwrap(),
-                    entry.status_stamp,
-                ));
+                .saturating_add(catalog_weight)
+                .saturating_add(status_weight);
             assert_eq!(entry.weight, expected);
         }
         fs::remove_dir_all(root).unwrap();
