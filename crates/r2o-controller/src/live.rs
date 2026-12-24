@@ -1935,6 +1935,25 @@ fn touch_live_file(path: &Path) -> io::Result<()> {
     file.set_times(times)
 }
 
+#[cfg(test)]
+static FAIL_LIVE_WRITE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fail_next_live_write(path: &Path) {
+    *FAIL_LIVE_WRITE.lock().unwrap() = Some(path.to_path_buf());
+}
+
+#[cfg(test)]
+fn take_failed_live_write(path: &Path) -> bool {
+    let mut pending = FAIL_LIVE_WRITE.lock().unwrap();
+    if pending.as_deref() == Some(path) {
+        *pending = None;
+        true
+    } else {
+        false
+    }
+}
+
 impl SnapshotWriter {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let (wake, receiver) = mpsc::sync_channel(1);
@@ -1947,6 +1966,7 @@ impl SnapshotWriter {
                 let mut written_boxes_revision: Option<String> = None;
                 let mut written_status: Option<(u64, usize)> = None;
                 let mut written_legacy: Option<(u64, usize)> = None;
+                let mut legacy_pending = false;
                 while receiver.recv().is_ok() {
                     let snapshot = queue.lock().unwrap().take();
                     let Some(snapshot) = snapshot else { continue };
@@ -2000,10 +2020,13 @@ impl SnapshotWriter {
                                     written_status = Some(status_digest);
                                 }
 
-                                // Если статус и каталог не изменились, полный
-                                // legacy-снимок не пересобираем и не пишем:
-                                // обновляем только mtime для старых клиентов.
-                                if !catalog_rewritten
+                                // Если статус и каталог не изменились и прошлая
+                                // полная запись завершилась успешно, legacy-снимок
+                                // не пересобираем: обновляем только mtime.
+                                // Незавершённая запись сохраняет признак до
+                                // успешной публикации полного снимка.
+                                if !legacy_pending
+                                    && !catalog_rewritten
                                     && status_unchanged
                                     && written_legacy.is_some()
                                     && path.is_file()
@@ -2012,6 +2035,7 @@ impl SnapshotWriter {
                                     return Ok(());
                                 }
 
+                                legacy_pending = true;
                                 let bytes =
                                     serde_json::to_vec(payload.as_ref()).map_err(|error| {
                                         CatalogError::new(format!(
@@ -2023,10 +2047,18 @@ impl SnapshotWriter {
                                     && path.is_file()
                                     && touch_live_file(&path).is_ok()
                                 {
+                                    legacy_pending = false;
                                     return Ok(());
+                                }
+                                #[cfg(test)]
+                                if take_failed_live_write(&path) {
+                                    return Err(CatalogError::new(
+                                        "тестовая ошибка записи полного live-снимка",
+                                    ));
                                 }
                                 write_bytes_atomic(&path, &bytes)?;
                                 written_legacy = Some(legacy_digest);
+                                legacy_pending = false;
                                 Ok(())
                             })();
                             if let Err(error) = result {
@@ -5381,6 +5413,72 @@ mod tests {
             writer.publish_payload(payload).unwrap();
             wait_for(&revision, &boxes_revision);
         }
+        drop(writer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn snapshot_writer_retries_legacy_after_failed_write_instead_of_touching_stale() {
+        let directory = std::env::temp_dir().join(format!(
+            "r2o-live-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("live4.json");
+        let status_path = super::split_status_path(&path);
+        let catalog_path = super::split_catalog_path(&path);
+        let wait_contains = |file: &std::path::Path, needle: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if std::fs::read_to_string(file)
+                    .unwrap_or_default()
+                    .contains(needle)
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("{} не содержит {needle} вовремя", file.display());
+        };
+
+        let mut catalog = split_test_catalog("first.example");
+        let mut cache = super::LiveSnapshotCache::default();
+        let writer = super::SnapshotWriter::new(path.clone()).unwrap();
+        let first = build_split_payload(&mut cache, &catalog);
+        writer.publish_payload(first).unwrap();
+        wait_contains(&path, "first.example");
+
+        catalog.boxes[0].bindings[0].target = "second.example".into();
+        let second = build_split_payload(&mut cache, &catalog);
+        let second_revision = second.revision.clone();
+        super::fail_next_live_write(&path);
+        writer.publish_payload(second).unwrap();
+        wait_contains(&catalog_path, "second.example");
+        wait_contains(&status_path, &format!("\"revision\":\"{second_revision}\""));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while super::FAIL_LIVE_WRITE.lock().unwrap().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "тестовая ошибка записи не была достигнута"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("first.example"),
+            "после ошибки на диске остаётся старый полный снимок"
+        );
+
+        let retry = build_split_payload(&mut cache, &catalog);
+        assert_eq!(retry.revision, second_revision);
+        writer.publish_payload(retry).unwrap();
+        wait_contains(&path, "second.example");
+        wait_contains(&path, &second_revision);
         drop(writer);
         std::fs::remove_dir_all(directory).unwrap();
     }
