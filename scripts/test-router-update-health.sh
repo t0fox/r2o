@@ -19,16 +19,9 @@ RUN=$TEMP/root/run
 RUNTIME=$TEMP/runtime
 PROC=$TEMP/proc
 EVENTS=$TEMP/firewall.events
-mkdir -p "$TEMP/bin" "$RUN" "$TEMP/root/state" "$TEMP/root/log" "$RUNTIME" \
-    "$PROC/$$" "$TEMP/root/releases/test/builds" "$TEMP/root/releases/test/router"
+mkdir -p "$RUN" "$TEMP/root/state" "$TEMP/root/log" "$RUNTIME" \
+    "$PROC" "$TEMP/root/releases/test/builds" "$TEMP/root/releases/test/router"
 cp "$ROOT/router/S99r2o" "$TEMP/S99r2o"
-cat > "$TEMP/bin/readlink" <<'EOF'
-#!/bin/sh
-case "${1:-}" in
-    */exe) cat "${1}.target" ;;
-esac
-EOF
-chmod 0755 "$TEMP/bin/readlink"
 cat > "$TEMP/firewall" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$FIREWALL_EVENTS"
@@ -64,8 +57,8 @@ sleep 60 &
 sleep_pid=$!
 printf '%s\n' "$sleep_pid" > "$RUN/r2o-controller4.pid"
 mkdir -p "$PROC/$$" "$PROC/$sleep_pid"
-printf '%s\n' "$TEMP/root/releases/test/builds/r2o-datapath-linux-testhost" > "$PROC/$$/exe.target"
-printf '%s\n' "$TEMP/root/releases/test/builds/r2o-controller-linux-testhost" > "$PROC/$sleep_pid/exe.target"
+ln -s "$TEMP/root/releases/test/builds/r2o-datapath-linux-testhost" "$PROC/$$/exe"
+ln -s "$TEMP/root/releases/test/builds/r2o-controller-linux-testhost" "$PROC/$sleep_pid/exe"
 
 python_cmd=python3
 command -v python3 >/dev/null 2>&1 || python_cmd=python
@@ -82,8 +75,7 @@ except FileNotFoundError:
 socket.socket(socket.AF_UNIX).bind(path)
 PY
 
-if PATH="$TEMP/bin:$PATH" \
-    FIREWALL_EVENTS="$EVENTS" \
+if FIREWALL_EVENTS="$EVENTS" \
     R2O_DIR="$TEMP/root" \
     R2O_CONFIG="$TEMP/config" \
     R2O_PROC="$PROC" \
