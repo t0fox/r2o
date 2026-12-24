@@ -1137,7 +1137,7 @@ async fn connect_cf_with_path(
     match opts.transport {
         CfTransportMode::Tls => tokio::time::timeout_at(
             deadline,
-            connect_cf_with_path_mode(
+            Box::pin(connect_cf_with_path_mode(
                 domain,
                 path,
                 route_scope,
@@ -1146,13 +1146,13 @@ async fn connect_cf_with_path(
                 timeout,
                 outbound,
                 opts,
-            ),
+            )),
         )
         .await
         .unwrap_or(WsConnectResult::TimedOut),
         CfTransportMode::Plain => tokio::time::timeout_at(
             deadline,
-            connect_cf_with_path_mode(
+            Box::pin(connect_cf_with_path_mode(
                 domain,
                 path,
                 route_scope,
@@ -1161,12 +1161,12 @@ async fn connect_cf_with_path(
                 timeout,
                 outbound,
                 opts,
-            ),
+            )),
         )
         .await
         .unwrap_or(WsConnectResult::TimedOut),
         CfTransportMode::Auto => {
-            let plain = connect_cf_with_path_mode(
+            let plain = Box::pin(connect_cf_with_path_mode(
                 domain,
                 path,
                 route_scope,
@@ -1175,8 +1175,8 @@ async fn connect_cf_with_path(
                 timeout,
                 outbound,
                 opts,
-            );
-            let tls = connect_cf_with_path_mode(
+            ));
+            let tls = Box::pin(connect_cf_with_path_mode(
                 domain,
                 path,
                 route_scope,
@@ -1185,7 +1185,7 @@ async fn connect_cf_with_path(
                 timeout,
                 outbound,
                 opts,
-            );
+            ));
             let tls_proven = preferred_cf_edge(&format!("{domain};{route_scope};tls=1")).is_some();
             let plain_proven =
                 preferred_cf_edge(&format!("{domain};{route_scope};tls=0")).is_some();
