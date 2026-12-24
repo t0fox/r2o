@@ -88689,7 +88689,7 @@ mod layout_tests {
             assert_eq!(std::mem::align_of::<super::R2oConfirmVolumeLadder>(), 1);
             assert_eq!(std::mem::size_of::<super::R2oDiscoverySearch>(), 744);
             assert_eq!(std::mem::align_of::<super::R2oDiscoverySearch>(), 8);
-            assert_eq!(std::mem::size_of::<super::R2oDiscoverySearches>(), 1000);
+            assert_eq!(std::mem::size_of::<super::R2oDiscoverySearches>(), 1072);
             assert_eq!(std::mem::align_of::<super::R2oDiscoverySearches>(), 8);
         }
         #[cfg(target_pointer_width = "32")]
@@ -88708,7 +88708,7 @@ mod layout_tests {
             assert_eq!(std::mem::align_of::<super::R2oConfirmVolumeLadder>(), 1);
             assert_eq!(std::mem::size_of::<super::R2oDiscoverySearch>(), 512);
             assert_eq!(std::mem::align_of::<super::R2oDiscoverySearch>(), 4);
-            assert_eq!(std::mem::size_of::<super::R2oDiscoverySearches>(), 712);
+            assert_eq!(std::mem::size_of::<super::R2oDiscoverySearches>(), 760);
             assert_eq!(std::mem::align_of::<super::R2oDiscoverySearches>(), 4);
         }
     }
