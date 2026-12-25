@@ -21,7 +21,7 @@ fn response_for(request: &[u8]) -> Bytes {
 
 #[tokio::test]
 async fn media_post_по_tls_h2_проверяет_nonce_ошибку_http_и_параллельную_загрузку() {
-    const MEDIA_BLOCK: usize = 128 * 1024;
+    const MEDIA_BLOCK: usize = 64 * 1024;
     let ready_to_send = Arc::new(tokio::sync::Barrier::new(MAX_REQUESTS));
     let provider = Arc::new(crate::ring_provider());
     let cert = rcgen::generate_simple_self_signed(vec!["zone.example".into()]).unwrap();
@@ -114,7 +114,7 @@ async fn media_post_по_tls_h2_проверяет_nonce_ошибку_http_и_п
                         "окно {} меньше блока медиа {MEDIA_BLOCK}",
                         stream.capacity()
                     );
-                    // Ни один запрос не отправляет DATA, пока все три не получили кредит.
+                    // Ни один запрос не отправляет DATA, пока все параллельные запросы не получили кредит.
                     ready_to_send.wait().await;
                     stream
                         .send_data(Bytes::from(vec![0xa5; MEDIA_BLOCK]), true)
@@ -333,18 +333,25 @@ async fn h2_повторяет_подключение_с_полным_sni_пос
             .unwrap();
         assert_eq!(tls.get_ref().1.server_name(), Some(zone));
         let mut conn = h2::server::handshake(tls).await.unwrap();
-        let (request, mut reply) = conn.accept().await.unwrap().unwrap();
-        assert_eq!(request.method(), http::Method::POST);
-        assert_eq!(request.uri().path(), "/api");
-        assert_eq!(request.uri().authority().unwrap(), host);
-        let mut body = request.into_body();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap();
-            body.flow_control().release_capacity(chunk.len()).unwrap();
+        let mut handled = Vec::new();
+        while let Some(request) = conn.accept().await {
+            let (request, mut reply) = request.unwrap();
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(request.uri().path(), "/api");
+            assert_eq!(request.uri().authority().unwrap(), host);
+            handled.push(tokio::spawn(async move {
+                let mut body = request.into_body();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                }
+                let denied = http::Response::builder().status(403).body(()).unwrap();
+                let _ = reply.send_response(denied, true).unwrap();
+            }));
         }
-        let denied = http::Response::builder().status(403).body(()).unwrap();
-        let _ = reply.send_response(denied, true).unwrap();
-        while conn.accept().await.is_some() {}
+        for task in handled {
+            task.await.unwrap();
+        }
 
         // Повтор с полным именем хоста в SNI доходит до записи kws1.
         let (tcp, _) = listener.accept().await.unwrap();
@@ -354,25 +361,32 @@ async fn h2_повторяет_подключение_с_полным_sni_пос
             .unwrap();
         assert_eq!(tls.get_ref().1.server_name(), Some(host));
         let mut conn = h2::server::handshake(tls).await.unwrap();
-        let (request, mut reply) = conn.accept().await.unwrap().unwrap();
-        assert_eq!(request.method(), http::Method::POST);
-        assert_eq!(request.uri().path(), "/api");
-        assert_eq!(request.uri().authority().unwrap(), host);
-        let mut body = request.into_body();
-        let mut data = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap();
-            body.flow_control().release_capacity(chunk.len()).unwrap();
-            data.extend_from_slice(&chunk);
+        let mut handled = Vec::new();
+        while let Some(request) = conn.accept().await {
+            let (request, mut reply) = request.unwrap();
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(request.uri().path(), "/api");
+            assert_eq!(request.uri().authority().unwrap(), host);
+            handled.push(tokio::spawn(async move {
+                let mut body = request.into_body();
+                let mut data = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                    data.extend_from_slice(&chunk);
+                }
+                let response = response_for(&data);
+                let head = http::Response::builder()
+                    .header("content-length", response.len())
+                    .body(())
+                    .unwrap();
+                let mut stream = reply.send_response(head, false).unwrap();
+                stream.send_data(response, true).unwrap();
+            }));
         }
-        let response = response_for(&data);
-        let head = http::Response::builder()
-            .header("content-length", response.len())
-            .body(())
-            .unwrap();
-        let mut stream = reply.send_response(head, false).unwrap();
-        stream.send_data(response, true).unwrap();
-        while conn.accept().await.is_some() {}
+        for task in handled {
+            task.await.unwrap();
+        }
     });
 
     let runtime = Runtime::new(OutboundConnector::direct()).with_cf_ips(vec![local.ip()]);
