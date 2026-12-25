@@ -3,6 +3,14 @@ use std::time::Duration;
 use r2o_telegram::config::Config;
 use r2o_telegram::server;
 
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 #[tokio::test]
 async fn writes_health_file_before_listener_is_ready() {
     let temp = std::env::temp_dir().join(format!(
@@ -16,8 +24,9 @@ async fn writes_health_file_before_listener_is_ready() {
     std::fs::create_dir_all(&temp).unwrap();
     let health_path = temp.join("r2o-telegram.health");
     let stats_path = temp.join("stats.sock");
+    let port = free_port();
     let config = Config::try_from_cli_line(&format!(
-        "--host 127.0.0.1 --port 0 --quiet --health-file {} --stats-socket-path {}",
+        "--host 127.0.0.1 --port {port} --quiet --health-file {} --stats-socket-path {}",
         health_path.display(),
         stats_path.display()
     ))
@@ -42,7 +51,7 @@ async fn writes_health_file_before_listener_is_ready() {
         .await
         .expect("listener не начал принимать подключения")
         .expect("callback прослушивания завершился без адреса");
-    assert_ne!(address.port(), 0);
+    assert_eq!(address.port(), port);
 
     // Файл обязан существовать уже к моменту готовности listener: иначе
     // watchdog с коротким интервалом успеет перезапустить живой процесс.
@@ -77,8 +86,9 @@ async fn connection_limit_and_buffer_stats_match_contract() {
     ));
     std::fs::create_dir_all(&temp).unwrap();
     let stats_path = temp.join("stats.sock");
+    let port = free_port();
     let config = Config::try_from_cli_line(&format!(
-        "--host 127.0.0.1 --port 0 --quiet --stats-socket-path {}",
+        "--host 127.0.0.1 --port {port} --quiet --stats-socket-path {}",
         stats_path.display()
     ))
     .unwrap();
@@ -151,7 +161,9 @@ async fn connection_limit_and_buffer_stats_match_contract() {
 
 #[tokio::test]
 async fn implicit_transparent_listener_binds_then_stops_cleanly() {
-    let config = Config::try_from_cli_line("--host 127.0.0.1 --port 0 --quiet").unwrap();
+    let port = free_port();
+    let config =
+        Config::try_from_cli_line(&format!("--host 127.0.0.1 --port {port} --quiet")).unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let (listen_tx, listen_rx) = tokio::sync::oneshot::channel();
 
@@ -172,7 +184,7 @@ async fn implicit_transparent_listener_binds_then_stops_cleanly() {
         .await
         .expect("listener не начал принимать подключения")
         .expect("callback прослушивания завершился без адреса");
-    assert_ne!(address.port(), 0);
+    assert_eq!(address.port(), port);
     tokio::net::TcpStream::connect(address)
         .await
         .expect("listener должен принимать TCP подключения");
