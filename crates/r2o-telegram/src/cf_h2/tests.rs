@@ -1,4 +1,5 @@
 use super::*;
+use crate::outbound::OutboundConnector;
 use grammers_tl_types::Serializable;
 use tokio::net::TcpListener;
 
@@ -292,4 +293,105 @@ async fn читает_и_восстанавливает_кадрирование
         drop(memory);
         assert_eq!(budget.used(), 0);
     }
+}
+
+/// H2 /api: HTTP 403 на SNI базового домена повторяется с полным
+/// `kwsN.<zone>` в SNI, а зона запоминает этот выбор.
+#[tokio::test]
+async fn h2_повторяет_подключение_с_полным_sni_после_403() {
+    let zone = "fallback-h2.example";
+    let host = "kws1.fallback-h2.example";
+    let provider = Arc::new(crate::ring_provider());
+    let cert =
+        rcgen::generate_simple_self_signed(vec![zone.to_string(), host.to_string()]).unwrap();
+    let der = rustls_pki_types::CertificateDer::from(cert.serialize_der().unwrap());
+    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+    let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key.into())
+        .unwrap();
+    server_config.alpn_protocols = vec![b"h2".to_vec()];
+    let server_config = Arc::new(server_config);
+    let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_config.alpn_protocols = vec![b"h2".to_vec()];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        // Первое TLS-соединение с SNI зоны Cloudflare отклоняет POST /api с HTTP 403.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::clone(&server_config))
+            .accept(tcp)
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.server_name(), Some(zone));
+        let mut conn = h2::server::handshake(tls).await.unwrap();
+        let (request, mut reply) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.uri().path(), "/api");
+        assert_eq!(request.uri().authority().unwrap(), host);
+        let mut body = request.into_body();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        let denied = http::Response::builder().status(403).body(()).unwrap();
+        let _ = reply.send_response(denied, true).unwrap();
+        while conn.accept().await.is_some() {}
+
+        // Повтор с полным именем хоста в SNI доходит до записи kws1.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(server_config)
+            .accept(tcp)
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.server_name(), Some(host));
+        let mut conn = h2::server::handshake(tls).await.unwrap();
+        let (request, mut reply) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.uri().path(), "/api");
+        assert_eq!(request.uri().authority().unwrap(), host);
+        let mut body = request.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            data.extend_from_slice(&chunk);
+        }
+        let response = response_for(&data);
+        let head = http::Response::builder()
+            .header("content-length", response.len())
+            .body(())
+            .unwrap();
+        let mut stream = reply.send_response(head, false).unwrap();
+        stream.send_data(response, true).unwrap();
+        while conn.accept().await.is_some() {}
+    });
+
+    let runtime = Runtime::new(OutboundConnector::direct()).with_cf_ips(vec![local.ip()]);
+    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+    let connect = connect(&runtime, 1, zone, deadline);
+    let result = TEST_H2_PORT
+        .scope(
+            local.port(),
+            TEST_H2_TLS_CONFIG.scope(Arc::new(client_config), connect),
+        )
+        .await;
+    let (client, _) = result.unwrap().unwrap();
+    assert_eq!(client.host, host);
+    assert_eq!(client.sni, host);
+    assert_eq!(
+        crate::ws_client::cf_proxy_sni_name(host),
+        host,
+        "зона должна запомнить отказ apex-SNI"
+    );
+    drop(client);
+    server.await.unwrap();
 }

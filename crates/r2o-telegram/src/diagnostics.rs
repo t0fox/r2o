@@ -15,8 +15,8 @@ use crate::dc_discovery::{probe_res_pq, start_ws_byte_stream};
 use crate::routing::{RouteFeedback, confirm_route, reject_route};
 use crate::runtime::Runtime;
 use crate::ws_client::{
-    WsProbeError, WsProbeTiming, cf_pool_tls_name, cf_ws_domains, connect_probe_plain_ws,
-    connect_probe_ws, race_ws_candidates,
+    WsProbeError, WsProbeTiming, cf_pool_tls_name, cf_proxy_sni_name, cf_ws_domains,
+    connect_probe_plain_ws, connect_probe_ws, race_ws_candidates,
 };
 
 const WS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -545,13 +545,15 @@ async fn probe_h2(
     zone: &str,
     deadline: Instant,
 ) -> RouteDiagnostic {
-    let mut result = RouteDiagnostic::empty("cf-h2", Some(format!("kws{}.{zone}", spec.dc)), None);
+    let host = format!("kws{}.{zone}", spec.dc);
+    let mut result = RouteDiagnostic::empty("cf-h2", Some(host.clone()), None);
     result.wire = Some("h2/443");
-    result.sni = Some(zone.to_owned());
+    result.sni = Some(cf_proxy_sni_name(&host));
     let deadline = deadline.min(Instant::now() + crate::cf_h2::MAX_SETUP_TIMEOUT);
     match crate::cf_h2::connect(runtime, spec.dc, zone, deadline).await {
         Ok(Some((client, latency))) => {
             result.selected_ip = Some(client.peer.ip());
+            result.sni = Some(client.sni.clone());
             result.mtproto_ms = Some(latency.as_millis() as u64);
             result.state = "healthy";
             crate::cf_h2::clear_cooldown(spec.dc, zone);
@@ -562,6 +564,9 @@ async fn probe_h2(
         }
         Err(error) => {
             result.selected_ip = error.ip;
+            if error.sni.is_some() {
+                result.sni = error.sni;
+            }
             result.http_status = error.http_status;
             result.fail(error.stage, error.reason);
         }
@@ -674,6 +679,9 @@ async fn probe_wss(
     if let Some((selected_ip, (timing, mtproto_ms, use_tls))) = winner {
         result.selected_ip = selected_ip.parse().ok();
         result.set_wire(spec, domain, use_tls);
+        if timing.sni.is_some() {
+            result.sni = timing.sni.clone();
+        }
         result.tcp_ms = timing.tcp_ms;
         result.tls_ms = timing.tls_ms;
         result.websocket_ms = timing.websocket_ms;
@@ -839,7 +847,7 @@ impl RouteDiagnostic {
         self.wire = Some(wire_label(use_tls));
         if use_tls {
             self.sni = Some(if spec.transport == "cf-proxy" {
-                cf_pool_tls_name(domain).unwrap_or(domain).to_owned()
+                cf_proxy_sni_name(domain)
             } else {
                 domain.to_owned()
             });
@@ -876,6 +884,9 @@ impl RouteDiagnostic {
         self.tcp_ms = error.timing.tcp_ms;
         self.tls_ms = error.timing.tls_ms;
         self.websocket_ms = error.timing.websocket_ms;
+        if error.timing.sni.is_some() {
+            self.sni = error.timing.sni.clone();
+        }
         self.http_status = error.http_status;
         self.fail(error.phase, error.reason);
     }

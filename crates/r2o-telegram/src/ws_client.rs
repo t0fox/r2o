@@ -6,8 +6,10 @@
 //!
 //! Для пула CF-прокси (`kwsN.<zone>`, `kwsN-1.<zone>`) TLS SNI — базовый домен
 //! зоны `<zone>`, а HTTP Host остаётся полным `kwsN.<zone>`: с 16.11.2026 сети
-//! массово фильтруют `kwsN` в открытом ClientHello. Прямой Telegram и CF Worker
-//! сохраняют полное имя в SNI.
+//! массово фильтруют `kwsN` в открытом ClientHello. Если Cloudflare отвечает
+//! HTTP 403 на такой SNI (например, apex зоны занят Worker Custom Domain),
+//! соединение повторяется с полным `kwsN.<zone>` в SNI и это запоминается для
+//! зоны. Прямой Telegram и CF Worker сохраняют полное имя в SNI.
 //!
 //! Номера DC без собственного имени WebSocket (например, тестовый DC 203)
 //! перед построением домена преобразуются в соответствующий стандартный номер
@@ -50,6 +52,16 @@ pub type TgWsStream = WebSocketStream<MaybeTlsStream<SplitTcpStream>>;
 // Для локальных тестов WebSocket порт выбирает ОС. Остальные задачи используют штатные порты.
 #[cfg(test)]
 tokio::task_local!(pub(crate) static TEST_WS_PORT: u16);
+#[cfg(test)]
+tokio::task_local!(pub(crate) static TEST_WS_TLS_CONFIG: Arc<rustls::ClientConfig>);
+
+fn ws_tls_config() -> Arc<rustls::ClientConfig> {
+    #[cfg(test)]
+    if let Ok(config) = TEST_WS_TLS_CONFIG.try_with(Arc::clone) {
+        return config;
+    }
+    verifying_rustls_config()
+}
 
 type CandidateFuture<'a, T, E> = Pin<Box<dyn Future<Output = (String, Result<T, E>)> + Send + 'a>>;
 
@@ -553,6 +565,8 @@ pub(crate) struct WsProbeTiming {
     pub tcp_ms: Option<u64>,
     pub tls_ms: Option<u64>,
     pub websocket_ms: Option<u64>,
+    /// Фактическое имя TLS SNI, с которым выполнялась попытка.
+    pub sni: Option<String>,
 }
 
 #[derive(Debug)]
@@ -574,6 +588,42 @@ pub(crate) fn cf_pool_tls_name(host: &str) -> Option<&str> {
     let dc = label.strip_suffix("-1").unwrap_or(label);
     (!dc.is_empty() && dc.bytes().all(|byte| byte.is_ascii_digit()) && !zone.is_empty())
         .then_some(zone)
+}
+
+/// Зоны, где SNI базового домена отклонён Cloudflare с HTTP 403 для Host
+/// `kwsN.<zone>`. Так бывает, когда apex зоны занят Worker Custom Domain:
+/// его сертификат покрывает apex, и Cloudflare не направляет запрос к A-записи
+/// `kwsN`. Штатный SNI Cloudflare — полное имя `kwsN.<zone>`.
+static CF_APEX_SNI_REJECTED: CooldownMap<String> = CooldownMap::new();
+const CF_APEX_SNI_REJECTED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Основное имя TLS SNI для CF Proxy-хоста.
+///
+/// Обычно это базовый домен зоны; если Cloudflare уже отклонил его с HTTP 403
+/// для этого хоста, сразу берётся полное `kwsN.<zone>`.
+pub(crate) fn cf_proxy_sni_name(host: &str) -> String {
+    match cf_pool_tls_name(host) {
+        Some(zone) if !CF_APEX_SNI_REJECTED.active(zone) => zone.to_owned(),
+        _ => host.to_owned(),
+    }
+}
+
+/// Полное имя хоста как запасной SNI после HTTP 403 на базовом домене зоны.
+pub(crate) fn cf_proxy_direct_sni(host: &str, attempted: &str) -> Option<String> {
+    (cf_pool_tls_name(host) == Some(attempted)).then(|| host.to_owned())
+}
+
+/// Запомнить, что SNI базового домена зоны нельзя использовать для `kwsN.<zone>`.
+pub(crate) fn remember_cf_proxy_apex_sni_rejected(host: &str) {
+    let Some(zone) = cf_pool_tls_name(host) else {
+        return;
+    };
+    if !CF_APEX_SNI_REJECTED.active(zone) {
+        debug!(
+            "CF Proxy: SNI {zone} получил HTTP 403 для Host {host}; перехожу на SNI полного имени"
+        );
+    }
+    CF_APEX_SNI_REJECTED.set(zone.to_owned(), CF_APEX_SNI_REJECTED_TTL);
 }
 
 /// Открыть TLS/WSS-соединение к заданному DC IP и домену.
@@ -724,23 +774,48 @@ pub(crate) async fn connect_probe_ws(
     upgrade_timeout: Duration,
     outbound: &OutboundConnector,
 ) -> Result<(TgWsStream, WsProbeTiming), WsProbeError> {
-    connect_probe_ws_with_config(
+    let cf_proxy = request_binary_subprotocol && !domain.ends_with(".web.telegram.org");
+    let server_name = if cf_proxy {
+        cf_proxy_sni_name(domain)
+    } else {
+        domain.to_owned()
+    };
+    let first = connect_probe_ws_with_config(
         ip,
         domain,
         path,
         request_binary_subprotocol,
-        if request_binary_subprotocol && !domain.ends_with(".web.telegram.org") {
-            cf_pool_tls_name(domain).unwrap_or(domain)
-        } else {
-            domain
-        },
+        &server_name,
         443,
         upgrade_timeout,
         outbound,
         TlsSplitMode::Auto,
-        verifying_rustls_config(),
+        ws_tls_config(),
     )
-    .await
+    .await;
+    let error = match first {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if error.http_status == Some(403)
+        && let Some(fallback) = cf_proxy_direct_sni(domain, &server_name)
+    {
+        remember_cf_proxy_apex_sni_rejected(domain);
+        return connect_probe_ws_with_config(
+            ip,
+            domain,
+            path,
+            request_binary_subprotocol,
+            &fallback,
+            443,
+            upgrade_timeout,
+            outbound,
+            TlsSplitMode::Auto,
+            ws_tls_config(),
+        )
+        .await;
+    }
+    Err(error)
 }
 
 pub(crate) async fn connect_probe_plain_ws(
@@ -887,6 +962,7 @@ async fn connect_probe_ws_with_config(
     timing.tcp_ms = Some(elapsed_ms(started));
     let _ = tcp.set_nodelay(true);
 
+    let tls_name = server_name.to_owned();
     let server_name =
         ServerName::try_from(server_name.to_string()).map_err(|error| WsProbeError {
             phase: "tls",
@@ -894,6 +970,7 @@ async fn connect_probe_ws_with_config(
             http_status: None,
             timing: timing.clone(),
         })?;
+    timing.sni = Some(tls_name);
     let started = Instant::now();
     let tls_stream = match tokio::time::timeout(
         PROBE_CONNECT_TIMEOUT,
@@ -1045,97 +1122,121 @@ async fn connect_cf_with_path_mode(
     let path_owned = path.to_string();
     let route_scope_owned = route_scope.to_string();
     let tls_split = opts.tls_split;
-    let tls_server_name = if use_tls && request_binary_subprotocol {
-        cf_pool_tls_name(domain).map(str::to_owned)
+    let mut tls_server_name = if use_tls && request_binary_subprotocol {
+        Some(cf_proxy_sni_name(domain))
     } else {
         None
     };
-    let (winner, failures) = race_ws_candidates(
-        candidates,
-        CF_EDGE_HEDGE_DELAY,
-        move |target| {
-            let domain = domain_owned.clone();
-            let path = path_owned.clone();
-            let tls_server_name = tls_server_name.clone();
-            let outbound = outbound;
-            async move {
-                match connect_ws_with_path(
-                    &target,
-                    &domain,
-                    tls_server_name.as_deref(),
-                    &path,
-                    request_binary_subprotocol,
-                    use_tls,
-                    timeout,
-                    outbound,
-                    tls_split,
-                )
-                .await
-                {
-                    WsConnectResult::Connected(ws, ray) => Ok((ws, ray)),
-                    error => Err(error),
+    loop {
+        let attempt_sni = tls_server_name.clone();
+        let retry_on_forbidden = tls_server_name
+            .as_deref()
+            .and_then(|attempted| cf_proxy_direct_sni(domain, attempted))
+            .is_some();
+        let race_domain = domain_owned.clone();
+        let race_path = path_owned.clone();
+        let (winner, failures) = race_ws_candidates(
+            candidates.clone(),
+            CF_EDGE_HEDGE_DELAY,
+            move |target| {
+                let domain = race_domain.clone();
+                let path = race_path.clone();
+                let tls_server_name = attempt_sni.clone();
+                let outbound = outbound;
+                async move {
+                    match connect_ws_with_path(
+                        &target,
+                        &domain,
+                        tls_server_name.as_deref(),
+                        &path,
+                        request_binary_subprotocol,
+                        use_tls,
+                        timeout,
+                        outbound,
+                        tls_split,
+                    )
+                    .await
+                    {
+                        WsConnectResult::Connected(ws, ray) => Ok((ws, ray)),
+                        error => Err(error),
+                    }
                 }
-            }
-        },
-        |failures| {
-            failures
-                .iter()
-                .any(|(_, result)| matches!(result, WsConnectResult::HttpStatus(429)))
-        },
-    )
-    .await;
+            },
+            |failures| {
+                failures.iter().any(|(_, result)| {
+                    matches!(result, WsConnectResult::HttpStatus(429))
+                        || (retry_on_forbidden
+                            && matches!(result, WsConnectResult::HttpStatus(403)))
+                })
+            },
+        )
+        .await;
 
-    let mut last_non_redirect = None;
-    let mut last_redirect = None;
-    for (target, result) in failures {
-        let Ok(ip) = target.parse::<IpAddr>() else {
-            continue;
-        };
-        let route_key = (ip, domain.to_string(), route_scope_owned.clone());
-        match result {
-            WsConnectResult::Redirect(code) => {
-                cooldowns.clear(&route_key);
-                last_redirect = Some(code);
-            }
-            WsConnectResult::HttpStatus(429) => {
-                cooldowns.clear(&route_key);
-                if winner.is_none() {
+        if let Some((_, (ws, ray))) = winner {
+            return WsConnectResult::Connected(ws, ray);
+        }
+
+        let mut last_non_redirect = None;
+        let mut last_redirect = None;
+        let mut saw_forbidden = false;
+        for (target, result) in failures {
+            let Ok(ip) = target.parse::<IpAddr>() else {
+                continue;
+            };
+            let route_key = (ip, domain.to_string(), route_scope_owned.clone());
+            match result {
+                WsConnectResult::Redirect(code) => {
+                    cooldowns.clear(&route_key);
+                    last_redirect = Some(code);
+                }
+                WsConnectResult::HttpStatus(429) => {
+                    cooldowns.clear(&route_key);
                     return WsConnectResult::HttpStatus(429);
                 }
-            }
-            WsConnectResult::HttpStatus(code) => {
-                cooldowns.clear(&route_key);
-                last_non_redirect = Some(WsConnectResult::HttpStatus(code));
-            }
-            WsConnectResult::DnsFailed(reason) => {
-                cooldowns.clear(&route_key);
-                last_non_redirect = Some(WsConnectResult::DnsFailed(reason));
-            }
-            WsConnectResult::Failed(reason) => {
-                cooldowns.fail(route_key, opts.fail_cooldown);
-                last_non_redirect = Some(WsConnectResult::Failed(reason));
-            }
-            WsConnectResult::TimedOut => {
-                cooldowns.fail(route_key, opts.fail_cooldown);
-                last_non_redirect = Some(WsConnectResult::TimedOut);
-            }
-            WsConnectResult::ConnectTimedOut(reason) => {
-                cooldowns.fail(route_key, opts.fail_cooldown);
-                last_non_redirect = Some(WsConnectResult::ConnectTimedOut(reason));
-            }
-            WsConnectResult::Cooling | WsConnectResult::Connected(..) => {
-                unreachable!("race returns successful streams separately")
+                WsConnectResult::HttpStatus(403) => {
+                    cooldowns.clear(&route_key);
+                    saw_forbidden = true;
+                    last_non_redirect = Some(WsConnectResult::HttpStatus(403));
+                }
+                WsConnectResult::HttpStatus(code) => {
+                    cooldowns.clear(&route_key);
+                    last_non_redirect = Some(WsConnectResult::HttpStatus(code));
+                }
+                WsConnectResult::DnsFailed(reason) => {
+                    cooldowns.clear(&route_key);
+                    last_non_redirect = Some(WsConnectResult::DnsFailed(reason));
+                }
+                WsConnectResult::Failed(reason) => {
+                    cooldowns.fail(route_key, opts.fail_cooldown);
+                    last_non_redirect = Some(WsConnectResult::Failed(reason));
+                }
+                WsConnectResult::TimedOut => {
+                    cooldowns.fail(route_key, opts.fail_cooldown);
+                    last_non_redirect = Some(WsConnectResult::TimedOut);
+                }
+                WsConnectResult::ConnectTimedOut(reason) => {
+                    cooldowns.fail(route_key, opts.fail_cooldown);
+                    last_non_redirect = Some(WsConnectResult::ConnectTimedOut(reason));
+                }
+                WsConnectResult::Cooling | WsConnectResult::Connected(..) => {
+                    unreachable!("race returns successful streams separately")
+                }
             }
         }
-    }
 
-    if let Some((_, (ws, ray))) = winner {
-        return WsConnectResult::Connected(ws, ray);
+        let result = last_non_redirect.unwrap_or_else(|| {
+            last_redirect.map_or(WsConnectResult::TimedOut, WsConnectResult::Redirect)
+        });
+        if saw_forbidden
+            && let Some(attempted) = tls_server_name.as_deref()
+            && let Some(fallback) = cf_proxy_direct_sni(domain, attempted)
+        {
+            remember_cf_proxy_apex_sni_rejected(domain);
+            tls_server_name = Some(fallback);
+            continue;
+        }
+        return result;
     }
-
-    last_non_redirect.unwrap_or_else(|| {
-        last_redirect.map_or(WsConnectResult::TimedOut, WsConnectResult::Redirect)
-    })
 }
 
 /// Задержка TLS-попытки при auto-режиме: plain WS на порту 80 стартует сразу,
@@ -1297,7 +1398,7 @@ async fn tls_handshake_and_upgrade<R>(
 where
     R: IntoClientRequest + Unpin,
 {
-    let connector = Connector::Rustls(verifying_rustls_config());
+    let connector = Connector::Rustls(ws_tls_config());
     client_async_tls_with_config(
         request,
         SplitTcpStream::new(tcp, tls_split),
@@ -1356,7 +1457,7 @@ async fn tls_handshake_and_upgrade_with_name(
         tcp,
         request,
         server_name,
-        verifying_rustls_config(),
+        ws_tls_config(),
         tls_split,
     )
     .await

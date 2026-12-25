@@ -20,13 +20,18 @@ use crate::dc_discovery::{plain_probe_request, validate_res_pq_probe_response};
 use crate::memory_budget::{BudgetReservation, MemoryBudget};
 use crate::runtime::Runtime;
 use crate::stats::ConnectionTelemetry;
-use crate::ws_client::{CooldownMap, race_ws_candidates, verifying_rustls_config};
+use crate::ws_client::{
+    CooldownMap, cf_proxy_direct_sni, cf_proxy_sni_name, race_ws_candidates,
+    remember_cf_proxy_apex_sni_rejected, verifying_rustls_config,
+};
 
 const MAX_PACKET: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 16 * 1024;
-const MAX_REQUESTS: usize = 3;
-const MEDIA_STREAM_WINDOW: usize = 128 * 1024;
-const WINDOW: usize = 512 * 1024;
+/// Одновременных запросов /api на одно медиа-соединение.
+const MAX_REQUESTS: usize = 8;
+// Окна HTTP/2 на поток и соединение: при высоком RTT больше данных в пути.
+const MEDIA_STREAM_WINDOW: usize = 256 * 1024;
+const WINDOW: usize = 1024 * 1024;
 const SMALL_WINDOW: usize = 64 * 1024;
 pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const MAX_SETUP_TIMEOUT: Duration = Duration::from_secs(6);
@@ -51,8 +56,23 @@ static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
     Arc::new(config)
 });
 
+#[cfg(test)]
+tokio::task_local!(static TEST_H2_PORT: u16);
+#[cfg(test)]
+tokio::task_local!(static TEST_H2_TLS_CONFIG: Arc<rustls::ClientConfig>);
+
+fn h2_tls_config() -> Arc<rustls::ClientConfig> {
+    #[cfg(test)]
+    if let Ok(config) = TEST_H2_TLS_CONFIG.try_with(Arc::clone) {
+        return config;
+    }
+    TLS_CONFIG.clone()
+}
+
 pub(crate) struct MediaClient {
     pub(crate) host: String,
+    /// Фактическое имя TLS SNI, под которым открыто соединение.
+    pub(crate) sni: String,
     pub(crate) peer: SocketAddr,
     sender: h2::client::SendRequest<Bytes>,
     driver: JoinHandle<()>,
@@ -167,6 +187,7 @@ pub(crate) struct MediaError {
     pub(crate) reason: String,
     pub(crate) http_status: Option<u16>,
     pub(crate) ip: Option<IpAddr>,
+    pub(crate) sni: Option<String>,
 }
 
 impl MediaError {
@@ -186,6 +207,7 @@ impl MediaError {
             reason: reason.to_string(),
             http_status: None,
             ip: None,
+            sni: None,
         }
     }
 }
@@ -196,6 +218,12 @@ pub(crate) fn cooling(dc: u32, zone: &str) -> bool {
 
 pub(crate) fn clear_cooldown(dc: u32, zone: &str) {
     FAILED.clear(&(dc, zone.to_owned()));
+}
+
+enum ConnectAttempt {
+    Connected((MediaClient, Duration)),
+    Capacity,
+    Failed { error: MediaError, forbidden: bool },
 }
 
 pub(crate) async fn connect(
@@ -225,47 +253,90 @@ pub(crate) async fn connect(
         .copied()
         .take(3)
         .map(|ip| ip.to_string())
-        .collect();
+        .collect::<Vec<_>>();
+    let sni = cf_proxy_sni_name(&host);
+    let first =
+        connect_h2_candidates(runtime, &host, &sni, candidates.clone(), deadline, &budget).await;
+    match first {
+        ConnectAttempt::Connected(client) => Ok(Some(client)),
+        ConnectAttempt::Capacity => Ok(None),
+        ConnectAttempt::Failed { error, forbidden } => {
+            let Some(fallback) = forbidden
+                .then(|| cf_proxy_direct_sni(&host, &sni))
+                .flatten()
+            else {
+                return Err(error);
+            };
+            remember_cf_proxy_apex_sni_rejected(&host);
+            match connect_h2_candidates(runtime, &host, &fallback, candidates, deadline, &budget)
+                .await
+            {
+                ConnectAttempt::Connected(client) => Ok(Some(client)),
+                ConnectAttempt::Capacity => Ok(None),
+                ConnectAttempt::Failed { error, .. } => Err(error),
+            }
+        }
+    }
+}
+
+async fn connect_h2_candidates(
+    runtime: &Runtime,
+    host: &str,
+    tls_name: &str,
+    candidates: Vec<String>,
+    deadline: tokio::time::Instant,
+    budget: &Option<Arc<MemoryBudget>>,
+) -> ConnectAttempt {
+    let retry_on_forbidden = cf_proxy_direct_sni(host, tls_name).is_some();
     let (winner, failures) = race_ws_candidates(
         candidates,
         Duration::from_millis(125),
         |ip| {
-            let host = &host;
-            let budget = &budget;
+            let host = host.to_owned();
+            let tls_name = tls_name.to_owned();
+            let budget = budget.clone();
             async move {
-                let result = connect_edge(runtime, &ip, host, zone, deadline, budget.clone()).await;
+                let result = connect_edge(runtime, &ip, &host, &tls_name, deadline, budget).await;
                 result.map_err(|mut error| {
                     error.ip = ip.parse().ok();
+                    error.sni = Some(tls_name);
                     error
                 })
             }
         },
-        |_| false,
+        |failures| {
+            retry_on_forbidden
+                && failures
+                    .iter()
+                    .any(|(_, error)| error.http_status == Some(403))
+        },
     )
     .await;
-    match winner {
-        Some((_, client)) => Ok(Some(client)),
-        None if !failures.is_empty()
-            && failures.iter().all(|(_, error)| error.stage == "capacity") =>
-        {
-            Ok(None)
-        }
-        None => Err(failures
-            .into_iter()
-            .filter(|(_, error)| error.stage != "capacity")
-            .last()
-            .map_or_else(
-                || MediaError::new("dns", "нет IP для /api"),
-                |(_, error)| error,
-            )),
+    if let Some((_, client)) = winner {
+        return ConnectAttempt::Connected(client);
     }
+    let forbidden = failures
+        .iter()
+        .any(|(_, error)| error.http_status == Some(403));
+    if !failures.is_empty() && failures.iter().all(|(_, error)| error.stage == "capacity") {
+        return ConnectAttempt::Capacity;
+    }
+    let error = failures
+        .into_iter()
+        .filter(|(_, error)| error.stage != "capacity")
+        .last()
+        .map_or_else(
+            || MediaError::new("dns", "нет IP для /api"),
+            |(_, error)| error,
+        );
+    ConnectAttempt::Failed { error, forbidden }
 }
 
 async fn connect_edge(
     runtime: &Runtime,
     ip: &str,
     host: &str,
-    zone: &str,
+    tls_name: &str,
     deadline: tokio::time::Instant,
     buffers: Option<Arc<MemoryBudget>>,
 ) -> Result<(MediaClient, Duration), MediaError> {
@@ -274,20 +345,24 @@ async fn connect_edge(
         .map_err(|e| MediaError::new("capacity", e))?;
     let window = reserve_media_window(&buffers).map_err(|e| MediaError::new("capacity", e))?;
     let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let tcp = tokio::time::timeout_at(deadline, runtime.outbound().connect(ip, 443, timeout))
+    #[cfg(test)]
+    let port = TEST_H2_PORT.try_with(|port| *port).unwrap_or(443);
+    #[cfg(not(test))]
+    let port = 443;
+    let tcp = tokio::time::timeout_at(deadline, runtime.outbound().connect(ip, port, timeout))
         .await
         .map_err(|_| MediaError::new("tcp", "тайм-аут TCP для /api"))?
         .map_err(|e| MediaError::new("tcp", e))?;
     open(
         tcp,
         host,
-        zone,
+        tls_name,
         deadline,
         buffers,
         permit,
         window,
         runtime.tls_split(),
-        TLS_CONFIG.clone(),
+        h2_tls_config(),
     )
     .await
 }
@@ -296,7 +371,7 @@ async fn connect_edge(
 async fn open(
     tcp: TcpStream,
     host: &str,
-    zone: &str,
+    tls_name: &str,
     deadline: tokio::time::Instant,
     buffers: Option<Arc<MemoryBudget>>,
     permit: SemaphorePermit<'static>,
@@ -306,7 +381,7 @@ async fn open(
 ) -> Result<(MediaClient, Duration), MediaError> {
     let peer = tcp.peer_addr().map_err(|e| MediaError::new("tcp", e))?;
     let _ = tcp.set_nodelay(true);
-    let sni = rustls_pki_types::ServerName::try_from(zone.to_owned())
+    let sni = rustls_pki_types::ServerName::try_from(tls_name.to_owned())
         .map_err(|error| MediaError::new("tls", error))?;
     let connector = tokio_rustls::TlsConnector::from(tls_config);
     let tls = tokio::time::timeout_at(
@@ -342,6 +417,7 @@ async fn open(
     });
     let client = MediaClient {
         host: host.to_owned(),
+        sni: tls_name.to_owned(),
         peer,
         sender,
         driver,

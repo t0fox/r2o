@@ -604,6 +604,35 @@ fn cf_pool_tls_name_strips_only_the_kws_label() {
     assert_eq!(cf_pool_tls_name("kws2."), None);
 }
 
+#[test]
+fn cf_proxy_sni_переходит_на_полное_имя_после_403() {
+    let host = "kws2.apex-taken.example";
+    let zone = "apex-taken.example";
+    assert_eq!(
+        cf_proxy_sni_name(host),
+        zone,
+        "по умолчанию SNI — базовый домен зоны"
+    );
+    assert_eq!(cf_proxy_direct_sni(host, zone).as_deref(), Some(host));
+    assert_eq!(cf_proxy_direct_sni(host, host), None);
+    assert_eq!(
+        cf_proxy_direct_sni("worker.example", "worker.example"),
+        None
+    );
+
+    remember_cf_proxy_apex_sni_rejected(host);
+    assert_eq!(
+        cf_proxy_sni_name(host),
+        host,
+        "после HTTP 403 на apex используется полное имя"
+    );
+    assert_eq!(
+        cf_proxy_sni_name("kws2.other-apex-zone.example"),
+        "other-apex-zone.example",
+        "отказ запоминается только для своей зоны"
+    );
+}
+
 /// CF-прокси: TLS SNI — базовый домен зоны, HTTP Host — полный `kwsN.<zone>`.
 #[tokio::test]
 async fn cf_proxy_splits_tls_sni_from_http_host() {
@@ -683,6 +712,113 @@ async fn cf_proxy_splits_tls_sni_from_http_host() {
         "HTTP Host должен остаться полным именем DC"
     );
     server.await.unwrap();
+}
+
+/// CF-прокси: HTTP 403 на SNI базового домена повторяется с полным
+/// `kwsN.<zone>` в SNI, а зона запоминает этот выбор.
+#[tokio::test]
+async fn cf_proxy_повторяет_подключение_с_полным_sni_после_403() {
+    install_rustls_provider();
+    let zone = "fallback-ws.example";
+    let host = "kws2.fallback-ws.example";
+    let cert =
+        rcgen::generate_simple_self_signed(vec![zone.to_string(), host.to_string()]).unwrap();
+    let der = rustls_pki_types::CertificateDer::from(cert.serialize_der().unwrap());
+    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der());
+    let server_config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key.into())
+            .unwrap(),
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der).unwrap();
+    let client_config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        // Первое TLS-соединение с SNI зоны Cloudflare отклоняет с HTTP 403.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::clone(&server_config))
+            .accept(tcp)
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.server_name(), Some(zone));
+        let denied = tokio_tungstenite::accept_hdr_async(
+            tls,
+            |_request: &tungstenite::handshake::server::Request,
+             _response: tungstenite::handshake::server::Response| {
+                Err(tungstenite::http::Response::builder()
+                    .status(403)
+                    .body(None)
+                    .unwrap())
+            },
+        )
+        .await;
+        assert!(denied.is_err());
+
+        // Повтор с полным именем хоста в SNI доходит до записи kws2.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(server_config)
+            .accept(tcp)
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.server_name(), Some(host));
+        tokio_tungstenite::accept_hdr_async(
+            tls,
+            |request: &tungstenite::handshake::server::Request,
+             mut response: tungstenite::handshake::server::Response| {
+                assert_eq!(request.uri().path(), "/apiws");
+                assert_eq!(request.headers()["Host"], host);
+                response
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap()
+    });
+
+    let opts = CfDialOpts {
+        cf_ips: &[local.ip()],
+        transport: CfTransportMode::Tls,
+        fail_cooldown: Duration::ZERO,
+        ca_bundle: None,
+        tls_split: TlsSplitMode::Off,
+    };
+    let outbound = OutboundConnector::direct();
+    let dial = connect_cf_domain_with_outbound_opts(
+        2,
+        zone,
+        false,
+        Duration::from_secs(2),
+        &outbound,
+        opts,
+    );
+    let (result, connected_host) = TEST_WS_PORT
+        .scope(local.port(), TEST_WS_TLS_CONFIG.scope(client_config, dial))
+        .await;
+    assert!(
+        matches!(&result, WsConnectResult::Connected(..)),
+        "{result:?}"
+    );
+    assert_eq!(connected_host, host);
+    assert_eq!(
+        cf_proxy_sni_name(host),
+        host,
+        "зона должна запомнить отказ apex-SNI"
+    );
+    drop(result);
+    let _server_ws = server.await.unwrap();
 }
 
 #[test]
