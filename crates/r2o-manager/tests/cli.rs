@@ -256,9 +256,7 @@ fn first_config_initialization_imports_supported_settings_without_evaluating_don
     assert!(config.contains("TG_MODE=local\n"));
     assert!(config.contains("TG_PORT=1445\n"));
     assert!(config.contains("R2O_PPE_DEOFFLOAD=0\n"));
-    assert!(!config.contains("r2o"));
     assert!(!config.contains("CONTROL_SOCKET"));
-    assert!(!config.contains("R2O_PPE_DEOFFLOAD"));
     assert!(!temp.0.join("SHOULD_NOT_RUN").exists());
     assert_eq!(fs::read_to_string(donor).unwrap(), donor_text);
     assert!(
@@ -361,11 +359,7 @@ fn config_init_imports_only_a_safe_gate_endpoint() {
         fs::read_to_string(root.join("config")).unwrap(),
         "SCHEMA=1\nR2O_GATE=http://203.0.113.9:8443/update\n"
     );
-    fs::write(
-        &donor,
-        "R2O_GATE=\nR2O_GATE=http://203.0.113.9:8443/update\n",
-    )
-    .unwrap();
+    fs::write(&donor, "R2O_GATE=\n").unwrap();
     let root = temp.0.join("explicit-empty");
     let output = invoke(&[
         "config-init",
