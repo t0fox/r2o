@@ -1797,7 +1797,7 @@ mod tests {
                 feedback.upload(44);
             }
             let limit = if confirmed {
-                crate::bridge::MEDIA_RESPONSE_TIMEOUT
+                crate::bridge::WORKER_MEDIA_RESPONSE_TIMEOUT
             } else {
                 crate::bridge::FIRST_RESPONSE_TIMEOUT
             };
@@ -1876,9 +1876,11 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         assert!(futures_util::poll!(&mut timeout).is_pending());
         feedback.download(&response[..2]);
-        tokio::time::advance(Duration::from_secs(19)).await;
+        tokio::time::advance(crate::bridge::WORKER_MEDIA_RESPONSE_TIMEOUT - Duration::from_secs(1))
+            .await;
         feedback.download(&response[2..6]);
-        tokio::time::advance(Duration::from_secs(19)).await;
+        tokio::time::advance(crate::bridge::WORKER_MEDIA_RESPONSE_TIMEOUT - Duration::from_secs(1))
+            .await;
         assert!(futures_util::poll!(&mut timeout).is_pending());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(futures_util::poll!(&mut timeout).is_ready());
