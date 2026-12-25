@@ -837,7 +837,11 @@ update_scheduler_start() {
     [ -x "$UPDATER" ] || return 0
     update_scheduler_running && return 0
     rm -f "$UPD_PID"
-    start-stop-daemon -S -b -m -p "$UPD_PID" -x "$UPDATER" -- "$AUTOUPDATE" || return 1
+    # На Keenetic shebang /bin/sh ведёт в NDM-обёртку. Запускаем сценарий
+    # явно выбранной оболочкой Entware/BusyBox и пишем вывод в журнал.
+    select_command_shell || return 1
+    spawn_logged "$UPD_PID" "$LOG/update-scheduler.log" \
+        "$COMMAND_SHELL" "$UPDATER" "$AUTOUPDATE" || return 1
     wait_until 20 update_scheduler_running
 }
 
@@ -1638,19 +1642,42 @@ stop_failure() {
 }
 
 update_health() {
-    engine_components_running && queue_bound "$QUEUE4" && [ -S "$SOCK4" ] && [ -s "$RUNTIME/live4.json" ] \
-        && { [ "$IPV6_ENABLED_RUNTIME" = 0 ] || { queue_bound "$QUEUE6" && [ -S "$SOCK6" ] && [ -s "$RUNTIME/live6.json" ]; }; } \
-        || return 1
-    if ! "$FIREWALL" status; then
+    if ! engine_components_running; then
+        say 'проверка готовности: движок R2O не запущен' >&2
+        return 1
+    fi
+    if ! queue_bound "$QUEUE4" || [ ! -S "$SOCK4" ] || [ ! -s "$RUNTIME/live4.json" ]; then
+        say 'проверка готовности: IPv4 очередь, сокет или live-файл не готовы' >&2
+        return 1
+    fi
+    if [ "$IPV6_ENABLED_RUNTIME" != 0 ] &&
+        { ! queue_bound "$QUEUE6" || [ ! -S "$SOCK6" ] || [ ! -s "$RUNTIME/live6.json" ]; }; then
+        say 'проверка готовности: IPv6 очередь, сокет или live-файл не готовы' >&2
+        return 1
+    fi
+    firewall_status=$("$FIREWALL" status 2>&1) || {
+        [ -z "$firewall_status" ] || printf '%s\n' "$firewall_status" >&2
         # NDM или сторонние правила могли изменить таблицы без события:
         # будим согласование datapath, следующий health-запрос проверит результат.
         "$FIREWALL" event >/dev/null 2>&1 || true
         return 1
+    }
+    if [ -n "$PANEL_LISTEN" ] && ! "$MANAGER" update-ping-panel "$PANEL_LISTEN"; then
+        say 'проверка готовности: HTTP API панели не отвечает' >&2
+        return 1
     fi
-    { [ -z "$PANEL_LISTEN" ] || "$MANAGER" update-ping-panel "$PANEL_LISTEN"; } \
-        && { ! telegram_configured || telegram_ready; } \
-        && { ! meta_protection_enabled || meta_dns_scheduler_running; } \
-        && update_scheduler_running
+    # Telegram и планировщики запускаются необязательными: их сбой не должен
+    # откатывать исправную установку или обновление на медленном роутере.
+    if telegram_configured && ! telegram_ready; then
+        say "внимание: Telegram-прокси не подтвердил готовность; подробности в $LOG/telegram.log" >&2
+    fi
+    if meta_protection_enabled && ! meta_dns_scheduler_running; then
+        say 'внимание: планировщик Meta Protection не работает' >&2
+    fi
+    if ! update_scheduler_running; then
+        say "внимание: планировщик обновлений не работает; подробности в $LOG/update-scheduler.log" >&2
+    fi
+    return 0
 }
 
 status() {

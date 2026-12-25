@@ -99,4 +99,35 @@ grep -Fxq 'event' "$EVENTS" || {
     exit 1
 }
 
-echo 'update-health будит datapath при расхождении firewall'
+# Сбой необязательных Telegram и планировщика не должен откатывать исправную
+# установку: проверка сообщает о них предупреждениями и завершается успешно.
+sed 's/status) exit 1 ;;/status) exit 0 ;;/' "$TEMP/firewall" > "$TEMP/firewall.ok"
+cp "$TEMP/firewall.ok" "$TEMP/firewall"
+: > "$EVENTS"
+printf 'TG_ENABLED=1\n' >> "$TEMP/config"
+if ! FIREWALL_EVENTS="$EVENTS" \
+    R2O_DIR="$TEMP/root" \
+    R2O_CONFIG="$TEMP/config" \
+    R2O_PROC="$PROC" \
+    R2O_RUNTIME_DIR="$RUNTIME" \
+    R2O_FIREWALL="$TEMP/firewall" \
+    R2O_MANAGER="$TEMP/missing-manager" \
+    R2O_LOG_MAINTENANCE="$TEMP/missing-log" \
+    R2O_PPE_ADAPTER="$TEMP/missing-ppe" \
+    R2O_NFQUEUE_STATUS="$TEMP/nfqueue" \
+    R2O_INIT="$TEMP/S99r2o" \
+    sh "$TEMP/S99r2o" update-health >"$TEMP/health.out" 2>"$TEMP/health.err"; then
+    echo 'update-health откатил установку из-за необязательного Telegram или планировщика' >&2
+    cat "$TEMP/health.err" >&2
+    exit 1
+fi
+grep -Fq 'Telegram-прокси не подтвердил готовность' "$TEMP/health.err" || {
+    echo 'update-health не предупредил о недоступном Telegram' >&2
+    exit 1
+}
+grep -Fq 'планировщик обновлений не работает' "$TEMP/health.err" || {
+    echo 'update-health не предупредил о недоступном планировщике' >&2
+    exit 1
+}
+
+echo 'update-health будит datapath при расхождении firewall и не откатывает установку из-за необязательных служб'

@@ -168,7 +168,8 @@ fn service(root: &Path, adapter: &Path, action: &str) -> Result<(), UpdateError>
         }
     }
     let mut child = command.spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(45);
+    // На медленных MIPS-роутерах запуск и остановка служб занимают десятки секунд.
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(status) = child.try_wait()? {
             return if status.success() {
@@ -192,7 +193,9 @@ fn service(root: &Path, adapter: &Path, action: &str) -> Result<(), UpdateError>
 }
 
 fn health(root: &Path, adapter: &Path, target: &str) -> Result<(), UpdateError> {
-    let deadline = Instant::now() + Duration::from_secs(35);
+    // Три последовательных update-health на MIPS сами по себе занимают около
+    // полуминуты, поэтому запас должен покрывать медленный запуск служб.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut consecutive = 0;
     loop {
         let current = read_install_slots(root)?.ok_or(crate::InstallError::NoActiveRelease)?;

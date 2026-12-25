@@ -797,11 +797,19 @@ integration_activate_bundle() {
 }
 
 integration_wait_install_health() (
+    health_output=
     for _ in 1 2 3 4 5; do
-        "$1" update-health >/dev/null 2>&1 && return 0
+        if health_output=$("$1" update-health 2>&1); then
+            [ -z "$health_output" ] || printf '%s\n' "$health_output" >&2
+            return 0
+        fi
         sleep 1
     done
-    "$1" update-health && return 0
+    if health_output=$("$1" update-health 2>&1); then
+        [ -z "$health_output" ] || printf '%s\n' "$health_output" >&2
+        return 0
+    fi
+    [ -z "$health_output" ] || printf '%s\n' "$health_output" >&2
     echo 'r2o: службы или HTTP API панели не подтвердили готовность' >&2
     return 1
 )
@@ -880,7 +888,9 @@ show_failed_install_logs() {
     log_dir=$ROOT/log
     shown=0
     if [ -d "$log_dir" ] && [ ! -L "$log_dir" ]; then
-        for file in "$log_dir"/r2o-datapath*.log "$log_dir"/r2o-controller*.log "$log_dir/panel.log"; do
+        for file in "$log_dir"/r2o-datapath*.log "$log_dir"/r2o-controller*.log \
+            "$log_dir/panel.log" "$log_dir/telegram.log" \
+            "$log_dir/update-scheduler.log" "$log_dir/instagram-dns-scheduler.log"; do
             [ -s "$file" ] && [ ! -L "$file" ] || continue
             printf 'r2o: журнал запуска %s (последние 80 строк, до отката):\n' "$file" >&2
             key_lines=$(grep -E '^r2o-(platform|datapath|controller|panel):' "$file" | tail -n 20 || true)
