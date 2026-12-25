@@ -2047,6 +2047,36 @@ impl TunnelPacketTracker {
         }
     }
 
+    /// Дочитать заголовок пакета. Возвращает полную длину пакета и длину
+    /// заголовка; `None`, если в `data` пока не хватает байт заголовка.
+    ///
+    /// У Abridged с расширенным заголовком первый байт `0x7f`/`0xff` лишь
+    /// сообщает, что дальше идут ещё три байта длины, поэтому дочитываем их
+    /// в том же вызове, не теряя границу пакета.
+    fn read_header(&mut self, data: &[u8], i: &mut usize) -> Option<(usize, usize)> {
+        loop {
+            let required = self.required_header_len();
+            if self.header_len < required {
+                let take = (required - self.header_len).min(data.len() - *i);
+                if take == 0 {
+                    return None;
+                }
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&data[*i..*i + take]);
+                self.header_len += take;
+                *i += take;
+            }
+            if self.header_len < required {
+                return None;
+            }
+            if let Some(total) = self.parsed_packet_len() {
+                let header_bytes = self.header_len;
+                self.header_len = 0;
+                return Some((total, header_bytes));
+            }
+        }
+    }
+
     /// Пройти весь фрагмент и вернуть смещение после последнего целого пакета.
     fn scan_all(&mut self, data: &[u8]) -> (usize, usize) {
         if self.disabled {
@@ -2066,26 +2096,16 @@ impl TunnelPacketTracker {
                 }
                 continue;
             }
-            let required = self.required_header_len();
-            let take = (required - self.header_len).min(data.len() - i);
-            self.header[self.header_len..self.header_len + take]
-                .copy_from_slice(&data[i..i + take]);
-            self.header_len += take;
-            i += take;
-            if self.header_len < required {
-                break;
-            }
-            let Some(total) = self.parsed_packet_len() else {
+            let Some((total, header_bytes)) = self.read_header(data, &mut i) else {
                 break;
             };
-            self.header_len = 0;
             if total == 0 {
                 completed += 1;
                 last = i;
                 self.disabled = true;
                 break;
             }
-            let payload = total.saturating_sub(required);
+            let payload = total.saturating_sub(header_bytes);
             if payload == 0 {
                 completed += 1;
                 last = i;
@@ -2114,24 +2134,14 @@ impl TunnelPacketTracker {
                 }
                 continue;
             }
-            let required = self.required_header_len();
-            let take = (required - self.header_len).min(data.len() - i);
-            self.header[self.header_len..self.header_len + take]
-                .copy_from_slice(&data[i..i + take]);
-            self.header_len += take;
-            i += take;
-            if self.header_len < required {
-                break;
-            }
-            let Some(total) = self.parsed_packet_len() else {
+            let Some((total, header_bytes)) = self.read_header(data, &mut i) else {
                 break;
             };
-            self.header_len = 0;
             if total == 0 {
                 self.disabled = true;
                 return (i >= min_offset).then_some(i);
             }
-            let payload = total.saturating_sub(required);
+            let payload = total.saturating_sub(header_bytes);
             if payload == 0 {
                 if i >= min_offset {
                     return Some(i);

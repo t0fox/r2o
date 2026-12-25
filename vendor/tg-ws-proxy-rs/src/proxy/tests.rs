@@ -1060,6 +1060,30 @@ async fn worker_tunnel_reopens_at_mtproto_packet_boundary() {
     server.abort();
 }
 
+#[test]
+fn tunnel_packet_tracker_reads_extended_abridged_header_in_one_fragment() {
+    let mut tracker = TunnelPacketTracker::new(ProtoTag::Abridged);
+    let words = 200usize;
+    let mut packet = vec![0x7f];
+    packet.extend_from_slice(&(words as u32).to_le_bytes()[..3]);
+    packet.extend(std::iter::repeat_n(0x5a, words * 4));
+
+    // Заголовок и начало длинного пакета приходят одним фрагментом:
+    // трекер не должен терять три байта расширенной длины.
+    let cut = 37;
+    assert_eq!(tracker.scan_to_boundary(&packet[..cut], 0), None);
+    assert!(!tracker.at_boundary());
+    assert_eq!(
+        tracker.scan_to_boundary(&packet[cut..], 0),
+        Some(packet.len() - cut)
+    );
+    assert!(tracker.at_boundary());
+
+    let mut whole = TunnelPacketTracker::new(ProtoTag::Abridged);
+    assert_eq!(whole.scan_all(&packet), (packet.len(), 1));
+    assert!(whole.at_boundary());
+}
+
 #[tokio::test]
 async fn tunnel_packet_tracker_finds_boundaries_across_fragments() {
     let mut tracker = TunnelPacketTracker::new(ProtoTag::Intermediate);

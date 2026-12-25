@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::config::{CfTransportMode, Config};
@@ -533,18 +533,23 @@ impl MediaBridge for RouterMedia {
                 .await
             {
                 telemetry.finish(error.stage, error.timeout);
+                if error.http_status == Some(429) {
+                    runtime.cf_domain_pool().mark_rate_limited(&zone);
+                }
                 if error.is_upstream_failure() {
                     route.failed(&zone);
                     runtime.stats().record_mtproto_failure(error.stage);
-                    if error.http_status == Some(429) {
-                        runtime.cf_domain_pool().mark_rate_limited(&zone);
-                    }
                     telemetry.set_stage("mtproto_upstream_error");
+                    warn!(
+                        "Telegram HTTP/2 через {zone}: {}: {}",
+                        error.stage, error.reason
+                    );
+                } else {
+                    debug!(
+                        "Telegram HTTP/2 через {zone}: {}: {}",
+                        error.stage, error.reason
+                    );
                 }
-                warn!(
-                    "Telegram HTTP/2 через {zone}: {}: {}",
-                    error.stage, error.reason
-                );
             }
         })
     }

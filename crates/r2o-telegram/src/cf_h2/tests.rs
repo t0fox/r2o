@@ -295,6 +295,18 @@ async fn читает_и_восстанавливает_кадрирование
     }
 }
 
+#[test]
+fn transport_errors_не_считаются_сбоем_маршрута() {
+    assert!(is_mtproto_transport_status(404));
+    assert!(is_mtproto_transport_status(444));
+    assert!(!is_mtproto_transport_status(403));
+    assert!(!is_mtproto_transport_status(429));
+    let mut transport = MediaError::new("transport", "POST /api: HTTP 404");
+    transport.http_status = Some(404);
+    assert!(!transport.is_upstream_failure());
+    assert!(MediaError::new("http", "POST /api: HTTP 500").is_upstream_failure());
+}
+
 /// H2 /api: HTTP 403 на SNI базового домена повторяется с полным
 /// `kwsN.<zone>` в SNI, а зона запоминает этот выбор.
 #[tokio::test]

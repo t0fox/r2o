@@ -192,7 +192,7 @@ pub(crate) struct MediaError {
 
 impl MediaError {
     pub(crate) fn is_upstream_failure(&self) -> bool {
-        !matches!(self.stage, "client" | "capacity" | "memory")
+        !matches!(self.stage, "client" | "capacity" | "memory" | "transport")
     }
 
     fn timed_out(mut self, cause: &'static str) -> Self {
@@ -653,7 +653,33 @@ impl MediaClient {
                         }
                     }
                     reply = pending.next(), if !pending.is_empty() => {
-                        let mut reply = reply.expect("ожидается ответ HTTP/2")?;
+                        let reply = reply.expect("ожидается ответ HTTP/2");
+                        let mut reply = match reply {
+                            Ok(reply) => reply,
+                            Err(error) if error.http_status.is_some_and(is_mtproto_transport_status) => {
+                                // Telegram отвечает HTTP 404/444, когда не принимает
+                                // конкретный пакет; клиенту сообщается транспортный код
+                                // (-404/-444), а не рвётся весь H2-маршрут.
+                                let status = error.http_status.expect("проверено выше");
+                                let mut header = response_header(4, proto);
+                                let mut code = (-(i32::from(status))).to_le_bytes().to_vec();
+                                encrypt.apply_keystream(&mut header);
+                                encrypt.apply_keystream(&mut code);
+                                writer.write_all(&header).await.map_err(|e| {
+                                    telemetry.socket_error(&e);
+                                    MediaError::new("client", e)
+                                })?;
+                                writer.write_all(&code).await.map_err(|e| {
+                                    telemetry.socket_error(&e);
+                                    MediaError::new("client", e)
+                                })?;
+                                let mut reported = MediaError::new("transport", format!("POST /api: HTTP {status}"));
+                                reported.http_status = Some(status);
+                                reported.sni = error.sni;
+                                return Err(reported);
+                            }
+                            Err(error) => return Err(error),
+                        };
                         if reply.bytes.is_empty() { continue; }
                         if !reply.bytes.len().is_multiple_of(4) {
                             return Err(MediaError::new("mtproto", "неверное выравнивание ответа /api"));
@@ -704,6 +730,10 @@ impl MediaClient {
             },
         }
     }
+}
+
+fn is_mtproto_transport_status(status: u16) -> bool {
+    matches!(status, 404 | 444)
 }
 
 fn no_first_response() -> MediaError {
