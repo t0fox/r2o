@@ -14,7 +14,7 @@ FETCH = {"$metadata": {"rayId": RAY, "message": "private"},
 
 class ReportTest(unittest.TestCase):
     def test_overlap_and_session_end(self):
-        close = {"source": {"event": "d2o_tg_session_end", "ray": RAY.upper() + "-AMS",
+        close = {"source": {"event": "r2o_tg_session_end", "ray": RAY.upper() + "-AMS",
                             "bytes_to_ws": 94, "ws_code": 1000, "reason": "ws_peer_close",
                             "headers": "private"}}
         result = compare([SESSION], [FETCH, FETCH, close])
@@ -25,11 +25,11 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
 
     def test_no_guessing_or_forwarding_arbitrary_messages(self):
-        conflict = {"event": "d2o_tg_session_end", "ray": RAY, "reason": "tcp_eof",
+        conflict = {"event": "r2o_tg_session_end", "ray": RAY, "reason": "tcp_eof",
                     "$metadata": {"rayId": "0" * 16}}
         rows = [SESSION, dict(SESSION, cf_ray=None), dict(SESSION, route="cloudflare_proxy")]
         events = [conflict, {"$metadata": {"requestId": RAY}, "$workers": FETCH["$workers"]},
-                  {"event": "d2o_tg_session_end", "ray": RAY, "reason": "private", "ws_code": "private"}]
+                  {"event": "r2o_tg_session_end", "ray": RAY, "reason": "private", "ws_code": "private"}]
         result = compare(rows, events)
         self.assertEqual(len(result["sessions"]), 2)
         self.assertEqual(result["matched_sessions"], 0)

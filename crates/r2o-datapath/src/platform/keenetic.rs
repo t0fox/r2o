@@ -14,7 +14,7 @@ pub(super) fn fastnat(platform: &Platform) -> Result<Option<u32>> {
         .transpose()
 }
 
-// D2K fastnat_off: транзитный SNAT должен оставаться видимым через conntrack.
+// R2O fastnat_off: транзитный SNAT должен оставаться видимым через conntrack.
 pub(super) fn suspend_fastnat(platform: &Platform) -> Result<()> {
     let journal = platform.run.join(FASTNAT_SAVED);
     let saved = optional(&journal)?;

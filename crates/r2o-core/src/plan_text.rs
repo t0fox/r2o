@@ -93,15 +93,12 @@ impl CompiledPlan {
         (self.records, self.plan)
     }
 
-    /// Для D2KP меняется только magic уже проверенного контейнера.
-    pub fn into_wire(self, legacy: bool) -> Result<Vec<u8>, PlanError> {
-        self.into_wire_parts(legacy).map(|(records, _)| records)
+    /// Возвращает байты плана в актуальном контейнере `R2OP`.
+    pub fn into_wire(self) -> Result<Vec<u8>, PlanError> {
+        self.into_wire_parts().map(|(records, _)| records)
     }
 
-    pub fn into_wire_parts(mut self, legacy: bool) -> Result<(Vec<u8>, Plan), PlanError> {
-        if legacy {
-            self.records[..PLAN_MAGIC.len()].copy_from_slice(&self.plan.wire_magic(true)?);
-        }
+    pub fn into_wire_parts(self) -> Result<(Vec<u8>, Plan), PlanError> {
         Ok(self.into_parts())
     }
 }
@@ -138,7 +135,7 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
         let fields = &tokens[..count];
         let parse_error = |message: &str| format!("line {line_number}: {message}");
         match fields[0] {
-            "r2o-plan" | "d2k-plan" => {
+            "r2o-plan" => {
                 require_fields(
                     fields,
                     3,
@@ -708,7 +705,7 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
     }
 
     if !plan.header_seen {
-        return Err("missing r2o-plan or d2k-plan header".into());
+        return Err("missing r2o-plan header".into());
     }
     let mut bytes = Vec::with_capacity(128);
     bytes.extend_from_slice(&PLAN_MAGIC);

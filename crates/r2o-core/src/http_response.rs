@@ -45,7 +45,7 @@ impl HttpResponseParser {
     }
 
     /// Парсер с увеличенным пределом заголовка. C `read_status_rd`
-    /// (`core/verify.c:699-728`) выделяет `D2K_VERIFY_HEADER_LIMIT + 1`
+    /// (`core/verify.c:699-728`) выделяет `R2O_VERIFY_HEADER_LIMIT + 1`
     /// (65537) на кучу: заголовки Meta/YouTube не влезают в 8 КиБ.
     pub fn with_header_capacity(head_only: bool, header_capacity: usize) -> Self {
         Self::with_mode(head_only, header_capacity, false)
@@ -645,7 +645,7 @@ fn parse_decimal(bytes: &[u8]) -> Option<u64> {
     })
 }
 
-/// С `d2k_hr_extensions` (`datapath/include/d2k_http_response.h:43-70`):
+/// С `r2o_hr_extensions` (`datapath/include/r2o_http_response.h:43-70`):
 /// `*(OWS ";" OWS token [OWS "=" OWS (token | quoted-string)])`.
 fn valid_hr_extensions(bytes: &[u8]) -> bool {
     let mut index = 0;
@@ -764,7 +764,7 @@ mod header_tests {
 
     #[test]
     fn header_fields_are_validated_like_c() {
-        // Без двоеточия — отказ (C `d2k_hr_field`).
+        // Без двоеточия — отказ (C `r2o_hr_field`).
         assert_eq!(parse_headers(b"HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n"), None);
         // Пробел в имени — не token.
         assert_eq!(
@@ -943,7 +943,7 @@ mod header_tests {
 
     #[test]
     fn verify_header_capacity_accepts_large_headers() {
-        // С `read_status_rd`: `D2K_VERIFY_HEADER_LIMIT + 1` = 65537.
+        // С `read_status_rd`: `R2O_VERIFY_HEADER_LIMIT + 1` = 65537.
         let mut parser = super::HttpResponseParser::with_header_capacity(false, 65_536);
         let mut response = Vec::new();
         response.extend_from_slice(b"HTTP/1.1 200 OK\r\nX-YouTube-Response: ");

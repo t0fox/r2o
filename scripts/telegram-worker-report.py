@@ -23,7 +23,7 @@ def worker_event(record):
         return None, None
     if isinstance(source.get("message"), dict):
         source = source["message"]
-    session = source.get("event") == "d2o_tg_session_end"
+    session = source.get("event") == "r2o_tg_session_end"
     key = ray(meta.get("rayId"))
     if session:
         explicit = ray(source.get("ray"))

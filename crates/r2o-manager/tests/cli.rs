@@ -196,7 +196,7 @@ fn router_config_default_panel_bind_default() {
     let defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../router/config.default");
     let config = fs::read_to_string(defaults).unwrap();
     let router_default =
-        include_str!("../../r2o-panel/tests/fixtures/d2o-panel-listen-default.txt")
+        include_str!("../../r2o-panel/tests/fixtures/r2o-panel-listen-default.txt")
             .lines()
             .find_map(|line| line.strip_prefix("PANEL_LISTEN="))
             .unwrap();
@@ -218,7 +218,7 @@ fn first_config_initialization_imports_supported_settings_without_evaluating_don
         "SCHEMA=1\nMODE=apply\nSTATE_DIR=/opt/r2o/state\nQUEUE_NUM=2000\nQUEUE_NUM6=2001\nR2O_FLOW_CAPACITY=2048\nIPV6_ENABLED=1\nMARK=45\nAUTOUPDATE=1\nLOGMAX=2097152\nLOGKEEP=1048576\nLOG_EVERY=60\nFW_BACKEND=auto\nPORTS=0:65535\nCONNBYTES=0:8\nVOICE_PORTS=50000:50099,1400,3478:3481,5349,19294:19344\nVOICE_CONNBYTES=0:4\nHTTP_KEEPALIVE_PORTS=80\nDNS_PORTS=53,853\nPANEL_LISTEN=127.0.0.1:8090\nTG_ENABLED=1\nTG_MODE=local\nTG_PORT=1443\nR2O_PPE_DEOFFLOAD=1\n",
     )
     .unwrap();
-    let donor_text = "SCHEMA=1\nMODE=observe # preserve a documented mode\nSTATE_DIR=/opt/d2k/state # migrate state path\nQUEUE_NUM=1234 # documented queue\nQUEUE_NUM6=1235\nFLOWS=64\nMARK=0x2f\nLOGMAX=4194304\nLOGKEEP=2097152\nLOG_EVERY=120\nPORTS=80,443\nCONNBYTES=0:12\nVOICE_PORTS=3478:3481\nVOICE_CONNBYTES=0:6\nHTTP_KEEPALIVE_PORTS=8080\nDNS_PORTS=53,853,5353\nPANEL_LISTEN=\"127.0.0.1:8091\" # quoted setting with comment\nTG_ENABLED=0\nTG_MODE=relay\nTG_PORT=1445\nCONTROL_SOCKET=/opt/d2k/run/d2kd.sock\nD2K_PPE_DEOFFLOAD=0\nUNKNOWN=$(touch SHOULD_NOT_RUN)\n";
+    let donor_text = "SCHEMA=1\nMODE=observe # preserve a documented mode\nSTATE_DIR=/opt/r2o/state # migrate state path\nQUEUE_NUM=1234 # documented queue\nQUEUE_NUM6=1235\nFLOWS=64\nMARK=0x2f\nLOGMAX=4194304\nLOGKEEP=2097152\nLOG_EVERY=120\nPORTS=80,443\nCONNBYTES=0:12\nVOICE_PORTS=3478:3481\nVOICE_CONNBYTES=0:6\nHTTP_KEEPALIVE_PORTS=8080\nDNS_PORTS=53,853,5353\nPANEL_LISTEN=\"127.0.0.1:8091\" # quoted setting with comment\nTG_ENABLED=0\nTG_MODE=relay\nTG_PORT=1445\nCONTROL_SOCKET=/opt/r2o/run/r2od.sock\nR2O_PPE_DEOFFLOAD=0\nUNKNOWN=$(touch SHOULD_NOT_RUN)\n";
     fs::write(&donor, donor_text).unwrap();
 
     let output = invoke(&[
@@ -235,7 +235,7 @@ fn first_config_initialization_imports_supported_settings_without_evaluating_don
 
     assert_eq!(result["created"], true);
     assert_eq!(result["state_dir"], "/opt/r2o/state");
-    assert_eq!(result["donor_state_dir"], "/opt/d2k/state");
+    assert_eq!(result["donor_state_dir"], "/opt/r2o/state");
     assert!(config.contains("MODE=observe\n"));
     assert!(config.contains("STATE_DIR=/opt/r2o/state\n"));
     assert!(config.contains("QUEUE_NUM=1234\n"));
@@ -256,9 +256,9 @@ fn first_config_initialization_imports_supported_settings_without_evaluating_don
     assert!(config.contains("TG_MODE=local\n"));
     assert!(config.contains("TG_PORT=1445\n"));
     assert!(config.contains("R2O_PPE_DEOFFLOAD=0\n"));
-    assert!(!config.contains("d2k"));
+    assert!(!config.contains("r2o"));
     assert!(!config.contains("CONTROL_SOCKET"));
-    assert!(!config.contains("D2K_PPE_DEOFFLOAD"));
+    assert!(!config.contains("R2O_PPE_DEOFFLOAD"));
     assert!(!temp.0.join("SHOULD_NOT_RUN").exists());
     assert_eq!(fs::read_to_string(donor).unwrap(), donor_text);
     assert!(
@@ -266,7 +266,7 @@ fn first_config_initialization_imports_supported_settings_without_evaluating_don
             .as_array()
             .unwrap()
             .iter()
-            .all(|key| key != "D2K_PPE_DEOFFLOAD")
+            .all(|key| key != "R2O_PPE_DEOFFLOAD")
     );
 }
 
@@ -285,7 +285,7 @@ fn donor_firewall_settings_reject_invalid_port_lists_and_connbytes_windows() {
         ("DNS_PORTS", "53, 853"),
         ("TG_PORT", "0"),
         ("TG_PORT", "65536"),
-        ("D2K_PPE_DEOFFLOAD", "2"),
+        ("R2O_PPE_DEOFFLOAD", "2"),
     ] {
         let root = temp.0.join(format!("install-{key}"));
         let donor = temp.0.join(format!("donor-{key}"));
@@ -341,7 +341,7 @@ fn config_init_imports_only_a_safe_gate_endpoint() {
     let defaults = temp.0.join("config.default");
     fs::write(&defaults, "SCHEMA=1\nR2O_GATE=\n").unwrap();
     let donor = temp.0.join("donor");
-    fs::write(&donor, "D2K_GATE=http://203.0.113.9:8443/update\n").unwrap();
+    fs::write(&donor, "R2O_GATE=http://203.0.113.9:8443/update\n").unwrap();
     let root = temp.0.join("valid");
     let output = invoke(&[
         "config-init",
@@ -363,7 +363,7 @@ fn config_init_imports_only_a_safe_gate_endpoint() {
     );
     fs::write(
         &donor,
-        "R2O_GATE=\nD2K_GATE=http://203.0.113.9:8443/update\n",
+        "R2O_GATE=\nR2O_GATE=http://203.0.113.9:8443/update\n",
     )
     .unwrap();
     let root = temp.0.join("explicit-empty");
@@ -390,7 +390,7 @@ fn config_init_imports_only_a_safe_gate_endpoint() {
     .into_iter()
     .enumerate()
     {
-        fs::write(&donor, format!("D2K_GATE={invalid}\n")).unwrap();
+        fs::write(&donor, format!("R2O_GATE={invalid}\n")).unwrap();
         let root = temp.0.join(format!("invalid-{index}"));
         let output = invoke(&[
             "config-init",

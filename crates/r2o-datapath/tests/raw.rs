@@ -4,7 +4,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 #[test]
 fn raw_sender_rejects_unsupported_families_before_opening_a_socket() {
-    // C `d2k_raw_open` не принимает семейство вовсе; Rust-обёртка выбирает
+    // C `r2o_raw_open` не принимает семейство вовсе; Rust-обёртка выбирает
     // сокет по семейству, поэтому проверка идёт до `socket(2)`.
     for family in [libc::AF_UNSPEC, libc::AF_PACKET, libc::AF_INET6 + 1] {
         let error = RawSocket::open(family, 0, None).unwrap_err();

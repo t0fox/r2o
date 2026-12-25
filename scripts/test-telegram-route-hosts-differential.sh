@@ -1,6 +1,6 @@
 #!/bin/sh
 # TG9: donor differential DC→WSS/CF host lists and attempt sequencing.
-# Реализация берётся из z2kOW 42c8111; C11 D2O не источник.
+# Реализация берётся из z2kOW 42c8111; C11 R2O не источник.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)

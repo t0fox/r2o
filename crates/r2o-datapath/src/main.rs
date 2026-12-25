@@ -114,7 +114,7 @@ mod app {
         counter.fetch_add(by, Ordering::Relaxed);
     }
 
-    /// C `log_send_fail` (`datapath/d2kd.c:253-261`): busy-ошибка сырой
+    /// C `log_send_fail` (`datapath/r2od.c:253-261`): busy-ошибка сырой
     /// посылки (сокет полон) логируется не более 16 раз за процесс, на
     /// 16-й строке — предупреждение «дальше только счётчик». Не-busy ошибка
     /// логируется всегда.
@@ -199,7 +199,7 @@ mod app {
 
     static R2O_UDP_MARKED_KEPT: R2oAtomicU64 = R2oAtomicU64::new(0);
 
-    /// C `out_marked` (`datapath/d2kd.c:615-635`): датаграмма с чужой меткой
+    /// C `out_marked` (`datapath/r2od.c:615-635`): датаграмма с чужой меткой
     /// остаётся на пути ядра; первые 16 строк — с портами и меткой, на 16-й
     /// предупреждение «дальше только счётчик».
     fn r2o_udp_marked_line(kept: u64, mark: u32, sport: u16, dport: u16) -> Option<String> {
@@ -293,7 +293,7 @@ mod app {
 
     static R2O_UDP_REFUSED_LOGGED: R2oAtomicU64 = R2oAtomicU64::new(0);
 
-    /// C `out_resend_failed` (`datapath/d2kd.c:651-671`): одна строка на
+    /// C `out_resend_failed` (`datapath/r2od.c:651-671`): одна строка на
     /// поток при постоянном отказе raw-переиздания, первые 16 потоков.
     fn r2o_udp_resend_refused_line(
         packet: &[u8],
@@ -417,7 +417,7 @@ mod app {
         }
     }
 
-    /// C `d2k_udp_release_flush` + `d2k_udp_hold_flush`: выдать созревшие
+    /// C `r2o_udp_release_flush` + `r2o_udp_hold_flush`: выдать созревшие
     /// отложенные вердикты и повторно отправить созревшие UDP-хвосты.
     fn r2o_flush_deferred_udp(
         socket: &mut QueueSocket,
@@ -665,7 +665,7 @@ mod app {
         );
     }
 
-    /// C `delayed_verdict_done` (`d2kd.c:433-446`): token 0 — не исполнение
+    /// C `delayed_verdict_done` (`r2od.c:433-446`): token 0 — не исполнение
     /// плана; complete → `session_sent`; иначе `exec_failed(REFUSE_SEND)`.
     fn r2o_delayed_verdict_done(
         tcp_sessions: &mut TcpSessions,
@@ -697,7 +697,7 @@ mod app {
                 }
             }
         } else if !complete && let Some(packet) = packet {
-            // C UDP-ветка `d2k_session_exec_failed`: payload_on_wire=0,
+            // C UDP-ветка `r2o_session_exec_failed`: payload_on_wire=0,
             // orig_spent = sent != 0; Rust plan_applied сбрасывается →
             // повторный Initial снова получает план.
             udp_sessions.r2o_note_execution_failure(
@@ -750,7 +750,7 @@ mod app {
             }
             false
         } else {
-            // C `d2k_session_exec_failed` решает по сохранённому на потоке
+            // C `r2o_session_exec_failed` решает по сохранённому на потоке
             // `fl->orig_taken`, а не по аргументу вызывающего.
             let original_taken = sessions
                 .r2o_orig_taken(&execution.key)
@@ -1294,7 +1294,7 @@ mod app {
         );
     }
 
-    /// C `routes_refresh` (`d2kd.c:300-368`): печать переходов и quiet-строки
+    /// C `routes_refresh` (`r2od.c:300-368`): печать переходов и quiet-строки
     /// смен не чаще раза в 600 с.
     /// C `cap_refresh`: после adopt egress MTU — grow sched → send_maxlen →
     /// greet. Ошибка роста оставляет контроллеру прежний предел.
@@ -1440,7 +1440,7 @@ mod app {
             tcp_sessions.r2o_tcp_hellos_all(),
             tcp_sessions.r2o_tcp_hellos_with_sni()
         );
-        // C `print_stats` печатает `d2k_session_hellos/with_sni`: TCP+QUIC,
+        // C `print_stats` печатает `r2o_session_hellos/with_sni`: TCP+QUIC,
         // включая зонды контроллера.
         eprintln!(
             "r2o-datapath: узнано приветствий {}, из них с именем {}",
@@ -1576,7 +1576,7 @@ mod app {
         }
     }
 
-    /// C `offline_self_check` (`d2kd.c:1118-1123`): wire-версия и
+    /// C `offline_self_check` (`r2od.c:1118-1123`): wire-версия и
     /// SHA-256("abc") должны совпасть с эталоном.
     fn offline_self_check() -> Result<(), String> {
         const R2O_RUNTIME_WIRE: u16 = 48;
@@ -2676,7 +2676,7 @@ mod app {
                     }
                     // На ошибке NFQUEUE TCP-удержания
                     // сбрасываются все, а UDP — только истёкшие
-                    // (`d2k_udp_path_expire(..., 0)`).
+                    // (`r2o_udp_path_expire(..., 0)`).
                     let failure_now = Instant::now();
                     let released = holding.flush(failure_now, name_plans.revision(), true);
                     r2o_report_incomplete_captures(
@@ -3162,7 +3162,7 @@ mod app {
                                 | r2o_datapath::netlink::R2O_NF_INET_POST_ROUTING
                         )
                     );
-                    // Сначала границы D2K: чужие потоки не занимают очередь RPDB.
+                    // Сначала границы R2O: чужие потоки не занимают очередь RPDB.
                     if let Some(reason) = r2o_packet_route_skip(
                         &route_gate,
                         &mut routed_flows,
@@ -3949,7 +3949,7 @@ mod app {
                                 udp_sessions.r2o_mark_hello_seen(bytes, named) && named;
                         }
                         // C `out->quic_shape_miss`: только рост
-                        // `d2k_plantab_shape_misses`, а не любой no-plan.
+                        // `r2o_plantab_shape_misses`, а не любой no-plan.
                         if quic_hello
                             .as_ref()
                             .is_some_and(|hello| !hello.host.is_empty())
@@ -5524,7 +5524,7 @@ mod app {
         Ok(())
     }
 
-    /// С `--log` (`d2kd.c:1236-1245`): `freopen(path, "a", stdout/stderr)`
+    /// С `--log` (`r2od.c:1236-1245`): `freopen(path, "a", stdout/stderr)`
     /// до первой печати. В Rust перенаправляем fd 1/2 на один append-файл;
     /// stderr в Rust небуферизован, stdout — построчный, как `_IOLBF`.
     fn r2o_install_log(path: &std::path::Path) -> io::Result<()> {
@@ -5576,7 +5576,7 @@ mod app {
         }
     }
 
-    /// `D2KH1 pid start_ticks mono_ms boot_id
+    /// `R2OH1 pid start_ticks mono_ms boot_id
     /// release_id проводной одноранговый узел подключен, готов к внешнему подключению.
     fn r2o_heartbeat_body(
         pid: u32,
@@ -5591,7 +5591,7 @@ mod app {
         external: bool,
     ) -> String {
         format!(
-            "D2KH1 {pid} {start_ticks} {now_ms} {boot_id} {release_id} {wire} {peer} {} {} {}\n",
+            "R2OH1 {pid} {start_ticks} {now_ms} {boot_id} {release_id} {wire} {peer} {} {} {}\n",
             u8::from(connected),
             u8::from(ready),
             u8::from(external)
@@ -5717,7 +5717,7 @@ mod app {
         if *up {
             return;
         }
-        // C при `fd < 0` пробует `d2k_ct_open` на каждом обновлении правил.
+        // C при `fd < 0` пробует `r2o_ct_open` на каждом обновлении правил.
         if client.is_none() {
             *client = R2oConntrackClient::open_unprobed();
         }
@@ -5735,7 +5735,7 @@ mod app {
             plan_path: PathBuf::from("/etc/r2o/plans/current.r2op"),
             queue: None,
             protocol_family: libc::AF_INET as u16,
-            mode: RuntimeMode::Observe, // D2O не меняет трафик, если не запрошен режим применения.
+            mode: RuntimeMode::Observe, // R2O не меняет трафик, если не запрошен режим применения.
             mark: 0,
             interface: None,
             probe_mark: 0,
@@ -5886,7 +5886,7 @@ mod app {
                 }
             }
         }
-        // C `d2kd.c:1211` и `MAX_PKT`: копия не длиннее 1600 байт.
+        // C `r2od.c:1211` и `MAX_PKT`: копия не длиннее 1600 байт.
         if !(64..=1600).contains(&options.copy_range) {
             return Err(invalid("--copy-range должен быть от 64 до 1600"));
         }
@@ -5949,7 +5949,7 @@ mod app {
             .map_err(|error| invalid(format!("неверное значение {option}: {error}")))
     }
 
-    /// C `arg_u32` (`d2kd.c:863-871`): `strtoul(v, &end, 0)`, затем
+    /// C `arg_u32` (`r2od.c:863-871`): `strtoul(v, &end, 0)`, затем
     /// `*end == '\0'` и `n <= 0xffffffff`. База 0 — десятичное, `0x` hex,
     /// ведущий `0` — восьмеричное; ведущие пробелы и знак допускаются.
     /// Пустая строка даёт 0 (`end == v`, `*end == '\0'`).
@@ -6046,11 +6046,11 @@ mod app {
 
     fn print_help() {
         // Общие с C флаги и их умолчания печатаются дословно как в
-        // `usage()` (`datapath/d2kd.c:834-861`): дифференциал C/Rust
+        // `usage()` (`datapath/r2od.c:834-861`): дифференциал C/Rust
         // `test-datapath-usage-differential.sh` сверяет этот блок.
         // Дополнительные флаги R2O идут отдельной секцией.
         println!(
-            r#"r2o-datapath — служба датапата d2k
+            r#"r2o-datapath — служба датапата r2o
 
   --queue N          номер очереди NFQUEUE (обязательно)
   --plan FILE        план в канонической форме TLV
@@ -6081,7 +6081,7 @@ mod app {
   --r2o-flow-capacity N  синоним --flows
   --r2o-udp-reverse-visible  синоним --udp-reverse-hook
   --family ipv4|ipv6 протокол очереди (по умолчанию ipv4)
-  --health-file FILE heartbeat D2KH1 раз в секунду
+  --health-file FILE heartbeat R2OH1 раз в секунду
   --rcvbuf N         размер приёмного буфера сокета
   --control-wire v22|v48  профиль управляющего провода (по умолчанию v48)
   --control-release-id ID release ID в приветствии v22 (по умолчанию сборочный)
@@ -6094,7 +6094,7 @@ mod app {
         );
     }
 
-    /// C `proto_name` (`datapath/d2kd.c:1039-1045`): имя транспорта ключа.
+    /// C `proto_name` (`datapath/r2od.c:1039-1045`): имя транспорта ключа.
     fn proto_name(proto: u8) -> &'static str {
         match proto {
             6 => "tcp",
@@ -6103,7 +6103,7 @@ mod app {
         }
     }
 
-    /// C `refuse_of_errno` (`datapath/d2kd.c:1114-1116`): EMSGSIZE — «длиннее
+    /// C `refuse_of_errno` (`datapath/r2od.c:1114-1116`): EMSGSIZE — «длиннее
     /// того, что унесёт способ отправки», иначе общий отказ посылки.
     fn refuse_of_errno(error: &std::io::Error) -> u8 {
         if error.raw_os_error() == Some(libc::EMSGSIZE) {
@@ -6113,13 +6113,13 @@ mod app {
         }
     }
 
-    /// C `print_journal` (`d2kd.c:1070-1104`): ключ печатается канонической
+    /// C `print_journal` (`r2od.c:1070-1104`): ключ печатается канонической
     /// парой low-high. Для IPv6 донор печатает первые четыре байта адреса
     /// тем же `%u.%u.%u.%u`, поэтому формат совпадает байт в байт.
     fn format_journal_key_c(key: &[u8; r2o_core::control::KEY_LEN]) -> String {
         let low_port = u16::from_be_bytes([key[33], key[34]]);
         let high_port = u16::from_be_bytes([key[35], key[36]]);
-        // C `print_journal` (`d2kd.c:1088-1093`) печатает `key.low_ip` и
+        // C `print_journal` (`r2od.c:1088-1093`) печатает `key.low_ip` и
         // `key.high_ip` — первые четыре байта IPv4-полей. У IPv6-ключа эти
         // поля нулевые: адреса лежат в `low_ip6/high_ip6` (`track.c:55-72`).
         // Порты общие для обоих семейств и печатаются как есть.
@@ -6225,7 +6225,7 @@ mod app {
         }
     }
 
-    /// C `now_ns` (`datapath/d2kd.c:112-116`): CLOCK_MONOTONIC в целых
+    /// C `now_ns` (`datapath/r2od.c:112-116`): CLOCK_MONOTONIC в целых
     /// наносекундах. Тем же временем помечаются записи журнала, поэтому база
     /// совпадает с C, а не отсчитывается от старта процесса.
     fn r2o_now_ns() -> u64 {
@@ -6489,7 +6489,7 @@ mod app {
         video_flow
     }
 
-    /// C `http80_log` (`d2kd.c:717-728`): строка на каждую узнанную вставку
+    /// C `http80_log` (`r2od.c:717-728`): строка на каждую узнанную вставку
     /// провайдера. Печатается рядом с событием портала.
     fn r2o_http80_portal_line(log: &r2o_datapath::hold::Http80PortalLog, outcome: &str) -> String {
         let server = match log.family {
@@ -6979,8 +6979,8 @@ mod app {
         mode == RuntimeMode::Observe || admitted
     }
 
-    /// C `handle_udp`: `seen_shape = голос ? D2K_PLAN_SHAPE_VOICE :
-    /// D2K_PLAN_SHAPE_QUIC`. Журнальный отказ несёт эту форму потока.
+    /// C `handle_udp`: `seen_shape = голос ? R2O_PLAN_SHAPE_VOICE :
+    /// R2O_PLAN_SHAPE_QUIC`. Журнальный отказ несёт эту форму потока.
     fn r2o_udp_client_shape(packet: &[u8]) -> u8 {
         let Some(view) = r2o_core::packet::PacketView::parse(packet) else {
             return r2o_core::control::SHAPE_QUIC;
@@ -7553,7 +7553,7 @@ mod app {
         STOP.store(true, Ordering::Relaxed);
     }
 
-    /// C `resend_originals` (`d2kd.c:510-516`): попытаться вернуть каждый
+    /// C `resend_originals` (`r2od.c:510-516`): попытаться вернуть каждый
     /// оригинал, вернуть число ошибок. Вызывающий решает по `!= 0`, как C.
     fn r2o_resend_originals_with(
         originals: &[Vec<u8>],
@@ -7977,7 +7977,7 @@ mod app {
                             }
                             r2o_note_counter(&R2O_STALE_DEFERRED, 1);
                         }
-                        // С `d2k_udp_out_owned_emit(..., ECANCELED)`:
+                        // С `r2o_udp_out_owned_emit(..., ECANCELED)`:
                         // ненулевая ошибка → NF_ACCEPT, чтобы ID не остался
                         // без вердикта. Raw — только stale.
                         ScheduledOwner::Owned(owner_id) => {
@@ -8741,7 +8741,7 @@ mod app {
 
             let mut sessions = TcpSessions::default();
             decide_with_session(&mut sessions, &Plan::default(), &packet);
-            // C `d2k_session_exec_failed` решает по сохранённому на потоке
+            // C `r2o_session_exec_failed` решает по сохранённому на потоке
             // `fl->orig_taken`; сценарий — оригинал снят DROP-вердиктом.
             let key = sessions.r2o_begin_execution(&packet, 77, 0, true).unwrap();
             let event = r2o_core::control::AppliedEvent {
@@ -10355,7 +10355,7 @@ mod app {
 
         #[test]
         fn session_new_plan_capacity_comes_from_flow_slots_like_c() {
-            // Плановая мощность = d2k_track_capacity(flows).
+            // Плановая мощность = r2o_track_capacity(flows).
             let options = parse_options(&["--r2o-flow-capacity".into(), "64".into()]).unwrap();
             let plans =
                 r2o_datapath::control::NamePlans::with_capacity(options.flow_capacity.slots());
@@ -10603,21 +10603,21 @@ mod app {
                 None
             );
             assert_eq!(
-                parse_options(&["--log".into(), "/tmp/d2kd.log".into()])
+                parse_options(&["--log".into(), "/tmp/r2od.log".into()])
                     .unwrap()
                     .log_path,
-                Some(std::path::PathBuf::from("/tmp/d2kd.log"))
+                Some(std::path::PathBuf::from("/tmp/r2od.log"))
             );
             assert_eq!(
-                parse_options(&["--health-file".into(), "/run/d2kd.health".into()])
+                parse_options(&["--health-file".into(), "/run/r2od.health".into()])
                     .unwrap()
                     .health_path,
-                Some(std::path::PathBuf::from("/run/d2kd.health"))
+                Some(std::path::PathBuf::from("/run/r2od.health"))
             );
         }
 
         #[test]
-        fn cli_apply_and_copy_range_match_d2kd_limits() {
+        fn cli_apply_and_copy_range_match_r2od_limits() {
             assert_eq!(parse_options(&[]).unwrap().copy_range, 1600);
             assert_eq!(
                 parse_options(&["--copy-range".into(), "64".into()])
@@ -10709,14 +10709,14 @@ mod app {
         }
 
         #[test]
-        fn heartbeat_body_matches_d2k_runtime_format() {
+        fn heartbeat_body_matches_r2o_runtime_format() {
             assert_eq!(
                 super::r2o_heartbeat_body(42, 7, 1000, "boot", "rel-1", 48, "-", true, true, true),
-                "D2KH1 42 7 1000 boot rel-1 48 - 1 1 1\n"
+                "R2OH1 42 7 1000 boot rel-1 48 - 1 1 1\n"
             );
             assert_eq!(
                 super::r2o_heartbeat_body(1, 2, 3, "local", "dev", 48, "-", false, true, true),
-                "D2KH1 1 2 3 local dev 48 - 0 1 1\n"
+                "R2OH1 1 2 3 local dev 48 - 0 1 1\n"
             );
         }
 
@@ -10731,7 +10731,7 @@ mod app {
             let _ = std::fs::remove_file(&path);
             super::r2o_write_heartbeat(&path, false);
             let body = std::fs::read_to_string(&path).expect("heartbeat file");
-            assert!(body.starts_with("D2KH1 "));
+            assert!(body.starts_with("R2OH1 "));
             assert!(body.ends_with(" - 0 1 1\n"));
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
@@ -11606,7 +11606,7 @@ mod app {
             }
 
             let mut records = Vec::new();
-            records.extend_from_slice(b"D2KP");
+            records.extend_from_slice(b"R2OP");
             records.extend_from_slice(&1_u16.to_be_bytes());
             records.extend_from_slice(&10_u16.to_be_bytes());
             records.extend_from_slice(&0_u16.to_be_bytes());

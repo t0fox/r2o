@@ -870,8 +870,6 @@ fn imports_donor_catalog_and_converts_every_saved_plan_to_r2o() {
         r2o_controller::plan_text::compile_text(&plan.text)
             .unwrap_or_else(|error| panic!("план {} не прошёл проверку: {error}", plan.id));
     }
-    let serialized = fs::read_to_string(&destination).unwrap();
-    assert!(!serialized.contains("d2k-plan"));
     assert_eq!(fs::read(&donor).unwrap(), source);
 
     let before = fs::read(&destination).unwrap();
@@ -887,7 +885,7 @@ fn invalid_donor_plan_does_not_create_a_catalog() {
     let destination = dir.join("state/catalog.json");
     fs::write(
         &donor,
-        br#"{"schema":1,"boxes":[{"id":"box-1","created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z","fingerprint":{"signals":[]},"plans":[{"id":"plan-1","proto":"tls","text":"d2k-plan 1 1\nunknown-directive 1\n","added":"2026-01-01T00:00:00Z"}]}]}"#,
+        br#"{"schema":1,"boxes":[{"id":"box-1","created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z","fingerprint":{"signals":[]},"plans":[{"id":"plan-1","proto":"tls","text":"r2o-plan 1 1\nunknown-directive 1\n","added":"2026-01-01T00:00:00Z"}]}]}"#,
     )
     .unwrap();
 

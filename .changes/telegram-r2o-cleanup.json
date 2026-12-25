@@ -1,0 +1,8 @@
+{
+  "component": "Telegram",
+  "notes": [
+    "Удалена совместимость со старыми донорскими форматами планов и служебных файлов: планы читаются только в актуальном контейнере R2OP с заголовком r2o-plan, а заголовки кэшей и метки переименованы в r2o-*.",
+    "Переменные Cloudflare Worker и событие отчётности переименованы в R2O_TG_5222_TARGETS, R2O_TG_443_TARGETS, R2O_TG_LOG_SESSIONS и r2o_tg_session_end; существующий Worker нужно обновить и перенастроить его Variables и Secrets.",
+    "Устаревшие вызовы rustls и tokio заменены актуальными API (builder_with_provider, read_hs_in_space, AsyncFd::register), а неиспользуемый legacy-код удалён."
+  ]
+}

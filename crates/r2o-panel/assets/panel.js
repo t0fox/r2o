@@ -104,7 +104,7 @@
         if (tracks[t][i].phases.indexOf(phase) >= 0) return { steps: tracks[t], at: i, voice: t === 1 };
       }
     }
-    /* Фазы D2O и старых сборок могут отличаться формулировкой. Не оставляем
+    /* Фазы R2O и старых сборок могут отличаться формулировкой. Не оставляем
        карточку без дорожки: узнаём этап по ключевому слову. */
     var text = str(phase).toLowerCase();
     var rules = [
@@ -207,7 +207,7 @@
     return str(text).split(/\r?\n/).map(function (line) {
       var parts = line.trim().split(/\s+/), op = parts[0], a = parts[1], b = parts[2];
       switch (op) {
-        case "": case "r2o-plan": case "d2k-plan": case "id": case "proto": case "wire": case "input": case "payload": return "";
+        case "": case "r2o-plan": case "id": case "proto": case "wire": case "input": case "payload": return "";
         case "segment": return "Задаёт размер TCP-сегмента " + a + " байт: TLS-запись делится на части, которые фильтр трафика должен собрать заново, а не прочитать одной сигнатурой.";
         case "settle": return "Пауза " + planMicros(a) + " перед продолжением: даёт стеку и фильтру трафика по-разному обработать уже отправленные сегменты.";
         case "pace": case "delay": return (op === "pace" ? "Пауза между отправками" : "Задержка отправки") + " " + planMicros(a) + ": разносит сегменты по времени, чтобы фильтр трафика не склеил их в один поток.";
@@ -2569,7 +2569,7 @@
       input.autocapitalize = "none";
       input.setAttribute("aria-describedby", "tg-worker-note tg-worker-message");
       field.appendChild(input);
-      var targetsLabel = el(doc, "label", "tg-worker-field", "D2O_TG_5222_TARGETS · переменная Text в Cloudflare");
+      var targetsLabel = el(doc, "label", "tg-worker-field", "R2O_TG_5222_TARGETS · переменная Text в Cloudflare");
       var targets = el(doc, "input", "");
       targets.id = targetsLabel.htmlFor = "tg-worker-targets";
       targets.readOnly = true;
@@ -4451,9 +4451,9 @@
   };
 
   function searchText(value) {
-    return str(value).replace(/запасной перебор(?: d2o\b)?/gi, function (text) {
+    return str(value).replace(/запасной перебор(?: r2o\b)?/gi, function (text) {
       return text.charAt(0) === "З" ? "Перебор вариантов" : "перебор вариантов";
-    }).replace(/\b(?:d2o|d2k)\b/gi, "R2O");
+    }).replace(/\br2o\b/gi, "R2O");
   }
 
   function searchSource(value) {
@@ -5850,7 +5850,7 @@
         tag(doc, str(p.proto).toUpperCase() || "—"),
         el(doc, "span", "plan-gist", gist),
         el(doc, "span", "plan-wins", count(num(p.successes) || 0, "успех", "успеха", "успехов")));
-      var planText = str(p.text).replace(/d2k-plan/g, "r2o-plan");
+      var planText = str(p.text);
       var pre = el(doc, "pre", "", (p.id ? "# " + p.id + (p.enabled === false ? " (выключен)" : "") + "\n" : "") + planText);
       pre.tabIndex = 0;
       pre.setAttribute("aria-label", "Текст плана " + (str(p.id) || String(pi + 1)));

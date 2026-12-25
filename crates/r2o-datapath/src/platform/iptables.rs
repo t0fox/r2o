@@ -243,7 +243,7 @@ impl Rules {
     }
 }
 
-// D2K user_rules_save/user_rules_restore. Отсутствующая цепочка была потеряна во время перестройки,
+// R2O user_rules_save/user_rules_restore. Отсутствующая цепочка была потеряна во время перестройки,
 // а читаемая цепочка является авторитетной, даже если ее владелец удалил все исключения. Сохраняйте
 // снимки независимыми между цепочками и семействами.
 fn owner_rules(
@@ -724,7 +724,7 @@ fn ppe_rules(platform: &Platform, version: u8, ppe: &str, rules: &mut Rules) {
             );
         }
     }
-    // D2K _d2k_ppe_rules: ответ проверяется в FORWARD после обратного NAT.
+    // R2O _r2o_ppe_rules: ответ проверяется в FORWARD после обратного NAT.
     // Длинное окно остаётся только у HTTP-запросов, до перехода в NFQUEUE.
     for chain in ["PREROUTING", "FORWARD"] {
         emit(

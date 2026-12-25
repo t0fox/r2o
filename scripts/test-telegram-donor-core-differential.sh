@@ -1,6 +1,6 @@
 #!/bin/sh
 # Telegram core taken from z2kOW: source-level parity of retry/cooldown/policy
-# functions and the donor test suite. C11 D2O is not the Telegram source.
+# functions and the donor test suite. C11 R2O is not the Telegram source.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)

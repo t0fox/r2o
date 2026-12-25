@@ -45,7 +45,7 @@ pub fn build_tcp_packet(input: &[u8], emission: &Emission, out: &mut [u8]) -> Op
 
 /// Собрать TCP-посылку с номером в пачке плана.
 ///
-/// C `d2k_session_packet` перед каждой посылкой профиля
+/// C `r2o_session_packet` перед каждой посылкой профиля
 /// `tcp-template-v1` присваивает `c.ip_id = ip.ip_id + i`, где `i` — номер
 /// посылки в массиве `acts.v` (`session.c:2524-2530`). Поэтому несколько
 /// посылок одной пачки несут разные IP ID; сборка без номера повторила бы
@@ -100,7 +100,7 @@ pub fn build_tcp_packet_at(
         if emission.poison & POISON_TS_UP != 0
             && let Some(offset) = timestamp_at
         {
-            // D2O `wire.c` переносит весь 10-байтовый TS option в начало,
+            // R2O `wire.c` переносит весь 10-байтовый TS option в начало,
             // не меняя длину блока опций и data offset.
             options[..offset + 10].rotate_right(10);
         }
@@ -388,7 +388,7 @@ pub fn build_udp_fragments_with_capacity(
     whole_emission.ipfrag = 0;
     let whole_len = build_udp_packet(input, &whole_emission, &mut whole_packet)?;
     whole_packet.truncate(whole_len);
-    // C `d2k_udpfrag_build_ex` (`core/ipfrag.c:52-74`) получает TOS явно:
+    // C `r2o_udpfrag_build_ex` (`core/ipfrag.c:52-74`) получает TOS явно:
     // `session.c:1499` передаёт `pkt[1]` исходного пакета. Обычная сборка
     // UDP (`wire_udp.c:130`) пишет TOS=0, но фрагментный путь сохраняет
     // исходный DSCP/ECN. Заголовок надо пересчитать после правки байта.

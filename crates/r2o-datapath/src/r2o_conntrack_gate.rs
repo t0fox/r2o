@@ -268,7 +268,7 @@ impl R2oConntrackGate {
         first_packet: bool,
         tcp_syn_ack_seen: bool,
     ) -> bool {
-        // D2O проверяет conntrack только для пакета с выбранным планом.
+        // R2O проверяет conntrack только для пакета с выбранным планом.
         if !has_plan {
             return true;
         }
@@ -1026,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn отсутствие_таблицы_conntrack_кэшируется_как_в_d2o() {
+    fn отсутствие_таблицы_conntrack_кэшируется_как_в_r2o() {
         let mut gate = R2oConntrackGate::with_capacity(4);
         assert_eq!(
             gate.confirm(tuple(17), false, false, Instant::now(), &mut |_| {
@@ -1036,7 +1036,7 @@ mod tests {
         );
         assert_eq!(
             gate.confirm(tuple(17), false, false, Instant::now(), &mut |_| {
-                panic!("кэшированное состояние d2o не перечитывается")
+                panic!("кэшированное состояние r2o не перечитывается")
             }),
             Confirmation::NoConntrackTable
         );

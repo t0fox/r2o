@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Проверки DNS-обмена для DoH, DoT, DoQ и DoH3.
 //!
 //! DNS-запрос — публичный `example.com A`, без имени клиента. DoT/DoQ
@@ -1087,7 +1085,7 @@ fn trusted_dns_tls_config(
     } else {
         &[&rustls::version::TLS13, &rustls::version::TLS12][..]
     };
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider();
     let algorithms = provider.signature_verification_algorithms;
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions)
@@ -1743,7 +1741,7 @@ fn trusted_quic_dns_endpoint(
     alpn: &[u8],
     roots: Arc<RootCertStore>,
 ) -> Result<quinn::Endpoint, String> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| format!("TLS config: {error}"))?
@@ -2440,10 +2438,14 @@ mod tests {
         let private_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.serialize_private_key_der()),
         );
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate_der.clone()], private_key)
+        .unwrap();
         (config, certificate_der)
     }
 
@@ -2458,7 +2460,7 @@ mod tests {
         let pin = Sha256::digest(cert.tbs_certificate.subject_pki.raw).into();
         let verifier = DnsSpkiVerifier::new(
             pin,
-            rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            crate::ring_provider().signature_verification_algorithms,
         );
         let check = |name, seconds| {
             let name = ServerName::try_from(name).unwrap();

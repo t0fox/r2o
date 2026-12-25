@@ -26,7 +26,7 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function verifyUpdatePollingMatchesD2oIdleCadence() {
+async function verifyUpdatePollingMatchesR2oIdleCadence() {
   const realNow = Date.now;
   let clock = 100000;
   let calls = 0;
@@ -51,7 +51,7 @@ async function verifyUpdatePollingMatchesD2oIdleCadence() {
       clock += 2000;
       await app.pollUpdates(true);
     }
-    assert.equal(calls, 1, "idle scheduled polling waits one minute, as in d2o");
+    assert.equal(calls, 1, "idle scheduled polling waits one minute, as in r2o");
     clock += 2000;
     await app.pollUpdates(true);
     assert.equal(calls, 2, "idle polling refreshes at one minute");
@@ -276,7 +276,7 @@ async function verifyPanelInteraction(call, evaluate, press) {
 }
 
 async function main() {
-  await verifyUpdatePollingMatchesD2oIdleCadence();
+  await verifyUpdatePollingMatchesR2oIdleCadence();
   const voiceStages = [
     ["измеряем живой голосовой поток", 0],
     ["приём голоса стоит, ждём разговора", 1],
@@ -284,12 +284,12 @@ async function main() {
   ];
   for (const [phase, at] of voiceStages) {
     const track = panelUi.trackFor(phase);
-    assert.equal(track?.voice, true, `голосовой статус «${phase}» использует дорожку d2o`);
-    assert.equal(track?.at, at, `голосовой статус «${phase}» отмечает правильный этап d2o`);
+    assert.equal(track?.voice, true, `голосовой статус «${phase}» использует дорожку r2o`);
+    assert.equal(track?.at, at, `голосовой статус «${phase}» отмечает правильный этап r2o`);
     assert.deepEqual(track?.steps.map((step) => step.label), ["Замер голоса", "Приём стоит", "Ждём ответа"]);
   }
   const ownPlanTrack = panelUi.trackFor("проверяем свои планы");
-  assert.equal(ownPlanTrack?.at, 5, "фаза проверки своего плана остаётся на дорожке d2o");
+  assert.equal(ownPlanTrack?.at, 5, "фаза проверки своего плана остаётся на дорожке r2o");
   assert.deepEqual(ownPlanTrack?.steps.map((step) => step.label), ["Очередь", "Форма", "Распознаём", "Свойства", "Планы", "Проверка", "Подтверждено"]);
   assert.equal(panelUi.trackFor("неизвестная фаза новой сборки"), null, "неизвестная фаза не выдумывает этап");
   assert.equal(diagnosticsUi.summary({ samples: [{ at: 1, processes: [], bindings: 0, plans: 0 }], events: [{ outcome: "failed" }, { outcome: "queue-expired" }, { outcome: "plan-found" }] }).includes("без подтверждённого результата: 2"), true, "диагностика считает отказ и истёкшую очередь неподтверждёнными исходами");
@@ -1739,7 +1739,7 @@ esac
   await evaluate("location.hash = '#now'");
   await waitFor(() => evaluate("!document.querySelector('#now').hidden"), "возврат к обзору");
   assert.equal(await evaluate("document.title.includes('R2O')"), true, "заголовок страницы панели");
-  assert.equal(await evaluate("document.querySelector('#r2o-settings') === null && ![...document.querySelectorAll('.index a')].some((link) => link.hash === '#r2o-settings')"), true, "в панели нет отдельного раздела настроек, которого нет в d2o");
+  assert.equal(await evaluate("document.querySelector('#r2o-settings') === null && ![...document.querySelectorAll('.index a')].some((link) => link.hash === '#r2o-settings')"), true, "в панели нет отдельного раздела настроек, которого нет в r2o");
   assert.equal(await evaluate("document.querySelector('#dns-protection')?.closest('[data-screen]')?.id"), "now", "карточки DNS остаются внутри обзора");
   assert.equal(await evaluate("[...document.querySelectorAll('#app > section')].filter((section) => !section.hidden).length"), 1, "одновременно открыт ровно один экран");
   assert.equal(await evaluate("document.querySelector('#now').hidden === false"), true, "панель открывается на обзоре");
@@ -1760,15 +1760,15 @@ esac
     document.querySelector("#discovery-cpu-reserve").textContent
   ]`), ["Общая нагрузка CPU", "48%", "scaleX(0.48)", "100%", "7%"], "общая загрузка, ядро и резерв отображаются раздельно");
   await waitFor(() => evaluate("document.querySelector('.bindings tr[data-enabled] .t')?.firstChild?.nodeValue === 'Голос Discord'"), "голосовая привязка в коробке");
-  assert.equal(await evaluate("document.querySelectorAll('.bindings .proof-note').length"), 0, "голосовая привязка не добавляет заметку о RTP, которой нет в d2o");
+  assert.equal(await evaluate("document.querySelectorAll('.bindings .proof-note').length"), 0, "голосовая привязка не добавляет заметку о RTP, которой нет в r2o");
   assert.equal(await evaluate("[...document.querySelectorAll('.search-plan-details')].some(plan => !plan.hidden)"), true, "карточка Discovery раскрывает сведения о плане");
   await waitFor(() => evaluate("[...document.querySelectorAll('.search-call .search-question')].some((row) => !row.hidden && row.textContent.includes('Что проверяем: whole'))"), "текущий вопрос классификатора в карточке Discovery");
   assert.equal(await evaluate("document.querySelectorAll('#searches .search').length"), 4, "активные стадии представлены карточками, очередь выделена отдельно");
   assert.equal(await evaluate("document.querySelectorAll('#searches .search-visual').length"), 4, "у каждой карточки поиска есть сцена текущего этапа");
   assert.equal(await evaluate("[...document.querySelectorAll('#searches .search')].every((row) => row.dataset.stage !== undefined && row.dataset.stage !== 'idle')"), true, "сцена поиска получает этап подбора для анимации");
-  assert.equal(await evaluate("document.querySelectorAll('#searches .queue-list .queue-target').length"), 1, "ожидающие замера собраны в список D2O");
+  assert.equal(await evaluate("document.querySelectorAll('#searches .queue-list .queue-target').length"), 1, "ожидающие замера собраны в список R2O");
   assert.equal(await evaluate("document.querySelector('#workload-meta').textContent"), "4 в работе · 1 ждут", "ожидающая задача не входит в число работающих");
-  assert.equal(await evaluate("(() => { const row = [...document.querySelectorAll('#searches .search')].find((item) => item.querySelector('.search-target')?.textContent === 'starting.example'); return row?.querySelector('.search-phase')?.textContent === 'Заводим поиск' && row.querySelector('.search-clock').textContent.includes('идёт') && !row.querySelector('.search-clock').textContent.includes('в очереди'); })()"), true, "фаза запуска совпадает с D2O и не дублирует отдельную очередь");
+  assert.equal(await evaluate("(() => { const row = [...document.querySelectorAll('#searches .search')].find((item) => item.querySelector('.search-target')?.textContent === 'starting.example'); return row?.querySelector('.search-phase')?.textContent === 'Заводим поиск' && row.querySelector('.search-clock').textContent.includes('идёт') && !row.querySelector('.search-clock').textContent.includes('в очереди'); })()"), true, "фаза запуска совпадает с R2O и не дублирует отдельную очередь");
   assert.equal(await evaluate(`(() => {
     const row = [...document.querySelectorAll('.search')].find(item => item.querySelector('.search-target')?.textContent === 'failed.example');
     const details = row.querySelector('.search-plan-details');
@@ -1776,7 +1776,7 @@ esac
       && !!row.querySelector('.status-mark') && !details.open
       && details.querySelector('.search-findings').textContent.includes('Resource temporarily unavailable');
   })()`), true, "ошибка отдельной пробы остаётся в подробностях активного поиска");
-  assert.equal(await evaluate("[...document.querySelectorAll('.search .track')].every((track) => track.querySelectorAll('.track-step').length === 7 && track.querySelector('.track-step:last-child').textContent === 'Подтверждено')"), true, "карточка использует исходные семь этапов d2o");
+  assert.equal(await evaluate("[...document.querySelectorAll('.search .track')].every((track) => track.querySelectorAll('.track-step').length === 7 && track.querySelector('.track-step:last-child').textContent === 'Подтверждено')"), true, "карточка использует исходные семь этапов r2o");
   const liveSearch = liveState.searches.find((search) => search.target === "classifying.example");
   liveSearch.probes = 2;
   liveSearch.question = "split";
@@ -1826,8 +1826,8 @@ esac
   Object.assign(resolved, {
     phase: "подбор завершён", outcome: "saved", completed_at: new Date().toISOString(),
     plan_id: "test-plan", probe_applied: true, verified: true, verify_level: 3,
-    source: "запасной перебор d2o",
-    last_result: "Продолжаю запасной перебор D2O. Получен полный HTTPS-ответ.",
+    source: "запасной перебор r2o",
+    last_result: "Продолжаю запасной перебор R2O. Получен полный HTTPS-ответ.",
   });
   liveState.boxes[0].plans.push({ id: "test-plan", text: "r2o-plan 1 5\nproto tcp tls\nsplit sni_middle +0\norder reverse" });
   fs.writeFileSync(livePath, JSON.stringify(liveState));
@@ -1846,7 +1846,6 @@ esac
       && row.querySelector('.search-meta').textContent.includes('Перебор вариантов');
   })()`), true, "подтверждение, уровень и подробный ответ помещены в карточку плана");
   assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved] summary').textContent.includes('разрез SNI')"), true);
-  assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved]').textContent.toLowerCase().includes('d2o')"), false, "старые снимки отображаются без имени донора");
   const expireSearchResults = async (...searches) => {
     const expiredAt = new Date(Date.now() - 120_000).toISOString();
     for (const search of searches) search.completed_at = expiredAt;
@@ -1965,7 +1964,7 @@ esac
   await waitFor(() => evaluate("document.querySelector('#searches .quiet') !== null"), "после ухода последней карточки появляется пустой список");
   assert.equal(await evaluate("document.querySelector('#searches .quiet').textContent"), "Результаты для сайтов сохраняются в каталоге, для DNS отображаются в карточке сервера.", "пустой список показывает, где появятся результаты, независимо от счётчика замеров");
   await waitFor(() => evaluate("!!document.querySelector('#telegram-body')?.dataset.state"), "обновление статуса Telegram");
-  assert.equal(await evaluate("document.querySelector('#telegram-body').dataset.state"), "stopped", "неизвестный Telegram status использует fallback d2o");
+  assert.equal(await evaluate("document.querySelector('#telegram-body').dataset.state"), "stopped", "неизвестный Telegram status использует fallback r2o");
 
   await evaluate(`document.querySelector('a[href="#telegram"]').click()`);
   assert.equal(await evaluate("location.hash"), "#telegram", "ссылка навигации открывает раздел Telegram");

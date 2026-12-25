@@ -387,9 +387,7 @@ def main() -> int:
             "shape": 5,
         }
     )
-    seed_bytes = json.dumps(catalog, ensure_ascii=False).encode("utf-8").replace(
-        b"d2k-plan ", b"r2o-plan "
-    )
+    seed_bytes = json.dumps(catalog, ensure_ascii=False).encode("utf-8")
     entries = [
         ("etc/r2o-test", b"", stat.S_IFDIR | 0o755),
         ("etc/r2o-test/releases", b"", stat.S_IFDIR | 0o755),

@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::time::Instant;
 
 const R2O_LATE_RX_CACHE_CAPACITY: usize = 128;
-/// Точный flow-ключ живёт минуту: именно столько D2O считает поздний RST
+/// Точный flow-ключ живёт минуту: именно столько R2O считает поздний RST
 /// связанным с исходным ClientHello.
 const R2O_LATE_RX_EXACT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const R2O_VOICE_RESET_HISTORY_CAPACITY: usize = 16;

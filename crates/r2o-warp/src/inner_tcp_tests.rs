@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::{HOST, Probe, parse_trace, probe_addresses};
 use crate::{MTU, Protocol, masque, transport};
 use bytes::Bytes;
@@ -263,7 +262,7 @@ fn connect_fixture(
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(crate::ring_provider())
 }
 
 fn server_config(

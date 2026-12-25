@@ -34,7 +34,7 @@ enum SystemDnsLookup {
     Failed,
 }
 
-/// Один DoH endpoint D2O `route_dns.c` (порядок и транспорт важны).
+/// Один DoH endpoint R2O `route_dns.c` (порядок и транспорт важны).
 struct DohEndpoint {
     host: &'static str,
     ip: &'static str,

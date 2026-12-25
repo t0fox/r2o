@@ -8,7 +8,7 @@ use tokio_tungstenite::accept_hdr_async;
 use super::*;
 
 fn install_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider().install_default();
 }
 
 fn test_certificate(domain: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
@@ -124,10 +124,14 @@ async fn sni_override_presents_fronted_sni_but_keeps_real_host() {
         let start = acceptor.as_mut().await.unwrap();
         *server_sni.lock().unwrap() = start.client_hello().server_name().map(str::to_string);
 
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
         let tls_stream = start.into_stream(Arc::new(config)).await.unwrap();
 
         accept_hdr_async(
@@ -182,10 +186,14 @@ async fn no_sni_override_uses_domain_for_both_and_verifies_the_certificate() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         // Ожидается, что клиент прервет работу во время рукопожатия TLS, поскольку он не доверяет
         // этому самозаверяющему сертификату, поэтому принятие здесь может законно завершиться
@@ -256,10 +264,13 @@ async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
     let domain = "resumption.example.test";
     let (cert, key) = test_certificate(domain);
 
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key)
-        .unwrap();
+    let mut server_config =
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
     // Раздайте билет, чтобы клиенту было с чем продолжить.
     server_config.send_tls13_tickets = 1;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
@@ -282,7 +293,9 @@ async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let config = Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );

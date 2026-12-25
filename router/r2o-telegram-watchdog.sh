@@ -60,15 +60,9 @@ telegram_configured() {
 
 health_is_fresh() {
     heartbeat_file=$HEALTH
-    if [ "$heartbeat_file" = "$RUNTIME/d2ktg.health" ] && [ -r "$RUNTIME/r2o-telegram.health" ]; then
-        heartbeat_file=$RUNTIME/r2o-telegram.health
-    fi
-    if [ ! -r "$heartbeat_file" ] && [ -z "${TG_WATCHDOG_HEALTH:-}" ]; then
-        heartbeat_file=$RUNTIME/d2ktg.health
-    fi
     [ -r "$heartbeat_file" ] || return 1
     IFS=' ' read -r magic pid start_ticks heartbeat_ms boot_id _release_id wire _peer _connected ready _external < "$heartbeat_file" || return 1
-    [ "$magic" = D2KH1 ] && [ "$ready" = 1 ] || return 1
+    [ "$magic" = R2OH1 ] && [ "$ready" = 1 ] || return 1
     is_uint "$pid" && [ "$pid" -gt 1 ] || return 1
     is_uint "$start_ticks" && is_uint "$heartbeat_ms" || return 1
     is_uint "$wire" || return 1

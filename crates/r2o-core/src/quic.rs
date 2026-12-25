@@ -89,7 +89,7 @@ pub fn r2o_quic_data_judge_complete(
     R2oQuicDataVerdict::NotRun
 }
 
-/// С `d2k_quic_arm_data_judge` (`core/include/d2k_quicprobe.h:454-461`):
+/// С `r2o_quic_arm_data_judge` (`core/include/r2o_quicprobe.h:454-461`):
 /// без рукопожатия — NO_HANDSHAKE; нет кода или 451 — CUT; полный ответ или
 /// порог байт — PASS; иначе CUT.
 pub fn r2o_quic_arm_data_judge(
@@ -901,7 +901,7 @@ pub fn r2o_quic_hello_split(input: &[u8], sni: &str) -> Option<(Vec<u8>, Vec<u8>
     Some((head, tail))
 }
 
-/// C `d2k_quic_hello_rename` (`core/quichello.c:312-321`) для одного Initial:
+/// C `r2o_quic_hello_rename` (`core/quichello.c:312-321`) для одного Initial:
 /// QSN не пересобирается; иначе ClientHello переименовывается (IPv4-литерал
 /// снимает SNI) и запечатывается новый Initial той же версии: SCID — из
 /// снимка, DCID — свежий, длина — max(снимок, 1200).
@@ -948,7 +948,7 @@ pub(crate) fn r2o_quic_initial_reseal_for_dcid(input: &[u8], new_dcid: &[u8]) ->
 /// Раскрыть Initial-датаграммы одного полёта в общий поток CRYPTO.
 /// Возвращает поток и карту заполненных байт; `None` — любая датаграмма
 /// не раскрылась или относится к другому полёту. C
-/// `d2k_quic_assembly_feed` в этом случае не меняет состояние сборки.
+/// `r2o_quic_assembly_feed` в этом случае не меняет состояние сборки.
 fn r2o_quic_initial_crypto_stream<const WORDS: usize>(
     datagrams: &[&[u8]],
     stream: &mut [u8],
@@ -1234,9 +1234,9 @@ pub fn r2o_quic_initial_client_hello_from_datagrams(datagrams: &[&[u8]]) -> Opti
 /// Имя SNI из ещё НЕ собранного целиком ClientHello (C `find_client_hello_sni`
 /// поверх непрерывного префикса CRYPTO, `core/quic.c:503-544`).
 ///
-/// C `d2k_quic_assembly_feed` отдаёт имя, как только расширение SNI целиком
+/// C `r2o_quic_assembly_feed` отдаёт имя, как только расширение SNI целиком
 /// попало в непрерывный префикс, даже если сообщение Handshake ещё не
-/// закончилось. `d2k_quic_assembly_complete` при этом остаётся ложным, и
+/// закончилось. `r2o_quic_assembly_complete` при этом остаётся ложным, и
 /// снимок полёта не снимается. Здесь тот же разбор границ: доступная длина —
 /// непрерывный префикс, заявленная длина Handshake и длина блока расширений
 /// проверяются отдельно.
@@ -2454,7 +2454,7 @@ mod tests {
         let mut output = [0_u8; 32];
         expand_label_ctx(&hkdf, b"test", b"abc", &mut output).unwrap();
         let hex: String = output.iter().map(|byte| format!("{byte:02x}")).collect();
-        // C-вектор `d2k_hkdf_expand_label_ctx(secret, "test", "abc", 32)`.
+        // C-вектор `r2o_hkdf_expand_label_ctx(secret, "test", "abc", 32)`.
         assert_eq!(
             hex,
             "3a98f0e3a8c36f2cfbaf82419723fee93c845279822030e77d977e5d73f0dbf1"
@@ -2619,7 +2619,7 @@ mod tests {
             original_hello
         );
         // C `prepare` для IPv4-литерала копирует сырой ClientHello без правок:
-        // `d2k_hello_sni` ждёт TLS-запись и на сыром приветствии не находит имя.
+        // `r2o_hello_sni` ждёт TLS-запись и на сыром приветствии не находит имя.
         let ip = super::r2o_quic_initial_rename_sni(RFC_9001_INITIAL, "203.0.113.7").unwrap();
         assert_eq!(
             super::r2o_quic_initial_client_hello_from_datagrams(&[ip.as_slice()]).unwrap(),
@@ -2679,7 +2679,7 @@ mod tests {
     #[test]
     fn sni_из_неполного_initial_собирается_как_c() {
         // Имя из первого Initial доступно, хотя
-        // `d2k_quic_assembly_complete` ещё ложно (второй Initial продолжает
+        // `r2o_quic_assembly_complete` ещё ложно (второй Initial продолжает
         // ClientHello).
         let first = include_bytes!("../../r2o-datapath/tests/fixtures/quic_v1_initial_first.bin");
         let second = include_bytes!("../../r2o-datapath/tests/fixtures/quic_v1_initial_second.bin");
@@ -2881,7 +2881,7 @@ mod tests {
     }
 
     #[test]
-    fn d2k_qw_retry_build_собирает_ровно_как_c() {
+    fn r2o_qw_retry_build_собирает_ровно_как_c() {
         let odcid = [0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87];
         let dcid = [0, 1, 2, 3, 4, 5, 6, 7];
         let scid = [8, 9, 10, 11];
@@ -3268,7 +3268,7 @@ mod tests {
         sealed
     }
 
-    /// C/Rust differential: C-стенд `d2k_qw_hdr_parse` генерирует длинные и
+    /// C/Rust differential: C-стенд `r2o_qw_hdr_parse` генерирует длинные и
     /// короткие заголовки и передаёт точные байты через файл; Rust разбирает
     /// те же байты production `r2o_qw_hdr_parse`.
     #[test]

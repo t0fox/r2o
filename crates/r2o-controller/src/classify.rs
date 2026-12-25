@@ -124,8 +124,8 @@ pub struct Trigger {
 impl Trigger {
     /// Собрать триггер из произвольных байт, заданных hex-строкой.
     ///
-    /// Это detect-триггер: C `d2k_trigger_raw_hex` (`detect/trigger.c:67-108`)
-    /// всегда ставит `D2K_ACCEPT_ANY`, даже если первый байт похож на запись
+    /// Это detect-триггер: C `r2o_trigger_raw_hex` (`detect/trigger.c:67-108`)
+    /// всегда ставит `R2O_ACCEPT_ANY`, даже если первый байт похож на запись
     /// рукопожатия TLS. Правило «0x16 → ServerHello» принадлежит другому
     /// компоненту — `looks_like_tls` в `core/verdict.c:33-35` — и здесь не
     /// применяется.
@@ -195,7 +195,7 @@ impl Trigger {
     }
 }
 
-/// Снимок аргумента `d2k_hello` крючка `d2k_detect_sched_tcp*`.
+/// Снимок аргумента `r2o_hello` крючка `r2o_detect_sched_tcp*`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct R2oBridgeHello<'a> {
     pub bytes: Option<&'a [u8]>,
@@ -226,7 +226,7 @@ pub struct R2oBridgeInput<'a> {
     pub client_tcp_has_timestamps: Option<bool>,
 }
 
-/// Результат `bridge_input`: заполненные `d2k_trigger`/`d2k_opts`/адрес.
+/// Результат `bridge_input`: заполненные `r2o_trigger`/`r2o_opts`/адрес.
 #[derive(Clone, Debug)]
 pub struct R2oBridgeProducts {
     pub trigger: Option<Trigger>,
@@ -272,7 +272,7 @@ pub fn r2o_trigger_offers_ts(options: &[u8]) -> bool {
 
 /// C Клон `bridge_input` снятого ClientHello с элементом управления SNI
 /// (`detect/bridge.c:215-235`). Возвращает (байты приманки, признак клона);
-/// `None` — приманка-клон не собралась, и `d2k_opts_decoy` берёт control.
+/// `None` — приманка-клон не собралась, и `r2o_opts_decoy` берёт control.
 pub(crate) fn select_bridge_decoy(
     trigger: &[u8],
     control: Option<&[u8]>,
@@ -300,10 +300,10 @@ pub(crate) fn select_bridge_decoy(
 }
 
 /// Production-эквивалент C `bridge_input` (`detect/bridge.c:116-255`):
-/// собрать `d2k_trigger`/`d2k_opts` из аргументов крючка планировщика.
+/// собрать `r2o_trigger`/`r2o_opts` из аргументов крючка планировщика.
 pub fn r2o_bridge_input(input: R2oBridgeInput<'_>) -> R2oBridgeProducts {
     // C `memset(optp, 0, ...)`: мост не подставляет умолчания сам, это
-    // делает `d2k_opts_defaults` в начале прогона.
+    // делает `r2o_opts_defaults` в начале прогона.
     let mut options = ClassifyOptions::default();
     options.repeats = 0;
     options.timeout = Duration::ZERO;
@@ -519,7 +519,7 @@ pub fn note_props_miss(properties: &mut DpiProps, poison: &Poison) {
 }
 
 impl Poison {
-    /// Сравнить гипотезы как C `d2k_poison_same`: имя игнорируется, а ноль и
+    /// Сравнить гипотезы как C `r2o_poison_same`: имя игнорируется, а ноль и
     /// один повтор считаются одинаковым числом передач.
     pub fn same_hypothesis(&self, other: &Self) -> bool {
         poison_same(self, other)
@@ -693,7 +693,7 @@ pub fn poisons() -> &'static [Poison] {
     POISONS.get_or_init(build_poisons)
 }
 
-/// Поле-в-поле проекция `d2k_arm` (`detect/poison.c:413-475`).
+/// Поле-в-поле проекция `r2o_arm` (`detect/poison.c:413-475`).
 ///
 /// Нужна там, где измеренную гипотезу передают сборщику плана отдельной
 /// структурой, а не пересчитывают поля заново. Имя в C-структуре — указатель
@@ -1322,13 +1322,13 @@ pub struct ClassifyOptions {
     pub long_gap: Duration,
     pub allow_loopback: bool,
     pub no_raw: bool,
-    /// Используйте семантику `d2k_classify_run` вместо основного отменяемого пути.
+    /// Используйте семантику `r2o_classify_run` вместо основного отменяемого пути.
     pub full_detect_semantics: bool,
     /// Подтвердите успешную очистку с помощью двух дополнительных датчиков.
     pub confirm_clear: bool,
     /// Остановить базовую серию после подтверждённых противоположных исходов.
     pub stop_on_mixed_baseline: bool,
-    /// Ограничьте чистую ядовую очистку одной гипотезой, как это делает D2O `--only`.
+    /// Ограничьте чистую ядовую очистку одной гипотезой, как это делает R2O `--only`.
     pub only_poison: Option<String>,
     /// Пропустите эти точные имена в свойствах, составлении и обычных проверках на яды.
     pub skip_poisons: Vec<String>,
@@ -1482,7 +1482,7 @@ impl Default for ClassifyOptions {
             allow_loopback: false,
             no_raw: false,
             // Production discovery наследует донорскую семантику
-            // `d2k_classify_run`; R2O-ответвление включается явно только там,
+            // `r2o_classify_run`; R2O-ответвление включается явно только там,
             // где оно нужно (CLI всё равно задаёт оба поля).
             full_detect_semantics: true,
             confirm_clear: false,
@@ -1538,8 +1538,8 @@ pub enum Verdict {
     LocalFailure,
 }
 
-/// C `map_verdict` (`detect/classify.c:95-112`): коды `D2K_DV_*` →
-/// `D2K_V_*`. POISONABLE намеренно сводится к OPAQUE: отдельный класс
+/// C `map_verdict` (`detect/classify.c:95-112`): коды `R2O_DV_*` →
+/// `R2O_V_*`. POISONABLE намеренно сводится к OPAQUE: отдельный класс
 /// `Verdict::Poisonable` остаётся для внутренней классификации R2O.
 pub fn r2o_map_verdict(value: u8) -> Verdict {
     match value {
@@ -1576,7 +1576,7 @@ impl Verdict {
         }
     }
 
-    /// Код C `d2k_verdict` (`core/include/d2k_verdict.h:62-95`). У
+    /// Код C `r2o_verdict` (`core/include/r2o_verdict.h:62-95`). У
     /// `Poisonable` своего кода нет: detect-код 7 в планировщик не едет.
     pub const fn sched_code(self) -> u8 {
         match self {
@@ -1770,7 +1770,7 @@ fn stopped(options: &ClassifyOptions) -> bool {
             .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
 }
 
-/// Результат C `d2k_detect_sched_tcp_ack` (`detect/bridge.c:548-573`):
+/// Результат C `r2o_detect_sched_tcp_ack` (`detect/bridge.c:548-573`):
 /// код `-1/0/1` и число реально заданных соединений.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct R2oDetectAckResult {
@@ -1778,7 +1778,7 @@ pub struct R2oDetectAckResult {
     pub probes: usize,
 }
 
-/// Ядро C `d2k_detect_sched_tcp_ack`: до `repeats` вызовов пробы, `-1` на
+/// Ядро C `r2o_detect_sched_tcp_ack`: до `repeats` вызовов пробы, `-1` на
 /// отмене/локальной ошибке, `1` на первом подтверждении, `0` на тишине.
 /// Ошибка `Unsupported` не увеличивает `probes`, как C `-2`.
 pub fn r2o_detect_sched_tcp_ack_with<F>(
@@ -1830,7 +1830,7 @@ where
     result
 }
 
-/// Production-обёртка C `d2k_detect_sched_tcp_ack` над
+/// Production-обёртка C `r2o_detect_sched_tcp_ack` над
 /// `probe_neutral_ack`: те же коды и счётчик соединений.
 pub fn r2o_detect_sched_tcp_ack(
     ip: &str,
@@ -2800,7 +2800,7 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
         result.verdict = Verdict::Opaque;
         result.reason = if !result.raw_usable {
             if raw_available {
-                // С `d2k_classify_run` (`detect/classify.c:1374-1378`):
+                // С `r2o_classify_run` (`detect/classify.c:1374-1378`):
                 // провал самопроверки называется теми же словами и не
                 // выдаёт отрицательный вывод за измеренный.
                 "разрез не помогает, контроль проходит; сырые зонды НЕ РАБОТАЮТ (самопроверка не прошла) — про отравление вывода нет".into()
@@ -2916,7 +2916,7 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
     result.split_pos = Some(1);
     result.strategy = Some(strategy_for(1));
     // `pause_note` принадлежит core-дереву (`core/verdict.c:74-80`); detect
-    // `d2k_classify_run` (`detect/classify.c:1434-1437`) этой оговорки не
+    // `r2o_classify_run` (`detect/classify.c:1434-1437`) этой оговорки не
     // печатает. Выбор семантики определяется `full_detect_semantics`.
     result.reason = if options.full_detect_semantics {
         format!("префиксный матчер: сигнатура кончается на байте {hi}, разрез левее её ломает")
@@ -3126,7 +3126,7 @@ fn trace_questions(result: &ClassifyResult) -> Vec<QuestionTrace> {
 const NOTES_MAX: usize = 8;
 const NOTE_LEN: usize = 256;
 
-/// Не больше `D2K_NOTES_MAX` заметок, каждая усечена до 255
+/// Не больше `R2O_NOTES_MAX` заметок, каждая усечена до 255
 /// байт (в C — `vsnprintf` в `char[256]`).
 fn push_note(result: &mut ClassifyResult, text: String) {
     if result.notes.len() >= NOTES_MAX {
@@ -4487,7 +4487,7 @@ mod qtrace_tests {
 
     #[test]
     fn production_defaults_use_donor_classify_semantics() {
-        // C `d2k_classify_run` всегда идёт полным деревом и не добавляет
+        // C `r2o_classify_run` всегда идёт полным деревом и не добавляет
         // R2O-подтверждение whole; production discovery наследует default.
         let options = ClassifyOptions::default();
         assert!(options.full_detect_semantics);

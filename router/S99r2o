@@ -104,7 +104,7 @@ META_DNS_PID=$RUN/meta-dns-scheduler.pid
 # Пустой список перекрывает старое окружение, а прокси принимает только корректные домены.
 [ -n "${TG_CF_WORKER_DOMAIN:-}" ] || unset TG_CF_WORKER_DOMAIN
 # Явно пустой R2O_GATE отключает исключение из перехвата.
-R2O_GATE=${R2O_GATE-${D2K_GATE:-}}
+R2O_GATE=${R2O_GATE:-}
 R2O_RAW_DISCOVERY=${R2O_RAW_DISCOVERY:-1}
 export R2O_RAW_DISCOVERY
 # DNS-prewarm: первый SYN удерживается до HTTPS-проверки exact/sibling-плана.

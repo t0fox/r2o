@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 use super::*;
 
 fn install_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider().install_default();
 }
 
 fn test_certificate(domain: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
@@ -223,10 +222,14 @@ async fn tls_verification_rejects_self_signed_certificates() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         // Клиент должен прервать TLS-рукопожатие, поскольку не доверяет
         // самоподписанному сертификату. Поэтому accept может завершиться
@@ -257,7 +260,9 @@ async fn диагностическое_подключение_измеряет_
     install_rustls_provider();
     let (cert, key) = test_certificate("localhost");
     let server_config = Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap(),
@@ -265,7 +270,9 @@ async fn диагностическое_подключение_измеряет_
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let client_config = Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
@@ -372,10 +379,13 @@ async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
     let domain = "resumption.example.test";
     let (cert, key) = test_certificate(domain);
 
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key)
-        .unwrap();
+    let mut server_config =
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
     // Выдать билет, который клиент сможет использовать для возобновления.
     server_config.send_tls13_tickets = 1;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
@@ -398,7 +408,9 @@ async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let config = Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
@@ -598,7 +610,9 @@ async fn cf_proxy_splits_tls_sni_from_http_host() {
     install_rustls_provider();
     let (cert, key) = test_certificate("pool.example");
     let server_config = Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap(),
@@ -606,7 +620,9 @@ async fn cf_proxy_splits_tls_sni_from_http_host() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let client_config = Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
@@ -676,14 +692,14 @@ fn exact_worker_5222_sends_the_port_protocol_and_keeps_a_separate_route_key() {
     let path = target.path(3, true);
     for tls in [false, true] {
         let request = websocket_request("worker.example", &path, false, tls).unwrap();
-        assert_eq!(request.uri().path(), "/d2o/apiws/5222");
+        assert_eq!(request.uri().path(), "/r2o/apiws/5222");
         assert_eq!(
             request.uri().query(),
             Some("dst=2001:67c:4e8::1&dc=3&media=1")
         );
         assert_eq!(
             request.headers()["Sec-WebSocket-Protocol"],
-            "d2o-tcp-5222-v1"
+            "r2o-tcp-5222-v1"
         );
     }
     assert_ne!(

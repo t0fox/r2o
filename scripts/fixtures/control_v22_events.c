@@ -8,7 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "d2k_link.h"
+#include "r2o_link.h"
 
 static int hex_value(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -61,9 +61,9 @@ int main(int argc, char **argv) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 4;
         if (write_all(fds[1], wire, wire_len) != 0) return 5;
 
-        d2k_ev event;
+        r2o_ev event;
         char err[256] = {0};
-        int rc = d2k_link_next(fds[0], &event, 1000, err, sizeof err);
+        int rc = r2o_link_next(fds[0], &event, 1000, err, sizeof err);
         close(fds[0]);
         close(fds[1]);
         if (rc != 0) {
@@ -71,20 +71,20 @@ int main(int argc, char **argv) {
             return 6;
         }
         switch (event.kind) {
-        case D2K_EV_SUSPECT:
+        case R2O_EV_SUSPECT:
             printf("SUSPECT code=%u ttl=%u ref=%u tos=%u ipid=%u planned=%u shape=%u num=%u\n",
                    event.code, event.ttl, event.ref_ttl, event.tos, event.ipid,
                    event.planned, event.client_shape, event.num);
             break;
-        case D2K_EV_EXCHANGE:
+        case R2O_EV_EXCHANGE:
             printf("EXCHANGE first=%u seen=%u num=%u server_hello=%u planned=%u\n",
                    event.code, event.seen_types, event.num, event.server_hello,
                    event.planned);
             break;
-        case D2K_EV_CLIENT_TCP:
+        case R2O_EV_CLIENT_TCP:
             printf("CLIENT_TCP tcp_options_len=%zu\n", event.tcp_options_len);
             break;
-        case D2K_EV_SHAPE:
+        case R2O_EV_SHAPE:
             printf("SHAPE shape_len=%zu\n", event.shape_len);
             break;
         default:

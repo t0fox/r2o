@@ -354,7 +354,7 @@ pub fn r2o_measured_voice_arm_plan_text(r2o_arm: R2oVoiceArm) -> Result<String, 
     ))
 }
 
-/// C `verdict_word` (`core/d2kvoice.c:50-61`): русские подписи вердикта.
+/// C `verdict_word` (`core/r2ovoice.c:50-61`): русские подписи вердикта.
 pub const fn r2o_voice_verdict_word(r2o_verdict: R2oVoiceVerdict) -> &'static str {
     match r2o_verdict {
         R2oVoiceVerdict::Clear => "резать нечего",
@@ -576,7 +576,7 @@ where
             );
         }
     }
-    // C `say_reason`/`add_reason`: `char reason[D2K_REASON_MAX]` (384),
+    // C `say_reason`/`add_reason`: `char reason[R2O_REASON_MAX]` (384),
     // vsnprintf пишет не больше 383 байт. Хвост за пределом не появляется,
     // даже если это часть нашего суффикса.
     if r2o_result.reason.len() >= 384 {
@@ -894,7 +894,7 @@ fn r2o_ask_voice_with_arm_cancel(
             }
             if let Some(r2o_plan) = r2o_plan.as_ref() {
                 // C `send_one`: arm plan + STUN request одним
-                // `d2k_udp_plan_send`; отдельных копий arm и send(req) нет.
+                // `r2o_udp_plan_send`; отдельных копий arm и send(req) нет.
                 if r2o_core::udp_plan::r2o_udp_plan_send(
                     &r2o_socket,
                     r2o_plan,
@@ -1164,7 +1164,7 @@ fn r2o_voice_option_value<'a>(
         .ok_or_else(|| format!("{r2o_option} требует значение в UTF-8"))
 }
 
-/// C `split_hostport` (`core/d2kvoice.c:39-48`): последний `:`, непустой
+/// C `split_hostport` (`core/r2ovoice.c:39-48`): последний `:`, непустой
 /// хост, порт через `strtoul(...,10)` (хвост после цифр игнорируется),
 /// затем 1..65535.
 fn r2o_split_voice_hostport(r2o_value: &str) -> Option<(&str, u16)> {
@@ -1210,14 +1210,14 @@ fn r2o_split_voice_hostport(r2o_value: &str) -> Option<(&str, u16)> {
 fn r2o_parse_voice_address(r2o_value: &str) -> Result<SocketAddrV4, String> {
     let (r2o_host, r2o_port) =
         r2o_split_voice_hostport(r2o_value).ok_or("--addr должен быть в формате IPv4:ПОРТ")?;
-    // C после `split_hostport` зовёт `d2k_ip4_parse`, который принимает
+    // C после `split_hostport` зовёт `r2o_ip4_parse`, который принимает
     // ведущие нули октетов.
     let r2o_ip =
         r2o_core::addr::parse_ipv4_legacy(r2o_host).ok_or("--addr должен содержать IPv4-адрес")?;
     Ok(SocketAddrV4::new(r2o_ip, r2o_port))
 }
 
-/// C `strtoul(value, NULL, radix)` в объёме CLI d2kvoice: ведущие пробелы и
+/// C `strtoul(value, NULL, radix)` в объёме CLI r2ovoice: ведущие пробелы и
 /// `+`, затем только цифры выбранного основания; мусор/пусто — 0, хвост
 /// игнорируется, переполнение — `u32::MAX` (низшие 32 бита ULONG_MAX).
 fn r2o_voice_strtoul(r2o_value: &str, r2o_radix: u32) -> u32 {
@@ -1281,7 +1281,7 @@ mod tests {
         assert_eq!(super::r2o_split_voice_hostport("1.2.3.4:65536"), None);
         assert_eq!(super::r2o_split_voice_hostport("1.2.3.4:-1"), None);
 
-        // C после split зовёт d2k_ip4_parse: ведущие нули допустимы.
+        // C после split зовёт r2o_ip4_parse: ведущие нули допустимы.
         let address = super::r2o_parse_voice_address("010.0.0.1:443").unwrap();
         assert_eq!(
             address,
@@ -1291,8 +1291,8 @@ mod tests {
     }
 
     #[test]
-    fn voice_verdict_words_match_c_d2kvoice() {
-        // Все семь текстов C `verdict_word` (`core/d2kvoice.c:50-61`).
+    fn voice_verdict_words_match_c_r2ovoice() {
+        // Все семь текстов C `verdict_word` (`core/r2ovoice.c:50-61`).
         assert_eq!(
             r2o_voice_verdict_word(R2oVoiceVerdict::Clear),
             "резать нечего"
@@ -1552,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_и_mark_повторяют_strtoul_как_d2kvoice() {
+    fn wait_и_mark_повторяют_strtoul_как_r2ovoice() {
         let junk = r2o_parse_voice_options(&[
             OsString::from("--wait"),
             OsString::from("abc"),

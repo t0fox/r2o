@@ -21,7 +21,7 @@ const WORKER_CONFIG_MAX: usize = 1024 * 1024;
 const TELEGRAM_BODY_MAX: usize = 4096;
 const WORKER_MAX: usize = 8;
 const TELEGRAM_DIAGNOSTICS_MAX: usize = 256 * 1024;
-// D2O резервирует последний байт своего 131072-байтового буфера и требует отдельного чтения EOF.
+// R2O резервирует последний байт своего 131072-байтового буфера и требует отдельного чтения EOF.
 const TELEGRAM_STATS_MAX: usize = 131_071;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const LISTS_REFRESH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -261,7 +261,7 @@ impl Response {
         let mut parts = [IoSlice::new(&head), IoSlice::new(&self.body)];
         let mut remaining_parts = &mut parts[..];
 
-        // D2O `response_ex`: один абсолютный дедлайн на заголовки и тело,
+        // R2O `response_ex`: один абсолютный дедлайн на заголовки и тело,
         // включая повторные частичные записи.
         while !remaining_parts.is_empty() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -4146,7 +4146,7 @@ fn read_json_object(path: &Path, limit: usize) -> Option<Value> {
     value.is_object().then_some(value)
 }
 
-/// D2O `api_update` не разбирает `state/update.json`: он обрезает хвостовые
+/// R2O `api_update` не разбирает `state/update.json`: он обрезает хвостовые
 /// CR/LF и проверяет только первую `{` и последнюю `}`. Тело отдаётся
 /// байт-в-байт, поэтому порядок ключей и пробелы сохраняются.
 fn read_update_state_body(path: &Path) -> Option<Vec<u8>> {
@@ -6892,7 +6892,7 @@ pub fn parse_config(
         "LOG_EVERY",
         "FW_BACKEND",
         "R2O_RUNTIME_DIR",
-        "D2K_RUNTIME_DIR",
+        "R2O_RUNTIME_DIR",
         "PORTS",
         "CONNBYTES",
         "VOICE_PORTS",
@@ -6902,7 +6902,7 @@ pub fn parse_config(
         "DNS_DISCOVERY_ENDPOINTS",
         "AUTOUPDATE",
         "R2O_GATE",
-        "D2K_GATE",
+        "R2O_GATE",
         "TG_ENABLED",
         "TG_MTPROTO_ENABLED",
         "TG_MTPROTO_PORT",
@@ -6929,7 +6929,7 @@ pub fn parse_config(
         "R2O_EXCLUDE_RU",
         "R2O_IPV4_PREFERENCE",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
-        "D2K_PPE_DEOFFLOAD",
+        "R2O_PPE_DEOFFLOAD",
     ];
     let ignored = [
         "R2O_RCI_TOKEN_FILE",
@@ -6941,11 +6941,11 @@ pub fn parse_config(
         "STATS_SEC",
         "HEAL_EVERY",
         "R2O_RUNTIME_DIR",
-        "D2K_RUNTIME_DIR",
+        "R2O_RUNTIME_DIR",
         "DNS_DISCOVERY_ENDPOINTS",
         "AUTOUPDATE",
         "R2O_GATE",
-        "D2K_GATE",
+        "R2O_GATE",
         "TG_ENABLED",
         "TG_MTPROTO_ENABLED",
         "TG_MTPROTO_PORT",
@@ -6969,7 +6969,7 @@ pub fn parse_config(
         "R2O_EARLY_TCP_PREFLIGHT",
         "R2O_EXCLUDE_RU",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
-        "D2K_PPE_DEOFFLOAD",
+        "R2O_PPE_DEOFFLOAD",
     ];
     let sanitized;
     let bytes = if std::str::from_utf8(&raw).is_ok() {
@@ -7371,7 +7371,7 @@ fn strip_shell_value(raw: &str) -> Option<&str> {
                 .then_some(index)
         });
         let value = raw[..comment.unwrap_or(raw.len())].trim_matches([' ', '\t', '\r', '\n']);
-        // D2O `normalize_shell_value`: незакрытая кавычка в некавыченном
+        // R2O `normalize_shell_value`: незакрытая кавычка в некавыченном
         // значении — ошибка конфигурации, а не часть значения.
         if value
             .as_bytes()

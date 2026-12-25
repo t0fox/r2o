@@ -4,7 +4,7 @@ use r2o_telegram::limits::{
     runtime_memory_budget, soft_nofile_limit,
 };
 
-/// Векторы D2O `test_limits.c`.
+/// Векторы R2O `test_limits.c`.
 #[test]
 fn connection_budget_respects_file_descriptors() {
     assert_eq!(

@@ -346,8 +346,8 @@ fn normalized_family(family: u8) -> u8 {
 
 fn binding_budget_rank(budget: u8) -> u8 {
     match budget {
-        1 => 2, // D2K_CAT_BUDGET_PASSED
-        3 => 0, // D2K_CAT_BUDGET_CUT
+        1 => 2, // R2O_CAT_BUDGET_PASSED
+        3 => 0, // R2O_CAT_BUDGET_CUT
         _ => 1,
     }
 }
@@ -388,7 +388,7 @@ fn fixed_split_program(text: &str) -> Option<Vec<u8>> {
         }
         match line.split([' ', '\t']).next()? {
             "split" => has_split = true,
-            "r2o-plan" | "d2k-plan" | "id" | "proto" | "order" => {}
+            "r2o-plan" | "id" | "proto" | "order" => {}
             _ => return None,
         }
     }
@@ -1383,7 +1383,7 @@ impl DiscoveryTarget {
         let high_port = u16::from_be_bytes([event.key[35], event.key[36]]);
         let low_ip: [u8; 16] = event.key[1..17].try_into().ok()?;
         let high_ip: [u8; 16] = event.key[17..33].try_into().ok()?;
-        // Старые события без направления используют эвристику портов D2K.
+        // Старые события без направления используют эвристику портов R2O.
         let (address, port) = match event.tcp_client_is_low {
             Some(true) => (ip_from_flow_key(family, high_ip)?, high_port),
             Some(false) => (ip_from_flow_key(family, low_ip)?, low_port),
@@ -1953,7 +1953,7 @@ fn has_usable_binding_with_input(
 
 /// C `clear_binding_matches` (`core/sched.c:5253-5260`): привязка относится к
 /// прямому проходу этой цели. Ноль в транспорте/семействе — старое значение
-/// по умолчанию; форма сравнивается через `d2k_cat_shape_fits` (ноль с любой
+/// по умолчанию; форма сравнивается через `r2o_cat_shape_fits` (ноль с любой
 /// стороны — «не измерено»); MODERN не покрывает ECH в этой проверке.
 pub(crate) fn r2o_clear_binding_matches(
     kind: &str,
@@ -2377,7 +2377,7 @@ pub fn add_measured_binding_with_fingerprint_in_box_without_group(
     )
 }
 
-/// С `D2K_INPUT_CLIENT/PROFILE/TRANSFER` (`core/include/d2k_catalog.h:250-256`):
+/// С `R2O_INPUT_CLIENT/PROFILE/TRANSFER` (`core/include/r2o_catalog.h:250-256`):
 /// полнота входа, которой добыта привязка.
 pub const R2O_INPUT_CLIENT: u8 = 1;
 pub const R2O_INPUT_PROFILE: u8 = 2;
@@ -2434,7 +2434,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         .endpoint
         .parse()
         .map_err(|_| "discovery endpoint must be an IP socket address")?;
-    // C `bind_confirmed` принимает любой серверный порт: d2k охватывает весь
+    // C `bind_confirmed` принимает любой серверный порт: r2o охватывает весь
     // IP-трафик, а не только 443/80. Порт 80 для HTTP задаёт
     // `from_http_portal`, здесь проверяется лишь семейство и ненулевой порт.
     if endpoint.port() == 0 || endpoint.is_ipv4() != (target.family == 4) {
@@ -3086,7 +3086,7 @@ fn usable_runtime_plan(plan: &RuntimePlan, shape: u8) -> bool {
         && match shape {
             SHAPE_HTTP => plan.proto == r2o_core::plan::PROTO_HTTP,
             // ECH-предложение — тоже TLS 1.3 по TCP: C-оракул пишет привязку
-            // формой D2K_LINK_SHAPE_ECH_TCP и принимает те же TLS-планы.
+            // формой R2O_LINK_SHAPE_ECH_TCP и принимает те же TLS-планы.
             SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.proto == 1,
             _ if r2o_core::control::is_tcp_context_shape(shape) => plan.proto == 1,
             _ => false,
@@ -4107,9 +4107,9 @@ mod tests {
             );
         }
         for (rank, comment, header) in [
-            (3200, "r2o-plan", "d2k-plan"),
-            (3199, "d2k-plan", "r2o-plan"),
-            (8, "d2k-plan", "d2k-plan"),
+            (3200, "r2o-plan", "r2o-plan"),
+            (3199, "r2o-plan", "r2o-plan"),
+            (8, "r2o-plan", "r2o-plan"),
         ] {
             save_own_candidate(
                 &mut record,
@@ -4848,7 +4848,7 @@ mod tests {
 
     #[test]
     fn ech_предложение_сохраняет_подтверждённый_tls_план_формой_ech() {
-        // C-оракул: record_shape ECH-задачи — D2K_LINK_SHAPE_ECH_TCP,
+        // C-оракул: record_shape ECH-задачи — R2O_LINK_SHAPE_ECH_TCP,
         // bind_confirmed пишет привязку этой формой. Сохранение не должно
         // отвергать цель только за то, что клиент предложил ECH.
         let target = DiscoveryTarget {
@@ -5682,7 +5682,7 @@ mod tests {
 
     #[test]
     fn canonical_plan_comparison_matches_the_saved_form() {
-        let common = "d2k-plan 1 5\nid 0123456789ABCDEF0123456789abcdef\nproto tcp tls\n";
+        let common = "r2o-plan 1 5\nid 0123456789ABCDEF0123456789abcdef\nproto tcp tls\n";
         let cases = [
             common.to_string(),
             common.replace('\n', "\r\n"),
@@ -6484,7 +6484,7 @@ mod tests {
             ..Fingerprint::default()
         };
         let plain = "r2o-plan 1 10\nproto tcp tls\nsplit payload_start 3\n";
-        let alias = "# same split\nd2k-plan 1 10\nproto\ttcp tls\nsplit payload_start +3\n";
+        let alias = "# same split\nr2o-plan 1 10\nproto\ttcp tls\nsplit payload_start +3\n";
         let distinct = "r2o-plan 1 10\nproto tcp tls\nsplit payload_start 7\n";
         let make_box =
             |id: &str, text: &str, successes: i32, bindings: &[(u8, u8, i32)]| BoxRecord {

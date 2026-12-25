@@ -169,13 +169,11 @@ pub(super) fn telegram(
     pid: Option<u64>,
     ticks: Option<u64>,
 ) -> Value {
-    let Some(text) = bounded_text(&health_dir.join("r2o-telegram.health"), 512)
-        .or_else(|| bounded_text(&health_dir.join("d2ktg.health"), 512))
-    else {
+    let Some(text) = bounded_text(&health_dir.join("r2o-telegram.health"), 512) else {
         return Value::Null;
     };
     let mut fields = text.split_whitespace();
-    let (Some("D2KH1"), Some(heartbeat_pid), Some(start_ticks), Some(at_ms), Some(boot_id)) = (
+    let (Some("R2OH1"), Some(heartbeat_pid), Some(start_ticks), Some(at_ms), Some(boot_id)) = (
         fields.next(),
         fields.next(),
         fields.next(),

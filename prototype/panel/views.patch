@@ -12,7 +12,7 @@ index 08cd9f98..c0ab806e 100644
 +    return str(text).split(/\r?\n/).map(function (line) {
 +      var parts = line.trim().split(/\s+/), op = parts[0], a = parts[1], b = parts[2];
 +      switch (op) {
-+        case "": case "r2o-plan": case "d2k-plan": case "id": case "proto": case "wire": case "input": case "payload": return "";
++        case "": case "r2o-plan": case "r2o-plan": case "id": case "proto": case "wire": case "input": case "payload": return "";
 +        case "segment": return "Размер TCP-сегмента — " + a + " байт.";
 +        case "split": return a === "sni_middle" && Number(b) === 0 ? "Разделяет TLS-приветствие в середине имени сервера (SNI)." :
 +          "Разделяет данные относительно " + (anchors[a] || a) + " со смещением " + b + " байт.";

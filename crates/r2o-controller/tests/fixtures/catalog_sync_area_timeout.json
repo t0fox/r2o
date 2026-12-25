@@ -11,7 +11,7 @@
         {
           "id": "area-plan",
           "proto": "tls",
-          "text": "d2k-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n",
+          "text": "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n",
           "added": "2026-10-27T00:00:00Z",
           "successes": 1,
           "enabled": true

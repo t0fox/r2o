@@ -48,13 +48,13 @@ pub enum HoldOutcome {
         event: Box<HttpResponseEvent>,
         portal: Option<HttpPortalEvent>,
         redirect: Option<Vec<u8>>,
-        /// C `http80_log` (`d2kd.c:717-728`): данные строки «вставка
+        /// C `http80_log` (`r2od.c:717-728`): данные строки «вставка
         /// провайдера — 30x». Заполняется только для распознанной вставки.
         log: Option<Http80PortalLog>,
     },
 }
 
-/// Поля C `d2k_http80_res`, которые нужны только текстовой строке
+/// Поля C `r2o_http80_res`, которые нужны только текстовой строке
 /// `http80_log`: адрес сервера, портал, задержка ответа и RTT потока.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Http80PortalLog {
@@ -96,11 +96,11 @@ pub struct HoldOptions {
     pub observe_tls: bool,
     pub observe_http: bool,
     /// Владейте подходящими оригиналами, отличными от HTTP, через необработанный сокет,
-    /// соответствующий D2O.
+    /// соответствующий R2O.
     pub own_packets: bool,
 }
 
-/// Счётчики владения TCP-пакетами, соответствующие d2k_hold_stats в D2O.
+/// Счётчики владения TCP-пакетами, соответствующие r2o_hold_stats в R2O.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct R2oHoldStats {
     pub started: u64,
@@ -118,7 +118,7 @@ pub struct R2oHoldStats {
 }
 
 /// Снимок счётчиков
-/// HTTP/80, который C печатает в сводке (`d2kd.c:894-905`).
+/// HTTP/80, который C печатает в сводке (`r2od.c:894-905`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct R2oHttp80Stats {
     pub requests: u64,
@@ -244,7 +244,7 @@ pub struct HoldTable {
     http80: R2oHttp80Stats,
     owned_releases: Vec<Vec<u8>>,
     /// C `release_original`: отпущенные сегменты сначала наблюдаются
-    /// (`d2k_session_observe_tcp`), затем возвращаются на провод.
+    /// (`r2o_session_observe_tcp`), затем возвращаются на провод.
     observe_releases: Vec<Vec<u8>>,
     keep_record_originals: bool,
     record_originals: Vec<Vec<u8>>,
@@ -341,7 +341,7 @@ impl HoldTable {
     }
 
     /// C `release_original`: забрать отпущенные TCP-сегменты для
-    /// наблюдения без применения плана (`d2k_session_observe_tcp`).
+    /// наблюдения без применения плана (`r2o_session_observe_tcp`).
     pub fn r2o_take_observe_releases(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.observe_releases)
     }
@@ -371,7 +371,7 @@ impl HoldTable {
         }
     }
 
-    /// C `d2k_http80_delivered` с `accepted=0` (`http80.c:267-276`): замена
+    /// C `r2o_http80_delivered` с `accepted=0` (`http80.c:267-276`): замена
     /// не дошла, ответ помечается неизвестным (код 2), поток — DONE.
     pub fn r2o_http_delivery_rejected(&mut self, event: &mut HttpResponseEvent) -> bool {
         let Some(flow) = self
@@ -787,7 +787,7 @@ impl HoldTable {
             if flow.request_stream.header_done || tcp.sequence != flow.request_sequence {
                 self.http80.later = self.http80.later.saturating_add(1);
             }
-            // D2K d615bf6: повтор перед первым байтом фиксируется один раз.
+            // R2O d615bf6: повтор перед первым байтом фиксируется один раз.
             // Подтверждённый ответ по этому же запросу всё равно учитывается.
             if !flow.response_reported
                 && !flow.retry_reported

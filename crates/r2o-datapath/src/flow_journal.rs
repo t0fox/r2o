@@ -25,7 +25,7 @@ pub const R2O_JOURNAL_REFUSE_ROUTE: u8 = 7;
 const R2O_JOURNAL_WIRE_VERSION: u8 = 1;
 const R2O_JOURNAL_ENTRY_BODY_LEN: usize = 205;
 
-/// Тексты D2O `d2k_suspect_text`, байт-в-байт.
+/// Тексты R2O `r2o_suspect_text`, байт-в-байт.
 pub fn r2o_suspect_text(code: u8) -> &'static str {
     match code {
         1 => "сброс в ответ на приветствие",
@@ -42,7 +42,7 @@ pub fn r2o_suspect_text(code: u8) -> &'static str {
     }
 }
 
-/// Тексты D2O `d2k_refuse_text` и собственный код отказа R2O из-за маршрута.
+/// Тексты R2O `r2o_refuse_text` и собственный код отказа R2O из-за маршрута.
 pub fn r2o_refuse_text(code: u8) -> &'static str {
     match code {
         0 => "причина не названа",
@@ -83,7 +83,7 @@ pub enum R2oFlowJournalKind {
 }
 
 impl R2oFlowJournalKind {
-    /// Имена D2O `jrn_kind`; R2O-only виды сохраняют свои названия.
+    /// Имена R2O `jrn_kind`; R2O-only виды сохраняют свои названия.
     pub fn c_name(self) -> &'static str {
         match self {
             Self::Hello => "приветствие",
@@ -162,7 +162,7 @@ pub struct R2oFlowJournalEntry {
 
 impl R2oFlowJournalEntry {
     /// Запись в журнале →
-    /// один или несколько D2O-совместимых кадров. SHAPE/CLIENT_TCP требуют
+    /// один или несколько R2O-совместимых кадров. SHAPE/CLIENT_TCP требуют
     /// session-shape, которого в записи журнала нет, и здесь не выдаются.
     pub fn to_v22_frames(&self) -> Vec<(u16, Vec<u8>)> {
         let mut body = Vec::with_capacity(KEY_LEN + 64);
@@ -605,7 +605,7 @@ fn valid_journal_key(key: &[u8; KEY_LEN]) -> bool {
                 && key[21..33].iter().all(|byte| *byte == 0)))
 }
 
-/// Заметка по умолчанию, как в C `add_entry`/`d2k_journal_add_fate_bound`.
+/// Заметка по умолчанию, как в C `add_entry`/`r2o_journal_add_fate_bound`.
 fn default_journal_note(kind: R2oFlowJournalKind, code: u8) -> Option<&'static str> {
     use R2oFlowJournalKind::*;
     match kind {
@@ -763,10 +763,10 @@ impl R2oFlowJournal {
         execution_id: u64,
         binding: Option<BindingContext>,
     ) -> bool {
-        // C `d2k_journal_add_refused` пишет любой code (включая NONE) и не
+        // C `r2o_journal_add_refused` пишет любой code (включая NONE) и не
         // проверяет ни ключ, ни binding: отсев проба/NONE делает вызывающий
-        // `refuse_coded`, а не журнал. Форму C `d2k_ctlsrv_pump` берёт из
-        // потока (`d2k_session_client_shape`), поэтому она должна быть в
+        // `refuse_coded`, а не журнал. Форму C `r2o_ctlsrv_pump` берёт из
+        // потока (`r2o_session_client_shape`), поэтому она должна быть в
         // записи уже здесь.
         self.push(R2oFlowJournalEntry {
             at_ns,
@@ -1139,9 +1139,9 @@ mod journal_parity_tests {
         R2oFlowJournal, R2oFlowJournalEntry, R2oFlowJournalKind, r2o_refuse_text, r2o_suspect_text,
     };
 
-    /// Векторы сняты с production C `d2k_suspect_text`/`d2k_refuse_text`.
+    /// Векторы сняты с production C `r2o_suspect_text`/`r2o_refuse_text`.
     #[test]
-    fn journal_note_texts_match_d2o() {
+    fn journal_note_texts_match_r2o() {
         let suspects = [
             (1, "сброс в ответ на приветствие"),
             (2, "приветствие повторено"),

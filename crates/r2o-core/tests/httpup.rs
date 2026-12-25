@@ -321,7 +321,7 @@ fn returns_the_normalized_host_range_for_tcp_split_anchors() {
     assert_eq!(
         request_host_range(b"GET / HTTP/1.1\r\nHost: example.test\r\n"),
         Some(22..34),
-        "C d2k_http_request keeps a known Host on an incomplete header"
+        "C r2o_http_request keeps a known Host on an incomplete header"
     );
 }
 

@@ -73,7 +73,7 @@ fn normalize_into(name: &str, mut push: impl FnMut(u8) -> bool) -> Result<(), &'
     if label_len == 0 || previous == Some(b'-') {
         return Err("domain name contains an invalid final label");
     }
-    // C `d2k_domain_normalize` принимает односоставное нечисловое имя
+    // C `r2o_domain_normalize` принимает односоставное нечисловое имя
     // (`localhost`); ограничение на ≥2 метки относится только к base/member,
     // где нужен известный суффикс PSL.
     if !has_non_digit {
@@ -82,7 +82,7 @@ fn normalize_into(name: &str, mut push: impl FnMut(u8) -> bool) -> Result<(), &'
     Ok(())
 }
 
-/// Вернуть регистрируемый домен по точному алгоритму C `d2k_domain_base`:
+/// Вернуть регистрируемый домен по точному алгоритму C `r2o_domain_base`:
 /// самое длинное правило побеждает, exception снимает один уровень,
 /// wildcard `*.suffix` добавляет метку, неизвестный TLD — отказ.
 pub fn registrable_domain(name: &str) -> Option<String> {
@@ -130,7 +130,7 @@ pub fn registrable_domain_normalized(normalized: &str) -> Option<String> {
 }
 
 /// Проверить, совпадает ли `name` с суффиксом или является его поддоменом.
-/// C `SCHED_DECOY` (`core/sched.c:356`): имя-приманка D2K, не цель.
+/// C `SCHED_DECOY` (`core/sched.c:356`): имя-приманка R2O, не цель.
 pub const SCHED_DECOY: &str = "disk.rzd.ru";
 
 /// C `is_telegram_tunnel_domain` (`core/sched.c:8167-8178`): точное

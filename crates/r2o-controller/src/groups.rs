@@ -827,7 +827,7 @@ mod tests {
         }
     }
 
-    /// C/Rust differential-трасса `d2k_group_learn`/`d2k_group_restore`.
+    /// C/Rust differential-трасса `r2o_group_learn`/`r2o_group_restore`.
     /// Скрипт `scripts/test-groups-differential.sh` сравнивает файл с C-оракулом.
     #[test]
     fn groups_learn_restore_trace_matches_c() {

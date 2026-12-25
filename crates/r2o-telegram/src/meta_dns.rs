@@ -796,7 +796,7 @@ impl Ndm for SystemNdm {
 }
 
 /// Проверить наличие программы в PATH без запуска.
-/// `ndmc -c show version` нельзя использовать как probe: D2O не делает
+/// `ndmc -c show version` нельзя использовать как probe: R2O не делает
 /// такого вызова, а differential-тест сравнивает точную трассу команд.
 fn command_exists(program: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {

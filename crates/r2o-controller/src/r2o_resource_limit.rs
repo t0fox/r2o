@@ -28,7 +28,7 @@ const CPU_PPM: u64 = 1_000_000;
 const R2O_MEMORY_RESERVE_MIN_KB: u64 = 16 * 1024;
 const R2O_WORKER_STACK_KB: u64 = (R2O_DISCOVERY_WORKER_STACK_BYTES / 1024) as u64;
 // Оценка нового замера включает стек и временные выделения. В полевом
-// замере D2K один поток с сокетами занимал 1–2 МиБ (6178b33).
+// замере R2O один поток с сокетами занимал 1–2 МиБ (6178b33).
 const R2O_MEMORY_MEASUREMENT_ESTIMATE_KB: u64 = R2O_WORKER_STACK_KB + 1024;
 const R2O_CONNTRACK_LIMIT_PERCENT: u64 = 60;
 const R2O_LIMIT_LOG_STABLE_MS: u64 = 10_000;
@@ -3476,7 +3476,7 @@ mod tests {
                 continue;
             }
             let [case_name, expected, mode, count, entries @ ..] = fields.as_slice() else {
-                panic!("malformed d2o scheduler queue fixture: {line}");
+                panic!("malformed r2o scheduler queue fixture: {line}");
             };
             if *mode != "quic_yield" {
                 continue;
@@ -3508,14 +3508,14 @@ mod tests {
                 let [name, transport, _queued_event, _hot_event, _age, task_state] =
                     parts.as_slice()
                 else {
-                    panic!("malformed d2o scheduler queue task: {entry}");
+                    panic!("malformed r2o scheduler queue task: {entry}");
                 };
                 let transport = transport.parse::<u8>().unwrap();
                 let kind = match (*task_state, transport) {
                     ("parked", 17) => R2oMeasurementWaiterKind::QuicYield,
                     ("queued", 6) => R2oMeasurementWaiterKind::Tcp,
                     ("queued", 17) => R2oMeasurementWaiterKind::Other,
-                    _ => panic!("invalid d2o scheduler queue state: {entry}"),
+                    _ => panic!("invalid r2o scheduler queue state: {entry}"),
                 };
                 if kind == R2oMeasurementWaiterKind::QuicYield {
                     parked_names.push((*name, kind));
@@ -3753,7 +3753,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_aimd_shared_inputs_match_d2o() {
+    fn r2o_aimd_shared_inputs_match_r2o() {
         let mut output = Vec::new();
         for line in include_str!("../tests/fixtures/aimd.tsv").lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
@@ -3775,7 +3775,7 @@ mod tests {
                 expected_limiter,
             ] = fields.as_slice()
             else {
-                panic!("bad d2o AIMD fixture row: {line}");
+                panic!("bad r2o AIMD fixture row: {line}");
             };
             let parse = |value: &str| value.parse::<u64>().unwrap();
             let cpu_free = (*cpu_free != "-1").then(|| parse(cpu_free));
@@ -3812,7 +3812,7 @@ mod tests {
             assert_eq!(
                 actual,
                 format!("{name} {expected_limit} {expected_limiter}"),
-                "shared d2o AIMD fixture"
+                "shared r2o AIMD fixture"
             );
             output.push(actual);
         }

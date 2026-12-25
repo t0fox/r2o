@@ -1116,22 +1116,22 @@ fn main() {
     }
     if let Ok(path) = std::env::var("R2O_CLASSIFIER_JSON_FIXTURE") {
         let expected: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).expect("read D2O classifier JSON"))
-                .expect("parse D2O classifier JSON");
+            serde_json::from_slice(&std::fs::read(path).expect("read R2O classifier JSON"))
+                .expect("parse R2O classifier JSON");
         let (mut result, trigger_len) = run_json_case();
         result.target = expected["target"].as_str().unwrap().to_owned();
         result.duration = Duration::ZERO;
         let mut actual = classify_json::result_json_value(&result, trigger_len);
         assert!(actual["duration"].as_str().unwrap().ends_with("ms"));
         actual["duration"] = expected["duration"].clone();
-        assert_eq!(expected, actual, "R2O classifier JSON differs from D2O");
+        assert_eq!(expected, actual, "R2O classifier JSON differs from R2O");
         println!("JSON|match");
     }
 
     if let Ok(path) = std::env::var("R2O_CLASSIFIER_COMPOSE_JSON_FIXTURE") {
         let expected: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).expect("read D2O composed JSON"))
-                .expect("parse D2O composed JSON");
+            serde_json::from_slice(&std::fs::read(path).expect("read R2O composed JSON"))
+                .expect("parse R2O composed JSON");
         let (result, trigger_len) = run_composed_json_case();
         let actual = classify_json::result_json_value(&result, trigger_len);
         assert_eq!(result.verdict, classify::Verdict::Poisonable);

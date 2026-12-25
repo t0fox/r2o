@@ -245,8 +245,8 @@ else
     echo "r2o: выпуск $RELEASE_ID уже активен; восстанавливаю конфигурацию и интеграцию служб"
 fi
 
-DONOR_CONFIG=${R2O_DONOR_CONFIG:-/opt/d2k/config}
-if [ -f "$DONOR_CONFIG" ]; then
+DONOR_CONFIG=${R2O_DONOR_CONFIG:-}
+if [ -n "$DONOR_CONFIG" ] && [ -f "$DONOR_CONFIG" ]; then
     CONFIG_INIT_RESULT=$("$MANAGER" config-init --root "$ROOT" --defaults "$BUNDLE/router/config.default" \
         --donor-config "$DONOR_CONFIG"
     )
@@ -282,8 +282,11 @@ fi
 
 STATE_DIR=$(printf '%s\n' "$CONFIG_INIT_RESULT" | sed -n 's/.*"state_dir":"\([^"]*\)".*/\1/p')
 DONOR_STATE_DIR=$(printf '%s\n' "$CONFIG_INIT_RESULT" | sed -n 's/.*"donor_state_dir":"\([^"]*\)".*/\1/p')
-DONOR_STATE_DIR=${DONOR_STATE_DIR:-/opt/d2k/state}
-DONOR_CATALOG=${R2O_DONOR_CATALOG:-$DONOR_STATE_DIR/catalog.json}
+DONOR_STATE_DIR=${DONOR_STATE_DIR:-}
+DONOR_CATALOG=${R2O_DONOR_CATALOG:-}
+if [ -z "$DONOR_CATALOG" ] && [ -n "$DONOR_STATE_DIR" ]; then
+    DONOR_CATALOG=$DONOR_STATE_DIR/catalog.json
+fi
 if [ -n "${R2O_TARGET_CATALOG:-}" ]; then
     TARGET_CATALOG=$R2O_TARGET_CATALOG
 elif [ -n "$STATE_DIR" ]; then
@@ -291,7 +294,7 @@ elif [ -n "$STATE_DIR" ]; then
 else
     TARGET_CATALOG=
 fi
-if [ -n "$TARGET_CATALOG" ] && [ -f "$DONOR_CATALOG" ] && [ ! -e "$TARGET_CATALOG" ]; then
+if [ -n "$TARGET_CATALOG" ] && [ -n "$DONOR_CATALOG" ] && [ -f "$DONOR_CATALOG" ] && [ ! -e "$TARGET_CATALOG" ]; then
     if ! "$MANAGER" exec --root "$ROOT" --component r2o-controller -- \
         --import-donor-catalog "$DONOR_CATALOG" "$TARGET_CATALOG"; then
         echo "r2o: каталог донора не перенесён; исходный файл сохранён" >&2

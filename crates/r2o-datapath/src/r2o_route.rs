@@ -61,7 +61,7 @@ const R2O_LOOKUP_BUFFER: usize = 8192;
 const R2O_DUMP_ROUNDS: usize = 4096;
 const R2O_DUMP_BUFFER: usize = 32768;
 
-/// C `routes_refresh` (`d2kd.c:302-370`): состояние одной из четырёх частей.
+/// C `routes_refresh` (`r2od.c:302-370`): состояние одной из четырёх частей.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum R2oRoutePartStatus {
     /// Часть не прочитана; прежнее значение сохраняется.
@@ -85,7 +85,7 @@ pub struct R2oRouteRefreshStatus {
     /// 2 — маршрут без интерфейса (только проверка метки).
     pub v4_route: R2oRoutePartStatus,
     pub v6_route: R2oRoutePartStatus,
-    /// Первый текст ошибки, как C `d2k_routemark_load`.
+    /// Первый текст ошибки, как C `r2o_routemark_load`.
     pub first_error: Option<String>,
     /// Все четыре части (правила/маршруты v4/v6) упали.
     pub all_failed: bool,
@@ -100,7 +100,7 @@ pub enum R2oRoutesPart {
     RouteV6,
 }
 
-/// События C `routes_refresh`; текст с префиксом `d2kd:` формирует `main.rs`.
+/// События C `routes_refresh`; текст с префиксом `r2od:` формирует `main.rs`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum R2oRoutesChange {
     RefreshFailed {
@@ -228,7 +228,7 @@ impl R2oRoutesRefreshLog {
     }
 }
 
-/// C `describe_oifs` (`d2kd.c:282-294`): точный текст выхода сырой посылки.
+/// C `describe_oifs` (`r2od.c:282-294`): точный текст выхода сырой посылки.
 pub fn r2o_describe_oifs(oifs: &[u32], read: bool, cap: usize) -> String {
     if cap == 0 {
         return String::new();
@@ -263,7 +263,7 @@ fn r2o_interface_name(ifindex: u32) -> Option<String> {
     )
 }
 
-/// C-текст события `routes_refresh` без префикса `d2kd:`/`r2o-datapath:`.
+/// C-текст события `routes_refresh` без префикса `r2od:`/`r2o-datapath:`.
 ///
 /// `Changed` возвращает `None`: его строку собирает `r2o_routes_quiet_line`
 /// после `describe_oifs`/`r2o_describe_rules`.
@@ -509,7 +509,7 @@ impl R2oRouteGate {
     }
     /// Сохраняет успешно прочитанный набор правил конкретного семейства.
     ///
-    /// Возвращает C `d2k_routemark_set.changed`: изменились ли длина или
+    /// Возвращает C `r2o_routemark_set.changed`: изменились ли длина или
     /// тройки mark/mask/family. Отсутствие чтения (`None`) не считается
     /// изменением само по себе — как и в C, где `changed` сравнивает только
     /// `n` и содержимое.
@@ -540,7 +540,7 @@ impl R2oRouteGate {
 
     /// Задаёт устройства маршрута по умолчанию; `None` означает, что чтение неизвестно.
     ///
-    /// Возвращает C `d2k_routemark_set_oifs/clear_oifs.changed`: для `None`
+    /// Возвращает C `r2o_routemark_set_oifs/clear_oifs.changed`: для `None`
     /// это факт наличия прежнего чтения, для `Some` — отличие после
     /// дедупликации от прежнего списка.
     pub fn r2o_set_default_ifindices(
@@ -1189,7 +1189,7 @@ impl R2oRouteMonitor {
     ) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
-        // Как d2k_routemark_load: после ошибки закрываем сокет вместе с хвостом дампа.
+        // Как r2o_routemark_load: после ошибки закрываем сокет вместе с хвостом дампа.
         let fd = match self.request_socket.take() {
             Some(fd) => fd,
             None => Self::r2o_open_request_socket()?,
@@ -1563,7 +1563,7 @@ fn r2o_marked_route_lookup_request(family: R2oRouteFamily, sequence: u32, mark: 
     message
 }
 
-/// Найденное сверх `D2K_ROUTEMARK_MAX=32`
+/// Найденное сверх `R2O_ROUTEMARK_MAX=32`
 /// усекается, а не превращается в ошибку (`routemark.c:246-261`).
 fn r2o_rules_error_is_empty_success(code: i32) -> bool {
     [-libc::EAFNOSUPPORT, -libc::EOPNOTSUPP].contains(&code)
@@ -1929,7 +1929,7 @@ fn r2o_route_parse_multipath(
 
 fn r2o_route_add_ifindex(ifindices: &mut Vec<u32>, ifindex: u32) {
     // C `add_oif`: ноль пропускается, дубли не хранятся, а всё сверх
-    // D2K_ROUTEMARK_OIF_MAX отбрасывается (счётчик C растёт, но копируется
+    // R2O_ROUTEMARK_OIF_MAX отбрасывается (счётчик C растёт, но копируется
     // только 16 значений). Ошибкой это не считается.
     if ifindex != 0 && ifindices.len() < R2O_ROUTEMARK_OIF_MAX && !ifindices.contains(&ifindex) {
         ifindices.push(ifindex);

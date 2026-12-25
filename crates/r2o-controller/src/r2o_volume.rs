@@ -111,7 +111,7 @@ pub fn r2o_volume_rx_pair_agrees(
     }
 }
 
-/// Повтор в многослойном пути кандидатов использует поля тела в точности как d2o.
+/// Повтор в многослойном пути кандидатов использует поля тела в точности как r2o.
 pub fn r2o_volume_rx_layered_repeat_agrees(
     first: &R2oVolumeObservation,
     second: &R2oVolumeObservation,

@@ -212,9 +212,9 @@ fn autottl_requires_preceding_poison_and_last_repeat_wins() {
 }
 
 #[test]
-fn parses_legacy_d2kp_container_with_identical_body() {
-    let d2kp = include_bytes!("fixtures/d2kp_fake_before.tlv");
-    let parsed = Plan::parse_wire(d2kp).unwrap();
+fn parses_r2op_container_with_identical_body() {
+    let r2op = include_bytes!("fixtures/r2op_fake_before.tlv");
+    let parsed = Plan::parse_wire(r2op).unwrap();
     assert_eq!(parsed.schema, 1);
     assert_eq!(parsed.minexec, 1);
     assert_eq!(parsed.payloads.len(), 1);
@@ -227,22 +227,16 @@ fn parses_legacy_d2kp_container_with_identical_body() {
     assert_eq!(parsed.fakes[0].repeats, 2);
     assert_eq!(parsed.fakes[0].gap_us, 78_000);
 
-    let mut r2op = d2kp.to_vec();
-    r2op[..4].copy_from_slice(&PLAN_MAGIC);
-    assert_eq!(Plan::parse(&r2op).unwrap(), parsed);
+    assert_eq!(Plan::parse_wire(r2op).unwrap(), parsed);
 }
 
 #[test]
-fn converts_r2op_to_legacy_d2kp_and_back() {
-    let r2op = plan(1, 8, &[tlv(0x0103, &[0])]);
-    let d2kp = Plan::to_wire(&r2op, true).unwrap();
-    assert_eq!(&d2kp[..4], b"D2KP");
-    assert_eq!(
-        Plan::parse_wire(&d2kp).unwrap(),
-        Plan::parse(&r2op).unwrap()
-    );
-    assert_eq!(Plan::to_wire(&d2kp, false).unwrap(), r2op);
-    assert!(Plan::to_wire(b"not a plan", true).is_err());
+fn to_wire_accepts_current_container_and_rejects_other_magic() {
+    let bytes = plan(1, 8, &[tlv(0x0103, &[0])]);
+    assert_eq!(Plan::to_wire(&bytes).unwrap(), bytes);
+    let mut foreign = bytes.clone();
+    foreign[..4].copy_from_slice(b"NOPE");
+    assert!(Plan::to_wire(&foreign).is_err());
 }
 
 fn tlv(kind: u16, value: &[u8]) -> Vec<u8> {

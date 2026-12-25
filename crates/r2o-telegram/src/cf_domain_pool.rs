@@ -15,8 +15,8 @@ use crate::default_domains::{
 };
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
-/// C `D2K-CF-DOMAINS 1` и `TG_CF_CACHE_FILE_MAX`.
-const CACHE_HEADER: &str = "D2K-CF-DOMAINS 1\n";
+/// C `R2O-CF-DOMAINS 1` и `TG_CF_CACHE_FILE_MAX`.
+const CACHE_HEADER: &str = "R2O-CF-DOMAINS 1\n";
 const CACHE_MAX_BYTES: usize = 64 * 254 + 128;
 /// Предел как в C `TG_CF_REMOTE_MAX`.
 const REMOTE_MAX: usize = 32;

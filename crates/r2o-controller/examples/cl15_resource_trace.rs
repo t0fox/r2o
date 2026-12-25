@@ -1,4 +1,4 @@
-//! CL15: трассировка ржавчины d2k_resource_* (подсказки HTML/CSS).
+//! CL15: трассировка ржавчины r2o_resource_* (подсказки HTML/CSS).
 
 use r2o_controller::r2o_resource::R2oResourceScan;
 

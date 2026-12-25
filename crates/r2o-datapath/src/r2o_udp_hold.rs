@@ -420,7 +420,7 @@ impl R2oUdpDeferredVerdicts {
         first_error.map_or(Ok(released), Err)
     }
 
-    /// Забрать только созревшие ID — C `d2k_udp_path_expire(..., 0)`.
+    /// Забрать только созревшие ID — C `r2o_udp_path_expire(..., 0)`.
     pub fn r2o_take_due_accept(&mut self, now: Instant) -> Vec<u32> {
         let mut ids = Vec::new();
         for slot in &mut self.slots {
@@ -821,7 +821,7 @@ impl R2oUdpDeferredResends {
         stats
     }
 
-    /// Забрать только созревшие ID — C `d2k_udp_path_expire(..., 0)`.
+    /// Забрать только созревшие ID — C `r2o_udp_path_expire(..., 0)`.
     pub fn r2o_take_due_accept(&mut self, now: Instant) -> Vec<u32> {
         self.slots
             .iter_mut()

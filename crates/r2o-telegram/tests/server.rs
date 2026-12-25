@@ -49,7 +49,7 @@ async fn writes_health_file_before_listener_is_ready() {
     let line = std::fs::read_to_string(&health_path).expect("heartbeat-файл не создан");
     let fields: Vec<&str> = line.trim_end().split(' ').collect();
     assert_eq!(fields.len(), 11, "{line:?}");
-    assert_eq!(fields[0], "D2KH1");
+    assert_eq!(fields[0], "R2OH1");
     assert_eq!(fields[1], std::process::id().to_string());
     assert!(fields[2].parse::<u64>().unwrap() > 0);
     assert!(fields[3].parse::<u64>().unwrap() > 0);

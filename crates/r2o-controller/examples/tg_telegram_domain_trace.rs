@@ -1,4 +1,4 @@
-//! C/Rust differential: Telegram-туннель и имя-приманка D2K.
+//! C/Rust differential: Telegram-туннель и имя-приманка R2O.
 //!
 //! ```text
 //! tg_telegram_domain_trace

@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +15,9 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 fn build_tls_config() -> rustls::ClientConfig {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
         .with_root_certificates(root_store)
         .with_no_client_auth()
 }

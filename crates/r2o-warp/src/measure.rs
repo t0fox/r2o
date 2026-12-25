@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use crate::{
     duration_ms,
     inner_tcp::Stream,
@@ -299,10 +298,9 @@ fn probe_tls() -> io::Result<Arc<ClientConfig>> {
     if let Some(tls) = TLS.get() {
         return Ok(Arc::clone(tls));
     }
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?;
+    let builder = ClientConfig::builder_with_provider(Arc::new(crate::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?;
     Ok(Arc::clone(TLS.get_or_init(|| {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         Arc::new(builder.with_root_certificates(roots).with_no_client_auth())

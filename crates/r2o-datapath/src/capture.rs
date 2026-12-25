@@ -1493,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_lifecycle_traces_match_d2o() {
+    fn capture_lifecycle_traces_match_r2o() {
         let hello = hello(32);
         let hash = hello
             .iter()
@@ -1603,7 +1603,7 @@ mod tests {
         );
     }
     #[test]
-    fn capture_size_limit_traces_match_d2o() {
+    fn capture_size_limit_traces_match_r2o() {
         let hash = |bytes: &[u8]| {
             bytes
                 .iter()

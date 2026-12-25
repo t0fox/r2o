@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! WebSocket-клиент для соединений с узлами Telegram DC.
 //!
 //! Telegram предоставляет WebSocket-endpoint `wss://kwsN.web.telegram.org/apiws`,
@@ -700,7 +698,7 @@ fn websocket_request(
     } else if path.split('?').next() == Some(WORKER_5222_PATH) {
         headers.insert(
             "Sec-WebSocket-Protocol",
-            HeaderValue::from_static("d2o-tcp-5222-v1"),
+            HeaderValue::from_static("r2o-tcp-5222-v1"),
         );
     }
     headers.insert(
@@ -1417,7 +1415,7 @@ fn ws_config() -> WebSocketConfig {
         .max_message_size(Some(WS_MAX_FRAME))
 }
 
-const WORKER_5222_PATH: &str = "/d2o/apiws/5222";
+const WORKER_5222_PATH: &str = "/r2o/apiws/5222";
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkerTarget<'a> {
@@ -1824,7 +1822,7 @@ pub(crate) fn verifying_rustls_config() -> Arc<rustls::ClientConfig> {
             // Порядок шифров как в Chrome: TLS 1.3 AES-128, AES-256, ChaCha20,
             // затем TLS 1.2 ECDHE-пары. Это сближает JA4 с браузерным профилем,
             // не меняя проверку сертификатов и возобновление сеансов.
-            let mut provider = rustls::crypto::ring::default_provider();
+            let mut provider = crate::ring_provider();
             {
                 use rustls::crypto::ring::cipher_suite as cs;
                 provider.cipher_suites = vec![

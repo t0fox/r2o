@@ -73,13 +73,17 @@ async fn hit_during_refill(allow_refill: bool, next_target: &str) {
 
     common::install_rustls_provider();
     let cert = rcgen::generate_simple_self_signed(vec!["kws2.web.telegram.org".into()]).unwrap();
-    let tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.serialize_der().unwrap().into()],
-            rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der()).into(),
-        )
-        .unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        tg_ws_proxy_rs::ring_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("rustls: поддерживаемые версии TLS")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.serialize_der().unwrap().into()],
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der()).into(),
+    )
+    .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

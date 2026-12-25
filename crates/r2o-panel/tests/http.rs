@@ -320,7 +320,7 @@ fn current_process_memory_is_available_without_diagnostics_history() {
 
 #[test]
 fn panel_default_bind_config_and_server_fallback() {
-    let router_default = include_str!("fixtures/d2o-panel-listen-default.txt")
+    let router_default = include_str!("fixtures/r2o-panel-listen-default.txt")
         .lines()
         .find_map(|line| line.strip_prefix("PANEL_LISTEN="))
         .unwrap();
@@ -501,7 +501,7 @@ fn status_without_live_file_returns_the_panel_contract() {
         assert_eq!(
             value["knowledge"][counter],
             Value::from(0),
-            "{counter} uses D2O's unavailable-state sentinel"
+            "{counter} uses R2O's unavailable-state sentinel"
         );
     }
     assert_eq!(value["snapshot"]["controls_enabled"], false);
@@ -698,7 +698,7 @@ fn telegram_start_failure_is_reported_as_stopped() {
     assert_eq!(status, 200);
     let value: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["snapshot"]["telegram_running"], false);
-    // D2O отдаёт `stopped` при отсутствующем PID, даже если status-файл
+    // R2O отдаёт `stopped` при отсутствующем PID, даже если status-файл
     // содержит `error`; исходный файл не перезаписывается.
     assert_eq!(value["snapshot"]["telegram_status"], "stopped");
     assert_eq!(fs::read_to_string(telegram_status_path).unwrap(), "error\n");
@@ -1865,7 +1865,7 @@ fn config_parser_accepts_all_shipped_and_donor_known_keys() {
 
     fs::write(
         &path,
-        "SCHEMA=1\nMODE=apply\nPANEL_LISTEN=127.0.0.1:8090\nSTATE_DIR=/opt/r2o/state\nQUEUE_NUM=2000\nQUEUE_NUM6=2001\nR2O_FLOW_CAPACITY=2048\nR2O_MEASUREMENT_LIMIT=64\nIPV6_ENABLED=1\nMARK=45\nPROBE_MARK=46\nMEASURE_MARK=0x30\nONLY_MARK=\nAUTOUPDATE=1\nLOGMAX=2097152\nLOGKEEP=1048576\nLOG_EVERY=60\nFW_BACKEND=auto\nPORTS=0:65535\nCONNBYTES=0:8\nVOICE_PORTS=50000:50099\nVOICE_CONNBYTES=0:4\nHTTP_KEEPALIVE_PORTS=80\nDNS_PORTS=53,853\nD2K_GATE=\nTG_ENABLED=1\nTG_MODE=local\nTG_PORT=1443\nTG_RELAY_URL=\nTG_RELAY_SECRET=\nTG_ENROLL_PORT=9443\nD2K_PPE_DEOFFLOAD=1\nR2O_PPE_DEOFFLOAD=1\n",
+        "SCHEMA=1\nMODE=apply\nPANEL_LISTEN=127.0.0.1:8090\nSTATE_DIR=/opt/r2o/state\nQUEUE_NUM=2000\nQUEUE_NUM6=2001\nR2O_FLOW_CAPACITY=2048\nR2O_MEASUREMENT_LIMIT=64\nIPV6_ENABLED=1\nMARK=45\nPROBE_MARK=46\nMEASURE_MARK=0x30\nONLY_MARK=\nAUTOUPDATE=1\nLOGMAX=2097152\nLOGKEEP=1048576\nLOG_EVERY=60\nFW_BACKEND=auto\nPORTS=0:65535\nCONNBYTES=0:8\nVOICE_PORTS=50000:50099\nVOICE_CONNBYTES=0:4\nHTTP_KEEPALIVE_PORTS=80\nDNS_PORTS=53,853\nR2O_GATE=\nTG_ENABLED=1\nTG_MODE=local\nTG_PORT=1443\nTG_RELAY_URL=\nTG_RELAY_SECRET=\nTG_ENROLL_PORT=9443\nR2O_PPE_DEOFFLOAD=1\nR2O_PPE_DEOFFLOAD=1\n",
     )
     .unwrap();
     let mut config = Config::default();

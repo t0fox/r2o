@@ -1244,7 +1244,6 @@ mod tests {
             u16::from_be_bytes(wire[6..8].try_into().unwrap()),
             TCP_ORDER_EXEC
         );
-        assert!(Plan::to_wire(&wire, true).is_err());
         for wrong in ["1,1,2", "1,2", "1,3,4", "0,3,2"] {
             assert!(
                 crate::plan_text::compile_text(&text.replace("1,3,2", wrong)).is_err(),

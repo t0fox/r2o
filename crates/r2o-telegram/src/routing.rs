@@ -387,14 +387,12 @@ fn dc_route_key(dc: u32, is_media: bool, ip: &str) -> DcRouteKey {
 struct HedgePermit;
 
 impl HedgePermit {
-    // `try_update` новее закреплённого в workspace Rust 1.98.
-    #[allow(deprecated)]
     fn try_acquire(limit: usize) -> Option<Self> {
         if limit == 0 {
             return None;
         }
         ACTIVE_HEDGES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < limit).then_some(active + 1)
             })
             .ok()

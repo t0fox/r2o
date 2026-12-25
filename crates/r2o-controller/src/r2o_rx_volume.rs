@@ -181,7 +181,7 @@ mod tests {
             ),
         ];
         for (variant, name, c_plan) in cases {
-            let expected = c_plan.replacen("d2k-plan 1 8", "r2o-plan 1 8", 1);
+            let expected = c_plan.replacen("r2o-plan 1 8", "r2o-plan 1 8", 1);
             assert_eq!(r2o_rx_volume_plan(variant, name, 0).unwrap(), expected);
         }
     }

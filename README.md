@@ -422,7 +422,7 @@ TCP 80 включайте только для совместимых клиен�
 1. В Cloudflare Dashboard откройте **Workers & Pages**, создайте Worker и опубликуйте его. Замените код шаблона содержимым [worker.js](docs/telegram-cloudflare/worker.js) из R2O и снова нажмите **Deploy**. Для стандартного маршрута Worker использует TCP 443. [Инструкция Cloudflare](https://developers.cloudflare.com/workers/get-started/dashboard/)
 2. Скопируйте hostname опубликованного Worker, например `telegram-r2o.example.workers.dev`. Обычный запрос в браузере должен вернуть HTTP 426 с текстом `Expected WebSocket`.
 3. В панели R2O откройте **Telegram → Мои Workers**, вставьте домен или ссылку на корень Worker без номера порта и нажмите **Сохранить**. Поддерживается до восьми доменов.
-4. Для исходящего TCP 5222 нажмите **Скопировать IP для TCP 5222**. В Cloudflare откройте настройки Worker → **Variables and Secrets**, добавьте переменную типа **Text** с именем `D2O_TG_5222_TARGETS`, вставьте строку и нажмите **Deploy**. Панель берёт точные IPv4 и IPv6 из записей карты Telegram с портом 5222. При пустом списке оставьте переменную пустой.
+4. Для исходящего TCP 5222 нажмите **Скопировать IP для TCP 5222**. В Cloudflare откройте настройки Worker → **Variables and Secrets**, добавьте переменную типа **Text** с именем `R2O_TG_5222_TARGETS`, вставьте строку и нажмите **Deploy**. Панель берёт точные IPv4 и IPv6 из записей карты Telegram с портом 5222. При пустом списке оставьте переменную пустой.
 5. Запустите «Проверить DC1–DC5» и найдите свой Worker в результатах. Переподключите Telegram и проверьте отправку, получение и загрузку медиа.
 
 | Ответ или симптом | Что проверить |
@@ -570,8 +570,3 @@ R2O распространяется по [GNU Affero General Public License в�
   <a href="https://github.com/t0fox/r2o/issues/new"><img src="https://img.shields.io/badge/GitHub%20Issues-24292F?style=flat-square&amp;logo=github&amp;logoColor=white" height="26" alt="Сообщить об ошибке в GitHub Issues"></a>
 </p>
 
-## Благодарности
-
-R2O вырос из идей и наработок проекта [D2K](https://github.com/necronicle/d2k) и сегодня развивается как самостоятельная платформа на Rust.
-
-Благодарим автора D2K, [Necronicle](https://github.com/necronicle), за первоначальную идею и заложенную основу.

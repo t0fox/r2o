@@ -31,7 +31,7 @@ fn arm_segment(send_cap: usize) -> usize {
 /// исполнения. Ноль означает значение по умолчанию.
 static SEGMENT_MAX: AtomicUsize = AtomicUsize::new(DEFAULT_SEGMENT_MAX);
 
-/// `seg ? seg : D2K_ARM_SEGMENT_MAX`.
+/// `seg ? seg : R2O_ARM_SEGMENT_MAX`.
 #[cfg(test)]
 pub fn set_segment_max(segment: usize) {
     #[cfg(target_os = "linux")]
@@ -45,7 +45,7 @@ pub fn set_segment_max(segment: usize) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // C не-Linux `d2k_raw_set_segment_max` — no-op (`detect/raw.c:1329`).
+        // C не-Linux `r2o_raw_set_segment_max` — no-op (`detect/raw.c:1329`).
         let _ = segment;
     }
 }
@@ -107,11 +107,11 @@ fn measured_plan_text(
     }
     let (sni_off, sni_len) = crate::hello::sni_bounds(&trigger.payload).unwrap_or((0, 0));
     let named = sni_off > 0 && sni_len > 1;
-    // Единственный источник полей C `d2k_arm_from_poison`: дальнейшая
+    // Единственный источник полей C `r2o_arm_from_poison`: дальнейшая
     // сборка плана не имеет права пересчитывать поля из Poison.
     let arm: R2oArm = arm_from_poison(poison)?;
     let between = arm.between;
-    // C `d2k_compose_from_props` допускает пустую приманку (`ctl_len=0`):
+    // C `r2o_compose_from_props` допускает пустую приманку (`ctl_len=0`):
     // fake строится как `payload-pad64 ... 15` без префикса.
     let decoy = if !between && (arm.decoy_hello || arm.seqovl_hello) {
         decoy.unwrap_or_default()

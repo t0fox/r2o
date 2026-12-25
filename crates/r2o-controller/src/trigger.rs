@@ -18,7 +18,7 @@ pub(crate) fn tls_profile_without_sni(tls12: bool) -> Result<Vec<u8>, &'static s
     Ok(record)
 }
 
-/// Анализ разделителей байтов и ограничений размера, принятых D2O `d2k_trigger_raw_hex`.
+/// Анализ разделителей байтов и ограничений размера, принятых R2O `r2o_trigger_raw_hex`.
 pub fn parse_raw_hex(hex: &str) -> Result<Vec<u8>, &'static str> {
     let mut payload = Vec::new();
     let mut high = None;

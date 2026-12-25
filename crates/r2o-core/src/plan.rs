@@ -14,8 +14,6 @@ pub const SCHEMA_MAX: u16 = 1;
 /// Максимальное число пакетов в результате обработки потока.
 pub const WIRE_BATCH_MAX: usize = 26;
 pub const PLAN_MAGIC: [u8; 4] = *b"R2OP";
-/// Контейнер управляющего протокола V22. Формат записей идентичен R2OP, отличается только magic.
-pub const LEGACY_PLAN_MAGIC: [u8; 4] = *b"D2KP";
 pub const PROTO_QUIC: u8 = 2;
 pub const PROTO_HTTP: u8 = 4;
 pub const PROTO_VOICE: u8 = 3;
@@ -330,48 +328,15 @@ impl Plan {
             })
     }
 
-    /// Проверяет все записи до возврата плана; неизвестные и неполные данные отклоняются.
-    /// Разобрать план из внешнего источника: R2OP или legacy D2KP.
-    ///
-    /// Тело D2KP и R2OP побайтно совпадает; отличается только magic.
-    /// Канонический путь R2O по-прежнему принимает только R2OP.
+    /// Разбирает план в актуальном контейнере `R2OP`.
     pub fn parse_wire(bytes: &[u8]) -> Result<Self, PlanError> {
-        if bytes.starts_with(LEGACY_PLAN_MAGIC.as_slice()) {
-            let mut converted = bytes.to_vec();
-            converted[..PLAN_MAGIC.len()].copy_from_slice(&PLAN_MAGIC);
-            Self::parse(&converted)
-        } else {
-            Self::parse(bytes)
-        }
+        Self::parse(bytes)
     }
 
-    /// Перекодировать валидный R2OP в выбранный внешний контейнер.
-    /// Тело не меняется; для legacy D2KP заменяется только magic.
-    pub fn to_wire(bytes: &[u8], legacy: bool) -> Result<Vec<u8>, PlanError> {
-        let plan = Self::parse_wire(bytes)?;
-        let magic = plan.wire_magic(legacy)?;
-        let mut converted = bytes.to_vec();
-        converted[..PLAN_MAGIC.len()].copy_from_slice(&magic);
-        Ok(converted)
-    }
-
-    /// Маркер для уже разобранного плана с учётом возможностей исполнителя.
-    pub fn wire_magic(&self, legacy: bool) -> Result<[u8; 4], PlanError> {
-        if legacy && self.tcp_order.is_some() {
-            return Err(PlanError::new(
-                "перестановка TCP не поддерживается legacy-исполнителем",
-            ));
-        }
-        if legacy && self.tls_record_split.is_some() {
-            return Err(PlanError::new(
-                "разбиение записей TLS требует исполнителя R2O",
-            ));
-        }
-        Ok(if legacy {
-            LEGACY_PLAN_MAGIC
-        } else {
-            PLAN_MAGIC
-        })
+    /// Проверяет контейнер `R2OP` и возвращает его байты без изменений.
+    pub fn to_wire(bytes: &[u8]) -> Result<Vec<u8>, PlanError> {
+        Self::parse_wire(bytes)?;
+        Ok(bytes.to_vec())
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, PlanError> {

@@ -14,7 +14,7 @@
         {
           "id": "small-plan",
           "proto": "tls",
-          "text": "d2k-plan 1 1\nid 00000000000000000000000000000000\nproto tcp tls\npayload 1 00\npoison 1 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\norder forward\n",
+          "text": "r2o-plan 1 1\nid 00000000000000000000000000000000\nproto tcp tls\npayload 1 00\npoison 1 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\norder forward\n",
           "added": "2026-10-24T00:00:00Z",
           "successes": 1,
           "enabled": true

@@ -157,7 +157,7 @@ fn control_frames_match_donor_wire_decoding() {
                     hex(&event.binding.epoch)
                 )
             }
-            other => panic!("unknown shared d2o control event {other}"),
+            other => panic!("unknown shared r2o control event {other}"),
         };
         assert_eq!(actual, expected, "shared {event_kind} wire fixture");
         output.push(actual);
@@ -337,14 +337,14 @@ fn кодирует_адресные_планы_ipv4_ipv6_и_удаляет_то
     assert_eq!(delete_v6.body[17], SHAPE_ECH_TCP);
 
     assert!(encode_set_addr(IpAddr::V4(Ipv4Addr::LOCALHOST), SHAPE_HTTP, &tls_plan).is_err());
-    // C `d2k_link_set_addr_family` не сверяет план с формой.
+    // C `r2o_link_set_addr_family` не сверяет план с формой.
     assert!(encode_set_addr(IpAddr::V4(Ipv4Addr::LOCALHOST), SHAPE_QUIC, &tls_plan).is_ok());
     assert!(encode_delete_addr(IpAddr::V4(Ipv4Addr::LOCALHOST), SHAPE_HTTP).is_err());
 }
 
 #[test]
 fn bounded_name_plan_accepts_any_shape_and_zero_token_like_c() {
-    // C `d2k_link_set_name_bound` проверяет только непустой token (указатель) и
+    // C `r2o_link_set_name_bound` проверяет только непустой token (указатель) и
     // не ограничивает shape/содержимое token; транспорт на проводе не едет.
     let records = [0xaa_u8; 8];
     let command =
@@ -670,7 +670,7 @@ fn delete_name_matches_c_transport_shape_rules() {
 
 #[test]
 fn delete_name_probe_ignores_shape_like_c() {
-    // C `d2k_link_del_name_probe_family` не проверяет shape.
+    // C `r2o_link_del_name_probe_family` не проверяет shape.
     assert!(encode_delete_name_probe("example.test", 0, 4, 40123).is_ok());
     assert!(encode_delete_name_probe("example.test", 99, 6, 40123).is_ok());
     assert!(encode_delete_name_probe("example.test", SHAPE_MODERN, 5, 40123).is_err());
@@ -718,7 +718,7 @@ fn link_wrappers_emit_c_family4_frames() {
     // Нулевой порт — отказ.
     assert!(encode_set_name_probe("example.test", SHAPE_MODERN, 4, 0, &plan, trial).is_err());
 
-    // `d2k_link_set_addr`: family=4, 16-байтное поле с нулями после IPv4.
+    // `r2o_link_set_addr`: family=4, 16-байтное поле с нулями после IPv4.
     let frame = read_frame(&mut Cursor::new(
         encode_set_addr(
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
@@ -734,7 +734,7 @@ fn link_wrappers_emit_c_family4_frames() {
     assert_eq!(&frame.body[5..17], &[0; 12]);
     assert_eq!(frame.body[17], SHAPE_QUIC);
 
-    // `d2k_link_del_addr`: family+16 байт+shape.
+    // `r2o_link_del_addr`: family+16 байт+shape.
     let frame = read_frame(&mut Cursor::new(
         encode_delete_addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), SHAPE_QUIC).unwrap(),
     ))
@@ -746,7 +746,7 @@ fn link_wrappers_emit_c_family4_frames() {
     assert_eq!(&frame.body[5..17], &[0; 12]);
     assert_eq!(frame.body[17], SHAPE_QUIC);
 
-    // `d2k_link_arm_shape`: имя+transport+family.
+    // `r2o_link_arm_shape`: имя+transport+family.
     let frame = read_frame(&mut Cursor::new(
         encode_arm_shape("example.test", 6, 4).unwrap(),
     ))
@@ -756,7 +756,7 @@ fn link_wrappers_emit_c_family4_frames() {
     assert_eq!(&frame.body[1..13], b"example.test");
     assert_eq!(&frame.body[13..15], &[6, 4]);
 
-    // `d2k_link_del_name_probe`: имя+shape+family+sport BE.
+    // `r2o_link_del_name_probe`: имя+shape+family+sport BE.
     let frame = read_frame(&mut Cursor::new(
         encode_delete_name_probe("example.test", SHAPE_MODERN, 4, 40123).unwrap(),
     ))
@@ -765,7 +765,7 @@ fn link_wrappers_emit_c_family4_frames() {
     assert_eq!(&frame.body[13..15], &[SHAPE_MODERN, 4]);
     assert_eq!(&frame.body[15..17], &40123_u16.to_be_bytes());
 
-    // `d2k_link_set_addr_probe`: flow 38 байт + trial + lease + план.
+    // `r2o_link_set_addr_probe`: flow 38 байт + trial + lease + план.
     let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
     let destination: SocketAddr = "198.51.100.20:443".parse().unwrap();
     let quic = r2o_quic_plan_records();
@@ -786,7 +786,7 @@ fn link_wrappers_emit_c_family4_frames() {
     assert_eq!(&frame.body[54..58], &5000_u32.to_be_bytes());
     assert_eq!(&frame.body[58..], &quic[..]);
 
-    // `d2k_link_del_addr_probe`: поток + триал.
+    // `r2o_link_del_addr_probe`: поток + триал.
     let frame = read_frame(&mut Cursor::new(
         encode_delete_addr_probe(source, destination, trial).unwrap(),
     ))
@@ -1056,7 +1056,7 @@ fn encodes_a_bounded_exact_name_binding_delete() {
     expected.extend_from_slice(&[6, SHAPE_HTTP, 4]);
     assert_eq!(frame.body, expected);
     assert!(encode_delete_name("", 6, SHAPE_HTTP, 4).is_err());
-    // C `d2k_link_del_name_family` проверяет только transport 6/17 и shape!=0;
+    // C `r2o_link_del_name_family` проверяет только transport 6/17 и shape!=0;
     // пару transport+shape валидирует датапат, поэтому 17+HTTP допустима.
     assert!(encode_delete_name("example.com", 17, SHAPE_HTTP, 4).is_ok());
     assert!(encode_delete_name("example.com", 6, SHAPE_HTTP, 7).is_err());
@@ -1090,7 +1090,7 @@ fn encodes_the_exact_https_name_and_ttl_for_the_datapath() {
     assert_eq!(frame.body[0], 12);
     assert_eq!(&frame.body[1..13], b"Example.test");
     assert_eq!(&frame.body[13..], &3600_u32.to_be_bytes());
-    // C-кодировщик `d2k_link_set_https` не ограничивает TTL: обрезку
+    // C-кодировщик `r2o_link_set_https` не ограничивает TTL: обрезку
     // до семи суток делает датапат. Проверяем, что срок доезжает как есть.
     let frame = read_frame(&mut Cursor::new(
         encode_set_https("example.test", 21_601).unwrap(),

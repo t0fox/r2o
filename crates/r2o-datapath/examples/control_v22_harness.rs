@@ -1,4 +1,4 @@
-//! Минимальный control-сервер r2o-datapath для live differential с D2O `d2kc`.
+//! Минимальный control-сервер r2o-datapath для live differential с R2O `r2oc`.
 //!
 //! Использует production `ControlServer` без NFQUEUE: полному `r2o-datapath`
 //! нужен CAP_NET_ADMIN, а проверке профиля провода нужен только Unix-сокет.
@@ -82,7 +82,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     binding_context: None,
                 };
                 // SET_NAME_BOUND требует binding; для handshake-проверки его
-                // отсутствие допустимо — d2kc получит отказ и продолжит.
+                // отсутствие допустимо — r2oc получит отказ и продолжит.
                 let _ = server.send_ack(ack);
             }
         }

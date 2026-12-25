@@ -3,7 +3,7 @@ use r2o_controller::domain::{is_member, normalize, registrable_domain};
 #[test]
 fn normalizes_ascii_dns_names_and_rejects_invalid_hostnames() {
     assert_eq!(normalize("WWW.Example.COM.").unwrap(), "www.example.com");
-    // C `d2k_domain_normalize` принимает односоставное нечисловое имя.
+    // C `r2o_domain_normalize` принимает односоставное нечисловое имя.
     assert_eq!(normalize("LOCALHOST.").unwrap(), "localhost");
     for invalid in [
         "",
@@ -55,7 +55,7 @@ fn membership_requires_a_label_boundary_and_a_registrable_suffix() {
 
 #[test]
 fn matches_c_psl_snapshot_on_replit_and_aws_edges() {
-    // Оракул D2O `d2k_domain_base` (core/domain.c, снимок PSL 257b298d…).
+    // Оракул R2O `r2o_domain_base` (core/domain.c, снимок PSL 257b298d…).
     assert_eq!(
         registrable_domain("a.b.replit.dev").as_deref(),
         Some("b.replit.dev")

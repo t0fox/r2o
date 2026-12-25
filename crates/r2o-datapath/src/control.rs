@@ -120,8 +120,8 @@ pub enum QuicSocketOwner<'a> {
 }
 
 pub const MAX_NAME_PLANS: usize = 2048;
-/// C `probes[cap]` создаётся на `d2k_plantab_new(d2k_track_capacity(flows))`,
-/// где `--flows` по умолчанию 2048 (`d2kd.c:1141`, `session.c:334`).
+/// C `probes[cap]` создаётся на `r2o_plantab_new(r2o_track_capacity(flows))`,
+/// где `--flows` по умолчанию 2048 (`r2od.c:1141`, `session.c:334`).
 const MAX_FLOW_PROBES: usize = 2048;
 const MAX_HTTPS_NAMES: usize = 256;
 const MAX_VOICE_ADDR_PLANS: usize = 128;
@@ -1776,7 +1776,7 @@ impl NamePlans {
         } else {
             SHAPE_LEGACY
         };
-        // D2O берёт TCP-профиль из самого ClientHello: при известном профиле
+        // R2O берёт TCP-профиль из самого ClientHello: при известном профиле
         // форма переходит в контекст 8–13.
         let tcp_profile = packet.get(tcp.options.clone()).map_or(
             TCP_PROFILE_UNKNOWN,
@@ -1786,7 +1786,7 @@ impl NamePlans {
     }
 
     /// То же, но с признаком управляющей пробы: C передаёт `probe_port` в
-    /// `d2k_plantab_has_ech_target` только для `controller_probe`.
+    /// `r2o_plantab_has_ech_target` только для `controller_probe`.
     pub fn select_with_quic_host_at_hook_probe(
         &self,
         packet: &[u8],
@@ -1974,7 +1974,7 @@ impl NamePlans {
         // Та же форма, что C сохраняет в `fl->client_shape` и отдаёт в
         // журнале отказа: считается одним методом с выбором плана.
         let shape = self.r2o_observed_tcp_shape(packet, controller_probe)?;
-        // R2O-контроллер пока ставит планы в базовой форме 1/2/6, а D2O —
+        // R2O-контроллер пока ставит планы в базовой форме 1/2/6, а R2O —
         // в контексте 8–13. Точный контекст имеет приоритет; базовая форма
         // остаётся совместимым мостом для уже установленных R2O-планов.
         let bridge_shape = r2o_link_shape_tcp_base(shape);
@@ -2261,7 +2261,7 @@ impl NamePlans {
 
     /// Удаляет временные испытания и адресные DNS-планы после отключения контроллера.
     ///
-    /// C `d2k_plantab_clear_probes` снимает ещё и постоянные name-записи с
+    /// C `r2o_plantab_clear_probes` снимает ещё и постоянные name-записи с
     /// `qdeny`: запрет QUIC — не знание каталога, и без контроллера снимать
     /// его некому (`plans.c:897-910`).
     pub fn clear_probes(&mut self) {
@@ -3462,7 +3462,7 @@ impl NamePlans {
             self.release_plan_ref(&plan);
             return (false, control::ACK_NO_ROOM);
         }
-        // D2O `set_name_trial` снимает прежнюю пробную запись того же
+        // R2O `set_name_trial` снимает прежнюю пробную запись того же
         // (name, family, port) и того же транспорта (`probe_transport`).
         let transport = r2o_probe_transport(&plan, shape);
         if !self.reserve_probe_entry(&key, &plan) {
@@ -4982,10 +4982,7 @@ fn plan_wire_id(bytes: &[u8]) -> Option<[u8; 16]> {
     const HEADER_LEN: usize = 12;
     const REC_ID: u16 = 0x0001;
     const PLAN_ID_LEN: usize = 16;
-    if bytes.len() < HEADER_LEN
-        || (bytes.get(..4) != Some(r2o_core::plan::PLAN_MAGIC.as_slice())
-            && !bytes.starts_with(r2o_core::plan::LEGACY_PLAN_MAGIC.as_slice()))
-    {
+    if bytes.len() < HEADER_LEN || bytes.get(..4) != Some(r2o_core::plan::PLAN_MAGIC.as_slice()) {
         return None;
     }
     let mut id = [0_u8; PLAN_ID_LEN];
@@ -5359,7 +5356,7 @@ pub struct ControlServer {
     discovery_events: u64,
     /// C `disconnect_hook`: вызывается при разрыве живого пира.
     disconnect_hook: Option<Box<dyn FnMut() + Send>>,
-    // D2O хранит снимки нескольких целей. Один последний снимок на семейство
+    // R2O хранит снимки нескольких целей. Один последний снимок на семейство
     // терялся на занятом роутере: ARM_SHAPE приходил уже после того, как его
     // вытеснило приветствие другого клиента, и Discovery шёл без ClientHello.
     last_client_shapes: ShapeCache<TcpShapeKey>,
@@ -5367,7 +5364,7 @@ pub struct ControlServer {
     /// TCP/UDP × IPv4/IPv6.
     armed_shapes: [Option<Vec<u8>>; 4],
     /// QUIC-снимки C `last_hello[shape_slot(17, family)]`: QSN-пачка
-    /// совместима с `d2k_qsnap_pack`, а событие для v22 — `EV_SHAPE`.
+    /// совместима с `r2o_qsnap_pack`, а событие для v22 — `EV_SHAPE`.
     last_quic_shapes: ShapeCache<QuicSnapshot>,
     /// C `shape_opts[shape_slot(6,family)]`: TCP-опции клиента для формы TCP.
     shape_tcp_options: [Option<Vec<u8>>; 4],
@@ -5996,9 +5993,9 @@ impl ControlServer {
 
     /// Сохранить QUIC-снимок и, если он ждали, отдать событие немедленно.
     ///
-    /// C `d2k_session_shape_family` возвращает QSN-пачку в `EV_SHAPE`
+    /// C `r2o_session_shape_family` возвращает QSN-пачку в `EV_SHAPE`
     /// (`session.c:2966-2980`); R2O `QSN`-формат побайтно совпадает с
-    /// `d2k_qsnap_pack`. В v48 обычный `EVENT_HELLO` уже уходит вызывающим,
+    /// `r2o_qsnap_pack`. В v48 обычный `EVENT_HELLO` уже уходит вызывающим,
     /// поэтому дополнительное событие не дублируется.
     pub fn observe_quic_hello(
         &mut self,
@@ -6113,7 +6110,7 @@ impl ControlServer {
 
     /// Поставить кадр в кольцо целиком. `false` — кадр потерян.
     ///
-    /// C `d2k_ctl_event` считает `sent++` только после успешной записи
+    /// C `r2o_ctl_event` считает `sent++` только после успешной записи
     /// заголовка и тела в кольцо (`ctl.c:244-253`).
     fn enqueue(&mut self, bytes: Bytes) -> bool {
         if self.peer.is_none() {
@@ -6180,7 +6177,7 @@ impl ControlServer {
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        // C `d2k_ctl_close` закрывает pfd напрямую, без disconnect_hook.
+        // C `r2o_ctl_close` закрывает pfd напрямую, без disconnect_hook.
         self.disconnect_hook = None;
         self.disconnect();
         if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
@@ -12452,7 +12449,7 @@ mod tests {
         assert_eq!(server.sent_events(), 2);
         assert_eq!(control::read_frame(&mut client).unwrap().kind, EVENT_HELLO);
 
-        // C `d2k_ctl_event` при нехватке места теряет кадр целиком и
+        // C `r2o_ctl_event` при нехватке места теряет кадр целиком и
         // увеличивает dropped, но не sent.
         server.output_bytes = super::MAX_CONTROL_OUTPUT;
         server.send_event(EVENT_HELLO, &[4]).unwrap();

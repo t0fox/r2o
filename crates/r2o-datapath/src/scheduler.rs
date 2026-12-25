@@ -52,7 +52,7 @@ struct ScheduledPacket {
     packet: WirePacket,
 }
 
-/// Исход `pop_due_ex`; повторяет коды C `d2k_sched_pop_due_ex`.
+/// Исход `pop_due_ex`; повторяет коды C `r2o_sched_pop_due_ex`.
 pub enum ScheduledPop {
     Emitted {
         packet: WirePacket,
@@ -91,7 +91,7 @@ impl ScheduledQueue {
         Self::with_limits(capacity, 65536)
     }
 
-    /// Вместимость и предельный размер посылки — как `d2k_sched_new`.
+    /// Вместимость и предельный размер посылки — как `r2o_sched_new`.
     pub fn with_limits(capacity: usize, slot_size: usize) -> io::Result<Self> {
         if capacity == 0 || slot_size == 0 {
             return Err(io::Error::new(
@@ -265,7 +265,7 @@ impl ScheduledQueue {
         Ok(())
     }
 
-    /// Увеличить предельный размер слота; коды как `d2k_sched_grow_slot_size`.
+    /// Увеличить предельный размер слота; коды как `r2o_sched_grow_slot_size`.
     pub fn grow_slot_size(&mut self, slot_size: usize) -> i32 {
         if slot_size == 0 {
             return -1;
@@ -280,7 +280,7 @@ impl ScheduledQueue {
         1
     }
 
-    /// Забрать созревшую посылку с C-семантикой `d2k_sched_pop_due_ex`.
+    /// Забрать созревшую посылку с C-семантикой `r2o_sched_pop_due_ex`.
     pub fn pop_due_ex(&mut self, now: Instant, outcap: usize) -> ScheduledPop {
         self.expire(now);
         let Some(entry) = self.entries.first() else {

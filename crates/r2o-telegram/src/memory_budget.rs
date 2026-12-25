@@ -1,4 +1,4 @@
-//! Динамический бюджет памяти Telegram-прокси (контракт D2O `memory_budget.c`).
+//! Динамический бюджет памяти Telegram-прокси (контракт R2O `memory_budget.c`).
 //!
 //! C ведёт `used`/`peak` и отказывает в резервировании, если рост превысил
 //! остаток. R2O использует тот же жёсткий предел для буферов соединений:
@@ -117,9 +117,9 @@ mod tests {
     use super::MemoryBudget;
     use std::sync::Arc;
 
-    /// Векторы D2O `test_memory_budget.c`.
+    /// Векторы R2O `test_memory_budget.c`.
     #[test]
-    fn reserve_release_and_peak_match_d2o() {
+    fn reserve_release_and_peak_match_r2o() {
         let budget = MemoryBudget::new(64 * 1024);
         assert!(budget.reserve(48 * 1024));
         assert_eq!(budget.used(), 48 * 1024);

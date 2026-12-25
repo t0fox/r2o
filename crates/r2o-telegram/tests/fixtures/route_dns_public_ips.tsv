@@ -1,4 +1,4 @@
-# case address d2o_public
+# case address r2o_public
 ipv4-public 1.1.1.1 1
 ipv4-zero 0.1.2.3 0
 ipv4-private 10.0.0.1 0

@@ -1351,7 +1351,7 @@ impl HttpResponseEvent {
 
 /// Запросите один сохраненный или будущий снимок ClientHello для семейства имен и адресов.
 pub fn encode_arm_shape(name: &str, transport: u8, family: u8) -> Result<Vec<u8>, &'static str> {
-    // Пустое имя — wildcard C `d2k_session_want_shape_family` (len==0
+    // Пустое имя — wildcard C `r2o_session_want_shape_family` (len==0
     // подходит любому сохранённому приветствию, `session.c:2938-2958`).
     // Имя может занимать до 255 байт.
     if name.len() > u8::MAX as usize || !matches!(transport, 6 | 17) || !matches!(family, 4 | 6) {
@@ -2505,7 +2505,7 @@ pub fn encode_set_https(name: &str, ttl_seconds: u32) -> Result<Vec<u8>, &'stati
     if !valid_control_dns_name(name) {
         return Err("имя HTTPS должно быть корректным DNS-именем длиной до 253 байт");
     }
-    // C-кодировщик `d2k_link_set_https` передаёт любой `u32` как есть:
+    // C-кодировщик `r2o_link_set_https` передаёт любой `u32` как есть:
     // обрезку до семи суток выполняет датапат (`ctlsrv.c:446`). Поэтому
     // кодировщик не отвергает больший срок — иначе команда, которую C
     // принял бы, до датапата не доходит.
@@ -3057,7 +3057,7 @@ mod ack_binding_context_tests {
 
     #[test]
     fn bound_set_name_accepts_any_shape_and_zero_trial_like_c() {
-        // C `d2k_link_set_name_bound` проверяет только token; shape/trial
+        // C `r2o_link_set_name_bound` проверяет только token; shape/trial
         // не ограничивает.
         let command =
             encode_set_name_bound("x.test", super::SHAPE_MODERN, 4, &[1, 2], [0; 16]).unwrap();
@@ -3242,7 +3242,7 @@ fn decode_applied_body(body: &[u8]) -> Result<AppliedEvent, &'static str> {
         .map_err(|_| "неверный идентификатор испытания в событии APPLIED")?;
     let context = &body[base_len..];
     let (execution_id, binding) = if context.is_empty() {
-        // d2k_link_next принимает предконтекстную форму APPLIED; нули означают неизвестное, что
+        // r2o_link_next принимает предконтекстную форму APPLIED; нули означают неизвестное, что
         // соответствует событию C, инициализированному нулем.
         (
             0,
@@ -5063,8 +5063,8 @@ mod tcp_shape_context_tests {
         r2o_link_shape_tcp_context, r2o_link_shape_tcp_profile,
     };
 
-    /// Вектор снят с production C `d2k_link_shape_tcp_{profile,base,context}`
-    /// (`core/include/d2k_link.h`) harness-вызовом на локальном D2O `a378e23`.
+    /// Вектор снят с production C `r2o_link_shape_tcp_{profile,base,context}`
+    /// (`core/include/r2o_link.h`) harness-вызовом на локальном R2O `a378e23`.
     #[test]
     fn tcp_shape_context_table() {
         let expected: &[(u8, u8, u8, [u8; 4])] = &[

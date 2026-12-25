@@ -43,7 +43,7 @@ PROBE_MARK=0x2e
 ONLY_MARK=0xffffaaa/0xffffff00
 R2O_FLOW_CAPACITY=64
 IPV6_ENABLED=1
-D2K_GATE=http://192.0.2.1:8080/update
+R2O_GATE=http://192.0.2.1:8080/update
 EOF
 printf '2000 1\n2001 1\n' >"$r2o_temp/proc/net/netfilter/nfnetlink_queue"
 cat >"$r2o_temp/manager" <<'EOF'

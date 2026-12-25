@@ -313,7 +313,7 @@ def render_svg(data):
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="R2O strict parity {data["percent"]:.2f}%">',
         f'<rect width="{width}" height="{height}" rx="20" fill="#0c121e"/>',
-        '<text x="36" y="48" fill="#edf7ff" font-family="Arial,sans-serif" font-size="29" font-weight="700">R2O / D2O · Strict parity</text>',
+        '<text x="36" y="48" fill="#edf7ff" font-family="Arial,sans-serif" font-size="29" font-weight="700">R2O / R2O · Strict parity</text>',
         f'<text x="37" y="98" fill="#36c989" font-family="Arial,sans-serif" font-size="42" font-weight="700">{data["percent"]:.2f}%</text>',
         f'<text x="230" y="93" fill="#9bafc3" font-family="Arial,sans-serif" font-size="18">{data["points"]} / {data["weight"]} verified points</text>',
         '<rect x="37" y="113" width="1024" height="11" rx="5" fill="#273245"/>',

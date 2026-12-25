@@ -1,4 +1,4 @@
-//! C/Rust differential: `d2k_httpsearch_save/load` — файл `d2k-http-plans 1`.
+//! C/Rust differential: `r2o_httpsearch_save/load` — файл `r2o-http-plans 1`.
 //!
 //! ```text
 //! http_search_persist_trace <каталог>
@@ -98,58 +98,58 @@ fn main() {
         &dir,
         "valid.txt",
         Some(
-            "d2k-http-plans 1\nalpha.example 4 split 111\n\
+            "r2o-http-plans 1\nalpha.example 4 split 111\n\
              beta.example 6 fake-badsum 222\n",
         ),
     );
     load_case(
         &dir,
         "bad-header.txt",
-        Some("d2k-http-plans 2\nalpha.example 4 split 111\n"),
+        Some("r2o-http-plans 2\nalpha.example 4 split 111\n"),
     );
-    load_case(&dir, "no-header-newline.txt", Some("d2k-http-plans 1"));
+    load_case(&dir, "no-header-newline.txt", Some("r2o-http-plans 1"));
     load_case(
         &dir,
         "bad-family.txt",
-        Some("d2k-http-plans 1\nalpha.example 5 split 111\n"),
+        Some("r2o-http-plans 1\nalpha.example 5 split 111\n"),
     );
     load_case(
         &dir,
         "bad-host.txt",
-        Some("d2k-http-plans 1\n_bad.example 4 split 111\n"),
+        Some("r2o-http-plans 1\n_bad.example 4 split 111\n"),
     );
     load_case(
         &dir,
         "unknown-key.txt",
-        Some("d2k-http-plans 1\nalpha.example 4 other 111\n"),
+        Some("r2o-http-plans 1\nalpha.example 4 other 111\n"),
     );
     load_case(
         &dir,
         "extra-token.txt",
-        Some("d2k-http-plans 1\nalpha.example 4 split 111 x\n"),
+        Some("r2o-http-plans 1\nalpha.example 4 split 111 x\n"),
     );
     load_case(
         &dir,
         "duplicate.txt",
         Some(
-            "d2k-http-plans 1\nalpha.example 4 split 111\n\
+            "r2o-http-plans 1\nalpha.example 4 split 111\n\
              ALPHA.example 4 disorder 222\n",
         ),
     );
     load_case(
         &dir,
         "blank.txt",
-        Some("d2k-http-plans 1\n\nalpha.example 4 split 111\n\n"),
+        Some("r2o-http-plans 1\n\nalpha.example 4 split 111\n\n"),
     );
     load_case(
         &dir,
         "crlf.txt",
-        Some("d2k-http-plans 1\r\nalpha.example 4 split 111\r\n"),
+        Some("r2o-http-plans 1\r\nalpha.example 4 split 111\r\n"),
     );
     load_case(
         &dir,
         "negative-wall.txt",
-        Some("d2k-http-plans 1\nalpha.example 4 split -7\n"),
+        Some("r2o-http-plans 1\nalpha.example 4 split -7\n"),
     );
     load_case(&dir, "missing.txt", None);
 }

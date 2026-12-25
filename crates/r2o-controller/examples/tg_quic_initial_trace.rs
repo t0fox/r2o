@@ -1,4 +1,4 @@
-//! C/Rust differential: `d2k_quic_is_initial` (структура без AEAD).
+//! C/Rust differential: `r2o_quic_is_initial` (структура без AEAD).
 //!
 //! ```text
 //! tg_quic_initial_trace DIR CASES

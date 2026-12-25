@@ -697,7 +697,7 @@ mod tests {
     fn tls12_sealed_record_matches_c_vector_and_round_trips() {
         let mut writer = Tls12RecordWriter::new([0xa1, 0xb2, 0xc3, 0xd4], key(), 1);
         let wire = writer.seal(TLS_RECORD_APPDATA, b"hello").unwrap();
-        // Вектор снят с C `send_sealed`/`d2k_aes128_gcm_encrypt` D2O.
+        // Вектор снят с C `send_sealed`/`r2o_aes128_gcm_encrypt` R2O.
         assert_eq!(wire.len(), 34);
         assert_eq!(&wire[..5], &[23, 3, 3, 0, 29]);
         assert_eq!(&wire[5..13], &[0, 0, 0, 0, 0, 0, 0, 1]);
@@ -836,7 +836,7 @@ mod tests {
             assert_eq!(encoded[0], (value >> 8) as u8);
             assert_eq!(encoded[1], value as u8);
         }
-        // C `tls12_dispose`/`d2k_tls12_free`: освобождение состояния при
+        // C `tls12_dispose`/`r2o_tls12_free`: освобождение состояния при
         // выходе; в Rust это RAII Drop, повторное использование невозможно.
         let mut writer = Tls12RecordWriter::new([0; 4], key(), 0);
         let wire = writer.seal(TLS_RECORD_APPDATA, &[0x41; 8]).unwrap();

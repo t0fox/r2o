@@ -360,7 +360,7 @@ struct RouteCooldown {
     failure_stage: u32,
 }
 
-/// D2O `stats_socket.c`: точная схема и порядок полей.
+/// R2O `stats_socket.c`: точная схема и порядок полей.
 #[derive(Clone, Debug, Serialize)]
 pub struct R2oStatsSnapshot {
     pub active_connections: usize,
@@ -783,7 +783,7 @@ impl RuntimeStats {
         serde_json::to_vec(&*history)
     }
 
-    /// Снимок строгой D2O-схемы `stats_socket.c` плюс R2O-расширения панели.
+    /// Снимок строгой R2O-схемы `stats_socket.c` плюс R2O-расширения панели.
     pub fn stats_snapshot(&self) -> R2oStatsSnapshot {
         let now_ms = monotonic_ms();
         let donor = self.snapshot();
@@ -1597,7 +1597,7 @@ pub(crate) async fn serve_with_runtime(
             }
             continue;
         }
-        // D2O stats_socket отдаёт снимок сразу после connect, не ожидая
+        // R2O stats_socket отдаёт снимок сразу после connect, не ожидая
         // запроса. Таймаут не даёт молчащему клиенту заблокировать цикл.
         if !request.is_empty() && request != b"snapshot\n" {
             if tokio::time::timeout(

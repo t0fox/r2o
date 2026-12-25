@@ -458,7 +458,7 @@ fn offload_plan(remove_rules: bool) -> Result<(String, Fw4Admission)> {
         )
         .unwrap();
     }
-    // Как в flowoffload_off D2K, действующие ускоренные потоки тоже должны
+    // Как в flowoffload_off R2O, действующие ускоренные потоки тоже должны
     // вернуться в netfilter. Удаление и создание штатного ft атомарны.
     let table = fw4_object("flowtable", "ft")?
         .and_then(|listing| flowtable_definition(&listing))

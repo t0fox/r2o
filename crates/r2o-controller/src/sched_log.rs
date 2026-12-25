@@ -1,18 +1,14 @@
-//! C `sched_say` (`core/d2kc.c:150-157`): журнал планировщика печатается в
+//! C `sched_say` (`core/r2oc.c:150-157`): журнал планировщика печатается в
 //! stdout с локальным временем `ЧЧ:ММ:СС` и немедленным `fflush`, чтобы
 //! строка была видна сразу при перенаправлении в файл.
 //!
-//! C `d2k_sched_set_say(s, sched_say, NULL)` направляет в эту функцию и
+//! C `r2o_sched_set_say(s, sched_say, NULL)` направляет в эту функцию и
 //! `say_quiet` (`core/sched.c:1615-1632`), поэтому подтверждённые строки
-//! планировщика в d2kc имеют тот же префикс времени.
+//! планировщика в r2oc имеют тот же префикс времени.
 
 #[cfg(unix)]
-// libc помечает `time_t` deprecated на musl: в будущем тип станет 64-битным.
-// `localtime_r` всё ещё принимает именно его, а R2O уже собирается с
-// 64-битным `time_t` на musl-целях; подавляем только это предупреждение.
-#[allow(deprecated)]
 pub fn r2o_sched_say_at(epoch_seconds: i64, line: &str) -> String {
-    let moment = epoch_seconds as libc::time_t;
+    let moment = epoch_seconds as _;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let converted = unsafe { libc::localtime_r(&moment, &mut tm) };
     if converted.is_null() {

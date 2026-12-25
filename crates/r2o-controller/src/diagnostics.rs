@@ -81,7 +81,7 @@ const MEMORY_SITE_SPECS: [(&str, &str, &str); MEMORY_SITE_COUNT] = [
     (
         "tls12.session",
         "TLS 1.2 session",
-        "core/tls12.c:d2k_tls12_connect/resume",
+        "core/tls12.c:r2o_tls12_connect/resume",
     ),
     (
         "tls13.session",
@@ -96,7 +96,7 @@ const MEMORY_SITE_SPECS: [(&str, &str, &str); MEMORY_SITE_COUNT] = [
     (
         "quic.connection",
         "QUIC connection",
-        "core/quicconn.c:d2k_qc_first_initial/connect",
+        "core/quicconn.c:r2o_qc_first_initial/connect",
     ),
     (
         "quic.response_header",
@@ -215,7 +215,7 @@ pub fn memory_snapshot() -> [MemorySite; MEMORY_SITE_COUNT] {
 }
 
 /// (tracked_tcp, tracked_tls, tracked_quic) в байтах, как в C
-/// `d2k_diag_memory_counts`.
+/// `r2o_diag_memory_counts`.
 pub fn tracked_memory_bytes() -> (u64, u64, u64) {
     let sites = memory_snapshot();
     (
@@ -294,7 +294,7 @@ const ANOMALY_CAPACITY: usize = 8;
 const GROWTH_CAPACITY: usize = 10;
 const CLIENT_HTTP_CAPACITY: usize = 8;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
-// D2O: D2K_DIAG_REPORT_MAX (448 КиБ). История 1440 строк не помещается
+// R2O: R2O_DIAG_REPORT_MAX (448 КиБ). История 1440 строк не помещается
 // в прежние 256 КиБ и молча перестала бы записываться.
 const REPORT_MAX: usize = 448 * 1024;
 const MEMORY_HISTORY_FIELDS: [&str; 20] = [
@@ -317,7 +317,7 @@ const MEMORY_HISTORY_FIELDS: [&str; 20] = [
     "workers_live",
     "workers_result_pending",
     "workers_join_pending",
-    "d2kc_epoch",
+    "r2oc_epoch",
 ];
 const TASK_STATE_NAMES: [&str; 15] = [
     "free",
@@ -1667,7 +1667,7 @@ impl Recorder {
             return;
         }
 
-        // D2O пишет переход AIMD только при смене маски/лимита, а не каждый снимок.
+        // R2O пишет переход AIMD только при смене маски/лимита, а не каждый снимок.
         let limit_changed = self.last_counts.is_none_or(|previous| {
             previous.limiter_mask != counts.limiter_mask
                 || previous.measurement_limit != counts.measurement_limit
@@ -1732,7 +1732,7 @@ impl Recorder {
                     || {
                         let alternate = match name {
                             "r2o-datapath" => "datapath-health.6.memory",
-                            "r2o-telegram" => "d2ktg.memory",
+                            "r2o-telegram" => "r2otg.memory",
                             _ => return None,
                         };
                         process_memory::read_build(&self.health_dir.join(alternate), pid, ticks)
@@ -2654,7 +2654,7 @@ fn process_detail(
 ) -> Value {
     let field = |key| status_number(status, key);
     let fd_count = read_fd_count(&base.join("fd"));
-    // D2O читает только smaps_rollup; полный smaps не обходит даже как
+    // R2O читает только smaps_rollup; полный smaps не обходит даже как
     // fallback, потому что это дорого и не требуется для отчёта.
     let (rollup_status, rollup_source, rollup_errno, rollup) = read_smaps_rollup(base);
     json!({
@@ -2671,7 +2671,7 @@ fn process_detail(
     })
 }
 
-/// Повторяет семантику D2O `read_detail`: отсутствие smaps_rollup при
+/// Повторяет семантику R2O `read_detail`: отсутствие smaps_rollup при
 /// существующем каталоге процесса — ожидаемое ограничение ядра
 /// (unsupported без errno), а не ошибка чтения.
 const ROLLUP_UNAVAILABLE: u8 = 1;
@@ -3039,7 +3039,7 @@ mod tests {
         let anomaly = recorder.anomalies.back().unwrap();
         assert_eq!(anomaly["kind"], "diagnostic-json-write-error");
         assert_eq!(anomaly["stage"], "open-temp");
-        // C `d2k_diag_record_write_error` сохраняет error в anomaly.code.
+        // C `r2o_diag_record_write_error` сохраняет error в anomaly.code.
         assert_eq!(anomaly["error_code"], json!(libc::EACCES));
         assert!(anomaly["rss_delta_kib"].is_null());
         assert!(anomaly["accounted_delta_kib"].is_null());
@@ -3934,7 +3934,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn diagnostics_id_and_counts_match_d2o() {
+    fn diagnostics_id_and_counts_match_r2o() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         let _guard = MEMORY_TEST_LOCK.lock().unwrap();

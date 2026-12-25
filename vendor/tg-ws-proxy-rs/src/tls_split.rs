@@ -446,22 +446,30 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["pool.example".into()]).unwrap();
         let der = rustls_pki_types::CertificateDer::from(cert.serialize_der().unwrap());
         let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der());
         let server_config = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![der.clone()], key.into())
-                .unwrap(),
+            rustls::ServerConfig::builder_with_provider(
+                std::sync::Arc::new(crate::ring_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key.into())
+            .unwrap(),
         );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
         let client_config = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(
+                std::sync::Arc::new(crate::ring_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

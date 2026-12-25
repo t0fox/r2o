@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! tg-ws-proxy-rs — прокси-мост Telegram MTProto через WebSocket
 //!
 //! Прослушивает соединения Telegram Desktop MTProto и перенаправляет их через туннели WebSocket на
@@ -21,7 +19,7 @@ use tg_ws_proxy_rs::server::{self, RunError};
 
 #[tokio::main]
 async fn main() {
-    rustls::crypto::ring::default_provider()
+    tg_ws_proxy_rs::ring_provider()
         .install_default()
         .expect("failed to install rustls ring CryptoProvider");
 

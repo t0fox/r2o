@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(response.answer, Answer::Injected);
         assert_eq!(response.reply_evidence, "eais.rkn.gov.ru");
 
-        // C `d2k_http_reply_classify` не сканирует сжатое тело.
+        // C `r2o_http_reply_classify` не сканирует сжатое тело.
         let compressed = b"HTTP/1.1 403 Forbidden\r\nContent-Encoding: gzip\r\nContent-Length: 21\r\n\r\naccess blocked by rkn";
         let mut reader = Cursor::new(compressed.as_slice());
         let response =
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn response_reader_sees_decoy_name_inside_the_first_body_bytes_like_c() {
-        // C `hs_read`/`d2k_hs_judge`: в `reader.head` попадает до 4 КиБ
+        // C `hs_read`/`r2o_hs_judge`: в `reader.head` попадает до 4 КиБ
         // тела, поэтому имя приманки в теле тоже даёт DECOY.
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nsee disk.rzd.ru";
         let mut reader = Cursor::new(response.as_slice());
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn response_reader_matches_donor_for_101_and_invalid_framing() {
         // C `read_status_buf` возвращает 101 без подтверждения полноты, а
-        // `d2k_hs_probe_run` превращает REAL в CUT.
+        // `r2o_hs_probe_run` превращает REAL в CUT.
         let upgrade = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n";
         let mut reader = Cursor::new(upgrade.as_slice());
         let response =
@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn response_reader_sees_decoy_only_inside_the_c_4kib_prefix() {
         // C `hs_read` кладёт в `reader.head` первые 4096 байт ответа
-        // (заголовки и тело вместе), и `d2k_hs_judge` видит только их.
+        // (заголовки и тело вместе), и `r2o_hs_judge` видит только их.
         let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n";
         let mut inside = vec![b'a'; 5000];
         // C `hs_read` оставляет 4095 байт; decoy должен целиком лежать в них.
@@ -626,7 +626,7 @@ pub fn read_probe_response(
         body_bytes.saturating_add(u64::from(!complete)),
     );
     // C `hs_read` держит `char head[4096]` и копирует не больше
-    // `sizeof head - 1` = 4095 байт вместе с телом; `d2k_hs_judge` видит
+    // `sizeof head - 1` = 4095 байт вместе с телом; `r2o_hs_judge` видит
     // ровно этот префикс. 4096-й байт уже не попадает в приговор.
     let mut judge_view = Vec::with_capacity(head.len().min(HTTP_JUDGE_HEAD_MAX));
     judge_view.extend(
@@ -724,9 +724,9 @@ fn read_response_head(
     }
 }
 
-/// C `body_stream.prefix[4096]`: начало тела для `d2k_http_reply_classify`.
+/// C `body_stream.prefix[4096]`: начало тела для `r2o_http_reply_classify`.
 const HTTP_REPLY_BODY_PREFIX: usize = 4096;
-/// C `hs_reader.head[4096]` хранит 4095 байт: `d2k_hs_judge` видит
+/// C `hs_reader.head[4096]` хранит 4095 байт: `r2o_hs_judge` видит
 /// заголовки и тело вместе, но не больше `sizeof head - 1`.
 const HTTP_JUDGE_HEAD_MAX: usize = 4095;
 
@@ -1303,7 +1303,7 @@ pub fn plan_poison_specs(text: &str) -> Vec<String> {
     specs
 }
 
-/// Состояние C `hs->measured[8][40]` и `d2k_httpsearch_measured_poison`
+/// Состояние C `hs->measured[8][40]` и `r2o_httpsearch_measured_poison`
 /// (`core/httpsearch.c:579-606`): спека → канонический ключ, алиасы, дедуп,
 /// не больше восьми.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1411,9 +1411,9 @@ pub fn stable_id(key: &str) -> [u8; 16] {
     stable_id_with_prefix(b"r2o-http:", key)
 }
 
-/// C `stable_id`: FNV-1a по префиксу `d2k-http:` и ключу.
+/// C `stable_id`: FNV-1a по префиксу `r2o-http:` и ключу.
 pub fn http_plan_id(key: &str) -> [u8; 16] {
-    stable_id_with_prefix(b"d2k-http:", key)
+    stable_id_with_prefix(b"r2o-http:", key)
 }
 
 fn stable_id_with_prefix(prefix: &[u8], key: &str) -> [u8; 16] {
@@ -1532,14 +1532,14 @@ mod response_judgment_tests {
         if let Some(path) = std::env::var_os("R2O_HTTP_JUDGE_DIFF_OUTPUT") {
             std::fs::write(path, format!("{code}\n")).unwrap();
         }
-        assert_eq!(code, 1, "d2o d2k_hs_judge classifies this response as REAL");
+        assert_eq!(code, 1, "r2o r2o_hs_judge classifies this response as REAL");
 
         let sent = std::time::Instant::now();
         let mut reader = &response[..];
         let probe = super::read_probe_response(&mut reader, None, 0, sent).unwrap();
-        // Фикстура — 403 с телом «access blocked by rkn». C `d2k_hs_judge`
-        // сам тело не смотрит и даёт REAL, но `d2k_hs_probe_run` применяет
-        // `d2k_http_reply_classify` и превращает ответ в INJECTED.
+        // Фикстура — 403 с телом «access blocked by rkn». C `r2o_hs_judge`
+        // сам тело не смотрит и даёт REAL, но `r2o_hs_probe_run` применяет
+        // `r2o_http_reply_classify` и превращает ответ в INJECTED.
         assert_eq!(probe.answer, Answer::Injected);
         assert_eq!(probe.reply, crate::fetch::R2oFetchHttpOutcome::Blocked);
         assert!(probe.complete);
@@ -1549,7 +1549,7 @@ mod response_judgment_tests {
 /// Предел памяти под записи HTTP-планов.
 pub const HTTP_PLANS_RECORD_MAX_BYTES: usize = 256 * 1024;
 /// Заголовок файла планов: C сравнивает строку целиком, включая `\n`.
-pub const HTTP_PLANS_HEADER: &str = "d2k-http-plans 1\n";
+pub const HTTP_PLANS_HEADER: &str = "r2o-http-plans 1\n";
 
 /// Запись подтверждённого HTTP-кандидата (C `rec`): host/family/key/wall.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1563,14 +1563,14 @@ pub struct R2oHttpPlanRecord {
 }
 
 /// Атомарная запись
-/// `d2k-http-plans 1`; `wall==0` получает `wall_s`, отозванные и пустые
+/// `r2o-http-plans 1`; `wall==0` получает `wall_s`, отозванные и пустые
 /// ключи пропускаются.
 pub fn save_http_plans(
     path: &std::path::Path,
     records: &mut [R2oHttpPlanRecord],
     wall_s: i64,
 ) -> Result<(), String> {
-    // Сохраняем предел длины пути формата D2K с исходным суффиксом.
+    // Сохраняем предел длины пути формата R2O с исходным суффиксом.
     if path.to_string_lossy().len() + ".tmp".len() >= 1100 {
         return Err("путь длиннее 1100".into());
     }
@@ -1629,7 +1629,7 @@ fn http_plans_unchanged(path: &std::path::Path, expected: &[u8]) -> bool {
     }) && matches!(file.read(&mut buffer[..1]), Ok(0))
 }
 
-/// Результат C `d2k_httpsearch_load`: записи в порядке появления и счётчик
+/// Результат C `r2o_httpsearch_load`: записи в порядке появления и счётчик
 /// принятых строк.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct R2oHttpPlanLoad {
@@ -1651,12 +1651,12 @@ pub fn load_http_plans(path: &std::path::Path) -> Result<R2oHttpPlanLoad, String
     let chunks = r2o_fgets_chunks(&bytes);
     let Some(header) = chunks.first() else {
         return Err(format!(
-            "{path_text}: не планы HTTP d2k (нет заголовка «d2k-http-plans 1»)"
+            "{path_text}: не планы HTTP r2o (нет заголовка «r2o-http-plans 1»)"
         ));
     };
     if *header != HTTP_PLANS_HEADER.as_bytes() {
         return Err(format!(
-            "{path_text}: не планы HTTP d2k (нет заголовка «d2k-http-plans 1»)"
+            "{path_text}: не планы HTTP r2o (нет заголовка «r2o-http-plans 1»)"
         ));
     }
     let mut result = R2oHttpPlanLoad::default();
@@ -1877,7 +1877,7 @@ mod poison_plan_tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// Дифференциал C/Rust `d2k_hs_plan_poisons` + `measured_poison`
+    /// Дифференциал C/Rust `r2o_hs_plan_poisons` + `measured_poison`
     /// (`scripts/r2o-http-plan-poisons-differential.sh`).
     #[test]
     fn http_plan_poisons_match_c() {
@@ -1908,72 +1908,72 @@ mod poison_plan_tests {
         dump_plan(
             &mut output,
             "canonical",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\npoison 1 ttl=64 badsum\npoison 2 seqshift=-66000\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\npoison 1 ttl=64 badsum\npoison 2 seqshift=-66000\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "both",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\npoison 1 ttl=64 badsum\npoison 2 seqshift=-66000\nfake payload=1 poison=1 poison=2 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\npoison 1 ttl=64 badsum\npoison 2 seqshift=-66000\nfake payload=1 poison=1 poison=2 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "http",
-            "d2k-plan 1 11\nid 00\nproto tcp http\npoison 1 ttl=64 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp http\npoison 1 ttl=64 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "no-header",
-            "d2k-plan 1 11\nid 00\npoison 1 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\npoison 1 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "no-fake",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\n",
         );
         dump_plan(
             &mut output,
             "id-zero",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\npoison 0 badsum\nfake payload=1 poison=0 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\npoison 0 badsum\nfake payload=1 poison=0 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "fake-at-start",
-            "fake payload=1 poison=1 repeats=1 gap_us=0 place=before\nd2k-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\n",
+            "fake payload=1 poison=1 repeats=1 gap_us=0 place=before\nr2o-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\n",
         );
         dump_plan(
             &mut output,
             "indented",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\n  poison 1 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\n  poison 1 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "poison1",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\npoison1 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\npoison1 badsum\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "no-spec",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\npoison 1\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\npoison 1\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "eof-spec",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\npoison 1 badsum",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\npoison 1 badsum",
         );
         dump_plan(
             &mut output,
             "crlf",
-            "d2k-plan 1 11\r\nid 00\r\nproto tcp tls\r\npoison 1 badsum\r\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\r\n",
+            "r2o-plan 1 11\r\nid 00\r\nproto tcp tls\r\npoison 1 badsum\r\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\r\n",
         );
         dump_plan(
             &mut output,
             "dup-id",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\npoison 1 seqshift=5\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\npoison 1 seqshift=5\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         );
         dump_plan(
             &mut output,
             "fake-poison11",
-            "d2k-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\nfake payload=1 poison=11 repeats=1 gap_us=0 place=before\n",
+            "r2o-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\nfake payload=1 poison=11 repeats=1 gap_us=0 place=before\n",
         );
         for (label, length) in [("spec63", 63_usize), ("spec64", 64)] {
             let spec = "a".repeat(length);
@@ -1981,7 +1981,7 @@ mod poison_plan_tests {
                 &mut output,
                 label,
                 &format!(
-                    "d2k-plan 1 11\nid 00\nproto tcp tls\npoison 1 {spec}\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n"
+                    "r2o-plan 1 11\nid 00\nproto tcp tls\npoison 1 {spec}\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n"
                 ),
             );
         }
@@ -1990,7 +1990,7 @@ mod poison_plan_tests {
             dump_plan(
                 &mut output,
                 label,
-                &format!("d2k-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\n{edge}\n"),
+                &format!("r2o-plan 1 11\nid 00\nproto tcp tls\npoison 1 badsum\n{edge}\n"),
             );
         }
 
@@ -2051,7 +2051,7 @@ mod poison_plan_tests {
         for (_, spec) in sorted {
             sequence.add(spec);
         }
-        dump_measured(&mut output, "d2kc", &sequence, true);
+        dump_measured(&mut output, "r2oc", &sequence, true);
 
         if let Some(path) = std::env::var_os("R2O_HTTP_POISONS_OUTPUT") {
             std::fs::write(path, &output).unwrap();

@@ -637,7 +637,7 @@ impl R2oUdpSessions {
     }
 
     /// C `(fl->saw_hello && fl->plan_done && !fl->udp_replan) ||
-    /// fl->fwd_pkts > D2K_HELLO_WINDOW`: точный текст до разбора содержимого.
+    /// fl->fwd_pkts > R2O_HELLO_WINDOW`: точный текст до разбора содержимого.
     /// `quic_hello_counted` взводится только именем, как C `saw_hello`;
     /// `r2o_client_packets_seen` соответствует `fwd_pkts` (текущий пакет уже
     /// учтён `observe`).
@@ -1414,7 +1414,7 @@ mod tests {
         fn plan_header(out: &mut Vec<u8>, minexec: u16, records: u16, id_byte: u8) {
             let mut id = [0_u8; 16];
             id[0] = id_byte;
-            out.extend_from_slice(b"D2KP");
+            out.extend_from_slice(b"R2OP");
             out.extend_from_slice(&1_u16.to_be_bytes());
             out.extend_from_slice(&minexec.to_be_bytes());
             out.extend_from_slice(&0_u16.to_be_bytes());
@@ -1572,7 +1572,7 @@ mod tests {
             plan_case_ex(name, plans, packet, true);
         }
         /// Общий план из файла `--plan`: control-проверка формы QUIC здесь не
-        /// участвует, как `d2k_session_set_plan` в C.
+        /// участвует, как `r2o_session_set_plan` в C.
         fn global_plan_case(name: &str, plan: &r2o_core::plan::Plan, packet: &[u8]) {
             let mut sessions = crate::engine::TcpSessions::default();
             let decision = crate::engine::decide_with_session(&mut sessions, plan, packet);

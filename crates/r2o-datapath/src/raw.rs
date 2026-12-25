@@ -113,7 +113,7 @@ impl RawSocket {
 
     /// Возвращает общий предел длины одной посылки.
     /// Ноль означает «предел не объявлен», а не ноль
-    /// байт; наружу отдаётся D2K_RAW_MTU_FALLBACK.
+    /// байт; наружу отдаётся R2O_RAW_MTU_FALLBACK.
     pub fn maxlen(&self) -> usize {
         let value = self.maxlen.get();
         if value == 0 { 1500 } else { value }
@@ -203,7 +203,7 @@ impl RawSocket {
             ));
         }
         // IPv6-фрагменты уходят AF_PACKET-отправителем
-        // (`d2k_ip6frag_send`), а не AF_INET6/IPPROTO_RAW.
+        // (`r2o_ip6frag_send`), а не AF_INET6/IPPROTO_RAW.
         if outbound.family == 6 && outbound.fragment {
             return self.ip6_frag.borrow_mut().r2o_send(packet, self.mark);
         }
@@ -833,7 +833,7 @@ impl std::fmt::Debug for R2oIp6FragSender {
 }
 
 impl R2oIp6FragSender {
-    /// С `d2k_ip6frag_prepare` + `d2k_ip6frag_send`.
+    /// С `r2o_ip6frag_prepare` + `r2o_ip6frag_send`.
     fn r2o_send(&mut self, packet: &[u8], mark: u32) -> io::Result<()> {
         self.r2o_prepare(packet, mark)?;
         let Some(fd) = self.fd.as_ref() else {
@@ -1160,7 +1160,7 @@ fn r2o_f6_neighbor(ifindex: u32, gateway: &[u8; 16]) -> io::Result<[u8; 6]> {
         }
         let received = match r2o_netlink_recv(&fd, &mut reply) {
             Ok(received) => received,
-            // C `d2k_f6_neighbor` на recvfrom < 0 делает goto done и
+            // C `r2o_f6_neighbor` на recvfrom < 0 делает goto done и
             // сохраняет errno (в том числе EAGAIN по SO_RCVTIMEO/EINTR), а
             // не подменяет его на EHOSTUNREACH.
             Err(error)

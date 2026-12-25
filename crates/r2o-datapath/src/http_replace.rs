@@ -35,7 +35,7 @@ pub fn build_http_redirect_packets(input: &[u8], redirect: &[u8]) -> Option<(Vec
         ip_id: view.ip_id,
         payload: redirect,
     })?;
-    // C `d2k_http80_packet` (`http80.c:515-517`) собирает RST с `ip_id=0`,
+    // C `r2o_http80_packet` (`http80.c:515-517`) собирает RST с `ip_id=0`,
     // а не со следующим идентификатором: байты обязаны совпадать.
     let reset_id = 0;
     let reset = build_segment(SegmentSpec {
@@ -310,10 +310,10 @@ Content-Length: 13\r\n\r\nlawfilter.ru\n";
         let redirect = r2o_core::httpup::redirect_https(b"RuTracker.org", b"/forum/index.php")
             .expect("redirect must build");
         // Единственное осознанное отличие — бренд product-заголовка; для
-        // побайтовой сверки провода он нормализуется к C `X-D2K`.
+        // побайтовой сверки провода он нормализуется к C `X-R2O`.
         let redirect = String::from_utf8(redirect)
             .unwrap()
-            .replace("X-R2O-HTTP-Upgrade", "X-D2K-HTTP-Upgrade")
+            .replace("X-R2O-HTTP-Upgrade", "X-R2O-HTTP-Upgrade")
             .into_bytes();
 
         fn ipv4_input(client_port: u16, get_len: usize, inject: &[u8]) -> Vec<u8> {

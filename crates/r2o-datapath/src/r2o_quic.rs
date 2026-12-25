@@ -319,7 +319,7 @@ impl R2oQuicSessions {
         self.last_quic_shape_miss = true;
     }
 
-    /// Per-packet аудит: начинается с пустых полей, как `d2k_result`.
+    /// Per-packet аудит: начинается с пустых полей, как `r2o_result`.
     pub fn r2o_clear_quic_audit(&mut self) {
         self.last_quic_name.clear();
         self.last_quic_shape_miss = false;
@@ -1569,7 +1569,7 @@ mod tests {
         let server = [198, 51, 100, 20];
         let mut sessions = R2oQuicSessions::default();
 
-        // C `d2k_quic_assembly_feed` уже назвал поток по первому Initial,
+        // C `r2o_quic_assembly_feed` уже назвал поток по первому Initial,
         // хотя ClientHello ещё не целый и снимка нет.
         let first = sessions
             .capture_hello(&ipv4_packet(client, server, 53_123, 443, INITIAL_FIRST))
@@ -2007,7 +2007,7 @@ mod tests {
 
     fn diff_plan_header(records: u16) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"D2KP");
+        out.extend_from_slice(b"R2OP");
         out.extend_from_slice(&1_u16.to_be_bytes());
         out.extend_from_slice(&10_u16.to_be_bytes());
         out.extend_from_slice(&0_u16.to_be_bytes());
@@ -2031,7 +2031,7 @@ mod tests {
     }
 
     /// Одна фальшивка без разреза: применима и к Initial без имени, чтобы
-    /// получить `plan_done` по глобальному плану (C `d2k_session_set_plan`).
+    /// получить `plan_done` по глобальному плану (C `r2o_session_set_plan`).
     fn plain_quic_diff_plan() -> Vec<u8> {
         let mut out = diff_plan_header(4);
         out.extend_from_slice(&[0x00, 0x10, 0x00, 0x03, 0x00, 0x01, 0xAA]);
@@ -2041,7 +2041,7 @@ mod tests {
         out
     }
 
-    /// Сериализованный план с `D2K_RESULT_MAX+1` фальшивками: C собирает
+    /// Сериализованный план с `R2O_RESULT_MAX+1` фальшивками: C собирает
     /// 27 действий и отвергает их по wire_count, Rust ограничивает сборку
     /// раньше и обязан отдать тот же текст.
     fn overflow_quic_diff_plan() -> Vec<u8> {
@@ -2085,7 +2085,7 @@ mod tests {
         }
     }
 
-    /// Действия, которых больше, чем `D2K_RESULT_MAX`/`WIRE_BATCH_MAX`;
+    /// Действия, которых больше, чем `R2O_RESULT_MAX`/`WIRE_BATCH_MAX`;
     /// проверяют отказ `handle_udp` до судьбы оригинала.
     fn many_fake_actions(
         packet: &[u8],
@@ -2150,7 +2150,7 @@ mod tests {
             let mut holds = R2oUdpHoldTable::new();
             assert!(udp.r2o_observe_packet_at_hook(&first, start, hook));
             assert!(udp.r2o_begin_hold(&first));
-            // C `d2k_quic_assembly_feed` называет поток уже по первому
+            // C `r2o_quic_assembly_feed` называет поток уже по первому
             // Initial с SNI, хотя ClientHello ещё не целый: hold готов к
             // replay головы, снимок при этом не снимается.
             assert_eq!(
@@ -2465,7 +2465,7 @@ mod tests {
             ));
         }
 
-        // Q11/Q12: wire_count > D2K_RESULT_MAX — отказ до судьбы оригинала.
+        // Q11/Q12: wire_count > R2O_RESULT_MAX — отказ до судьбы оригинала.
         for (label, fate) in [
             ("Q11 wire-count accept", r2o_core::plan::OriginalFate::Pass),
             ("Q12 wire-count hold", r2o_core::plan::OriginalFate::Hold),

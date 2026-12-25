@@ -29,9 +29,9 @@ const TCP_STALL_PACKET_BUDGET: u64 = 25;
 const TCP_STALL_PACKET_SLACK: u64 = 3;
 const TCP_STALL_BUDGETS_MAX: usize = 8;
 const TCP_HELLO_WINDOW: u32 = 8;
-// Соответствует D2O d2kd.c OUT_BUF = D2K_RESULT_MAX * MAX_PKT (26 * 1600).
+// Соответствует R2O r2od.c OUT_BUF = R2O_RESULT_MAX * MAX_PKT (26 * 1600).
 const R2O_OUT_BUF_BYTES: usize = 26 * 1600;
-// Соответствует D2O core/quic.c::D2K_QUIC_MAX_DGRAM.
+// Соответствует R2O core/quic.c::R2O_QUIC_MAX_DGRAM.
 const R2O_QUIC_MAX_DGRAM: usize = 1500;
 
 /// C `tcp_band_top` (`datapath/session.c:3271-3277`): верхняя граница полосы —
@@ -1116,7 +1116,7 @@ impl TcpSessions {
 
     /// Зачесть завершение только той попытке, которая ещё принадлежит потоку.
     ///
-    /// C `d2k_session_sent` вызывается на каждую ушедшую посылку; Rust узнаёт
+    /// C `r2o_session_sent` вызывается на каждую ушедшую посылку; Rust узнаёт
     /// о завершении один раз, когда очередь исполнения опустела, поэтому
     /// зачитывает все оставшиеся посылки тем же пошаговым счётчиком
     /// (`sends_done` насыщается 0xFF) и завершает план ровно при
@@ -2613,7 +2613,7 @@ pub enum PacketDecision {
     },
     /// C `out->skipped` без отказа: поток уже показывал приветствие или план
     /// уже применён. Оригинал проходит; текст нужен для журнала/сводки, как
-    /// `d2kd.c:count_reason(out->skipped)`.
+    /// `r2od.c:count_reason(out->skipped)`.
     SkippedUdp {
         note: &'static str,
     },
@@ -2833,7 +2833,7 @@ fn decide_udp_packet(
     input.own_after_fakes = true;
     let actions = match plan.apply(&input) {
         Ok(actions) => actions,
-        // C `d2k_plan_apply` отдаёт до 255 посылок, а `handle_udp` отвергает
+        // C `r2o_plan_apply` отдаёт до 255 посылок, а `handle_udp` отвергает
         // переполнение `out[]` своим текстом. Rust ограничивает сборку
         // раньше; наблюдаемый исход и текст обязаны совпасть.
         Err(error) if error.kind() == "too-many-emissions" => {
@@ -2876,7 +2876,7 @@ fn r2o_udp_wire_count(actions: &r2o_core::plan::Actions) -> usize {
         })
 }
 
-/// C `handle_udp` после `d2k_plan_apply`: проверка атомарности датаграммы,
+/// C `handle_udp` после `r2o_plan_apply`: проверка атомарности датаграммы,
 /// судьбы оригинала, сборка посылок. Вынесено отдельной функцией, чтобы
 /// защитные ветки (`HOLD`, несколько payload-посылок) проверялись тем же
 /// кодом, который работает в production.
@@ -2908,7 +2908,7 @@ fn decide_udp_after_apply(
         };
     }
     // C `handle_udp` (`session.c:1452-1470`): `wire_count` считает посылки и
-    // IP-фрагменты, которые из них получатся, и сверяется с `D2K_RESULT_MAX`
+    // IP-фрагменты, которые из них получатся, и сверяется с `R2O_RESULT_MAX`
     // ДО судьбы оригинала. Переполнение результата — отказ целиком, а не
     // обрезанное исполнение; для HOLD это тоже срабатывает раньше отказа
     // удержания.
@@ -3275,7 +3275,7 @@ fn replace_udp_payload(
     output.extend_from_slice(replacement);
     match view.family {
         4 => {
-            // C `d2k_wire_build_udp` (IPv4) собирает заголовок заново:
+            // C `r2o_wire_build_udp` (IPv4) собирает заголовок заново:
             // DSCP/ECN = 0, IP ID = исходный + 1 (ловушка совпадения
             // идентификатора у сборщика фрагментов), DF = 1, контрольная
             // сумма заголовка пересчитывается всегда.
@@ -3666,7 +3666,7 @@ mod tests {
         fn install_http(plans: &mut NamePlans) {
             let host = b"example.test";
             let mut records = Vec::new();
-            records.extend_from_slice(b"D2KP");
+            records.extend_from_slice(b"R2OP");
             records.extend_from_slice(&1_u16.to_be_bytes());
             records.extend_from_slice(&11_u16.to_be_bytes());
             records.extend_from_slice(&0_u16.to_be_bytes());
@@ -4446,7 +4446,7 @@ mod tests {
 
     #[test]
     fn tcp_band_top_matches_c() {
-        // C `tcp_band_top`: max(budgets)+D2K_TCP_STALL_SLACK; пусто — только slack.
+        // C `tcp_band_top`: max(budgets)+R2O_TCP_STALL_SLACK; пусто — только slack.
         assert_eq!(super::tcp_band_top(&[]), super::TCP_STALL_PACKET_SLACK);
         assert_eq!(super::tcp_band_top(&[25]), 28);
         assert_eq!(super::tcp_band_top(&[15, 35]), 38);
@@ -4947,7 +4947,7 @@ mod tests {
 
     #[test]
     fn full_tcp_table_passes_packet_without_plan_like_c() {
-        // C `session_packet`: `d2k_track_get` == NULL — «таблица потоков
+        // C `session_packet`: `r2o_track_get` == NULL — «таблица потоков
         // полна», и план не применяется. Rust не должен исполнять план без
         // записи потока: иначе один и тот же план применится повторно.
         let capacity = R2oFlowCapacity::from_requested(16).unwrap();
@@ -5902,7 +5902,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_silence_shared_lifecycle_matches_current_d2o() {
+    fn tcp_silence_shared_lifecycle_matches_current_r2o() {
         let mut sessions = TcpSessions::default();
         let start = Instant::now();
         let (hello_at, _) =
@@ -7030,7 +7030,7 @@ mod tests {
             assert!(validate_runtime_plan(&plan).is_ok());
             let PacketDecision::Transmit { packets, fate } = decide(&plan, &ipv4_udp(V1_INITIAL))
             else {
-                panic!("D2O QUIC fake план должен отправить свои повторы");
+                panic!("R2O QUIC fake план должен отправить свои повторы");
             };
             // C: own_after_fakes → оригинал уходит своей посылкой, очередь
             // снимает копию, fate = DROP.
@@ -7751,7 +7751,7 @@ mod tests {
             probe.r2o_tcp_hello_flows()
         );
 
-        // Т: зонд + MTU. С `d2k_session_packet_probe_mtu`.
+        // Т: зонд + MTU. С `r2o_session_packet_probe_mtu`.
         let mut probe_mtu = TcpSessions::default();
         let probe_mtu_hello = ipv4_tcp_packet(client, server, 0x18, 64, 1001, &client_hello());
         let before = probe_mtu.session_applied();

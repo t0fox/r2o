@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Публичная обёртка запуска Telegram-прокси R2O.
 //!
 //! Основной цикл приёма соединений и маршрутизация находятся во встроенном
@@ -72,7 +70,7 @@ pub struct ListenInfo {
 }
 
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider().install_default();
 }
 
 pub async fn run(

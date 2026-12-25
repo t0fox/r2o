@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use std::{any::Any, io, str, sync::Arc};
 
 #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
@@ -23,6 +22,7 @@ use crate::{
     crypto::{
         self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
     },
+    packet::SpaceId,
     transport_parameters::TransportParameters,
 };
 
@@ -104,8 +104,13 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+    fn read_handshake(&mut self, buf: &[u8], space: SpaceId) -> Result<bool, TransportError> {
+        let space = match space {
+            SpaceId::Initial => rustls::quic::Space::Initial,
+            SpaceId::Handshake => rustls::quic::Space::Handshake,
+            SpaceId::Data => rustls::quic::Space::ApplicationData,
+        };
+        self.inner.read_hs_in_space(buf, space).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),
@@ -584,7 +589,7 @@ pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     #[cfg(feature = "rustls-ring")]
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = ring_provider();
     Arc::new(provider)
 }
 
@@ -654,4 +659,9 @@ fn interpret_version(version: u32) -> Result<Version, UnsupportedVersion> {
         0x0000_0001 | 0xff00_0021..=0xff00_0022 => Ok(Version::V1),
         _ => Err(UnsupportedVersion),
     }
+}
+
+/// Возвращает криптопровайдер ring для TLS-конфигураций R2O.
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::provider()
 }

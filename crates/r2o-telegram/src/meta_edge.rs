@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Проверка доступности Meta edge без передачи заблокированного SNI.
 
 use std::fmt;
@@ -384,22 +382,35 @@ fn tls_config_optional(
         None => RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     };
     let Some(verify_name) = bound_name else {
-        return Ok(rustls::ClientConfig::builder()
+        return Ok(
+            rustls::ClientConfig::builder_with_provider(
+                std::sync::Arc::new(crate::ring_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
             .with_root_certificates(roots)
-            .with_no_client_auth());
+            .with_no_client_auth(),
+        );
     };
-    let standard = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(|error| format!("не удалось создать проверку сертификатов Meta: {error}"))?;
+    let standard = WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        std::sync::Arc::new(crate::ring_provider()),
+    )
+    .build()
+    .map_err(|error| format!("не удалось создать проверку сертификатов Meta: {error}"))?;
     let expected_name = verify_name.to_owned();
     let verifier = Arc::new(HostBoundVerifier {
         standard,
         expected_name,
     });
-    Ok(rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth())
+    Ok(
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth(),
+    )
 }
 
 #[derive(Debug)]
@@ -531,13 +542,17 @@ mod tests {
 
     #[tokio::test]
     async fn successful_tls_without_http_remains_unconfirmed() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider().install_default();
         let host = "instagram.com";
         let (ca, leaf, key) = test_certificate(host);
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf], key)
-            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf], key)
+        .unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -565,12 +580,16 @@ mod tests {
 
     #[tokio::test]
     async fn neutral_sni_still_requires_the_requested_certificate_name() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider().install_default();
         let (ca_path, leaf, key) = test_certificate("instagram.com");
-        let server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf], key)
-            .unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf], key)
+        .unwrap();
 
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
@@ -621,13 +640,17 @@ mod tests {
 
     #[tokio::test]
     async fn ipv4_и_ipv6_проверяют_сертификат_исходного_сервиса() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider().install_default();
         let (ca, leaf, key) = test_certificate("www.threads.com");
         let config = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![leaf], key)
-                .unwrap(),
+            rustls::ServerConfig::builder_with_provider(
+                std::sync::Arc::new(crate::ring_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf], key)
+            .unwrap(),
         );
         let client = MetaTls::new(Some(&ca)).unwrap();
         for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
@@ -654,12 +677,16 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_certificate_name_is_rejected_even_with_valid_ca() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider().install_default();
         let (ca_path, leaf, key) = test_certificate("example.com");
-        let server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf], key)
-            .unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf], key)
+        .unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

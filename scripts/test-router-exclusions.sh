@@ -49,7 +49,7 @@ cmp "$TEMP/before" "$state/catalog.json"
 printf '192.0.2.20/24 # VPN\n2001:db8::8\n#@r2o-host HOST.test.\n' > "$state/user-cidr.txt"
 cp "$state/user-cidr.txt" "$TEMP/list"
 printf '198.51.100.0/24\n' > "$state/lists/ru-cidr.txt"
-printf 'd2k-http-plans 1\nstatic.host.test 4 split 1700000000\n' > "$state/http-plans.txt"
+printf 'r2o-http-plans 1\nstatic.host.test 4 split 1700000000\n' > "$state/http-plans.txt"
 R2O_EXCLUDE_RU=0 apply
 if grep -Fq 'static.host.test' "$state/http-plans.txt"; then exit 1; fi
 if grep -Fq 'host.test' "$state/catalog.json"; then exit 1; fi

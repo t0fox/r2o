@@ -26,8 +26,8 @@ fn compiles_payload_poison_fake_and_split_with_the_c_record_order() {
 }
 
 #[test]
-fn accepts_d2k_plan_header_and_tsup_flag() {
-    let text = "d2k-plan 1 8\nproto tcp tls\npayload 1 00\npoison 1 tsup\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n";
+fn accepts_r2o_plan_header_and_tsup_flag() {
+    let text = "r2o-plan 1 8\nproto tcp tls\npayload 1 00\npoison 1 tsup\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n";
     let compiled = compile_text(text).unwrap();
     let plan = Plan::parse(&compiled).unwrap();
     assert_eq!(plan.poisons[0].flags & 0x10, 0x10);
@@ -181,13 +181,13 @@ fn compiles_supported_directives_to_r2o_tlv_bytes() {
 }
 
 #[test]
-fn d2kp_header_matches_c_tlv_header_for_question_plan() {
+fn r2op_header_matches_c_tlv_header_for_question_plan() {
     // C `tlv_header` (`compose.c:186-198`): 12-байтная шапка, REC_ID с 16
     // нулями, REC_PROTO [6,1]. Проверяем ту же раскладку после перекодировки
-    // R2OP → D2KP; остальные записи плана шапкой не ограничены.
+    // R2OP → R2OP; остальные записи плана шапкой не ограничены.
     let r2op = compile_text("r2o-plan 1 1\nproto tcp tls\n").unwrap();
-    let legacy_wire = Plan::to_wire(&r2op, true).unwrap();
-    assert_eq!(&legacy_wire[..4], b"D2KP");
+    let legacy_wire = Plan::to_wire(&r2op).unwrap();
+    assert_eq!(&legacy_wire[..4], b"R2OP");
     assert_eq!(&legacy_wire[4..6], &1_u16.to_be_bytes()); // schema
     assert_eq!(&legacy_wire[6..8], &1_u16.to_be_bytes()); // minexec
     assert_eq!(&legacy_wire[8..10], &[0, 0]); // flags

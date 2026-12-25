@@ -307,3 +307,8 @@ fn usage() -> io::Error {
 fn duration_ms(duration: std::time::Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
+
+/// Возвращает криптопровайдер ring для TLS-конфигураций R2O.
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::provider()
+}

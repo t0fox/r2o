@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::*;
 use grammers_tl_types::Serializable;
 use tokio::net::TcpListener;
@@ -23,7 +22,7 @@ fn response_for(request: &[u8]) -> Bytes {
 async fn media_post_по_tls_h2_проверяет_nonce_ошибку_http_и_параллельную_загрузку() {
     const MEDIA_BLOCK: usize = 128 * 1024;
     let ready_to_send = Arc::new(tokio::sync::Barrier::new(MAX_REQUESTS));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider());
     let cert = rcgen::generate_simple_self_signed(vec!["zone.example".into()]).unwrap();
     let der = rustls_pki_types::CertificateDer::from(cert.serialize_der().unwrap());
     let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der());

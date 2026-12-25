@@ -322,7 +322,7 @@ pub fn r2o_ct_counters_parse(bytes: &[u8], sequence: u32) -> R2oConntrackCounter
     }
 }
 
-/// C `ct_query` (`d2kd.c:561-571`): предупреждение о выключенном
+/// C `ct_query` (`r2od.c:561-571`): предупреждение о выключенном
 /// `nf_conntrack_acct` — один раз за процесс.
 fn r2o_note_missing_accounting(parsed: R2oConntrackInfoParse, told: &mut bool) -> bool {
     if parsed == R2oConntrackInfoParse::NoCounters && !*told {
@@ -755,7 +755,7 @@ impl R2oConntrackClient {
     }
 
     fn send(&self, request: &[u8]) -> io::Result<()> {
-        // C `d2k_ct_query_info_fd`/`d2k_ct_probe_fd` используют `send` на
+        // C `r2o_ct_query_info_fd`/`r2o_ct_probe_fd` используют `send` на
         // привязанном netlink-сокете (адрес ядра подразумевается). Тот же
         // вызов позволяет проверять протокол на socketpair без привилегий.
         let sent = unsafe {

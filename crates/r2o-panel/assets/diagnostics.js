@@ -1,5 +1,5 @@
 /* Локальная история отключена по умолчанию и никуда не отправляется.
-   Формат и функции 1:1 с диагностикой D2O; процессы адаптированы под R2O. */
+   Формат и функции 1:1 с диагностикой R2O; процессы адаптированы под R2O. */
 (function (root) {
   "use strict";
   var SVG = "http://www.w3.org/2000/svg";
@@ -140,7 +140,7 @@
         var time = timeDomain === "mono" ? (monoBase + monoDelta) / divisor : at;
         var rollupIndex = list(memory.fields).length ? list(memory.fields).indexOf("smaps_rollup_kib") : 7;
         var rollup = rollupIndex < 0 || !Array.isArray(row[rollupIndex]) ? [] : row[rollupIndex];
-        var epoch = memoryField(memory, row, "d2kc_epoch", -1);
+        var epoch = memoryField(memory, row, "r2oc_epoch", -1);
         var result = {
           at: at, time: time, time_domain: timeDomain, generation: epoch,
           rss: kibBytes(memoryField(memory, row, "rss_kib", 2)),

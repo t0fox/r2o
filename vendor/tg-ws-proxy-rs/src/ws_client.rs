@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Клиент WebSocket для подключений Telegram DC.
 //!
 //! Telegram предоставляет конечные точки WebSocket по адресу `wss://kwsN.web.telegram.org/apiws`
@@ -1385,9 +1383,13 @@ pub(crate) fn verifying_rustls_config() -> Arc<rustls::ClientConfig> {
             let mut root_store = rustls::RootCertStore::empty();
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-            let mut config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+            let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                crate::ring_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
             config.resumption =
                 rustls::client::Resumption::in_memory_sessions(TLS_SESSION_CACHE_SIZE);
 
@@ -1404,10 +1406,14 @@ pub(crate) fn verifying_rustls_config() -> Arc<rustls::ClientConfig> {
 pub(crate) fn no_verify_rustls_config() -> Arc<rustls::ClientConfig> {
     NO_VERIFY_CONFIG
         .get_or_init(|| {
-            let mut config = rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerifier))
-                .with_no_client_auth();
+            let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                crate::ring_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier))
+            .with_no_client_auth();
             config.resumption =
                 rustls::client::Resumption::in_memory_sessions(TLS_SESSION_CACHE_SIZE);
 

@@ -141,7 +141,7 @@ const HELLO_EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 const HELLO_SNI_HOST_NAME: u8 = 0x00;
 const HELLO_TLS13_VERSION: u16 = 0x0304;
 
-/// Вид снятого ClientHello по контракту C-оракула `d2k_hello_shape`.
+/// Вид снятого ClientHello по контракту C-оракула `r2o_hello_shape`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HelloShape {
     /// Разбор не дошёл до обязательных полей или расширения оборваны без
@@ -153,7 +153,7 @@ pub enum HelloShape {
     Legacy,
 }
 
-/// Результат поиска ECH-предложения по контракту `d2k_hello_ech_offer`.
+/// Результат поиска ECH-предложения по контракту `r2o_hello_ech_offer`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HelloEchOffer {
     /// Снимок неполон либо расширение ECH противоречит себе — C-оракул
@@ -340,7 +340,7 @@ fn parse_hello_layout(bytes: &[u8]) -> HelloLayout {
 }
 
 /// Проверить, что снимок содержит ровно один полный ClientHello без хвоста.
-/// Контракт `d2k_hello_complete`: точные длины записи и рукопожатия.
+/// Контракт `r2o_hello_complete`: точные длины записи и рукопожатия.
 pub fn hello_complete(bytes: &[u8]) -> bool {
     if bytes.len() < HELLO_RECORD_HEADER + HELLO_HANDSHAKE_HEADER {
         return false;
@@ -361,7 +361,7 @@ pub fn hello_complete(bytes: &[u8]) -> bool {
     layout.parsed && layout.complete && !layout.exts_truncated
 }
 
-/// Вид ClientHello по контракту `d2k_hello_shape`: UNKNOWN при неразобранном
+/// Вид ClientHello по контракту `r2o_hello_shape`: UNKNOWN при неразобранном
 /// входе или оборванных расширениях без найденного признака TLS 1.3.
 pub fn hello_shape(bytes: &[u8]) -> HelloShape {
     let layout = parse_hello_layout(bytes);
@@ -378,15 +378,15 @@ pub fn hello_shape(bytes: &[u8]) -> HelloShape {
     }
 }
 
-/// Координаты имени SNI по контракту `d2k_hello_sni`: trailing-байты
+/// Координаты имени SNI по контракту `r2o_hello_sni`: trailing-байты
 /// разрешены, требуется разобранный ClientHello и непустое имя узла.
 pub fn hello_sni_bounds(bytes: &[u8]) -> Option<(usize, usize)> {
     let layout = parse_hello_layout(bytes);
     (layout.parsed && layout.have_sni).then_some((layout.sni_name_off, layout.sni_name_len))
 }
 
-/// ECH-предложение по контракту `d2k_hello_ech_offer`. В отличие от
-/// `d2k_tls_parse`, неполный снимок и противоречивое расширение дают
+/// ECH-предложение по контракту `r2o_hello_ech_offer`. В отличие от
+/// `r2o_tls_parse`, неполный снимок и противоречивое расширение дают
 /// `Incomplete` (-1), а не «нет предложения».
 pub fn hello_ech_offer(bytes: &[u8]) -> HelloEchOffer {
     if !hello_complete(bytes) {
@@ -508,7 +508,7 @@ fn locate_sni_for_record(bytes: &[u8]) -> Option<SniLayout> {
         return locate_sni(bytes);
     }
 
-    // D2O оборачивает триггер[5..] в запись, длина которой охватывает все тело триггера, а его
+    // R2O оборачивает триггер[5..] в запись, длина которой охватывает все тело триггера, а его
     // анализатор ClientHello останавливается на длине рукопожатия. Проанализируйте тот же префикс
     // рукопожатия и сохраните все последующие байты записи в клоне.
     let mut handshake = bytes[..handshake_end].to_vec();

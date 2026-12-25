@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Прямая HTTPS-проверка с измерением полноты HTTP-ответа.
 
 use std::io::{self, Read, Write};
@@ -62,7 +60,7 @@ const R2O_VOLUME_TX_READ_MAX: Duration = Duration::from_secs(12);
 const R2O_VOLUME_TX_CHUNK_GAP: Duration = Duration::from_millis(50);
 pub const R2O_VOLUME_RX_TIMEOUT: Duration = Duration::from_secs(6);
 pub const R2O_VOLUME_RX_PROBE_GAP: Duration = Duration::from_millis(500);
-/// D2O diagnostic site `tcp.tls_rx_buffer`; учитывает реальный Vec ответа.
+/// R2O diagnostic site `tcp.tls_rx_buffer`; учитывает реальный Vec ответа.
 const R2O_DIAG_TCP_TLS_RX_BUFFER: usize = 3;
 
 struct R2oRxBufferTracking {
@@ -215,7 +213,7 @@ impl FetchOptions {
             return Err("порт должен быть в диапазоне 1–65535".into());
         }
         let path_ok = if r2o_fetch_doh_query().is_some() {
-            // C `d2k_verify_doh_on` разрешает query в request target; запрещены
+            // C `r2o_verify_doh_on` разрешает query в request target; запрещены
             // только управляющие символы, кавычка и обратный слэш.
             let bytes = self.path.as_bytes();
             !bytes.is_empty()
@@ -399,7 +397,7 @@ pub struct R2oHttpReadResponse {
     pub connection_close: bool,
 }
 
-/// Уровень C `d2k_ver_level`, который выставляет `request_page_budget`.
+/// Уровень C `r2o_ver_level`, который выставляет `request_page_budget`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum R2oRequestPageLevel {
@@ -1014,9 +1012,9 @@ impl R2oFetchEncoding {
     }
 }
 
-/// Обычный verifier d2o использует gzip, deflate без выбранного пути.
+/// Обычный verifier r2o использует gzip, deflate без выбранного пути.
 /// В discovery отсутствие пути представлено корнем; явный ресурсный путь
-/// проверяется identity, как в `d2k_verify_probe_path_on(..., encoding=0)`.
+/// проверяется identity, как в `r2o_verify_probe_path_on(..., encoding=0)`.
 pub fn r2o_verification_encoding(path: &str) -> R2oFetchEncoding {
     if path == "/" {
         R2oFetchEncoding::GzipDeflate
@@ -1025,7 +1023,7 @@ pub fn r2o_verification_encoding(path: &str) -> R2oFetchEncoding {
     }
 }
 
-/// Кандидатские проверки после проверки объема используют верификатор RX d2o только тогда, когда
+/// Кандидатские проверки после проверки объема используют верификатор RX r2o только тогда, когда
 /// входящее сокращение было подтверждено. При обрезке только TX сохраняется обычный верификатор.
 pub fn r2o_volume_candidate_encoding(path: &str, rx_cut: bool) -> R2oFetchEncoding {
     if rx_cut {
@@ -1281,7 +1279,7 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_and_phase_timeout(
 }
 
 /// Выполнить HTTPS-проверку по соединённому потоку с указанным режимом
-/// кодирования. Нужен для специальных d2o RX-фаз, которые выбирают identity
+/// кодирования. Нужен для специальных r2o RX-фаз, которые выбирают identity
 /// или gzip независимо от стандартного verifier.
 pub fn r2o_fetch_connected_stream_with_packet_budget_phase_timeout_and_encoding(
     options: &FetchOptions,
@@ -1497,8 +1495,8 @@ const R2O_ECH_PROBE_MARK_REASON: &str = "метка измерительного
 /// TLS/HTTP-фазы.
 const R2O_ECH_PROBE_CONTACT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// C `d2k_ver_result` в объёме ECH-пробы. Сокет остаётся открытым до
-/// `r2o_ech_probe_close`, как у C (комментарий `d2k_verify_close`).
+/// C `r2o_ver_result` в объёме ECH-пробы. Сокет остаётся открытым до
+/// `r2o_ech_probe_close`, как у C (комментарий `r2o_verify_close`).
 #[derive(Debug)]
 pub struct R2oEchProbeOutcome {
     pub level: i32,
@@ -1527,7 +1525,7 @@ impl R2oEchProbeOutcome {
         self.stream.as_ref().map_or(-1, TcpStream::as_raw_fd)
     }
 
-    /// Закрыть сокет; C `d2k_verify_close`.
+    /// Закрыть сокет; C `r2o_verify_close`.
     pub fn close(&mut self) {
         self.stream.take();
         self.reported_fd = -1;
@@ -1803,7 +1801,7 @@ pub fn r2o_verify_probe_ech_on(
     outcome
 }
 
-/// C `d2k_verify_probe_ech_origin_on` с уже разрешённой конфигурацией.
+/// C `r2o_verify_probe_ech_origin_on` с уже разрешённой конфигурацией.
 /// `use_fd >= 0` не получает dns_mark (`use_fd < 0 ? dns_mark : 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn r2o_verify_probe_ech_origin_on_with_config(
@@ -2047,7 +2045,7 @@ fn r2o_verify_probe_with_encoding(
 pub fn r2o_verify_close(fd: &mut i32) {
     if *fd >= 0 {
         // SAFETY: вызывающий передал владение этим fd и просит его закрыть,
-        // как C `d2k_verify_close`; после close значение становится -1,
+        // как C `r2o_verify_close`; после close значение становится -1,
         // поэтому повторный вызов не закрывает чужой дескриптор.
         unsafe {
             libc::close(*fd);
@@ -2401,7 +2399,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         set_deadline(&r2o_socket.socket, deadline)?;
         match connection.complete_io(&mut r2o_socket) {
             Ok(_) => {}
-            // EAGAIN/TimedOut от SO_RCVTIMEO — не отказ сервера. D2O ждёт
+            // EAGAIN/TimedOut от SO_RCVTIMEO — не отказ сервера. R2O ждёт
             // полный фазовый таймаут, а не первый истёкший квант.
             Err(error)
                 if matches!(
@@ -2583,7 +2581,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
     let mut redirects = 0;
     // DoH-запрос того же потока. Обычный GET его не
     // несёт; запрос ставится вызывающим до `fetch`.
-    // D2O различает корневой verifier-зонд (initial_path == NULL) и явный
+    // R2O различает корневой verifier-зонд (initial_path == NULL) и явный
     // ресурсный путь. В R2O корневой зонд представлен как "/", поэтому
     // Gateway-протокол проверяется для этого же пути.
     let voice_websocket = r2o_is_discord_voice_websocket(&options.name, options.port);
@@ -3470,7 +3468,7 @@ fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
 }
 
 /// C `resource_retry_path`: путь не равен текущему, не повторяет уже
-/// выбранный retry и проходит `d2k_resource_path_ok`.
+/// выбранный retry и проходит `r2o_resource_path_ok`.
 fn r2o_fallback_path_allowed(current: &str, primary_retry: Option<&str>, candidate: &str) -> bool {
     candidate != current
         && primary_retry != Some(candidate)
@@ -3938,7 +3936,7 @@ fn r2o_fetch_measure_tx_volume_with_roots(
 }
 
 /// Запрос Gateway-проверки байт в байт как `request_gateway_websocket` из
-/// D2O: обычный GET корня для `gateway.discord.gg` отвечает 404 и ничего не
+/// R2O: обычный GET корня для `gateway.discord.gg` отвечает 404 и ничего не
 /// говорит о том, что кандидат несёт протокол Gateway.
 const R2O_GATEWAY_REQUEST: &[u8] = b"GET /?v=10&encoding=json HTTP/1.1\r\n\
 Host: gateway.discord.gg\r\n\
@@ -4211,7 +4209,7 @@ fn r2o_gateway_rtc_transport(
 
         let mut frame = [0_u8; 14];
         frame[..2].copy_from_slice(&[0x89, 0x88]);
-        if rustls::crypto::ring::default_provider()
+        if crate::ring_provider()
             .secure_random
             .fill(&mut frame[2..])
             .is_err()
@@ -4839,7 +4837,7 @@ pub fn r2o_verify_tcp_data_packets(stream: &TcpStream) -> i64 {
     r2o_tcp_counters(stream).data_packets.map_or(-1, i64::from)
 }
 
-/// C `fd_packets`/`d2k_verify_packets_hook`: пакеты с данными или -1.
+/// C `fd_packets`/`r2o_verify_packets_hook`: пакеты с данными или -1.
 #[cfg(target_os = "linux")]
 pub fn r2o_fd_packets(fd: std::os::fd::RawFd) -> i64 {
     r2o_tcp_info_data_packets(fd).map_or(-1, i64::from)
@@ -5699,13 +5697,17 @@ mod address_verifier_tests {
             } else {
                 &[&rustls::version::TLS13][..]
             };
-            let mut config = rustls::ServerConfig::builder_with_protocol_versions(versions)
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![CertificateDer::from(certificate.serialize_der().unwrap())],
-                    key,
-                )
-                .unwrap();
+            let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                crate::ring_provider(),
+            ))
+            .with_protocol_versions(versions)
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(certificate.serialize_der().unwrap())],
+                key,
+            )
+            .unwrap();
             config.alpn_protocols = vec![b"h2".to_vec()];
             config.send_tls13_tickets = 0;
             let server = std::thread::spawn(move || {
@@ -6131,10 +6133,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate_der).unwrap();
 
@@ -6226,10 +6231,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots_invalid = RootCertStore::empty();
         roots_invalid.add(certificate_der).unwrap();
         let server = thread::spawn(move || {
@@ -6277,15 +6285,19 @@ mod tests {
         let der = CertificateDer::from(certificate.serialize_der().unwrap());
         let (_, leaf) = x509_parser::parse_x509_certificate(der.as_ref()).unwrap();
         let pin: [u8; 32] = Sha256::digest(leaf.tbs_certificate.subject_pki.raw).into();
-        let mut config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![der.clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                    certificate.serialize_private_key_der(),
-                )),
-            )
-            .unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![der.clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                certificate.serialize_private_key_der(),
+            )),
+        )
+        .unwrap();
         config.alpn_protocols = vec![b"h2".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let mut roots = RootCertStore::empty();
@@ -6517,10 +6529,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate_der).unwrap();
 
@@ -6651,7 +6666,7 @@ mod tests {
         );
 
         let encodings = (0..3)
-            .map(|phase| r2o_layered_rx_candidate_encoding(phase).expect("d2o layered RX phase"))
+            .map(|phase| r2o_layered_rx_candidate_encoding(phase).expect("r2o layered RX phase"))
             .map(|encoding| match encoding {
                 R2oFetchEncoding::Identity => "identity",
                 R2oFetchEncoding::Gzip => "gzip",
@@ -7039,7 +7054,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let server_config = Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap(),
@@ -7153,10 +7170,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate_der).unwrap();
 
@@ -7227,7 +7247,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let config = Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap(),
@@ -7357,10 +7379,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate_der).unwrap();
 
@@ -7452,10 +7477,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate_der).unwrap();
 
@@ -7623,7 +7651,9 @@ mod tests {
                 certificate.serialize_private_key_der(),
             ));
             let config = Arc::new(
-                ServerConfig::builder()
+                ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                    .with_safe_default_protocol_versions()
+                    .expect("rustls: поддерживаемые версии TLS")
                     .with_no_client_auth()
                     .with_single_cert(vec![certificate_der.clone()], private_key)
                     .unwrap(),
@@ -7725,10 +7755,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate_der).unwrap();
 
@@ -7804,7 +7837,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let mut server_config =
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap();
@@ -7888,7 +7923,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let mut server_config =
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap();
@@ -7982,7 +8019,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let server_config = Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap(),
@@ -8060,7 +8099,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let server_config = Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap(),
@@ -8163,7 +8204,9 @@ mod tests {
                 certificate.serialize_private_key_der(),
             ));
             let server_config = Arc::new(
-                ServerConfig::builder()
+                ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                    .with_safe_default_protocol_versions()
+                    .expect("rustls: поддерживаемые версии TLS")
                     .with_no_client_auth()
                     .with_single_cert(vec![certificate_der.clone()], private_key)
                     .unwrap(),
@@ -8305,7 +8348,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let server_config = Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap(),
@@ -8425,7 +8470,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let server_config = Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap(),
@@ -8525,7 +8572,9 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let server_config = Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap(),
@@ -8608,10 +8657,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate_der).unwrap();
 
@@ -8690,10 +8742,13 @@ mod tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate_der.clone()], private_key)
-            .unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate_der).unwrap();
 
@@ -9285,10 +9340,14 @@ mod tests {
             certificate.serialize_private_key_der(),
         ));
         let config = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![der.clone()], key)
-                .unwrap(),
+            rustls::ServerConfig::builder_with_provider(
+                std::sync::Arc::new(crate::ring_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key)
+            .unwrap(),
         );
         let mut roots = RootCertStore::empty();
         roots.add(der).unwrap();

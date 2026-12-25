@@ -277,12 +277,6 @@ fn import_donor_values(
     imported: &mut BTreeMap<String, String>,
     unsupported: &mut BTreeSet<String>,
 ) -> io::Result<()> {
-    let has_current_gate = donor.lines().any(|line| {
-        assignment_parts(line.trim())
-            .ok()
-            .flatten()
-            .is_some_and(|(key, _)| key == "R2O_GATE")
-    });
     for line in donor.lines() {
         if line.len() > CONFIG_LINE_MAX_BYTES {
             return Err(invalid_config(
@@ -298,9 +292,6 @@ fn import_donor_values(
         };
         let target_key = match key {
             "FLOWS" => "R2O_FLOW_CAPACITY",
-            "D2K_GATE" if has_current_gate => continue,
-            "D2K_GATE" => "R2O_GATE",
-            "D2K_PPE_DEOFFLOAD" => "R2O_PPE_DEOFFLOAD",
             "CONTROL_SOCKET" | "DECOY_SNI" => {
                 unsupported.insert(key.to_owned());
                 continue;
@@ -320,9 +311,6 @@ fn import_donor_values(
             value = "local".to_owned();
         }
         validate_value(target_key, &value, true)?;
-        if target_key == "STATE_DIR" {
-            value = migrate_state_path(value)?;
-        }
         imported.insert(target_key.to_owned(), value);
     }
     Ok(())
@@ -578,26 +566,6 @@ fn valid_panel_listen(value: &str) -> bool {
 
 fn safe_chars(value: &str, allowed: impl Fn(u8) -> bool) -> bool {
     value.bytes().all(allowed)
-}
-
-fn migrate_state_path(mut value: String) -> io::Result<String> {
-    for donor_root in ["/opt/d2k", "/opt/d2o"] {
-        if value == donor_root {
-            value = "/opt/r2o".to_owned();
-            break;
-        }
-        if let Some(suffix) = value.strip_prefix(&format!("{donor_root}/")) {
-            value = format!("/opt/r2o/{suffix}");
-            break;
-        }
-    }
-    let lowercase = value.to_ascii_lowercase();
-    if lowercase.contains("d2k") || lowercase.contains("d2o") {
-        return Err(invalid_config(
-            "путь состояния содержит имя донора вне переносимого корня",
-        ));
-    }
-    Ok(value)
 }
 
 fn invalid_config(message: &str) -> io::Error {

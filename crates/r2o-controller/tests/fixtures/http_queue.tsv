@@ -1,4 +1,4 @@
-# One running request followed by queued requests; d2o's HTTP queue grows dynamically.
+# One running request followed by queued requests; r2o's HTTP queue grows dynamically.
 task=0
 task=1
 task=2

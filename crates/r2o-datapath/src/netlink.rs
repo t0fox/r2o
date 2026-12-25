@@ -45,7 +45,7 @@ pub const R2O_NF_INET_POST_ROUTING: u8 = 4;
 const NLMSG_HEADER_LEN: usize = 16;
 const NFGENMSG_LEN: usize = 4;
 const NLA_HEADER_LEN: usize = 4;
-/// C `uint8_t msg[64 + 2048]` в `d2k_nfq_verdict_payload`.
+/// C `uint8_t msg[64 + 2048]` в `r2o_nfq_verdict_payload`.
 const R2O_NFQ_VERDICT_PAYLOAD_MESSAGE_MAX: usize = 64 + 2048;
 pub const REPLACEMENT_MAX: usize = R2O_NFQ_VERDICT_PAYLOAD_MESSAGE_MAX - 36;
 const NLA_TYPE_MASK: u16 = 0x3fff;

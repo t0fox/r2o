@@ -1,7 +1,5 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Локальный DoH-сервер для TG14 differential: TLS с SAN всех четырёх
-//! D2O endpoints, HTTP/1.1 и HTTP/2 (ALPN), DNS-wire ответы.
+//! R2O endpoints, HTTP/1.1 и HTTP/2 (ALPN), DNS-wire ответы.
 //!
 //! ```text
 //! doh_test_server MODE CA_PEM PORT_FILE LOG_FILE
@@ -289,10 +287,14 @@ async fn main() {
     let cert_der = CertificateDer::from(server.serialize_der_with_signer(&ca).unwrap());
     let key_der =
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server.serialize_private_key_der()));
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        r2o_telegram::ring_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("rustls: поддерживаемые версии TLS")
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let config = Arc::new(config);
 

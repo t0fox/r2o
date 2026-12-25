@@ -846,7 +846,7 @@ pub(crate) fn is_public_address(address: IpAddr) -> bool {
     }
 }
 
-/// C `ipv4_non_global`: точный список непубличных диапазонов D2O.
+/// C `ipv4_non_global`: точный список непубличных диапазонов R2O.
 fn ipv4_non_global(ip: std::net::Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 0

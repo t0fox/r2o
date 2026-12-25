@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! HTTP/3-пробы QUIC по заранее привязанному UDP-сокету.
 
 use std::collections::VecDeque;
@@ -69,7 +67,7 @@ struct R2oQuicHttp3AppState {
     total: u64,
 }
 
-/// Учёт app-байт ответа: текущий поток — C `d2k_qw_ranges`, сумма — как
+/// Учёт app-байт ответа: текущий поток — C `r2o_qw_ranges`, сумма — как
 /// раньше (уникальные байты всех запросов).
 type R2oQuicHttp3AppCounter = Mutex<R2oQuicHttp3AppState>;
 
@@ -145,7 +143,7 @@ pub fn r2o_quic_http3_udp_socket_detailed(
 }
 
 /// Создать новый raw-сокет QUIC, не используя порт из окна остаточной блокировки.
-/// Ошибка SO_MARK сохраняется в `marked`, но, как в d2o, сама отправка продолжается.
+/// Ошибка SO_MARK сохраняется в `marked`, но, как в r2o, сама отправка продолжается.
 pub fn r2o_quic_http3_udp_socket_fresh(
     server: SocketAddr,
     mark: Option<u32>,
@@ -447,7 +445,7 @@ impl Default for R2oQuicHttp3Result {
             r2o_quic_one_way: false,
             r2o_ping_probes: 0,
             r2o_ping_acks: 0,
-            // C `d2k_qc_connect` инициализирует peer_name = -1.
+            // C `r2o_qc_connect` инициализирует peer_name = -1.
             peer_name: -1,
             error: None,
         }
@@ -471,7 +469,7 @@ pub fn r2o_quic_peer_name(der: &[u8], host: &str) -> i8 {
     }
 }
 
-/// C `d2k_qc_connect` продолжает рукопожатие даже при чужом имени:
+/// C `r2o_qc_connect` продолжает рукопожатие даже при чужом имени:
 /// `peer_name` — наблюдение, а не условие допуска. Поэтому verifier
 /// записывает результат и принимает сертификат.
 #[derive(Debug)]
@@ -600,7 +598,7 @@ impl h3::quic::RecvStream for R2oQuicHttp3CountedRecvStream {
                     self.last_seen = received;
                 }
             }
-            // Конец тела — это FIN потока: C `d2k_qw_ranges_add(off,0,fin)`
+            // Конец тела — это FIN потока: C `r2o_qw_ranges_add(off,0,fin)`
             // запоминает fin_off, не добавляя байт.
             if let Poll::Ready(Ok(None)) = &result {
                 r2o_quic_http3_app_add(&self.app_bytes, self.last_seen, 0, true);
@@ -632,7 +630,7 @@ impl R2oQuicHttp3CountedBidiStream {
         let tracked = !count || connection.r2o_track_recv_stream_bytes(stream_id);
         debug_assert!(tracked, "opened HTTP/3 request stream must be tracked");
         if count && tracked {
-            // C `d2k_qw_ranges_reset(&c->app_rx)` при новом клиентском потоке.
+            // C `r2o_qw_ranges_reset(&c->app_rx)` при новом клиентском потоке.
             r2o_quic_http3_app_reset(&app_bytes);
         }
         let (send, recv) = h3::quic::BidiStream::<Bytes>::split(inner);
@@ -833,7 +831,7 @@ enum R2oQuicHttp3StallEnd {
 }
 
 /// Хранит порог пакетов и рост байтов целевого QUIC-потока для freshness
-/// проверки `d2k_qbudget_ok`. Production budget_quic использует
+/// проверки `r2o_qbudget_ok`. Production budget_quic использует
 /// `R2oQuicBudgetDriver`; этот helper оставлен только для unit-тестов.
 #[cfg(test)]
 struct R2oQuicHttp3Budget {
@@ -1459,7 +1457,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         return state.clone();
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider());
     let verifier = Arc::new(R2oQuicNameRecordingVerifier {
         host: server_name.to_owned(),
         result: Arc::clone(&result),
@@ -1478,7 +1476,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    // C `d2k_qc_connect` не рвёт рукопожатие при чужом имени сертификата:
+    // C `r2o_qc_connect` не рвёт рукопожатие при чужом имени сертификата:
     // webpki-цепочка здесь не проверяется, `peer_name` — наблюдение зонда.
     let _ = roots;
     tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -1571,7 +1569,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             let mut state = result.lock().unwrap();
             state.error = Some("истёк срок настройки HTTP/3".into());
             state.record_auth(connection.close_reason().as_ref());
-            // D2O засчитывает первую попытку GET после подключения QUIC, даже если установка H3 не
+            // R2O засчитывает первую попытку GET после подключения QUIC, даже если установка H3 не
             // может получить свой поток управления; сохраняйте лимит потока Куинна.
             if connection.close_reason().is_none() {
                 state.requests = 1;
@@ -2124,7 +2122,7 @@ mod tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
-    /// C/Rust differential: `d2k_qc_app_progress` — байты и complete
+    /// C/Rust differential: `r2o_qc_app_progress` — байты и complete
     /// ТЕКУЩЕГО потока после reset, при сохранении кумулятивного total.
     #[test]
     fn qc_app_progress_matches_c() {
@@ -2231,7 +2229,7 @@ mod tests {
         r2o_quic_http3_app_add(&app_bytes, 10, 5, true);
         assert_eq!(r2o_quic_http3_app_bytes_load(&app_bytes), 15);
         assert!(r2o_quic_http3_app_complete(&app_bytes));
-        // Новый клиентский поток: C `d2k_qw_ranges_reset`, сумма прежних
+        // Новый клиентский поток: C `r2o_qw_ranges_reset`, сумма прежних
         // потоков остаётся в total.
         r2o_quic_http3_app_reset(&app_bytes);
         assert_eq!(r2o_quic_http3_app_bytes_load(&app_bytes), 15);
@@ -2831,7 +2829,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_бюджет_может_пройти_по_заголовкам_следующего_потока_как_d2o() {
+    fn r2o_quic_бюджет_может_пройти_по_заголовкам_следующего_потока_как_r2o() {
         let start = Instant::now() + Duration::from_millis(10);
         let mut budget = R2oQuicHttp3Budget::r2o_initialize(1);
 

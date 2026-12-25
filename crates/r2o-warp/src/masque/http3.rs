@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::{ServerName, capsule::varint, check_response, valid_ip};
 use crate::MTU;
 use bytes::{BufMut as _, Bytes, BytesMut};
@@ -212,7 +211,7 @@ mod tests {
             .unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["fixture.local".into()]).unwrap();
         let account = Account::fixture(cert.get_key_pair().public_key_der());
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()

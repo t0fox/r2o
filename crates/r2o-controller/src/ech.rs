@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Разрешение HTTPS-записей и выбор совместимой конфигурации ECH.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -383,7 +381,7 @@ fn r2o_ech_query_resolver_with_nodata(
     allow_nodata: bool,
 ) -> Result<R2oEchDnsAnswer, String> {
     let mut transaction_id = [0_u8; 2];
-    rustls::crypto::ring::default_provider()
+    crate::ring_provider()
         .secure_random
         .fill(&mut transaction_id)
         .map_err(|_| "не удалось создать DNS transaction ID".to_owned())?;

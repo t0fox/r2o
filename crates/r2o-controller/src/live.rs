@@ -60,7 +60,7 @@ pub const R2O_VER_CHALLENGE: i32 = 4;
 pub const R2O_VER_BLOCKPAGE: i32 = 5;
 pub const R2O_VER_DENIED: i32 = 6;
 
-/// C `d2k_ver_result` в объёме, который читает `write_live_dns_services`.
+/// C `r2o_ver_result` в объёме, который читает `write_live_dns_services`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DnsTaskVerify {
     pub level: i32,
@@ -481,7 +481,7 @@ fn c_live_time(value: &Value) -> Value {
     }
 }
 
-/// Полный снимок live.json с секцией `dns_services` (D2O current main).
+/// Полный снимок live.json с секцией `dns_services` (R2O current main).
 fn live_boxes(catalog: &Catalog) -> Result<(Vec<Value>, u64), CatalogError> {
     let mut boxes = Vec::with_capacity(catalog.boxes.len());
     let mut targets = 0_u64;

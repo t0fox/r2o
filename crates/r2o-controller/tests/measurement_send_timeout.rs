@@ -84,7 +84,7 @@ fn send_timeout_is_an_experiment_error_not_a_negative_probe() {
                 | Err(ProbeError::NoRoute(_))
                 | Err(ProbeError::Local(_))
         ),
-        "d2o treats a timed-out write as an experiment error; Rust returned {result_name}"
+        "r2o treats a timed-out write as an experiment error; Rust returned {result_name}"
     );
     assert_eq!(fixture["payload_bytes"], trigger.payload.len() as u64);
 }

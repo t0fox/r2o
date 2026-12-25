@@ -1,4 +1,4 @@
-//! TG19: печатает D2O-совместимый stats snapshot.
+//! TG19: печатает R2O-совместимый stats snapshot.
 
 use std::sync::Arc;
 use std::time::Duration;

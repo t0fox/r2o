@@ -157,7 +157,9 @@ fn test_tls_config(cert: CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
@@ -167,10 +169,13 @@ async fn tls_domain_list_server(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+    let config =
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -246,5 +251,5 @@ async fn await_unit_task(task: tokio::task::JoinHandle<()>) {
 }
 
 fn install_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider().install_default();
 }

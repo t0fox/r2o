@@ -1236,10 +1236,10 @@ datapath=$BUNDLE/builds/r2o-datapath-linux-$ARCH
 if [ -f "${R2O_CONFIG:-$ROOT/config}" ] || [ -L "${R2O_CONFIG:-$ROOT/config}" ]; then
     runtime_config "${R2O_CONFIG:-$ROOT/config}"
 else
-    # Для чистой установки читаем те же настройки и перенос D2K, что применит router/install.sh.
+    # Для чистой установки читаем те же настройки и перенос R2O, что применит router/install.sh.
     set -- --root "$TMP/preflight-config" --defaults "$BUNDLE/router/config.default"
-    donor=${R2O_DONOR_CONFIG:-/opt/d2k/config}
-    if [ -f "$donor" ]; then set -- "$@" --donor-config "$donor"; fi
+    donor=${R2O_DONOR_CONFIG:-}
+    if [ -n "$donor" ] && [ -f "$donor" ]; then set -- "$@" --donor-config "$donor"; fi
     mkdir "$TMP/preflight-config"
     "$manager" config-init "$@" >/dev/null || die 'не удалось подготовить конфигурацию для проверки зависимостей'
     runtime_config "$TMP/preflight-config/config"

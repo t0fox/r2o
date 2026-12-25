@@ -1,4 +1,4 @@
-// Расширенный диагностический JSON в стиле D2O требует большего лимита макроса.
+// Расширенный диагностический JSON в стиле R2O требует большего лимита макроса.
 #![recursion_limit = "256"]
 
 pub mod ask;
@@ -44,7 +44,7 @@ pub mod r2o_volume;
 mod raw_probe;
 pub mod sched_log;
 
-/// C не-Linux `d2k_raw_pending_count` (`detect/raw.c:1333`): очередь
+/// C не-Linux `r2o_raw_pending_count` (`detect/raw.c:1333`): очередь
 /// отложенных снятий RST на этой платформе не ведётся.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn rst_pending_count() -> usize {
@@ -62,3 +62,8 @@ pub mod voice_measure;
 pub mod voice_targets;
 
 pub mod raw_discovery;
+
+/// Возвращает криптопровайдер ring для TLS-конфигураций R2O.
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::provider()
+}

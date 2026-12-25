@@ -256,7 +256,6 @@ mod tests {
                 .to_string(),
             target.endpoint
         );
-        assert!(plan.into_wire(true).is_err());
         assert!(compile_plan(&text.replace("r2o-plan 1 17", "r2o-plan 1 16")).is_err());
         assert!(compile_plan(&(text + "order reverse\n")).is_err());
         let other = crate::hello::modern_client_hello("other.example.org").unwrap();

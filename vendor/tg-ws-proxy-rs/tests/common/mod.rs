@@ -39,7 +39,7 @@ const STALL_QUIET_PERIOD: Duration = Duration::from_millis(1500);
 /// Требуется для любого теста, выполняющего подтверждение связи TLS; безопасно звонить из
 /// несколько тестов в одном двоичном файле.
 pub fn install_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = tg_ws_proxy_rs::ring_provider().install_default();
 }
 
 /// Поддельный прокси-сервер HTTP, который отвечает на один `CONNECT` с помощью `407` и сообщает
@@ -409,15 +409,19 @@ pub async fn h2_echo_proxy() -> (
 ) {
     install_rustls_provider();
     let cert = rcgen::generate_simple_self_signed(vec!["kws2.h2.example".into()]).unwrap();
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls_pki_types::CertificateDer::from(
-                cert.serialize_der().unwrap(),
-            )],
-            rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der()).into(),
-        )
-        .unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        tg_ws_proxy_rs::ring_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("rustls: поддерживаемые версии TLS")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls_pki_types::CertificateDer::from(
+            cert.serialize_der().unwrap(),
+        )],
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der()).into(),
+    )
+    .unwrap();
     config.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

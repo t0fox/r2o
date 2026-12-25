@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{
@@ -26,10 +25,14 @@ fn self_signed_tls_server(name: &str) -> (SocketAddr, thread::JoinHandle<()>) {
     let cert = rustls::pki_types::CertificateDer::from(certificate.serialize_der().unwrap());
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.serialize_private_key_der());
     let config = std::sync::Arc::new(
-        rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key.into())
-            .unwrap(),
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            r2o_controller::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .unwrap(),
     );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -569,7 +572,7 @@ fn response_verdicts_keep_unmeasured_control_and_flaky_cases_distinct() {
 
 #[test]
 fn shared_tls_response_vectors_match() {
-    let fixture = include_str!("fixtures/d2o/tls-response-vectors.tsv");
+    let fixture = include_str!("fixtures/r2o/tls-response-vectors.tsv");
     let mut cases = 0;
     for line in fixture
         .lines()
@@ -635,7 +638,7 @@ fn shared_tls_response_vectors_match() {
                 };
                 assert_eq!(actual, *expected, "fixture: {line}");
             }
-            _ => panic!("malformed d2o TLS response fixture line: {line}"),
+            _ => panic!("malformed r2o TLS response fixture line: {line}"),
         }
         cases += 1;
     }
@@ -713,7 +716,7 @@ fn tls_response_poll_interruption_preserves_attempt_result() {
     );
     server.join().unwrap();
     println!(
-        "D2O_TLS_RESPONSE_EINTR_ACTUAL=verdict={:?} target={} control={}",
+        "R2O_TLS_RESPONSE_EINTR_ACTUAL=verdict={:?} target={} control={}",
         result.verdict, result.target, result.control
     );
     assert_eq!(result.verdict, ResponseVerdict::Flaky);

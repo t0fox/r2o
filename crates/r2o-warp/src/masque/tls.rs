@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::Account;
 use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -9,7 +8,7 @@ use std::io;
 use std::sync::Arc;
 
 pub(super) fn client_config(account: &Account, alpn: &[u8]) -> io::Result<ClientConfig> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider();
     let verifier = PinnedPeer {
         spki: account.peer_spki.clone(),
         algorithms: provider.signature_verification_algorithms,

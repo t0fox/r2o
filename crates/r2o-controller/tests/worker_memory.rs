@@ -1,6 +1,6 @@
 //! Сопоставимое измерение удержания памяти для worker-аргументов R2O.
 //!
-//! D2O `test_sched_worker_lifecycle.c` выполняет 1500 циклов «задача →
+//! R2O `test_sched_worker_lifecycle.c` выполняет 1500 циклов «задача →
 //! worker-поток → освобождение аргумента» с двумя буферами ClientHello и
 //! проверяет, что VmRSS/VmData после прогрева не растут больше чем на 5 МиБ.
 //! R2O использует не поток на задачу, а пул постоянных worker-потоков, поэтому
@@ -46,7 +46,7 @@ mod linux {
             senders.push(sender);
             workers.push(thread::spawn(move || {
                 while let Ok(arg) = receiver.recv() {
-                    // Прикоснуться к обоим буферам, как worker в D2O при
+                    // Прикоснуться к обоим буферам, как worker в R2O при
                     // копировании приветствия и контроля.
                     let mut trigger_sum = 0_u64;
                     for byte in arg.trigger.iter() {

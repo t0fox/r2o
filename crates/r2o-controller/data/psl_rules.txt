@@ -1,4 +1,4 @@
-# Public Suffix List, снимок D2O core/profiles/psl_index.h.
+# Public Suffix List, снимок R2O core/profiles/psl_index.h.
 # Source SHA256: 257b298daca42f6d8ec964e238c2a55518e14f09d3117917ec8acee6f188503e
 # Generated rules: 10334
 !city.kawasaki.jp

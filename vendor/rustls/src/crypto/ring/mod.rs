@@ -26,11 +26,8 @@ pub(crate) mod ticketer;
 pub(crate) mod tls12;
 pub(crate) mod tls13;
 
-/// A `CryptoProvider` backed by the [*ring*] crate.
-///
-/// [*ring*]: https://github.com/briansmith/ring
-#[deprecated(since = "0.23.48", note = "no support for post-quantum algorithms")]
-pub fn default_provider() -> CryptoProvider {
+/// Криптопровайдер ring для TLS-стека R2O на всех целевых платформах.
+pub fn provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: DEFAULT_CIPHER_SUITES.to_vec(),
         kx_groups: DEFAULT_KX_GROUPS.to_vec(),
@@ -38,6 +35,12 @@ pub fn default_provider() -> CryptoProvider {
         secure_random: &Ring,
         key_provider: &Ring,
     }
+}
+
+/// Устаревшее имя провайдера ring, сохранённое для совместимости с rustls.
+#[deprecated(since = "0.23.48", note = "no support for post-quantum algorithms")]
+pub fn default_provider() -> CryptoProvider {
+    provider()
 }
 
 /// Default crypto provider.

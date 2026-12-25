@@ -1,7 +1,6 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 const R2O_TLS13_CLIENT_HELLO_MAX: usize = 4096;
 
-/// d2o записывает имя узла отдельно и не передает результат TLS при проверке доверия сертификата
+/// r2o записывает имя узла отдельно и не передает результат TLS при проверке доверия сертификата
 /// или подписи рукопожатия.
 #[derive(Debug)]
 struct R2oServerCertVerifier {
@@ -59,7 +58,7 @@ pub fn r2o_tls_client_connection(
 ) -> Result<rustls::ClientConnection, String> {
     // C `ch12_build` (`tls12.c`) не добавляет ALPN вовсе: TLS 1.2-сессия
     // донора — только ECDHE+AES128-GCM и SNI. TLS 1.3-путь по-прежнему
-    // предлагает `http/1.1` (`d2k_tls_connect`).
+    // предлагает `http/1.1` (`r2o_tls_connect`).
     let alpn = if tls12 {
         Vec::new()
     } else {
@@ -132,7 +131,7 @@ fn r2o_tls_client_connection_with_alpn_mode(
     } else {
         &[&rustls::version::TLS13, &rustls::version::TLS12][..]
     };
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::ring_provider();
     let verifier = R2oServerCertVerifier {
         algorithms: provider.signature_verification_algorithms.clone(),
         verify_finished: address_probe || sni_offset.is_some(),
@@ -591,9 +590,9 @@ fn r2o_tls_skip_vector(bytes: &[u8], offset: usize, end: usize, prefix: usize) -
 /// Создать TLS 1.3 измерительное соединение с ECH.
 ///
 /// Origin и конфигурация обязательны, `client_alpn=0`
-/// (то есть `http/1.1`), TLS 1.2 не предлагается. C `d2k_t13_ech_build`
+/// (то есть `http/1.1`), TLS 1.2 не предлагается. C `r2o_t13_ech_build`
 /// оставляет в ECH-приветствии одну группу X25519 и один шифр 0x1301 —
-/// ровно их ждёт `d2k_t13_sh_parse`, поэтому rustls получает тот же набор.
+/// ровно их ждёт `r2o_t13_sh_parse`, поэтому rustls получает тот же набор.
 pub fn r2o_tls_ech_client_connection(
     name: &str,
     _roots: rustls::RootCertStore,
@@ -623,7 +622,7 @@ pub(crate) fn r2o_tls_ech_mode_connection(
     if name.is_empty() {
         return Err("ECH требует origin и конфигурацию".to_owned());
     }
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::ring_provider();
     let algorithms = provider.signature_verification_algorithms;
     let verifier = R2oServerCertVerifier {
         algorithms: provider.signature_verification_algorithms.clone(),
@@ -659,7 +658,7 @@ pub(crate) fn r2o_tls_ech_mode_connection(
 /// Флаг `t->ech_accepted`.
 ///
 /// В C сессия без ECH даёт 0, ECH-сессия с подтверждённым accept_confirmation —
-/// 1, а отвергнутый ECH не создаёт сессию вовсе (`d2k_tls_connect_ech`
+/// 1, а отвергнутый ECH не создаёт сессию вовсе (`r2o_tls_connect_ech`
 /// возвращает ошибку). Тип `Option` передаёт отсутствие сессии, `Accepted` —
 /// единственный статус rustls, означающий проверенный accept_confirmation.
 pub fn r2o_tls_ech_accepted(status: Option<rustls::client::EchStatus>) -> bool {
@@ -946,7 +945,7 @@ pub fn r2o_tls12_client_hello(
     Ok(out)
 }
 
-/// C `tls12_finish` + сессия `d2k_tls12`: продолжение после сохранённого
+/// C `tls12_finish` + сессия `r2o_tls12`: продолжение после сохранённого
 /// ServerHello/флайта. В production TLS1.2 ведёт rustls; этот API повторяет
 /// донорский контракт для downgrade-проверок и C/Rust differential.
 pub struct R2oTls12Session {
@@ -1278,7 +1277,7 @@ pub fn r2o_tls12_connect(
         .ok_or_else(|| "TLS1.2 timeout слишком велик".to_owned())?;
     tls12_set_deadline(stream, deadline)?;
     let mut random = [0_u8; 32];
-    rustls::crypto::ring::default_provider()
+    crate::ring_provider()
         .secure_random
         .fill(&mut random)
         .map_err(|error| format!("нет случайных байт: {error:?}"))?;
@@ -1336,7 +1335,14 @@ mod tls12_client_tests {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.serialize_private_key_der(),
         ));
-        let config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+        let mut provider = crate::ring_provider();
+        provider.kx_groups = vec![
+            rustls::crypto::ring::kx_group::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+        ];
+        let config = ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("rustls: поддерживаемые версии TLS")
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der.clone()], private_key)
             .unwrap();
@@ -1623,7 +1629,7 @@ mod alpn_tests {
 
     #[test]
     fn non_http_alpn_decision_matches_c_scheduler() {
-        // C `d2k_hello_alpn` rc 0 → не-HTTP клиент без ALPN.
+        // C `r2o_hello_alpn` rc 0 → не-HTTP клиент без ALPN.
         assert_eq!(
             r2o_tls_client_hello_non_http_alpn(&client_hello(None)),
             Some(Vec::new())
@@ -1693,7 +1699,7 @@ mod tls13_schedule_tests {
     #[test]
     fn tls13_schedule_matches_c_vectors() {
         let (secret, shared, transcript) = inputs();
-        // Векторы сняты с C `d2k_t13_*` (D2O a378e230, tls13core.c/crypto.c).
+        // Векторы сняты с C `r2o_t13_*` (R2O a378e230, tls13core.c/crypto.c).
         assert_eq!(
             hex(&r2o_t13_derive_secret(&secret, "test label", &transcript).unwrap()),
             "2865f62df6d615f6423154285aa323e4263d7a6f3855789ba9d00a2a04d24ef0"
@@ -1840,7 +1846,7 @@ mod server_hello_tests {
 
     #[test]
     fn replay_accepts_any_server_hello_record_like_c() {
-        // C `d2k_verify_replay_on` смотрит только на шесть байт записи
+        // C `r2o_verify_replay_on` смотрит только на шесть байт записи
         // (`22 03 03 00 01 02`), cipher/key_share не разбирает — ключей
         // клиента для продолжения рукопожатия всё равно нет.
         assert!(replay_response(server_hello(
@@ -1882,13 +1888,17 @@ mod address_tls_tests {
         } else {
             &[&rustls::version::TLS13][..]
         };
-        let mut config = rustls::ServerConfig::builder_with_protocol_versions(versions)
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(certificate.serialize_der().unwrap())],
-                key,
-            )
-            .unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            crate::ring_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .expect("rustls: поддерживаемые версии TLS")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(certificate.serialize_der().unwrap())],
+            key,
+        )
+        .unwrap();
         config.alpn_protocols = vec![b"h2".to_vec(), b"mqtt".to_vec()];
         config.r2o_test_invalid_finished = invalid_finished;
         rustls::ServerConnection::new(Arc::new(config)).unwrap()

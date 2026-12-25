@@ -1,4 +1,4 @@
-//! Дифференциал C/Rust: `d2k_hello_rename`/`splice_sni`.
+//! Дифференциал C/Rust: `r2o_hello_rename`/`splice_sni`.
 //!
 //! ```text
 //! tg_hello_rename_trace DIR CASES

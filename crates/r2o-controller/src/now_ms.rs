@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 /// Глобальный сдвиг для тестов и стенда.
 static CLOCK_OFFSET_MS: R2oAtomicI64 = R2oAtomicI64::new(0);
 
-/// Задать сдвиг монотонных часов (C-переменная `d2k_clock_offset_ms`).
+/// Задать сдвиг монотонных часов (C-переменная `r2o_clock_offset_ms`).
 pub fn set_clock_offset_ms(offset_ms: i64) {
     CLOCK_OFFSET_MS.store(offset_ms, Ordering::Relaxed);
 }

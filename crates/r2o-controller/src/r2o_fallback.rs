@@ -1,4 +1,4 @@
-//! Запасной список core/compose.c актуального d2o.
+//! Запасной список core/compose.c актуального r2o.
 
 use crate::classify::Poison;
 use std::collections::VecDeque;
@@ -57,29 +57,18 @@ pub fn tried_key(text: &str) -> u64 {
 
 pub(crate) struct TriedHash {
     hash: u64,
-    replaced_header: bool,
 }
 
 impl TriedHash {
     pub(crate) fn new() -> Self {
         Self {
             hash: 1_469_598_103_934_665_603,
-            replaced_header: false,
         }
     }
 
     /// Принимайте полные строки или весь текст, чтобы заголовок не мог пересекать записи.
     pub(crate) fn write(&mut self, text: &str) {
-        if !self.replaced_header
-            && let Some((prefix, suffix)) = text.split_once("r2o-plan")
-        {
-            self.write_bytes(prefix.as_bytes());
-            self.write_bytes(b"d2k-plan");
-            self.write_bytes(suffix.as_bytes());
-            self.replaced_header = true;
-        } else {
-            self.write_bytes(text.as_bytes());
-        }
+        self.write_bytes(text.as_bytes());
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) {
@@ -259,7 +248,7 @@ fn arm(index: usize) -> Option<Poison> {
     Some(a)
 }
 
-/// Дословные порядок и сборка d2k_fallback_plan/fb_arm_at/d2k_arm_plan.
+/// Дословные порядок и сборка r2o_fallback_plan/fb_arm_at/r2o_arm_plan.
 pub const COLD_TLS_BURST_ARM: u8 = 7;
 
 pub fn plan(index: usize, shape: u8, send_cap: usize) -> Option<String> {
@@ -268,7 +257,7 @@ pub fn plan(index: usize, shape: u8, send_cap: usize) -> Option<String> {
 
 /// Проверенный на реальном роутере generic-кандидат: 64-байтовая
 /// непрозрачная вставка перед приветствием + seqovl. Не является частью
-/// C-порядка d2o; ставится первым, чтобы не платить полный перебор.
+/// C-порядка r2o; ставится первым, чтобы не платить полный перебор.
 /// Формы: MODERN=1, LEGACY=2, GRANDFATHER=4.
 pub fn r2o_pad64_seed(shape: u8, send_cap: usize) -> Option<String> {
     r2o_pad64_seed_with_len(shape, send_cap, 77)
@@ -315,7 +304,7 @@ pub(crate) fn r2o_pad64_seed_with_len(shape: u8, send_cap: usize, length: usize)
     ))
 }
 
-/// Дословный порт `d2k_arm_plan` (`core/compose.c:1552-1751`) для любого
+/// Дословный порт `r2o_arm_plan` (`core/compose.c:1552-1751`) для любого
 /// набора полей `Poison`, а не только для фиксированного списка плеч.
 pub fn plan_from_arm(a: &Poison, shape: u8, send_cap: usize) -> Option<String> {
     let segment = if send_cap == 0 {
@@ -522,10 +511,10 @@ mod tests {
             "abc",
             "r2o-plan",
             "# ё r2o-plan\nr2o-plan 1 10\n",
-            "d2k-plan",
+            "r2o-plan",
         ] {
             let expected = text
-                .replacen("r2o-plan", "d2k-plan", 1)
+                .replacen("r2o-plan", "r2o-plan", 1)
                 .bytes()
                 .fold(1_469_598_103_934_665_603_u64, |hash, byte| {
                     (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211)
@@ -543,9 +532,9 @@ mod tests {
                 })
         }
         for text in [
-            "d2k-plan 1 11\nid 00112233445566778899aabbccddeeff\n",
+            "r2o-plan 1 11\nid 00112233445566778899aabbccddeeff\n",
             "",
-            "d2k-plan 1 6\nsplit sni_middle +0\n",
+            "r2o-plan 1 6\nsplit sni_middle +0\n",
         ] {
             assert_eq!(super::tried_key(text), c_fnv1a(text), "{text:?}");
         }
@@ -570,7 +559,7 @@ mod tests {
                     break;
                 };
                 output.push_str(&format!("{shape} {emitted} {}\n", super::tried_key(&text)));
-                output.push_str(&text.replace("r2o-plan", "d2k-plan"));
+                output.push_str(&text.replace("r2o-plan", "r2o-plan"));
                 emitted += 1;
             }
             assert!(emitted > 0);
@@ -598,7 +587,7 @@ mod tests {
             )
             .unwrap();
             if let Some(text) = text {
-                out.push_str(&text.replacen("r2o-plan", "d2k-plan", 1));
+                out.push_str(&text.replacen("r2o-plan", "r2o-plan", 1));
             }
         }
 
@@ -822,7 +811,7 @@ mod tests {
                     if let Some(text) = plan {
                         let records = crate::plan_text::compile_text(&text).unwrap();
                         r2o_core::plan::Plan::parse(&records).unwrap();
-                        output.push_str(&text.replace("r2o-plan", "d2k-plan"));
+                        output.push_str(&text.replace("r2o-plan", "r2o-plan"));
                     }
                 }
             }
@@ -840,7 +829,7 @@ mod tests {
             let text = queue
                 .next(1, 1492)
                 .expect("donor fallback batch has eight arms");
-            output.push_str(&text.replace("r2o-plan", "d2k-plan"));
+            output.push_str(&text.replace("r2o-plan", "r2o-plan"));
         }
         if let Ok(path) = std::env::var("R2O_OWNED_FALLBACK_DIFF_OUTPUT") {
             std::fs::write(path, output).unwrap();

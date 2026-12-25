@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Повторить ограниченный снимок QUIC Initial через заранее занятый UDP-сокет.
 
 use r2o_core::plan::Plan;
@@ -40,7 +38,7 @@ pub fn r2o_qp_addr_parse(text: &str) -> Option<(u8, [u8; 16])> {
     }
 }
 
-/// Сопоставьте d2o `d2k_ip4_private` / `d2k_ip6_private` для целей QUIC.
+/// Сопоставьте r2o `r2o_ip4_private` / `r2o_ip6_private` для целей QUIC.
 /// C `replay_now_ms`: монотонные миллисекунды процесса для QUIC-replay.
 pub fn replay_now_ms() -> i64 {
     use std::sync::OnceLock;
@@ -85,11 +83,11 @@ pub fn r2o_quic_address_is_local(address: SocketAddr) -> bool {
     }
 }
 
-/// Создайте пул дедуплицированных адресов того же семейства, который используется d2o `build_pool`.
+/// Создайте пул дедуплицированных адресов того же семейства, который используется r2o `build_pool`.
 ///
 /// C `classify_run` (`quicprobe.c`, текущий основной `7a5fab9`): для порта DoQ 853 измеряемый
 /// преобразователь может быть единственным восходящим каналом системы, поэтому пул представляет
-/// собой именно перехваченный IP-адрес, и `d2k_quic_build_pool` не   вызывается.
+/// собой именно перехваченный IP-адрес, и `r2o_quic_build_pool` не   вызывается.
 pub fn r2o_quic_address_pool_for_port(
     primary: SocketAddr,
     resolved: impl IntoIterator<Item = SocketAddr>,
@@ -135,7 +133,7 @@ pub fn r2o_quic_address_pool(
     r2o_quic_address_pool_for_port(primary, resolved, primary.port())
 }
 
-/// Выберите адрес для одного вопроса, используя правила d2o `qp_pinned_or_next`.
+/// Выберите адрес для одного вопроса, используя правила r2o `qp_pinned_or_next`.
 pub fn r2o_quic_next_question_address(
     primary: SocketAddr,
     pool: &[SocketAddr],
@@ -196,7 +194,7 @@ fn r2o_quic_profile_snapshot_sized(
     if server_name.is_some_and(str::is_empty) {
         return None;
     }
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider();
     let mut client_hello = R2O_QUIC_PROFILE_HELLO.to_vec();
     if client_hello.len() != 275 {
         return None;
@@ -254,10 +252,10 @@ pub fn r2o_quic_prepare_target(
     r2o_quic_profile_snapshot(Some(sni)).map(|snapshot| (snapshot, false))
 }
 
-/// Сформировать три свежих нейтральных SNI, как `neutralName()` в d2o.
+/// Сформировать три свежих нейтральных SNI, как `neutralName()` в r2o.
 pub fn r2o_quic_neutral_control_snapshots() -> Option<Vec<Vec<u8>>> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider();
     let mut snapshots = Vec::with_capacity(3);
     for _ in 0..3 {
         let mut random = [0; 5];
@@ -278,7 +276,7 @@ pub fn r2o_quic_neutral_control_snapshots() -> Option<Vec<Vec<u8>>> {
 fn r2o_quic_build_vn_probe() -> Option<(Vec<u8>, Vec<u8>)> {
     const GREASE_VERSION: u32 = 0x1a2a_3a4a;
     const PACKET_LEN: usize = 1200;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider();
     let mut dcid = vec![0; 8];
     let mut scid = [0; 8];
     provider.secure_random.fill(&mut dcid).ok()?;
@@ -298,7 +296,7 @@ pub struct QuicReplayResult {
     pub sent_datagrams: usize,
     pub foreign_responses: usize,
     pub handshake_confirmed: bool,
-    /// C `ttl_in_out`/`d2k_quic_props.server_ttl_in`: TTL или hop limit
+    /// C `ttl_in_out`/`r2o_quic_props.server_ttl_in`: TTL или hop limit
     /// первого аутентифицированного ответа. 0 — не измерено.
     pub server_ttl_in: u8,
 }
@@ -341,7 +339,7 @@ pub struct R2oQuicDiscoveryCandidate {
     pub name: String,
     pub directives: String,
     /// Полный текст плана из production `r2o_quic_compose_plan` (C
-    /// `d2k_quic_compose_plan`); `None` — собрать из kind/directives.
+    /// `r2o_quic_compose_plan`); `None` — собрать из kind/directives.
     pub plan_text: Option<String>,
 }
 
@@ -442,7 +440,7 @@ pub fn r2o_quic_qp_progress<'a>(sent: usize, question: &'a str) -> Option<(&'a s
 
 pub const R2O_QUIC_WAIT_MS_DEFAULT: u32 = 3000;
 pub const R2O_QUIC_GAP_MS: u32 = 60;
-/// `2 + D2K_QUIC_STRATEGY_ASKS_MAX(9) + D2K_QUIC_ARM_QUESTIONS_MAX(18) +
+/// `2 + R2O_QUIC_STRATEGY_ASKS_MAX(9) + R2O_QUIC_ARM_QUESTIONS_MAX(18) +
 /// QP_N_QUESTIONS(6)`.
 pub const R2O_QUIC_RUN_DYN_POLLS: u32 = 35;
 
@@ -503,7 +501,7 @@ pub enum R2oQuicDirectDataAction {
     HandshakeStall,
 }
 
-/// Следуйте прямым воротам HTTP/3 с двумя свежими соединениями d2o `classify_run`.
+/// Следуйте прямым воротам HTTP/3 с двумя свежими соединениями r2o `classify_run`.
 pub fn r2o_quic_direct_data_action(
     first: R2oQuicDataVerdict,
     repeated: Option<R2oQuicDataVerdict>,
@@ -529,7 +527,7 @@ pub fn r2o_quic_direct_data_action(
     }
 }
 
-/// Следуйте веткам Direct-Initial в d2o `classify_run`.
+/// Следуйте веткам Direct-Initial в r2o `classify_run`.
 pub fn r2o_quic_direct_action(pass: usize, err: usize, repeats: usize) -> R2oQuicDirectAction {
     if err != 0 {
         R2oQuicDirectAction::Stop
@@ -542,7 +540,7 @@ pub fn r2o_quic_direct_action(pass: usize, err: usize, repeats: usize) -> R2oQui
     }
 }
 
-/// Классифицировать контроль живости и прямой QUIC Initial как d2o `d2k_quic_base`.
+/// Классифицировать контроль живости и прямой QUIC Initial как r2o `r2o_quic_base`.
 pub fn r2o_quic_base_result(
     control_pass: usize,
     control_sent: usize,
@@ -881,7 +879,7 @@ impl R2oQuicArmKind {
     }
 }
 
-/// C `d2k_quic_arm` в части, нужной компилятору плана. `bytes` — точные
+/// C `r2o_quic_arm` в части, нужной компилятору плана. `bytes` — точные
 /// байты измеренной приманки; для UDPLEN/FRAG пусто.
 #[derive(Clone, Copy, Debug)]
 pub struct R2oQuicArm<'a> {
@@ -892,16 +890,16 @@ pub struct R2oQuicArm<'a> {
     pub ttl: i32,
     pub copies: i32,
     pub udplen: u32,
-    /// С `frag_survives == D2K_PROP_YES`.
+    /// С `frag_survives == R2O_PROP_YES`.
     pub frag_survives: bool,
 }
 
-/// C `d2k_quic_props` в части, нужной `d2k_quic_compose_plan`.
+/// C `r2o_quic_props` в части, нужной `r2o_quic_compose_plan`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct R2oQuicPlanProps {
-    /// С `junk_ahead == D2K_PROP_YES`.
+    /// С `junk_ahead == R2O_PROP_YES`.
     pub junk_ahead: bool,
-    /// С `longer == D2K_PROP_YES`.
+    /// С `longer == R2O_PROP_YES`.
     pub longer: bool,
 }
 
@@ -1381,7 +1379,7 @@ impl QuicReplayProbe {
         Self::from_socket(endpoint, snapshot, socket, mark.unwrap_or(0))
     }
 
-    /// Подготовить снимок на новом UDP-порту с best-effort SO_MARK, как d2o.
+    /// Подготовить снимок на новом UDP-порту с best-effort SO_MARK, как r2o.
     pub fn prepare_fresh(
         endpoint: SocketAddr,
         snapshot: &[u8],
@@ -1474,7 +1472,7 @@ impl QuicReplayProbe {
         }
     }
 
-    /// C `qp_ask_ex` с планом: head-датаграмма уходит `d2k_udp_plan_send`,
+    /// C `qp_ask_ex` с планом: head-датаграмма уходит `r2o_udp_plan_send`,
     /// хвост пачки — обычным send.
     pub fn run_with_plan(
         &mut self,
@@ -1601,7 +1599,7 @@ impl QuicReplayProbe {
     }
 
     /// C `qp_ask` с планом: head-датаграмма каждого повтора идёт
-    /// `d2k_udp_plan_send`.
+    /// `r2o_udp_plan_send`.
     pub fn r2o_quic_probe_filter_with_plan(
         &mut self,
         plan: &Plan,
@@ -1710,7 +1708,7 @@ async fn r2o_quic_collect_donor_answers(
     }
 }
 
-/// Выполнить параллельные raw Initial-пробы с критерием ответа d2o.
+/// Выполнить параллельные raw Initial-пробы с критерием ответа r2o.
 /// Начальное состояние QUIC-опроса: метка считается выставленной, пока
 /// конкретный сокет не докажет обратное. Иначе `false & true` скрывает
 /// успешный SO_MARK при `mark != 0` и останавливает data-stage.
@@ -1896,7 +1894,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_base_result_matches_d2o() {
+    fn r2o_quic_base_result_matches_r2o() {
         let mut output = String::new();
         for (name, control_pass, control_sent, trigger, expected_calls) in [
             ("blocked", 3, 3, Some((0, 0, 3)), 1),
@@ -2080,7 +2078,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_residual_control_and_address_pool_match_d2o() {
+    fn r2o_quic_residual_control_and_address_pool_match_r2o() {
         let primary: std::net::SocketAddr = "192.0.2.1:443".parse().unwrap();
         let resolved = [
             "[2001:db8::1]:443".parse().unwrap(),
@@ -2922,7 +2920,7 @@ mod tests {
     }
 
     #[test]
-    fn короткий_контроль_требует_полный_ответ_как_d2o() {
+    fn короткий_контроль_требует_полный_ответ_как_r2o() {
         let incomplete = crate::r2o_quic_http3::R2oQuicHttp3Result {
             handshake_confirmed: true,
             status: 200,
@@ -2946,7 +2944,7 @@ mod tests {
     }
 
     #[test]
-    fn незавершённый_http3_порог_использует_байты_потока_как_d2o() {
+    fn незавершённый_http3_порог_использует_байты_потока_как_r2o() {
         let result = crate::r2o_quic_http3::R2oQuicHttp3Result {
             handshake_confirmed: true,
             status: 200,

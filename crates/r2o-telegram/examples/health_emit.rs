@@ -1,4 +1,4 @@
-//! Записать D2O heartbeat-файл и остаться живым для watchdog-проверки.
+//! Записать R2O heartbeat-файл и остаться живым для watchdog-проверки.
 //!
 //! ```text
 //! health_emit PATH [SECONDS] [READY]

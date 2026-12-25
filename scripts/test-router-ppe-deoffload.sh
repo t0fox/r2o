@@ -113,7 +113,7 @@ done
 cat > "$WORK/foreign" <<'RULES'
 -P FORWARD ACCEPT
 -A PREROUTING -p tcp -m comment --comment "other-ppe" -j PPE
--A FORWARD -p udp -m comment --comment "d2k-ppe" -j PPE
+-A FORWARD -p udp -m comment --comment "r2o-ppe" -j PPE
 RULES
 cp "$WORK/foreign" "$WORK/4mangle"
 cp "$WORK/foreign" "$WORK/6mangle"
@@ -145,7 +145,7 @@ check_skip() {
         for chain in R2O_IN R2O_INPUT R2O_PPE_PRE R2O_PPE_FWD; do
             grep -Fxq -- "-A $chain -s $net -j RETURN" "$file"
         done
-        grep -Fxq -- '-A FORWARD -p udp -m comment --comment "d2k-ppe" -j PPE' "$file"
+        grep -Fxq -- '-A FORWARD -p udp -m comment --comment "r2o-ppe" -j PPE' "$file"
     done
     head -n 1 "$WORK/4nat" | cmp "$WORK/foreign-nat" -
 }
@@ -255,7 +255,7 @@ ppe 4 >/dev/null
 for family in 4 6; do
     if ppe "$family"; then exit 1; fi
     grep -q 'other-ppe' "$WORK/${family}mangle"
-    grep -q 'd2k-ppe' "$WORK/${family}mangle"
+    grep -q 'r2o-ppe' "$WORK/${family}mangle"
 done
 "$HELPER" remove
 rm "$fastnat"

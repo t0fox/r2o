@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-pub const HEALTH_MAGIC: &str = "D2KH1"; // Формат записи, совместимый со старыми сторожами.
+pub const HEALTH_MAGIC: &str = "R2OH1"; // Формат записи heartbeat R2O для сторожей.
 
 pub struct HealthWriter {
     path: PathBuf,

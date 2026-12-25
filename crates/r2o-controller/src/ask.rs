@@ -313,7 +313,7 @@ pub fn hello_shape(bytes: &[u8]) -> Result<u8, String> {
     if tls.ech_offer {
         return Ok(r2o_core::control::SHAPE_ECH_TCP);
     }
-    // Вид приветствия решает тот же разбор, что и d2k_hello_shape: UNKNOWN
+    // Вид приветствия решает тот же разбор, что и r2o_hello_shape: UNKNOWN
     // не подменяется на LEGACY — оборванный блок расширений это «не
     // измерено», а не «TLS 1.2».
     match crate::hello::hello_shape(bytes) {
@@ -326,7 +326,7 @@ pub fn hello_shape(bytes: &[u8]) -> Result<u8, String> {
 }
 
 /// Создайте список планов-кандидатов на основе измеренных трехзначных свойств. Порядок
-/// соответствует `d2k_compose` донора; каждый возвращаемый текст принимается тем же компилятором
+/// соответствует `r2o_compose` донора; каждый возвращаемый текст принимается тем же компилятором
 /// плана и валидатором среды выполнения, которые использовались для установки.
 pub fn compose_plan_texts(
     properties: &DpiProps,
@@ -453,7 +453,7 @@ impl AskQuestion {
 }
 
 /// Собрать точный R2OP-вопрос и проверить его тем же парсером, что datapath.
-/// Порядок вопросов и параметры воздействий повторяют `d2k_props_ask`.
+/// Порядок вопросов и параметры воздействий повторяют `r2o_props_ask`.
 pub fn question_plan(
     question: AskQuestion,
     trigger: &Trigger,

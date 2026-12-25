@@ -1,4 +1,4 @@
-//! C/Rust differential: `d2k_udp_port_claim` (кольцо недавних UDP-портов).
+//! C/Rust differential: `r2o_udp_port_claim` (кольцо недавних UDP-портов).
 //!
 //! ```text
 //! tg_udp_port_claim_trace PORTS

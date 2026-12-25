@@ -176,7 +176,7 @@ pub struct HttpsProbeWorker {
     /// Заполненная очередь заданий, наоборот, просто не принимает новое имя.
     lost: Arc<R2oAtomicU64>,
     /// Слоты кэша в порядке C-массива: загрузка и сохранение обязаны давать
-    /// тот же файл, что `d2k_httpsprobe_load/save`.
+    /// тот же файл, что `r2o_httpsprobe_load/save`.
     cache: Vec<CachedResult>,
 }
 
@@ -190,7 +190,7 @@ pub enum HttpsPortalOutcome {
 
 impl HttpsProbeWorker {
     pub fn new(mark: Option<u32>) -> Self {
-        // C `done[D2K_HTTPSPROBE_JOBS + 1]`: на один готовый результат больше
+        // C `done[R2O_HTTPSPROBE_JOBS + 1]`: на один готовый результат больше
         // числа заданий.
         let (result_sender, results) = mpsc::sync_channel::<HttpsProbeResult>(QUEUE_CAPACITY + 1);
         // C `wake`: неблокирующая пара; ошибка pipe → wake=-1, new→NULL.
@@ -501,9 +501,9 @@ impl HttpsProbeWorker {
             .ok_or_else(|| format!("{}: пустой кэш HTTPS", path.display()))?;
         let header = std::str::from_utf8(header_bytes)
             .map_err(|_| format!("{}: неверный формат кэша HTTPS", path.display()))?;
-        let written = if header == "d2k-https 1\n" {
+        let written = if header == "r2o-https 1\n" {
             None
-        } else if let Some(rest) = header.strip_prefix("d2k-https 2 ") {
+        } else if let Some(rest) = header.strip_prefix("r2o-https 2 ") {
             let number = rest
                 .strip_suffix('\n')
                 .ok_or_else(|| format!("{}: неверный формат кэша HTTPS", path.display()))?;
@@ -571,7 +571,7 @@ impl HttpsProbeWorker {
         now: Instant,
     ) -> Result<(), String> {
         let path = path.as_ref();
-        let mut bytes = format!("d2k-https 2 {wall_now}\n").into_bytes();
+        let mut bytes = format!("r2o-https 2 {wall_now}\n").into_bytes();
         for cached in &self.cache {
             // C `save`: PROBING не сохраняется.
             if self
@@ -771,7 +771,7 @@ mod tests {
         let path = directory.join("cache.txt");
         std::fs::write(
             &path,
-            "d2k-https 1\n\
+            "r2o-https 1\n\
              served 1700003600 Example.Test\n\
              probing 1700003600 skipped.test\n\
              served 1700003600 bad_host\n\
@@ -1171,7 +1171,7 @@ mod tests {
             cache: Vec::new(),
         };
         assert!(!worker.submit("busy.example", address, Instant::now()));
-        // C `d2k_httpsprobe_portal` при полной очереди заданий возвращает 0
+        // C `r2o_httpsprobe_portal` при полной очереди заданий возвращает 0
         // и не трогает `lost`.
         assert_eq!(worker.lost(), 0);
         release.send(()).unwrap();

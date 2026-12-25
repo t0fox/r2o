@@ -8,7 +8,7 @@ use r2o_controller::fetch::{
 };
 use r2o_controller::r2o_quic_http3::R2O_QUIC_HTTP3_DEFAULT_BUDGET_PACKETS;
 
-/// C `vol_verdict_code` (`core/d2kfetch.c:64-72`): машинный код объёмного
+/// C `vol_verdict_code` (`core/r2ofetch.c:64-72`): машинный код объёмного
 /// вердикта для JSON. Перечисление Rust закрытое, поэтому default «unknown»
 /// недостижим (C-значения 0/неизвестные сюда не попадают).
 fn r2o_vol_verdict_code(r2o_verdict: R2oFetchVolumeTxVerdict) -> &'static str {
@@ -733,7 +733,7 @@ mod tests {
     use r2o_controller::fetch::R2oFetchVolumeTxVerdict;
 
     #[test]
-    fn volume_verdict_codes_match_c_d2kfetch() {
+    fn volume_verdict_codes_match_c_r2ofetch() {
         assert_eq!(
             r2o_vol_verdict_code(R2oFetchVolumeTxVerdict::Unreachable),
             "unreachable"

@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::MAX_H2_PACKET;
 use super::{ServerName, capsule, check_response};
 #[cfg(test)]
@@ -176,7 +175,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let target = listener.local_addr().unwrap();
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()

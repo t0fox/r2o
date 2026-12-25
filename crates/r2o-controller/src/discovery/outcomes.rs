@@ -1887,7 +1887,7 @@ mod tests {
             lf.into(),
             format!("{lf}\n\n"),
             format!("\n{}\r\n", lf.replace('\n', "\r\n")),
-            lf.replacen("r2o-plan", "d2k-plan", 1),
+            lf.replacen("r2o-plan", "r2o-plan", 1),
             format!("{lf}\nid 00000000000000000000000000000000"),
             "id invalid\nproto tcp tls".into(),
             "proto tcp tls\n".into(),

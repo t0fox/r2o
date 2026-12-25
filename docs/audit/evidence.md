@@ -5916,7 +5916,7 @@ SHA-256 рассчитан по содержимому исходного Git-о
 <a id="dec18-network"></a>
 ### 18 декабря 2026 года. Повторные соединения и проверка DNS
 
-Исходный R2O — `64a2dac8`. При сравнении с изменениями necronicle/d2k за 14–18 декабря использованы сценарии QUIC (`7ac086cbc`, `f67ac1780`), Discord (`ae7ca1651`), RAW TCP (`3e8fa25b8`), DoH (`3866cdad3`) и Meta DNS (`e4c6b3755`, `9cccf870b`). Реализация опирается на собственные сессии, каталог и планировщики R2O.
+Исходный R2O — `64a2dac8`. При сравнении с изменениями necronicle/r2o за 14–18 декабря использованы сценарии QUIC (`7ac086cbc`, `f67ac1780`), Discord (`ae7ca1651`), RAW TCP (`3e8fa25b8`), DoH (`3866cdad3`) и Meta DNS (`e4c6b3755`, `9cccf870b`). Реализация опирается на собственные сессии, каталог и планировщики R2O.
 
 Из Zapret Wiki изучены `Blockcheck`, `zapret2_02`, `discord`, `preset_discord_media_stun`, `tspu-disable-quic-chrome`, `nextdns-doh-sni-block-october-2026` и `google-dns-8888-block-july-2026`. Для проверки разделены TCP и QUIC, ACK и данные сервера, ответ STUN и двустороннее медиа, TLS и ответ HTTP, работоспособность локального DNS и доступность конкретного upstream. Маршрут и политика резолвера сохраняются.
 

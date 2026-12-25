@@ -1,6 +1,6 @@
-//! Ограничения соединений по дескрипторам и памяти (контракт D2O `limits.c`).
+//! Ограничения соединений по дескрипторам и памяти (контракт R2O `limits.c`).
 //!
-//! D2O считает предел как минимум из бюджета файловых дескрипторов, бюджета
+//! R2O считает предел как минимум из бюджета файловых дескрипторов, бюджета
 //! памяти и жёсткого `configured_max_connections=64`. R2O сохраняет ту же
 //! арифметику и те же константы, чтобы на 128-МиБ роутере не открывать
 //! сотни соединений вместо 64.
@@ -15,7 +15,7 @@ const RUNTIME_RESERVED_FDS: usize = 33;
 const FDS_PER_CONNECTION: usize = 2;
 /// Верхний предел бюджета динамических буферов Telegram.
 pub const MEMORY_BUDGET_MAX: usize = 192 * 1024 * 1024;
-/// Жёсткий предел D2O `configured_max_connections`.
+/// Жёсткий предел R2O `configured_max_connections`.
 pub const R2O_CONFIGURED_MAX_CONNECTIONS: usize = 64;
 /// Резерв C `TG_EPOLL_RUNTIME_RESERVE_PER_CONNECTION`.
 pub const RUNTIME_RESERVE_PER_CONNECTION: usize = 256 * 1024;
@@ -35,7 +35,7 @@ pub const fn connection_struct_bytes() -> usize {
     }
 }
 
-/// Полный резерв D2O на одно соединение без начального WS RX.
+/// Полный резерв R2O на одно соединение без начального WS RX.
 pub fn connection_reserve_bytes() -> usize {
     connection_struct_bytes() + RUNTIME_RESERVE_PER_CONNECTION
 }
@@ -63,7 +63,7 @@ pub fn soft_nofile_limit() -> usize {
     DEFAULT_NOFILE_LIMIT
 }
 
-/// Бюджет памяти D2O: 2/5 total, 3/5 available, не выше 192 МиБ.
+/// Бюджет памяти R2O: 2/5 total, 3/5 available, не выше 192 МиБ.
 pub fn runtime_memory_budget(total_bytes: usize, available_bytes: usize) -> usize {
     if total_bytes == 0 || available_bytes == 0 {
         return 0;
@@ -74,7 +74,7 @@ pub fn runtime_memory_budget(total_bytes: usize, available_bytes: usize) -> usiz
 }
 
 /// Прочитать бюджет памяти через `sysinfo(2)`, как C `proxy_memory_budget`.
-/// При ошибке — 32 МиБ, ровно как fallback D2O.
+/// При ошибке — 32 МиБ, ровно как fallback R2O.
 pub fn proxy_memory_budget() -> usize {
     #[cfg(target_os = "linux")]
     {

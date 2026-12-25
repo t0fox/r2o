@@ -61,8 +61,9 @@ Rust-алгоритмы прокси и его тестовые сценарии
 ## Cloudflare Worker для Telegram
 
 - [`docs/telegram-cloudflare/worker.js`](docs/telegram-cloudflare/worker.js) —
-  адаптирован из D2O, исходная ревизия `267d719f1ff1fa7f631c0171ced6b3f3adab3459`,
-  путь `telegram/cloudflare/worker.js`, blob `e600ab7fda2092a7d4727e9c682f38c13d4255a4`.
+  адаптирован из открытой реализации Cloudflare Worker для Telegram, исходная ревизия
+  `267d719f1ff1fa7f631c0171ced6b3f3adab3459`, путь `telegram/cloudflare/worker.js`,
+  blob `e600ab7fda2092a7d4727e9c682f38c13d4255a4`.
 - Исходник основан на [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/EN/CfWorker.md), MIT, Copyright (c) 2026 Flowseal.
   Полное уведомление сохранено в самом JS-файле.
 - Скриншоты в [инструкции Worker](docs/telegram-cloudflare/README.md) подключены по исходным ссылкам
@@ -72,27 +73,25 @@ Rust-алгоритмы прокси и его тестовые сценарии
 
 ## Сохранённые профили и открытый ключ
 
-- Исходный репозиторий: `t0fox/r2o`, ревизия
-  `ba61bba8ab6355b4a550762b4a47cd3bc6f93673`.
+- Источник эталонных профилей: ревизия `ba61bba8ab6355b4a550762b4a47cd3bc6f93673`.
 - Историческая ревизия указана для происхождения ресурсов и фикстур.
   В доступном описании этой ревизии отдельная лицензия профилей не указана.
 - TLS 1.2 профиль в `crates/r2o-controller/src/profiles/legacy.hex` — сохранённый
   сетевой снимок с его исходным комментарием и ограничениями; fixture
-  `crates/r2o-controller/tests/fixtures/legacy-youtube-c.bin` получен из C
-  `r2o_hello_from_profile` для побайтного сравнения. C исходники в Rust crate
-  не включены.
+  `crates/r2o-controller/tests/fixtures/legacy-youtube-c.bin` получен из исходной
+  C-реализации для побайтного сравнения. C исходники в Rust crate не включены.
 - TLS 1.3 профиль в `crates/r2o-controller/src/profiles/modern.hex` — сохранённый
-  сетевой снимок из `core/profiles/modern.hex` той же ревизии. C собирает
-  ClientHello через `r2o_hello_from_profile(R2O_SHAPE_MODERN, ...)`; Rust
-  сохраняет снимок, подставляет SNI и пересчитывает вложенные длины. Исходник
-  профиля содержит сведения о происхождении и точке замены SNI.
+  сетевой снимок из `core/profiles/modern.hex` той же ревизии. Исходная
+  C-реализация собирает ClientHello через `r2o_hello_from_profile(R2O_SHAPE_MODERN, ...)`;
+  Rust сохраняет снимок, подставляет SNI и пересчитывает вложенные длины.
+  Исходник профиля содержит сведения о происхождении и точке замены SNI.
 - `crates/r2o-manager/release-public.pem` сохраняет открытый ключ выпуска
   Ed25519 из указанного обновлятора r2o, чтобы Rust-клиент использовал прежний
   корень доверия. Соответствующий закрытый ключ в репозитории отсутствует.
 
 ## QUIC-проба с ограничением TTL
 
-- Источник байтов: `t0fox/d2o`, ревизия `eb848976`, файл
+- Источник байтов: эталонная реализация, ревизия `eb848976`, файл
   `core/profiles/quic_arms.h`, массив `quic_donor_blob_0` (`quic5`).
 - Комментарий исходного файла указывает происхождение образца из `z2k`, коммит
   `e9a3913`, каталог `files/fake`.

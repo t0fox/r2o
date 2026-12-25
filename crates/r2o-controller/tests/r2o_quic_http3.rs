@@ -1,4 +1,3 @@
-#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,10 +52,13 @@ async fn r2o_http3_соблюдает_оставшийся_срок_задачи
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.serialize_private_key_der(),
     ));
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate_der.clone()], private_key)
-        .unwrap();
+    let mut tls =
+        ServerConfig::builder_with_provider(std::sync::Arc::new(r2o_controller::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der.clone()], private_key)
+            .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -123,10 +125,13 @@ async fn r2o_http3_transport_close_is_not_stall() {
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.serialize_private_key_der(),
     ));
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate_der.clone()], private_key)
-        .unwrap();
+    let mut tls =
+        ServerConfig::builder_with_provider(std::sync::Arc::new(r2o_controller::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der.clone()], private_key)
+            .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -191,10 +196,13 @@ async fn spawn_quic_udp_reply_drop_fixture() -> (
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.serialize_private_key_der(),
     ));
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate_der.clone()], private_key)
-        .unwrap();
+    let mut tls =
+        ServerConfig::builder_with_provider(std::sync::Arc::new(r2o_controller::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der.clone()], private_key)
+            .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -279,17 +287,20 @@ async fn r2o_http3_udp_reply_drop_is_a_stall() {
 }
 
 #[tokio::test]
-async fn r2o_http3_не_проверяет_content_length_вне_правила_d2o() {
+async fn r2o_http3_не_проверяет_content_length_вне_правила_r2o() {
     let certificate_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]);
     let certificate = rcgen::Certificate::from_params(certificate_params).unwrap();
     let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.serialize_private_key_der(),
     ));
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate_der.clone()], private_key)
-        .unwrap();
+    let mut tls =
+        ServerConfig::builder_with_provider(std::sync::Arc::new(r2o_controller::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der.clone()], private_key)
+            .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -356,10 +367,13 @@ async fn r2o_http3_не_обрезает_ответ_на_16_миб() {
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.serialize_private_key_der(),
     ));
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate_der.clone()], private_key)
-        .unwrap();
+    let mut tls =
+        ServerConfig::builder_with_provider(std::sync::Arc::new(r2o_controller::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der.clone()], private_key)
+            .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -432,10 +446,13 @@ async fn r2o_http3_учитывает_заголовки_потока_при_р�
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.serialize_private_key_der(),
     ));
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate_der.clone()], private_key)
-        .unwrap();
+    let mut tls =
+        ServerConfig::builder_with_provider(std::sync::Arc::new(r2o_controller::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der.clone()], private_key)
+            .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -510,10 +527,13 @@ async fn r2o_http3_повторяет_get_до_прохождения_пакет
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.serialize_private_key_der(),
     ));
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate_der.clone()], private_key)
-        .unwrap();
+    let mut tls =
+        ServerConfig::builder_with_provider(std::sync::Arc::new(r2o_controller::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der.clone()], private_key)
+            .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -753,10 +773,14 @@ fn r2o_http3_lan() {
     let (done, finished) = tokio::sync::oneshot::channel();
     let origin = in_namespace(wan, move || {
         run(async move {
-            let mut tls = ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![der], PrivateKeyDer::Pkcs8(key))
-                .unwrap();
+            let mut tls = ServerConfig::builder_with_provider(std::sync::Arc::new(
+                r2o_controller::ring_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![der], PrivateKeyDer::Pkcs8(key))
+            .unwrap();
             tls.alpn_protocols = vec![b"h3".to_vec()];
             let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
             let endpoint = quinn::Endpoint::server(

@@ -293,7 +293,7 @@ impl Fingerprint {
         any_agreement
     }
 
-    /// Обновить только объёмные приметы, не смешивая identity (как bind_confirmed D2O).
+    /// Обновить только объёмные приметы, не смешивая identity (как bind_confirmed R2O).
     pub fn merge_volume_observed(&mut self, observed: &Self) {
         if self.method != observed.method {
             return;
@@ -1129,13 +1129,7 @@ impl Catalog {
         let mut catalog = Self::load(source)?;
         for record in &mut catalog.boxes {
             for plan in &mut record.plans {
-                let mut text = plan.text.to_string();
-                rename_donor_plan_header(&mut text).map_err(|error| {
-                    CatalogError::new(format!(
-                        "план {} нельзя безопасно перенести: {error}",
-                        plan.id
-                    ))
-                })?;
+                let text = plan.text.to_string();
                 crate::plan_text::compile_text(&text).map_err(|error| {
                     CatalogError::new(format!(
                         "план {} не проходит проверку R2O: {error}",
@@ -1574,41 +1568,12 @@ fn validate_donor_plan_texts(source: &Path) -> Result<(), CatalogError> {
                 .get("id")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            let mut text = text.to_owned();
-            rename_donor_plan_header(&mut text).map_err(|error| {
-                CatalogError::new(format!("план {id} нельзя безопасно перенести: {error}"))
-            })?;
-            crate::plan_text::compile_text(&text).map_err(|error| {
+            crate::plan_text::compile_text(text).map_err(|error| {
                 CatalogError::new(format!("план {id} не проходит проверку R2O: {error}"))
             })?;
         }
     }
     Ok(())
-}
-
-fn rename_donor_plan_header(text: &mut String) -> Result<(), String> {
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        let trimmed = content.trim_matches([' ', '\t', '\r']);
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            offset += line.len();
-            continue;
-        }
-        let leading = content.len() - content.trim_start_matches([' ', '\t']).len();
-        let start = offset + leading;
-        if let Some(rest) = trimmed.strip_prefix("d2k-plan") {
-            if rest.is_empty() || rest.starts_with([' ', '\t']) {
-                text.replace_range(start..start + "d2k-plan".len(), "r2o-plan");
-                return Ok(());
-            }
-        }
-        if trimmed.starts_with("r2o-plan ") {
-            return Ok(());
-        }
-        return Err("первая директива должна задавать заголовок плана".into());
-    }
-    Err("текст плана пуст".into())
 }
 
 fn destination_exists(path: &Path) -> Result<bool, CatalogError> {

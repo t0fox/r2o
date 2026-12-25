@@ -540,3 +540,8 @@ mod tests {
         Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
     }
 }
+
+/// Возвращает криптопровайдер ring для TLS-конфигураций R2O.
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::provider()
+}

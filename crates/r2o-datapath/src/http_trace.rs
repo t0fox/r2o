@@ -6,7 +6,7 @@
 
 use r2o_core::packet::PacketView;
 
-/// C `d2k_result` в части, нужной трейсу.
+/// C `r2o_result` в части, нужной трейсу.
 pub struct HttpTraceResult<'a> {
     pub applied: bool,
     pub plan_id: [u8; 16],

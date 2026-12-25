@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Наблюдение ответного направления TLS 1.2 и обработка вердиктов.
 
 use std::fs::File;
@@ -99,13 +97,13 @@ pub enum HttpsProbeState {
     Unconfirmed,
 }
 
-/// Исход соединения зонда HTTPS, как в C `d2k_https_classify`:
+/// Исход соединения зонда HTTPS, как в C `r2o_https_classify`:
 /// 0 — соединился, 1 — отказ/недостижимо, 2 — тишина/местная ошибка.
 pub const HTTPS_CONNECTED: i32 = 0;
 pub const HTTPS_REFUSED: i32 = 1;
 pub const HTTPS_NO_ANSWER: i32 = 2;
 
-/// Факты одного зонда → состояние. Побайтный перенос `d2k_https_classify`.
+/// Факты одного зонда → состояние. Побайтный перенос `r2o_https_classify`.
 pub fn classify_https_probe(
     connect_result: i32,
     server_tls: bool,
@@ -132,7 +130,7 @@ pub fn classify_https_probe(
 }
 
 impl HttpsProbeState {
-    /// Имя состояния в кэше на диске — как у C `d2k_https_state_name`.
+    /// Имя состояния в кэше на диске — как у C `r2o_https_state_name`.
     pub const fn stored_name(self) -> &'static str {
         match self {
             Self::Served => "served",
@@ -367,12 +365,15 @@ pub fn probe_https_name(host: &str, address: SocketAddr, mark: Option<u32>) -> b
 
 fn https_client_config() -> std::sync::Arc<rustls::ClientConfig> {
     let verifier = HttpsProbeVerifier {
-        algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        algorithms: crate::ring_provider().signature_verification_algorithms,
     };
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
-        .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+            .with_no_client_auth();
     std::sync::Arc::new(config)
 }
 
@@ -941,7 +942,7 @@ pub(crate) fn probe_trigger(
     client_tcp_has_timestamps: Option<bool>,
     cancel: Option<&AtomicBool>,
 ) -> Result<ProbeOutcome, ProbeError> {
-    // C `d2k_meas_once` (`core/meas.c:179`) отвергает пустое приветствие до
+    // C `r2o_meas_once` (`core/meas.c:179`) отвергает пустое приветствие до
     // сокета. Без этой проверки Rust просто ждал бы ответа и выдал бы
     // SILENT вместо ошибки опыта.
     if trigger.payload.is_empty() {
@@ -1093,7 +1094,7 @@ pub(crate) fn probe_trigger(
 }
 
 fn raw_split_enabled(cuts: &[usize], no_raw: bool, raw_supported: impl FnOnce() -> bool) -> bool {
-    // В Linux d2o предполагает полную поддержку; ошибка разрешения — это ошибка локального зонда, а
+    // В Linux r2o предполагает полную поддержку; ошибка разрешения — это ошибка локального зонда, а
     // не повод для повторной интерпретации измеренного разделения при записи сокета.
     !cuts.is_empty() && !no_raw && (cfg!(target_os = "linux") || raw_supported())
 }
@@ -1499,7 +1500,7 @@ fn count_handshakes(
             break;
         }
         *probes = (*probes).saturating_add(1);
-        // D2O разрешает каждую попытку и считает неудачные попытки поиска неудачными рукопожатиями.
+        // R2O разрешает каждую попытку и считает неудачные попытки поиска неудачными рукопожатиями.
         let Ok(address) = resolve_address(target) else {
             continue;
         };
@@ -2229,11 +2230,11 @@ mod tcp_split_transport_tests {
         assert_eq!(received, b"AB");
         if let Ok(c_output) = std::env::var("R2O_SOCKET_SPLIT_DEADLINE_C_OUTPUT") {
             let c_rows =
-                std::fs::read_to_string(c_output).expect("read D2O socket split deadline output");
+                std::fs::read_to_string(c_output).expect("read R2O socket split deadline output");
             let c_row = c_rows
                 .lines()
                 .find(|line| line.starts_with("SOCKET_SPLIT_DEADLINE "))
-                .expect("D2O socket split deadline result");
+                .expect("R2O socket split deadline result");
             assert_eq!(row, c_row, "C/Rust socket split deadline differs");
         }
         println!("{row}");
@@ -2338,7 +2339,7 @@ mod tcp_split_transport_tests {
     fn neutral_sni_fallback_matches_c_vector() {
         let random = super::neutral_sni_fallback(1_700_000_000, 123_456_789, 4321, 1);
         let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        // Вектор снят с C `d2k_neutral_sni` fallback при тех же sec/nsec/pid/counter.
+        // Вектор снят с C `r2o_neutral_sni` fallback при тех же sec/nsec/pid/counter.
         assert_eq!(hex, "d5cb5d70a46d1b95f18f");
     }
 
@@ -2467,10 +2468,14 @@ mod first_flight_tests {
         let key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.serialize_private_key_der());
         let config = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key.into())
-                .unwrap(),
+            rustls::ServerConfig::builder_with_provider(
+                std::sync::Arc::new(crate::ring_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key.into())
+            .unwrap(),
         );
         let expected = crate::hello::modern_client_hello("example.test").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

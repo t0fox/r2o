@@ -366,7 +366,7 @@ impl QueueSocket {
         for (index, revents) in extra_revents.iter_mut().enumerate() {
             *revents = descriptors[index + 1].revents;
         }
-        // Как в D2O, recv снимает pending ENOBUFS даже без POLLIN.
+        // Как в R2O, recv снимает pending ENOBUFS даже без POLLIN.
         if descriptors[0].revents & (libc::POLLIN | libc::POLLERR) == 0 {
             if descriptors[0].revents & (libc::POLLHUP | libc::POLLNVAL) == 0 {
                 return Ok(None);
@@ -613,7 +613,7 @@ impl Drop for QueueSocket {
 impl QueueSocket {
     /// UNBIND без ACK, `seq++`.
     fn unbind_message(&mut self) -> Vec<u8> {
-        // C `d2k_nfq_close` всегда шлёт UNBIND с AF_INET, как и BIND.
+        // C `r2o_nfq_close` всегда шлёт UNBIND с AF_INET, как и BIND.
         config_command(
             self.queue,
             self.next_sequence(),

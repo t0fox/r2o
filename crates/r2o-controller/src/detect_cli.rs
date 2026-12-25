@@ -13,7 +13,7 @@ use crate::classify::{
     run_with_backend_progress,
 };
 
-/// С `R2O_BYPASS_MARK` (`detect/include/d2k_detect.h:34`).
+/// С `R2O_BYPASS_MARK` (`detect/include/r2o_detect.h:34`).
 const R2O_BYPASS_MARK: u32 = 0x4000_0000;
 const R2O_SKIP_MAX: usize = 32;
 
@@ -96,7 +96,7 @@ impl DetectError {
 
 fn usage(out: &mut String) {
     out.push_str(
-        "r2o-detect classify <host:port> [флаги]\n\n  --sni ИМЯ          собрать триггер как ClientHello с этим именем\n  --raw HEX          триггер шестнадцатеричной строкой (для не-TLS протоколов)\n  --repeats N        повторов на зонд; вердикт только при единогласии (3)\n  --timeout MS       сколько ждать ответа (6000)\n  --only ИМЯ         прогнать только эту гипотезу (для отладки зондов)\n  --skip ИМЯ         не пробовать эту гипотезу (можно повторять)\n  --control-sni ИМЯ  имя для контрольного зонда; сервер обязан его обслуживать\n  --white ИМЯ        ECH-приманка вопроса «приветствие под меткой» — то же\n                     белое имя, что даёт планировщик (net.name или hcaptcha.com)\n  --control-raw HEX  байты контрольного зонда шестнадцатеричной строкой.\n                     Нужен сверке: контроль — такой же ВХОД замера, как триггер,\n                     и гипотезы с приманкой берут длину перекрытия равной его длине\n  --hello modern|legacy   какое приветствие TLS мерить\n  --no-raw           выключить сырые зонды\n  --mark HEX         метка SO_MARK для всех зондов (умолчание 0x40000000 — z2k).\n                     У d2k метка своя, её задаёт --mark датапату: с чужой зонд\n                     пойдёт ЧЕРЕЗ наш обход и замерит его, а не коробку\n  --allow-loopback   снять защиту от цели на localhost (для стенда)\n  --json             выдать результат как JSON\n  --progress         печатать каждый зонд по мере готовности.\n                     Трасса печатается в конце, а поиск на трудной цели идёт\n                     десятки минут: без этого «идёт» не отличить от «висит»\n  --dump-trigger     напечатать байты триггера hex и выйти\n                     (тем же hex кормится эталон: z2k-detect classify -raw ...,\n                      только так сверка меряет АЛГОРИТМ, а не разные приветствия)\n",
+        "r2o-detect classify <host:port> [флаги]\n\n  --sni ИМЯ          собрать триггер как ClientHello с этим именем\n  --raw HEX          триггер шестнадцатеричной строкой (для не-TLS протоколов)\n  --repeats N        повторов на зонд; вердикт только при единогласии (3)\n  --timeout MS       сколько ждать ответа (6000)\n  --only ИМЯ         прогнать только эту гипотезу (для отладки зондов)\n  --skip ИМЯ         не пробовать эту гипотезу (можно повторять)\n  --control-sni ИМЯ  имя для контрольного зонда; сервер обязан его обслуживать\n  --white ИМЯ        ECH-приманка вопроса «приветствие под меткой» — то же\n                     белое имя, что даёт планировщик (net.name или hcaptcha.com)\n  --control-raw HEX  байты контрольного зонда шестнадцатеричной строкой.\n                     Нужен сверке: контроль — такой же ВХОД замера, как триггер,\n                     и гипотезы с приманкой берут длину перекрытия равной его длине\n  --hello modern|legacy   какое приветствие TLS мерить\n  --no-raw           выключить сырые зонды\n  --mark HEX         метка SO_MARK для всех зондов (умолчание 0x40000000 — z2k).\n                     У r2o метка своя, её задаёт --mark датапату: с чужой зонд\n                     пойдёт ЧЕРЕЗ наш обход и замерит его, а не коробку\n  --allow-loopback   снять защиту от цели на localhost (для стенда)\n  --json             выдать результат как JSON\n  --progress         печатать каждый зонд по мере готовности.\n                     Трасса печатается в конце, а поиск на трудной цели идёт\n                     десятки минут: без этого «идёт» не отличить от «висит»\n  --dump-trigger     напечатать байты триггера hex и выйти\n                     (тем же hex кормится эталон: z2k-detect classify -raw ...,\n                      только так сверка меряет АЛГОРИТМ, а не разные приветствия)\n",
     );
 }
 
@@ -556,7 +556,7 @@ fn control_trigger(
         return Ok((Some(trigger), false));
     }
     let Some(name) = control_sni else {
-        let mut trigger = Trigger::tls13("probe-d2k.invalid-control.example")
+        let mut trigger = Trigger::tls13("probe-r2o.invalid-control.example")
             .map_err(|error| DetectError::trigger(format!("{error}")))?;
         trigger.name = "control".into();
         trigger.accept = Accept::TlsRecord;
@@ -571,7 +571,7 @@ fn control_trigger(
         Ok(mut trigger) => {
             trigger.name = format!("control:{name}");
             // C `main.c:419-423` не меняет accept для `--control-sni`:
-            // остаётся строгий ServerHello из `d2k_trigger_tls`; мягкий
+            // остаётся строгий ServerHello из `r2o_trigger_tls`; мягкий
             // TlsRecord — только у безымянного default control.
             Ok((Some(trigger), true))
         }

@@ -21,8 +21,8 @@ fn main() {
         println!();
     }
 
-    let default_control = hello::modern_client_hello("probe-d2k.invalid-control.example")
-        .expect("D2O default CLI control");
+    let default_control = hello::modern_client_hello("probe-r2o.invalid-control.example")
+        .expect("R2O default CLI control");
     print!("CONTROL_DEFAULT name=control accept=tls-record bytes=");
     for byte in default_control {
         print!("{byte:02x}");

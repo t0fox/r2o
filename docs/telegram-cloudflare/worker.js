@@ -25,8 +25,8 @@
  */
 import { connect } from "cloudflare:sockets";
 
-const PORT_5222_PATH = "/d2o/apiws/5222";
-const PORT_5222_PROTOCOL = "d2o-tcp-5222-v1";
+const PORT_5222_PATH = "/r2o/apiws/5222";
+const PORT_5222_PROTOCOL = "r2o-tcp-5222-v1";
 
 function ipAddress(value) {
   if (typeof value !== "string") return null;
@@ -124,12 +124,12 @@ async function initialRead(firstRead) {
 }
 
 function sessionLogger(request, env, port) {
-  if (env.D2O_TG_LOG_SESSIONS !== "1") return () => {};
+  if (env.R2O_TG_LOG_SESSIONS !== "1") return () => {};
   const started = Date.now();
   const header = request.headers.get("CF-Ray") ?? "";
   const ray = /^[a-f0-9]{16}(?:-[a-z]{3})?$/i.test(header) ? header : undefined;
   return fields => console.log({
-    event: "d2o_tg_session_end", ray, port, duration_ms: Date.now() - started,
+    event: "r2o_tg_session_end", ray, port, duration_ms: Date.now() - started,
     ...fields,
   });
 }
@@ -300,11 +300,11 @@ export default {
       return new Response("Not found", { status: 404 });
     }
     if (exactPort && request.headers.get("Sec-WebSocket-Protocol") !== PORT_5222_PROTOCOL) {
-      return new Response("Expected the D2O 5222 WebSocket protocol", { status: 400 });
+      return new Response("Expected the R2O 5222 WebSocket protocol", { status: 400 });
     }
     const dst = url.searchParams.getAll("dst");
     const hostname = dst.length === 1 ? ipAddress(dst[0]) : null;
-    const targets = configuredTargets(exactPort ? env.D2O_TG_5222_TARGETS : env.D2O_TG_443_TARGETS);
+    const targets = configuredTargets(exactPort ? env.R2O_TG_5222_TARGETS : env.R2O_TG_443_TARGETS);
     if (exactPort && targets.length === 0) {
       return new Response("Telegram 5222 is disabled", { status: 501 });
     }

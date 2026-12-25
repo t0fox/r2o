@@ -39,11 +39,11 @@ static RST_STALE_RULE_SWEEP: Once = Once::new();
 static RST_ABANDON_REPORTED: Once = Once::new();
 
 // C `detect/raw.c:57-61`: нормализованная iptables-строка правила подавления
-// RST. Legacy-форма не несёт владельца; owned-форма несёт `d2k-rst:PID`.
+// RST. Legacy-форма не несёт владельца; owned-форма несёт `r2o-rst:PID`.
 const RST_PREFIX: &str = "-A OUTPUT -p tcp -m tcp --sport ";
 const RST_LEGACY_SUFFIX: &str = " --tcp-flags RST RST -j DROP";
 const RST_OWNED_MID: &str = " --tcp-flags RST RST -m comment --comment ";
-const RST_OWNED_TAG: &str = "d2k-rst:";
+const RST_OWNED_TAG: &str = "r2o-rst:";
 const RST_OWNED_TAG_R2O: &str = "r2o-rst:";
 const RST_OWNED_SUFFIX: &str = " -j DROP";
 
@@ -1131,7 +1131,7 @@ fn compose_from_props(props: &DpiProps, control: Option<&[u8]>) -> Vec<Poison> {
             seqovl: control.map_or(0, |bytes| bytes.len() as i32),
             ..Poison::default()
         };
-        // C `d2k_compose_from_props` выдаёт «всё сразу» и без контроля:
+        // C `r2o_compose_from_props` выдаёт «всё сразу» и без контроля:
         // пустая приманка — допустимый вход, а не отсутствие кандидата.
         out.push(base);
     }
@@ -1720,8 +1720,8 @@ struct RstGuard {
 }
 
 /// Учитывает ранее экспортированное имя при выборе backend.
-fn r2o_rst_uses_nft(legacy_backend: Option<&str>, backend: Option<&str>) -> bool {
-    legacy_backend.or(backend) == Some("nft")
+fn r2o_rst_uses_nft(backend: Option<&str>) -> bool {
+    backend == Some("nft")
 }
 
 fn run_rule_command(
@@ -1733,7 +1733,7 @@ fn run_rule_command(
         Ok(status) => Ok(status),
         Err(error) => {
             // C `raw_rule_system` мог успеть зафиксировать правило за миг до
-            // SIGKILL: D2K_RAW_RULE_KILLED → rst_release_locked.
+            // SIGKILL: R2O_RAW_RULE_KILLED → rst_release_locked.
             if error.ends_with("command timed out") {
                 rst_release_locked(rule);
             }
@@ -1744,9 +1744,8 @@ fn run_rule_command(
 
 impl RstRule {
     fn install(source_port: u16, destination: SocketAddr) -> Result<Self, ProbeError> {
-        let legacy_backend = std::env::var("D2K_FW").ok();
         let backend = std::env::var("R2O_FW").ok();
-        let nft = r2o_rst_uses_nft(legacy_backend.as_deref(), backend.as_deref());
+        let nft = r2o_rst_uses_nft(backend.as_deref());
         let mut guard = Self {
             source_port,
             destination: destination.ip(),
@@ -2133,7 +2132,7 @@ fn sweep_stale_iptables() {
         };
         let rules = String::from_utf8_lossy(&output.stdout);
         for line in rules.lines() {
-            // Legacy-правило без метки и owned-правило `d2k-rst:PID` —
+            // Legacy-правило без метки и owned-правило `r2o-rst:PID` —
             // только брошенные (`detect/raw.c:137-143`).
             if let Some((port, owner)) = rst_rule_stale(line) {
                 let mut args = vec![
@@ -2153,7 +2152,7 @@ fn sweep_stale_iptables() {
                         "-m".to_string(),
                         "comment".to_string(),
                         "--comment".to_string(),
-                        format!("d2k-rst:{pid}"),
+                        format!("r2o-rst:{pid}"),
                     ]);
                 }
                 args.extend(["-j".to_string(), "DROP".to_string()]);
@@ -3206,9 +3205,9 @@ mod tests {
         let legacy = "-A OUTPUT -p tcp -m tcp --sport 40123 --tcp-flags RST RST -j DROP";
         assert_eq!(super::parse_stale_rst_rule(legacy), Some(40_123));
 
-        let d2o = "-A OUTPUT -p tcp -m tcp --sport 40124 --tcp-flags RST RST -m comment \
-                   --comment \"d2k-rst:123\" -j DROP";
-        assert_eq!(super::parse_stale_rst_rule(d2o), Some(40_124));
+        let r2o = "-A OUTPUT -p tcp -m tcp --sport 40124 --tcp-flags RST RST -m comment \
+                   --comment \"r2o-rst:123\" -j DROP";
+        assert_eq!(super::parse_stale_rst_rule(r2o), Some(40_124));
 
         let r2o = "-A OUTPUT -p tcp -m tcp --sport 40125 --tcp-flags RST RST -m comment \
                    --comment \"r2o-rst:456\" -j DROP";
@@ -3360,7 +3359,7 @@ mod tests {
 
     #[test]
     fn raw_syn_profile_matches_fixture() {
-        let inputs = include_str!("../tests/fixtures/d2o/raw-syn-profile.tsv")
+        let inputs = include_str!("../tests/fixtures/r2o/raw-syn-profile.tsv")
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| {
@@ -3414,7 +3413,7 @@ mod tests {
             store_raw_selftest(family, false, true);
         }
         let mut error_streaks = [0usize; 2];
-        let invalidation_rows = include_str!("../tests/fixtures/d2o/raw-selftest-errors.tsv")
+        let invalidation_rows = include_str!("../tests/fixtures/r2o/raw-selftest-errors.tsv")
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| {
@@ -3479,7 +3478,7 @@ mod tests {
             .expect("white ECH composite property");
         let mut properties = DpiProps::default();
         let poison = property_probe_poison(&white, false, &properties)
-            .expect("D2O keeps the white ECH composite without client timestamps");
+            .expect("R2O keeps the white ECH composite without client timestamps");
         let probe = property_probe_label(white.label, white.set, &poison, false);
 
         assert!(!poison.tcp_ts);
@@ -3513,11 +3512,11 @@ mod tests {
         );
         if let Ok(c_output) = std::env::var("R2O_WHITE_TS_C_OUTPUT") {
             let c_rows = std::fs::read_to_string(c_output)
-                .expect("read D2O white ECH composite differential output");
+                .expect("read R2O white ECH composite differential output");
             let c_row = c_rows
                 .lines()
                 .find(|line| line.starts_with("WHITE_TS_NO_CLIENT_TIMESTAMPS "))
-                .expect("D2O white ECH composite result");
+                .expect("R2O white ECH composite result");
             assert_eq!(row, c_row, "C/Rust white ECH composite differs");
         }
         println!("{row}");
@@ -3550,11 +3549,11 @@ mod tests {
         );
         if let Ok(c_output) = std::env::var("R2O_RAW_RECHECK_C_OUTPUT") {
             let c_rows = std::fs::read_to_string(c_output)
-                .expect("read D2O raw self-test recheck differential output");
+                .expect("read R2O raw self-test recheck differential output");
             let c_row = c_rows
                 .lines()
                 .find(|line| line.starts_with("RAW_SELFTEST_RECHECK "))
-                .expect("D2O raw self-test recheck result");
+                .expect("R2O raw self-test recheck result");
             assert_eq!(row, c_row, "C/Rust raw self-test recheck differs");
         }
         println!("{row}");
@@ -3615,7 +3614,7 @@ mod tests {
         }
         if let Ok(c_output) = std::env::var("R2O_RAW_SPLIT_C_OUTPUT") {
             let c_rows = std::fs::read_to_string(c_output)
-                .expect("read D2O raw split packet output")
+                .expect("read R2O raw split packet output")
                 .lines()
                 .filter(|line| line.starts_with("RAW_SPLIT_PACKET|"))
                 .map(str::to_owned)
@@ -3650,10 +3649,10 @@ mod tests {
         assert_eq!(waited_ms, 0);
         if let Ok(c_output) = std::env::var("R2O_RAW_SPLIT_C_OUTPUT") {
             let c_row = std::fs::read_to_string(c_output)
-                .expect("read D2O between-span cancellation output")
+                .expect("read R2O between-span cancellation output")
                 .lines()
                 .find(|line| line.starts_with("RAW_SPLIT_CANCEL "))
-                .expect("D2O between-span cancellation result")
+                .expect("R2O between-span cancellation result")
                 .to_owned();
             assert_eq!(
                 cancel_row, c_row,
@@ -3723,11 +3722,11 @@ mod tests {
         );
         if let Ok(c_output) = std::env::var("R2O_RAW_EMISSION_C_OUTPUT") {
             let c_rows =
-                std::fs::read_to_string(c_output).expect("read D2O emission cancellation output");
+                std::fs::read_to_string(c_output).expect("read R2O emission cancellation output");
             let c_row = c_rows
                 .lines()
                 .find(|line| line.starts_with("RAW_EMISSION_CANCEL "))
-                .expect("D2O emission cancellation result");
+                .expect("R2O emission cancellation result");
             assert_eq!(row, c_row, "C/Rust raw emission cancellation differs");
         }
         println!("{row}");
@@ -3740,12 +3739,12 @@ mod tests {
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| line.split_once('=').expect("fixture key=value"))
             .collect::<std::collections::HashMap<_, _>>();
-        let nft = r2o_rst_uses_nft(Some(fixture["firewall"]), None);
+        let nft = r2o_rst_uses_nft(Some(fixture["firewall"]));
         assert!(nft);
-        assert!(!r2o_rst_uses_nft(None, None));
-        // C-паритет `D2K_FW` важнее R2O-имени; неизвестное значение не nft.
-        assert!(r2o_rst_uses_nft(None, Some("nft")));
-        assert!(!r2o_rst_uses_nft(Some("iptables"), Some("nft")));
+        assert!(!r2o_rst_uses_nft(None));
+        // C-паритет `R2O_FW` важнее R2O-имени; неизвестное значение не nft.
+        assert!(r2o_rst_uses_nft(Some("nft")));
+        assert!(!r2o_rst_uses_nft(Some("iptables")));
         let rule = RstRule {
             source_port: fixture["source_port"].parse().unwrap(),
             destination: fixture["destination"].parse().unwrap(),
@@ -3915,9 +3914,9 @@ mod tests {
         assert_eq!(parse_rst_rule(legacy), Some((40000, None)));
         assert_eq!(parse_stale_rst_rule(legacy), Some(40000));
 
-        let owned = "-A OUTPUT -p tcp -m tcp --sport 40001 --tcp-flags RST RST -m comment --comment d2k-rst:1234 -j DROP";
+        let owned = "-A OUTPUT -p tcp -m tcp --sport 40001 --tcp-flags RST RST -m comment --comment r2o-rst:1234 -j DROP";
         assert_eq!(parse_rst_rule(owned), Some((40001, Some(1234))));
-        let quoted = "-A OUTPUT -p tcp -m tcp --sport 40002 --tcp-flags RST RST -m comment --comment \"d2k-rst:4321\" -j DROP";
+        let quoted = "-A OUTPUT -p tcp -m tcp --sport 40002 --tcp-flags RST RST -m comment --comment \"r2o-rst:4321\" -j DROP";
         assert_eq!(parse_rst_rule(quoted), Some((40002, Some(4321))));
 
         assert_eq!(
@@ -3934,7 +3933,7 @@ mod tests {
         );
         assert_eq!(
             parse_rst_rule(
-                "-A OUTPUT -p tcp -m tcp --sport 40000 --tcp-flags RST RST -m comment --comment d2k-rst:0 -j DROP"
+                "-A OUTPUT -p tcp -m tcp --sport 40000 --tcp-flags RST RST -m comment --comment r2o-rst:0 -j DROP"
             ),
             None
         );
@@ -4994,7 +4993,7 @@ mod tests {
         assert_eq!(candidates[2].seqovl, 0);
         assert_eq!(candidates[3].name, "СОБРАНО: фальшивка + порядок");
         assert!(candidates[3].disorder);
-        // C `d2k_compose_from_props` имеет cap 8; Rust Vec не переполняет
+        // C `r2o_compose_from_props` имеет cap 8; Rust Vec не переполняет
         // массив, но максимум тоже 4.
         assert!(candidates.len() <= 8);
     }

@@ -133,7 +133,7 @@ pub fn activate_bundle(
 
 /// Проверенный и уже распакованный выпуск, который ещё не переключил слоты.
 /// Нужен, чтобы скачивание/проверка/распаковка происходили до остановки
-/// runtime, как в D2O `install.sh`, а замена файлов — после неё.
+/// runtime, как в R2O `install.sh`, а замена файлов — после неё.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedRelease {
     pub release_id: String,
