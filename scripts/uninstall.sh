@@ -724,6 +724,18 @@ if [ -n "$INTEGRATION_CREATED_DIRS" ]; then
         rmdir "$integration_created_dir" 2>/dev/null || true
     done
 fi
+# Установки до появления списка созданных каталогов: убираем пустую
+# цепочку каталога автозапуска, чтобы после удаления не оставалось /opt.
+case "$INIT_DIR" in
+    */opt/etc/init.d)
+        integration_created_dir=$INIT_DIR
+        while [ -n "$integration_created_dir" ] && [ "$integration_created_dir" != "/" ] &&
+            integration_directory "$integration_created_dir"; do
+            rmdir "$integration_created_dir" 2>/dev/null || break
+            integration_created_dir=${integration_created_dir%/*}
+        done
+        ;;
+esac
 if [ "$PRESERVED" = 1 ]; then
     echo "Подтверждённые компоненты R2O удалены из $ROOT. Изменённые и сторонние файлы сохранены."
 else
