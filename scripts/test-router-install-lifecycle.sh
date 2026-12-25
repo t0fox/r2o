@@ -454,17 +454,18 @@ CLEAN_PARENT=$TEMP/clean-parent
 CLEAN_ROOT=$CLEAN_PARENT/opt/r2o
 CLEAN_INIT=$CLEAN_PARENT/opt/etc/init.d
 CLEAN_NDM=$TEMP/clean-ndm
+CLEAN_RUNTIME=$TEMP/clean-runtime/r2o
 mkdir -p "$CLEAN_PARENT" "$CLEAN_NDM"
 R2O_DIR="$CLEAN_ROOT" R2O_INIT_DIR="$CLEAN_INIT" R2O_NDM_DIR="$CLEAN_NDM" \
 R2O_OPENWRT_INIT_DIR="$TEMP/clean-openwrt-init.d" \
-R2O_CONFIG="$OFF_CONFIG" R2O_PLATFORM=local R2O_RUNTIME_DIR="$TEMP/clean-runtime" \
+R2O_CONFIG="$OFF_CONFIG" R2O_PLATFORM=local R2O_RUNTIME_DIR="$CLEAN_RUNTIME" \
 PATH="$TEST_BIN:$PATH" \
     sh "$ROOT/router/install.sh" "$BUNDLE" r2o-clean-install testhost ||
     { echo 'установка во вложенные создаваемые каталоги не удалась' >&2; exit 1; }
 [ -x "$CLEAN_INIT/S99r2o" ] || { echo 'shim не установлен во вложенный каталог' >&2; exit 1; }
 R2O_DIR="$CLEAN_ROOT" R2O_INIT_DIR="$CLEAN_INIT" R2O_NDM_DIR="$CLEAN_NDM" \
 R2O_OPENWRT_INIT_DIR="$TEMP/clean-openwrt-init.d" \
-R2O_CONFIG="$OFF_CONFIG" R2O_PLATFORM=local R2O_RUNTIME_DIR="$TEMP/clean-runtime" \
+R2O_CONFIG="$OFF_CONFIG" R2O_PLATFORM=local R2O_RUNTIME_DIR="$CLEAN_RUNTIME" \
 PATH="$TEST_BIN:$PATH" \
     sh "$ROOT/router/uninstall.sh" --yes ||
     { echo 'удаление из вложенных каталогов не удалось' >&2; exit 1; }
