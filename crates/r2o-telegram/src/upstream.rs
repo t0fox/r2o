@@ -1,4 +1,4 @@
-//! R2O's router policy and service lifecycle around the upstream Telegram engine.
+//! Маршрутная политика и жизненный цикл службы R2O вокруг движка Telegram.
 
 use std::fmt;
 use std::future::Future;
@@ -74,8 +74,8 @@ impl RouterPolicy for Policy {
     ) -> Option<InterceptedRoute> {
         let map = self.runtime.dc_map();
         let secrets = map.handshake_secrets_for(destination.ip(), destination.port());
-        // Some iOS builds put the plain Abridged marker in the random prefix.
-        // Byte zero is outside both AES keys/IVs. Keep every other prefix check.
+        // Некоторые сборки iOS ставят маркер Abridged в случайный префикс.
+        // Нулевой байт вне ключей и IV AES. Остальные проверки префикса сохраняем.
         let abridged_prefix = destination.port() != 80 && header[0] == 0xef;
         if abridged_prefix {
             header[0] = 0;
@@ -238,6 +238,38 @@ impl RouterPolicy for Policy {
             })
         })
     }
+
+    fn reconnect_ws(
+        &self,
+        request: RouteRequest,
+    ) -> BoxFuture<'_, Option<tg_ws_proxy_rs::ws_client::TgWsStream>> {
+        Box::pin(async move {
+            let RouteRequest {
+                peer,
+                destination,
+                dc,
+                media,
+                intercepted,
+                worker_port,
+            } = request;
+            let mut route = routing::Route::new(peer, &self.config, &self.runtime, dc, media, None);
+            if media
+                && worker_port == WorkerPort::Standard
+                && !self.config.cf_worker_domains().is_empty()
+            {
+                route.worker_media_fallback =
+                    self.runtime.dc_map().worker_media_fallback(dc, destination);
+            }
+            match route.connect(destination, worker_port, intercepted).await? {
+                Upstream::Ws {
+                    ws,
+                    framing: WsFraming::Tunnel,
+                    ..
+                } => Some(*ws),
+                _ => None,
+            }
+        })
+    }
 }
 
 fn bridge_end_label(reason: BridgeEnd) -> &'static str {
@@ -250,6 +282,8 @@ fn bridge_end_label(reason: BridgeEnd) -> &'static str {
         BridgeEnd::UpstreamSendError => "upstream_send_error",
         BridgeEnd::Stalled => "stalled",
         BridgeEnd::TaskFailed => "task_failed",
+        BridgeEnd::UpstreamRecycled => "upstream_recycled",
+        BridgeEnd::ReconnectUnavailable => "reconnect_unavailable",
     }
 }
 
@@ -261,8 +295,8 @@ fn local_proto(proto: tg_ws_proxy_rs::crypto::ProtoTag) -> ProtoTag {
     }
 }
 
-// Observed idle EOFs at ~92 s and ~125 s. Only classify an existing EOF,
-// never close a connection or move a reply deadline at this threshold.
+// Наблюдаемые EOF простоя на ~92 с и ~125 с. Классифицируем только уже случившийся EOF,
+// не закрываем соединение и не сдвигаем срок ответа по этому порогу.
 const WSS_IDLE_EOF: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
@@ -319,7 +353,7 @@ impl WsObserver for WssFeedback {
         self.telemetry.record_client_bytes(bytes as u64);
         let mut state = self.pending.lock().expect("MTProto response lock");
         state.idle_since = None;
-        // Only a completed write is progress. Repeated attempts alone cannot defer the timer.
+        // Прогресс — только завершённая запись. Повторы сами по себе не откладывают таймер.
         if state.progress_only
             && let Some(last) = &mut state.pending_since
         {
@@ -343,13 +377,13 @@ impl WsObserver for WssFeedback {
         let mut state = self.pending.lock().expect("MTProto response lock");
         let now = Instant::now();
         state.idle_since = None;
-        // The observer is optional. Losing packet boundaries must not freeze
-        // an outstanding deadline or manufacture a successful MTProto reply.
+        // Наблюдатель необязателен. Потеря границ пакетов не должна замораживать
+        // текущий срок или имитировать успешный ответ MTProto.
         if let Some(last) = &mut state.pending_since {
             *last = now;
         }
         let Some(observer) = &mut state.observer else {
-            // On regular DCs parsing stops after the first complete reply.
+            // На обычных DC разбор останавливается после первого полного ответа.
             if state.confirmed && !state.progress_only {
                 state.idle_since = Some(now);
             }
@@ -382,8 +416,8 @@ impl WsObserver for WssFeedback {
         if complete {
             state.awaiting_reply = false;
         }
-        // An unsolicited split ACK stops being partial on its last byte.
-        // An ACK for an outstanding request must still wait for the full reply.
+        // Внеочередной split ACK перестаёт быть частичным на последнем байте.
+        // ACK для ожидающего запроса всё ещё должен ждать полный ответ.
         if state.confirmed && (!self.watch_media || (!state.awaiting_reply && !partial)) {
             state.pending_since = None;
             if !partial {
@@ -445,10 +479,14 @@ impl WsObserver for WssFeedback {
         Box::pin(async move {
             loop {
                 let deadline = {
-                    let state = self.pending.lock().expect("MTProto response lock");
+                    let state = self.pending.lock().expect("блокировка ответа MTProto");
                     state.pending_since.map(|last| {
                         last + if state.confirmed {
-                            crate::bridge::MEDIA_RESPONSE_TIMEOUT
+                            if self.feedback.is_cf_worker() {
+                                crate::bridge::WORKER_MEDIA_RESPONSE_TIMEOUT
+                            } else {
+                                crate::bridge::MEDIA_RESPONSE_TIMEOUT
+                            }
                         } else {
                             crate::bridge::FIRST_RESPONSE_TIMEOUT
                         }
@@ -541,6 +579,14 @@ pub(crate) async fn run(
     config: Config,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), RunError> {
+    run_with_listen(config, shutdown, |_| {}).await
+}
+
+pub(crate) async fn run_with_listen(
+    config: Config,
+    shutdown: impl Future<Output = ()> + Send,
+    on_listen: impl FnOnce(crate::server::ListenInfo) + Send,
+) -> Result<(), RunError> {
     let interception_ip = if config.no_transparent {
         None
     } else {
@@ -562,6 +608,7 @@ pub(crate) async fn run(
             .with_cf_ips(config.cf_ips.clone())
             .with_cf_worker_domains(config.cf_worker_domains.clone())
             .with_cf_transport(config.cf_transport)
+            .with_tls_split(config.cf_tls_split)
             .with_cf_fail_cooldown(Duration::from_secs(config.cf_fail_cooldown))
             .with_ca_bundle(config.ca_bundle.clone()),
     );
@@ -643,6 +690,7 @@ pub(crate) async fn run(
     proxy.cf_worker_domains = config.cf_worker_domains.clone();
     proxy.cf_ips = config.cf_ips.clone();
     proxy.cf_balance = config.cf_balance;
+    proxy.cf_worker_chunk_bytes = config.cf_worker_chunk_bytes;
     proxy.cf_disable_tls = config.cf_transport == CfTransportMode::Plain;
     proxy.handshake_timeout = config.handshake_timeout;
     proxy.ws_connect_timeout = config.ws_connect_timeout;
@@ -729,9 +777,18 @@ pub(crate) async fn run(
     }
 
     let stats = Arc::clone(runtime.stats());
+    let health_path = config.health_file.clone();
     let result = tg_ws_proxy_rs::server::run_with_listen(proxy.with_defaults(), shutdown, |info| {
         stats.set_mtproto_address(info.mtproto_addr);
         stats.set_listener_ready(true);
+        // Heartbeat должен существовать уже к объявлению готовности listener,
+        // иначе watchdog с коротким интервалом успеет перезапустить процесс.
+        if let Some(path) = health_path.as_ref()
+            && let Ok(writer) = crate::health::HealthWriter::new(path.clone())
+        {
+            let _ = writer.write(stats.active_connections() > 0, true, false);
+        }
+        on_listen(crate::server::ListenInfo { addr: info.addr });
     })
     .await;
     stats.set_listener_ready(false);
@@ -768,8 +825,8 @@ mod tests {
     fn exact_worker_without_dc_requires_valid_header_and_both_address_policies() {
         let policy = intercept_policy("exact-worker.example");
         let header = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -2);
-        // Local policy alone, Telegram ranges alone, and a valid host on an
-        // unverified port must each fail even with a configured Worker.
+        // Только локальная политика, только диапазоны Telegram и допустимый хост на
+        // непроверенном порту должны давать отказ даже при настроенном Worker.
         for address in [
             "93.184.216.34:443",
             "91.108.8.199:443",
@@ -819,8 +876,8 @@ mod tests {
             ("91.108.56.142", 443, 0),
         ] {
             let destination = SocketAddr::new(ip.parse().unwrap(), incoming_port);
-            // The final bytes of an ordinary obfuscated2 header are padding,
-            // not a request for DC2.
+            // Последние байты обычного заголовка obfuscated2 — padding,
+            // а не запрос к DC2.
             let mut header = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -2);
             let original = header;
             let Some(InterceptedRoute::Tunnel {
@@ -863,13 +920,18 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                assert_eq!(ws.next().await.unwrap().unwrap().into_data(), original);
+                assert_eq!(
+                    ws.next().await.unwrap().unwrap().into_data().as_ref(),
+                    original.as_slice()
+                );
                 let mut reply = vec![0x31; RESPONSE_SIZE];
                 reply[..4].copy_from_slice(&((RESPONSE_SIZE - 4) as u32).to_le_bytes());
                 let mut cipher = crate::crypto::direct_server_stream_cipher(&original);
                 crate::crypto::apply_keystream(&mut cipher, &mut reply);
                 for part in reply.chunks(3071) {
-                    ws.send(Message::Binary(part.to_vec())).await.unwrap();
+                    ws.send(Message::Binary(part.to_vec().into()))
+                        .await
+                        .unwrap();
                 }
             };
             let client = async {
@@ -896,7 +958,10 @@ mod tests {
                     Some(crate::crypto::direct_server_stream_cipher(&header)),
                 );
                 observer.upload(header.len());
-                stream.send(Message::Binary(header.to_vec())).await.unwrap();
+                stream
+                    .send(Message::Binary(header.to_vec().into()))
+                    .await
+                    .unwrap();
                 observer.sent(header.len());
                 let mut count = 0;
                 while count < RESPONSE_SIZE {
@@ -1362,7 +1427,7 @@ mod tests {
                 } else {
                     let mut reply = vec![40, 0, 0, 0];
                     reply.resize(44, 1);
-                    ws.send(Message::Binary(reply)).await.unwrap();
+                    ws.send(Message::Binary(reply.into())).await.unwrap();
                 }
             }
         });
@@ -1392,7 +1457,7 @@ mod tests {
                 observer.upload(44);
                 let mut request = vec![40, 0, 0, 0];
                 request.resize(44, 1);
-                stream.send(Message::Binary(request)).await.unwrap();
+                stream.send(Message::Binary(request.into())).await.unwrap();
                 let message = stream.next().await.unwrap().unwrap();
                 if attempt == 0 {
                     assert!(matches!(message, Message::Close(_)));
@@ -1509,7 +1574,7 @@ mod tests {
                 Arc::new(WsPool::new(0, Duration::ZERO)),
             ),
         );
-        // Intermediate transport, 24-byte MTProto prefix and full AES blocks.
+        // Intermediate-транспорт, 24-байтный префикс MTProto и полные блоки AES.
         let len = 24u32 + 64 * 1024;
         let mut data = vec![0x31; len as usize + 4];
         data[..4].copy_from_slice(&len.to_le_bytes());
@@ -1572,11 +1637,12 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .into_data()
+                .as_ref()
                 .try_into()
                 .unwrap();
             let mut received = Vec::new();
             while received.len() < data.len() {
-                received.extend(ws.next().await.unwrap().unwrap().into_data());
+                received.extend_from_slice(ws.next().await.unwrap().unwrap().into_data().as_ref());
             }
             let mut decrypt = crate::crypto::make_cipher(&init[8..40], &init[40..56]);
             crate::crypto::apply_keystream(&mut decrypt, &mut [0; 64]);
@@ -1585,14 +1651,16 @@ mod tests {
             let mut cipher = crate::crypto::direct_server_stream_cipher(&init);
             crate::crypto::apply_keystream(&mut cipher, &mut received);
             for chunk in received.chunks(3071) {
-                ws.send(Message::Binary(chunk.to_vec())).await.unwrap();
+                ws.send(Message::Binary(chunk.to_vec().into()))
+                    .await
+                    .unwrap();
             }
             if idle_eof {
                 delivered.notified().await;
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(125)).await;
                 tokio::time::resume();
-                return; // Drop the socket without a WebSocket Close frame.
+                return; // Закрыть сокет без кадра WebSocket Close.
             }
             ws.close(Some(CloseFrame {
                 code: 1000.into(),

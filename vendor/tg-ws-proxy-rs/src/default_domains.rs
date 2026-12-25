@@ -1,14 +1,13 @@
-//! Fetches and deobfuscates the default Cloudflare-proxy domain list from
-//! the upstream repository.
+//! Извлекает и деобфускирует список доменов прокси-сервера Cloudflare по умолчанию из вышестоящего
+//! репозитория.
 //!
-//! The upstream repository maintains an obfuscated list of CF proxy domains.
-//! Each entry uses a simple Caesar cipher: every alphabetic character in the
-//! domain prefix is shifted **forward** by `n` (the total number of alphabetic
-//! characters in that prefix), and the real `.co.uk` suffix is replaced with
-//! `.com`.  Deobfuscation reverses the shift and restores the original suffix.
+//! Восходящий репозиторий хранит запутанный список прокси-доменов CF. В каждой записи используется
+//! простой шифр Цезаря: каждый буквенный символ в префиксе домена сдвигается **вперед** на `n`
+//! (общее количество буквенных символов в этом префиксе), а реальный суффикс `.co.uk` заменяется на
+//! `.com`. Деобфускация отменяет сдвиг и восстанавливает исходный суффикс.
 //!
-//! Reference Python implementation:
-//!   <https://github.com/Flowseal/tg-ws-proxy/blob/main/proxy/config.py#L36>
+//! Эталонная реализация Python:
+//! <https://github.com/Flowseal/tg-ws-proxy/blob/main/proxy/config.py#L36>
 
 mod http;
 
@@ -23,12 +22,12 @@ use http::https_get;
 const DOMAINS_URL_HOST: &str = "raw.githubusercontent.com";
 const DOMAINS_URL_PATH: &str = "/Flowseal/tg-ws-proxy/refs/heads/main/.github/cfproxy-domains.txt";
 
-/// The real TLD suffix that the encoded `.com` maps back to.
+/// Настоящий суффикс TLD, которому соответствует закодированный `.com`.
 const REAL_SUFFIX: &str = ".co.uk";
 
-/// Embedded fallback list (obfuscated) used when the GitHub fetch fails.
+/// Встроенный резервный список (скрытый), используемый в случае сбоя выборки GitHub.
 ///
-/// Kept in sync with the `_CFPROXY_ENC` constant in the Python reference.
+/// Синхронизируется с константой `_CFPROXY_ENC` в справочнике Python.
 static FALLBACK_ENCODED: &[&str] = &[
     "virkgj.com",
     "vmmzovy.com",
@@ -37,14 +36,14 @@ static FALLBACK_ENCODED: &[&str] = &[
     "twdmbzcm.com",
 ];
 
-/// Deobfuscate a single encoded domain.
+/// Деобфускация одного закодированного домена.
 ///
-/// Algorithm (mirrors `_dd()` in the Python reference):
-///  1. Require a `.com` suffix; return `None` if absent.
-///  2. Count the alphabetic characters in the prefix -> `n`.
-///  3. Shift each alphabetic character **backward** by `n` (mod 26),
-///     preserving case; leave non-alpha characters unchanged.
-///  4. Append `.co.uk` in place of `.com`.
+/// Алгоритм (отражает `_dd()` в справочнике Python):
+/// 1. Требуется суффикс `.com`; верните `None`, если он отсутствует.
+/// 2. Посчитайте количество букв в префиксе -> `n`.
+/// 3. Сдвинуть каждый буквенный символ **назад** на `n` (мод. 26),
+/// сохранение дела; оставьте символы, не являющиеся буквами, без изменений.
+/// 4. Добавьте `.co.uk` вместо `.com`.
 pub fn deobfuscate(s: &str) -> Option<String> {
     let prefix = s.strip_suffix(".com")?;
     let n = prefix.chars().filter(|c| c.is_ascii_alphabetic()).count() as i32;
@@ -65,8 +64,8 @@ pub fn deobfuscate(s: &str) -> Option<String> {
     Some(format!("{}{}", decoded, REAL_SUFFIX))
 }
 
-/// Parse a plain-text domain list (one domain per line; `#` comments ignored).
-/// Each line is deobfuscated before being included.
+/// Разобрать список доменов в виде обычного текста (по одному домену в строке; комментарии `#`
+/// игнорируются). Перед включением каждая строка деобфускируется.
 fn parse_domain_list(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -75,8 +74,8 @@ fn parse_domain_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The decoded built-in list `--default-domains` serves from until a fetch
-/// succeeds.
+/// Декодированный встроенный список `--default-domains` служит до тех пор, пока выборка не будет
+/// успешной.
 pub fn fallback_domains() -> Vec<String> {
     FALLBACK_ENCODED
         .iter()
@@ -84,19 +83,19 @@ pub fn fallback_domains() -> Vec<String> {
         .collect()
 }
 
-/// Fetch the default CF-proxy domain list using a direct outbound connection.
+/// Получите список доменов CF-прокси по умолчанию, используя прямое исходящее соединение.
 ///
-/// This preserves the original public API. The proxy binary uses
-/// [`fetch_default_domains_with_outbound`] so the fetch can honor outbound
-/// proxy configuration.
+/// При этом сохраняется исходный общедоступный API. Двоичный файл прокси использует
+/// [`fetch_default_domains_with_outbound`], поэтому при выборке учитывается конфигурация исходящего
+/// прокси.
 pub async fn fetch_default_domains() -> Vec<String> {
     let outbound = OutboundConnector::direct();
     fetch_default_domains_with_outbound(&outbound).await
 }
 
-/// Fetch the default CF-proxy domain list through the supplied outbound
-/// connector, deobfuscate it, and return the decoded domains. Falls back to
-/// the embedded list on any error.
+/// Получите список доменов прокси-сервера CF по умолчанию через предоставленный исходящий
+/// соединитель, деобфусцируйте его и верните декодированные домены. При любой ошибке возвращается к
+/// встроенному списку.
 pub async fn fetch_default_domains_with_outbound(outbound: &OutboundConnector) -> Vec<String> {
     match try_fetch_default_domains(outbound).await {
         Ok(domains) => domains,
@@ -110,10 +109,10 @@ pub async fn fetch_default_domains_with_outbound(outbound: &OutboundConnector) -
     }
 }
 
-/// Fetch and decode the default CF-proxy domain list, without falling back.
+/// Получите и декодируйте список доменов CF-прокси по умолчанию, не откатываясь назад.
 ///
-/// An empty list is an error too: it would leave `--default-domains`
-/// contributing nothing, which is worse than the built-in five.
+/// Пустой список также является ошибкой: `--default-domains` ничего не внесёт, что хуже, чем
+/// встроенная пятёрка.
 pub async fn try_fetch_default_domains(
     outbound: &OutboundConnector,
 ) -> Result<Vec<String>, String> {
@@ -125,15 +124,14 @@ pub async fn try_fetch_default_domains(
     Ok(domains)
 }
 
-/// Delays between background re-fetches after the startup fetch failed.
+/// Задержки между фоновыми повторными выборками после сбоя при загрузке.
 ///
-/// The startup fetch runs before the listener binds, which on a router is
-/// routinely before the uplink or DNS is up (#159).  The built-in list keeps
-/// the proxy serving meanwhile, but it is the smallest list there is, and
-/// without a retry it stayed in use until the next restart.  Doubling from
-/// 15 s reaches a 5-minute cap and gives up after about an hour: past that the
-/// network is up and GitHub itself is what is unreachable, and one more GET
-/// every few minutes for the rest of the run would buy nothing.
+/// Выборка при запуске выполняется до привязки прослушивателя, что на маршрутизаторе обычно
+/// происходит до включения восходящего канала или DNS (#159). Встроенный список тем временем
+/// поддерживает обслуживание прокси, но это самый маленький список из существующих, и без повторной
+/// попытки он остается в использовании до следующего перезапуска. Удвоение с 15 с достигает
+/// 5-минутного ограничения и прекращается примерно через час: после этого сеть работает, а сам
+/// GitHub недоступен, и еще один GET каждые несколько минут до конца пробега ничего не купит.
 pub fn refetch_delays() -> impl Iterator<Item = Duration> {
     const FIRST: Duration = Duration::from_secs(15);
     const CAP: Duration = Duration::from_secs(300);
@@ -141,10 +139,10 @@ pub fn refetch_delays() -> impl Iterator<Item = Duration> {
     std::iter::successors(Some(FIRST), |d| Some((*d * 2).min(CAP))).take(ATTEMPTS)
 }
 
-/// Retry `fetch` after each of `delays` until it yields a list.
+/// Повторяйте `fetch` после каждого из `delays`, пока не будет получен список.
 ///
-/// Returns `None` once `delays` runs out.  Failures are logged at debug: the
-/// caller has already warned once that the built-in list is in use.
+/// Возвращает `None`, как только `delays` закончится. Сбои регистрируются при отладке: вызывающая
+/// сторона уже однажды предупредила, что встроенный список используется.
 pub async fn refetch<F, Fut>(
     delays: impl IntoIterator<Item = Duration>,
     mut fetch: F,

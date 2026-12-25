@@ -191,7 +191,7 @@ fn d2kp_header_matches_c_tlv_header_for_question_plan() {
     assert_eq!(&legacy_wire[4..6], &1_u16.to_be_bytes()); // schema
     assert_eq!(&legacy_wire[6..8], &1_u16.to_be_bytes()); // minexec
     assert_eq!(&legacy_wire[8..10], &[0, 0]); // flags
-    assert_eq!(&legacy_wire[12..16], &[0x00, 0x01, 0x00, 0x10]); // REC_ID, len 16
+    assert_eq!(&legacy_wire[12..16], &[0x00, 0x01, 0x00, 0x10]); // REC_ID, длина 16
     assert_eq!(&legacy_wire[16..32], &[0; 16]);
     assert_eq!(&legacy_wire[32..38], &[0x00, 0x02, 0x00, 0x02, 6, 1]); // REC_PROTO
 

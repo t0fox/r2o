@@ -29,9 +29,9 @@ const TCP_STALL_PACKET_BUDGET: u64 = 25;
 const TCP_STALL_PACKET_SLACK: u64 = 3;
 const TCP_STALL_BUDGETS_MAX: usize = 8;
 const TCP_HELLO_WINDOW: u32 = 8;
-// Matches D2O d2kd.c OUT_BUF = D2K_RESULT_MAX * MAX_PKT (26 * 1600).
+// Соответствует D2O d2kd.c OUT_BUF = D2K_RESULT_MAX * MAX_PKT (26 * 1600).
 const R2O_OUT_BUF_BYTES: usize = 26 * 1600;
-// Matches D2O core/quic.c::D2K_QUIC_MAX_DGRAM.
+// Соответствует D2O core/quic.c::D2K_QUIC_MAX_DGRAM.
 const R2O_QUIC_MAX_DGRAM: usize = 1500;
 
 /// C `tcp_band_top` (`datapath/session.c:3271-3277`): верхняя граница полосы —
@@ -1872,7 +1872,8 @@ impl TcpSessions {
             }
             if rst && close {
                 session.flags.insert(TcpSessionFlags::REVERSE_RST);
-                // Match C: only a reset before any post-hello reverse packet blocks silence.
+                // Матч C: только сброс до того, как любой обратный пакет после приветствия
+                // блокирует молчание.
                 if session.hello_at.is_some() && reverse_packets_after_hello_before_packet == 0 {
                     session.flags.insert(TcpSessionFlags::SAW_REVERSE_RST);
                 }
@@ -2545,8 +2546,8 @@ fn tcp_plan_input<'a>(
         }
         let mut input = PacketInput::new(payload, tcp.sequence);
         input.tcp_flags = Some(tcp.wire_flags);
-        // The shared TLS cap reserves 12 bytes for options. Template output
-        // copies the packet's actual TCP options, which may be longer.
+        // Общая граница TLS резервирует 12 байт для опций. Вывод шаблона копирует фактические
+        // параметры TCP пакета, которые могут быть длиннее.
         let extra_options = tcp.options.len().saturating_sub(12);
         if tcp_segment_cap != 0 && extra_options >= tcp_segment_cap {
             return None;
@@ -3179,8 +3180,8 @@ fn decide_tcp(
     tcp_actions_to_wire(packet, actions)
 }
 
-/// Only the measured split derived from the guarded opaque sample can reach
-/// this entry point. TLS/HTTP and DNS continue through their existing verifiers.
+/// Только измеренное разделение, полученное из защищенного непрозрачного образца, может достичь
+/// этой точки входа. TLS/HTTP и DNS продолжают использовать свои существующие верификаторы.
 pub fn decide_raw_tcp_packet(
     plan_id: [u8; 16],
     profile: r2o_core::raw_flow::Profile,
@@ -7750,7 +7751,7 @@ mod tests {
             probe.r2o_tcp_hello_flows()
         );
 
-        // T: probe + MTU. C `d2k_session_packet_probe_mtu`.
+        // Т: зонд + MTU. С `d2k_session_packet_probe_mtu`.
         let mut probe_mtu = TcpSessions::default();
         let probe_mtu_hello = ipv4_tcp_packet(client, server, 0x18, 64, 1001, &client_hello());
         let before = probe_mtu.session_applied();
@@ -7839,7 +7840,7 @@ mod tests {
             super::r2o_http_skip_note(&late, &late_bad).unwrap_or("-")
         );
 
-        // W: SYN -> split ClientHello -> SYN-ACK -> ServerHello -> app-data.
+        // W: SYN -> разделить ClientHello -> SYN-ACK -> ServerHello -> данные приложения.
         // План намеренно не ставится: сверяются вердикты, anchors и поля
         // EXCHANGE (rev_first_type/rev_types/rev_server_hello), как C W.
         fn print_sequence(
@@ -9480,7 +9481,7 @@ mod tests {
         record
     }
 
-    // Byte layout mirrors donor datapath/test_session.c build_pkt/build_pkt_ts.
+    // Расположение байтов отражает донорский путь данных/test_session.c build_pkt/build_pkt_ts.
     fn flow_unfit_client_packet(
         source_port: u16,
         flags: u8,
@@ -9516,7 +9517,7 @@ mod tests {
         packet
     }
 
-    // Byte layout mirrors donor datapath/test_session.c build_rev_pkt.
+    // Расположение байтов отражает донорский путь данных/test_session.c build_rev_pkt.
     fn flow_unfit_server_packet(client_port: u16, flags: u8) -> Vec<u8> {
         let mut packet = vec![0; 40];
         packet[0] = 0x45;

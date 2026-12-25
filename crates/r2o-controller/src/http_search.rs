@@ -15,7 +15,7 @@ const CANDIDATES: [&str; 5] = [
 /// C `CANDS` (`httpsearch.c:250`): публичный список без R2O-расширения.
 pub const R2O_HS_CANDIDATES: [&str; 4] = ["split", "disorder", "fake-badsum", "fake-seqshift"];
 
-/// C `candidate_count`.
+/// С `candidate_count`.
 pub fn candidate_count() -> usize {
     R2O_HS_CANDIDATES.len()
 }
@@ -1278,7 +1278,7 @@ pub fn plan_poison_specs(text: &str) -> Vec<String> {
                 let line_length = fake_end - fake_start;
                 if line_length < MAX_FAKE_LINE {
                     let mut line = bytes[fake_start..fake_end].to_vec();
-                    // C: line[fl]=' '; line[fl+1<sizeof line ? fl+1 : fl]='\0'.
+                    // C: линия[fl]=' '; линия [fl+1<размер строки? fl+1 : fl]='\0'.
                     if line_length + 1 < MAX_FAKE_LINE {
                         line.push(b' ');
                     }
@@ -1684,7 +1684,7 @@ pub fn load_http_plans(path: &std::path::Path) -> Result<R2oHttpPlanLoad, String
                 record
             }
         };
-        // C `snprintf(r->key, sizeof r->key, "%.39s", key)`.
+        // С `snprintf(r->key, sizeof r->key, "%.39s", key)`.
         record.key = key.chars().take(39).collect();
         record.wall = wall;
         result.loaded += 1;
@@ -1716,7 +1716,7 @@ fn r2o_http_plan_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-/// C `sscanf("%299s %u %47s %lld %n")` + `line[used]=='\0'`.
+/// С `sscanf("%299s %u %47s %lld %n")` + `line[used]=='\0'`.
 fn r2o_parse_http_plan_line(line: &[u8]) -> Option<(String, u8, String, i64)> {
     let mut offset = 0;
     let skip = |offset: &mut usize| {
@@ -1877,7 +1877,7 @@ mod poison_plan_tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// C/Rust differential `d2k_hs_plan_poisons` + `measured_poison`
+    /// Дифференциал C/Rust `d2k_hs_plan_poisons` + `measured_poison`
     /// (`scripts/r2o-http-plan-poisons-differential.sh`).
     #[test]
     fn http_plan_poisons_match_c() {

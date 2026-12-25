@@ -1,10 +1,10 @@
-//! Experimental early TCP preflight: bounded DNS correlation and SYN hold.
+//! Экспериментальная ранняя предполетная подготовка TCP: ограниченная корреляция DNS и удержание
+//! SYN.
 //!
-//! The table deliberately does not implement a second TCP stack. It keeps the
-//! first client SYN in NFQUEUE only until the controller either installs an
-//! endpoint plan or fails open. After exactly one release the existing
-//! `TcpSessions`/`tcp_state` machinery owns the handshake, retransmissions,
-//! FIN/RST and generations.
+//! В таблице намеренно не реализован второй стек TCP. Он сохраняет первый клиент SYN в NFQUEUE
+//! только до тех пор, пока контроллер либо не установит план конечной точки, либо не произойдет
+//! сбой при открытии. Ровно после одного выпуска существующий механизм `TcpSessions`/`tcp_state`
+//! владеет квитированием, повторными передачами, FIN/RST и поколениями.
 
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -78,19 +78,19 @@ fn tcp_443_hint(packet: &[u8]) -> bool {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EarlyVerdict {
-    /// The packet belongs to the ordinary datapath.
+    /// Пакет принадлежит обычному каналу передачи данных.
     Pass,
-    /// The first SYN is now owned by the table; the caller must leave its
-    /// NFQUEUE id without a verdict until release or timeout.
+    /// Первый SYN теперь принадлежит таблице; вызывающий абонент должен оставить свой идентификатор
+    /// NFQUEUE без вердикта до освобождения или таймаута.
     Hold,
-    /// A duplicate SYN is already represented by the held original.
+    /// Дубликат SYN уже представлен удерживаемым оригиналом.
     Drop,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct EarlyFeed {
     pub verdict: Option<EarlyVerdict>,
-    /// Held originals that must be returned with NF_ACCEPT now.
+    /// Удержанные оригиналы, которые необходимо вернуть с NF_ACCEPT сейчас.
     pub released: Vec<u32>,
     pub event: Option<R2oEarlyTcpEvent>,
 }
@@ -226,8 +226,8 @@ impl EarlyTcpTable {
         );
     }
 
-    /// Correlates a plain DNS A/AAAA answer with the client that asked it.
-    /// Only complete, validated answers update the cache.
+    /// Сопоставляет простой ответ DNS A/AAAA с клиентом, который его задал. Только полные и
+    /// проверенные ответы обновляют кеш.
     pub fn observe_dns(&mut self, packet: &[u8], now: Instant) {
         if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some()
             && packet.len() >= 28
@@ -390,8 +390,8 @@ impl EarlyTcpTable {
             .unwrap_or_default()
     }
 
-    /// Feed one NFQUEUE packet. `eligible` is called only for a first SYN that
-    /// could be held; it must not mutate the packet or the plan table.
+    /// Подайте один пакет NFQUEUE. `eligible` вызывается только в случае первого SYN, который
+    /// удалось удержать; он не должен изменять пакет или таблицу плана.
     pub fn feed(
         &mut self,
         packet_id: u32,
@@ -489,7 +489,7 @@ impl EarlyTcpTable {
             (key.high_address, key.high_port)
         };
         if (view.src, tcp.source_port) != client_endpoint {
-            // A reverse packet before the handover is stale for the client.
+            // Обратный пакет перед передачей обслуживания является устаревшим для клиента.
             return EarlyFeed {
                 verdict: Some(EarlyVerdict::Drop),
                 released,
@@ -497,8 +497,8 @@ impl EarlyTcpTable {
             };
         }
         if tcp.flags & 0x04 != 0 {
-            // The client aborted before the SYN was released. Drop the saved
-            // original; the RST itself follows the ordinary path.
+            // Клиент прервал работу до выпуска SYN. Отбросьте сохраненный оригинал; Сам RST следует
+            // обычным путем.
             let entry = self.held.remove(index);
             self.refresh_deadline();
             self.stats.cancelled = self.stats.cancelled.saturating_add(1);
@@ -515,8 +515,8 @@ impl EarlyTcpTable {
                     event: None,
                 };
             }
-            // A new connection generation on the same tuple: drop the old
-            // original and hold the new SYN only when it is eligible.
+            // Генерация нового соединения на том же кортеже: отбросьте старый оригинал и сохраните
+            // новый SYN только тогда, когда он подходит.
             let old = self.held.remove(index);
             self.refresh_deadline();
             self.stats.cancelled = self.stats.cancelled.saturating_add(1);
@@ -556,9 +556,9 @@ impl EarlyTcpTable {
                 event: Some(event),
             };
         }
-        // A non-SYN client packet while the first SYN is still held cannot be
-        // part of this handshake. Release the original once and let the
-        // existing TCP state machine decide the current packet.
+        // Клиентский пакет, отличный от SYN, пока удерживается первый SYN, не может быть частью
+        // этого рукопожатия. Выпустите оригинал один раз и позвольте существующему конечному
+        // автомату TCP определить текущий пакет.
         let entry = self.held.remove(index);
         self.refresh_deadline();
         self.stats.cancelled = self.stats.cancelled.saturating_add(1);
@@ -566,7 +566,7 @@ impl EarlyTcpTable {
         EarlyFeed::pass(released)
     }
 
-    /// Controller installed a plan (or gave up): release the original exactly once.
+    /// Контроллер установил план (или сдался): выпустить оригинал ровно один раз.
     pub fn release(&mut self, key: &[u8; r2o_core::control::KEY_LEN]) -> Vec<u32> {
         let Some(index) = self
             .held
@@ -581,7 +581,7 @@ impl EarlyTcpTable {
         vec![entry.packet_id]
     }
 
-    /// Drop a held SYN that is no longer useful (controller disconnected).
+    /// Отбросьте удерживаемый SYN, который больше не нужен (контроллер отключен).
     pub fn cancel(&mut self, key: &[u8; r2o_core::control::KEY_LEN]) -> Vec<u32> {
         let Some(index) = self
             .held
@@ -596,7 +596,7 @@ impl EarlyTcpTable {
         vec![entry.packet_id]
     }
 
-    /// Release every expired SYN. The controller gets no second chance.
+    /// Выпускайте каждый просроченный SYN. У диспетчера нет второго шанса.
     pub fn sweep(&mut self, now: Instant) -> Vec<u32> {
         let mut released = Vec::new();
         let mut index = 0;
@@ -615,7 +615,7 @@ impl EarlyTcpTable {
         released
     }
 
-    /// Release all held SYNs, used on shutdown and control disconnect.
+    /// Освободите все удерживаемые SYN, используемые при выключении и отключении управления.
     pub fn flush(&mut self) -> Vec<u32> {
         let released = self.held.drain(..).map(|entry| entry.packet_id).collect();
         self.next_deadline = None;

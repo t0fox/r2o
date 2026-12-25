@@ -10,9 +10,9 @@ fn fronting_disabled_by_default() {
 
 #[test]
 fn fronting_domain_is_a_plain_configuration_field() {
-    // #111: fronting is unconditional while the domain is set — there is no
-    // sticky window or activation state left to get wrong, so the getter is
-    // the whole contract.
+    // #111: фронтинг безусловен, пока установлен домен — нет
+    // липкое окно или состояние активации оставлено, чтобы ошибиться, поэтому метод получения
+    // весь контракт.
     let runtime =
         Runtime::new(OutboundConnector::direct()).with_fronting(Some("sprinthost.ru".to_string()));
 
@@ -23,18 +23,18 @@ fn fronting_domain_is_a_plain_configuration_field() {
     assert_eq!(runtime.fronting_domain(), None);
 }
 
-// ─── DC metadata ─────────────────────────────────────────────────────────────
+// ─── Метаданные DC ────────────────────────────────────────────────────────────
 
 #[test]
 fn websocket_dc_remaps_only_the_non_canonical_dcs() {
     let runtime = Runtime::new(OutboundConnector::direct());
 
-    // DC 203 has no WebSocket hostname of its own and is served by DC 2.
+    // DC 203 не имеет собственного имени хоста WebSocket и обслуживается DC 2.
     assert_eq!(runtime.websocket_dc(203), 2);
     for dc in 1..=5 {
         assert_eq!(runtime.websocket_dc(dc), dc);
     }
-    // An unknown DC is passed through untouched rather than defaulted.
+    // Неизвестный контроллер домена передается нетронутым, а не по умолчанию.
     assert_eq!(runtime.websocket_dc(42), 42);
 }
 
@@ -63,8 +63,8 @@ fn preferred_cf_ips_are_handed_through() {
 
 #[test]
 fn the_configured_outbound_connector_is_handed_through() {
-    // What `summary()` renders is covered by tests/outbound.rs; here we only
-    // care that Runtime hands back the connector it was built with.
+    // То, что визуализирует `summary()`, описано в тестах/outbound.rs; здесь мы только
+    // позаботьтесь о том, чтобы среда выполнения вернула соединитель, с помощью которого он был создан.
     let direct = Runtime::new(OutboundConnector::direct());
     assert_eq!(direct.outbound().summary(), None);
 

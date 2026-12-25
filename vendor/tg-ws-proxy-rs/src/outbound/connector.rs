@@ -9,13 +9,12 @@ use tokio_socks::tcp::Socks5Stream;
 
 use super::config::{OutboundConfig, ProxyConfig, ProxyKind};
 
-/// Why an outbound connect failed.
+/// Почему не удалось установить исходящее соединение.
 ///
-/// The distinction is load-bearing: a refusal or reset means the address
-/// answered, while a timeout means nothing did — the signature of a
-/// DPI-blocked address, which the routing ladder treats very differently from
-/// an address that merely said no.  Carried as a flag rather than parsed back
-/// out of the message, whose wording varies by platform and proxy kind.
+/// Это различие несущественно: отказ или сброс означает, что адрес ответил, а тайм-аут означает,
+/// что ничего не было сделано — подпись заблокированного DPI адреса, который лестница маршрутизации
+/// обрабатывает совсем иначе, чем адрес, который просто сказал «нет». Переносится как флаг, а не
+/// анализируется обратно из сообщения, формулировка которого зависит от платформы и типа прокси.
 #[derive(Debug, Clone)]
 pub struct OutboundError {
     pub reason: String,

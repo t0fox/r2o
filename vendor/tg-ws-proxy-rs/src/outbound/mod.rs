@@ -1,9 +1,9 @@
-//! Outbound TCP connector with optional proxy support.
+//! Исходящий соединитель TCP с дополнительной поддержкой прокси-сервера.
 //!
-//! All network paths that open an outgoing TCP connection should go through
-//! this module. That keeps direct WS, Cloudflare, Worker, TCP fallback, checks
-//! and startup fetches consistent when an environment only has internet through
-//! a local or corporate proxy.
+//! Все сетевые пути, открывающие исходящее соединение TCP, должны проходить через этот модуль. Это
+//! обеспечивает единообразие прямого резервного копирования WS, Cloudflare, Worker, TCP, проверок и
+//! выборок при запуске, когда в среде есть Интернет только через локальный или корпоративный
+//! прокси-сервер.
 
 mod config;
 mod connector;

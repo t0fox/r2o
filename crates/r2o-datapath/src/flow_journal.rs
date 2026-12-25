@@ -161,7 +161,7 @@ pub struct R2oFlowJournalEntry {
 }
 
 impl R2oFlowJournalEntry {
-    /// Journal entry →
+    /// Запись в журнале →
     /// один или несколько D2O-совместимых кадров. SHAPE/CLIENT_TCP требуют
     /// session-shape, которого в записи журнала нет, и здесь не выдаются.
     pub fn to_v22_frames(&self) -> Vec<(u16, Vec<u8>)> {
@@ -722,7 +722,7 @@ impl R2oFlowJournal {
     }
 
     pub fn record_applied(&mut self, at_ns: u64, event: &AppliedEvent) -> bool {
-        // Plan/trial/execution/binding
+        // План/попытка/выполнение/привязка
         // пишутся байт-в-байт, без проверки события.
         self.push(R2oFlowJournalEntry {
             at_ns,

@@ -1,5 +1,5 @@
-//! Bounded leases for measured opaque TCP retransmissions. Catalog entries
-//! only supply a candidate to a newly measured flow.
+//! Ограниченная аренда для измеренных непрозрачных повторных передач TCP. Записи каталога
+//! предоставляют только кандидата для вновь измеренного расхода.
 use crate::catalog::{Binding, BoxRecord, Catalog};
 use crate::r2o_resource_limit::R2oMeasurementPermit;
 use r2o_core::raw_flow::{

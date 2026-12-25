@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{CfTransportMode, websocket_dc};
 use crate::outbound::OutboundConnector;
+use crate::tls_split::{SplitTcpStream, TlsSplitMode};
 
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use rustls_pki_types::ServerName;
@@ -44,7 +45,7 @@ use tungstenite::Message;
 use tungstenite::protocol::WebSocketConfig;
 
 /// Открытое WebSocket-соединение с узлом Telegram DC.
-pub type TgWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type TgWsStream = WebSocketStream<MaybeTlsStream<SplitTcpStream>>;
 
 // Для локальных тестов WebSocket порт выбирает ОС. Остальные задачи используют штатные порты.
 #[cfg(test)]
@@ -338,6 +339,8 @@ pub struct CfDialOpts<'a> {
     pub transport: CfTransportMode,
     /// `TG_CA_BUNDLE` для проверки сертификатов DoH, как C `tg_tls_client_context`.
     pub ca_bundle: Option<&'a std::path::Path>,
+    /// Разбиение ClientHello для TLS к Cloudflare.
+    pub tls_split: TlsSplitMode,
 }
 
 /// Начальный индекс для одного логического соединения с Cloudflare. До отказа
@@ -513,7 +516,7 @@ fn ordered_records(base: String, dash_one: String, is_media: bool) -> Vec<String
     }
 }
 
-// Only the public request identifier, never the URL, headers or location suffix.
+// Только публичный идентификатор запроса, без URL, заголовков и суффикса расположения.
 fn cf_ray_id(raw: &str) -> Option<u64> {
     let id = raw.split('-').next()?;
     (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -583,6 +586,7 @@ async fn connect_ws_with_path(
     use_tls: bool,
     timeout: Duration,
     outbound: &OutboundConnector,
+    tls_split: TlsSplitMode,
 ) -> WsConnectResult {
     let target_port = if use_tls { 443 } else { 80 };
     #[cfg(test)]
@@ -617,14 +621,16 @@ async fn connect_ws_with_path(
         }
         match tls_server_name {
             Some(server_name) => {
-                tls_handshake_and_upgrade_with_name(tcp, request, server_name).await
+                tls_handshake_and_upgrade_with_name(tcp, request, server_name, tls_split).await
             }
-            None => tls_handshake_and_upgrade(tcp, request)
+            None => tls_handshake_and_upgrade(tcp, request, tls_split)
                 .await
                 .map_err(WsUpgradeError::from),
         }
     };
-    match tokio::time::timeout(timeout, attempt).await {
+    // Апгрейд TLS/WS несёт намного больше состояния, чем ожидание TCP;
+    // выносим его в Box, чтобы тайм-аут не раздувал future гонки кандидатов.
+    match tokio::time::timeout(timeout, Box::pin(attempt)).await {
         Ok(Ok((ws, response))) if response.status().as_u16() == 101 => {
             crate::stats::global().record_wss_established();
             let ray = response
@@ -731,6 +737,7 @@ pub(crate) async fn connect_probe_ws(
         443,
         upgrade_timeout,
         outbound,
+        TlsSplitMode::Auto,
         verifying_rustls_config(),
     )
     .await
@@ -782,10 +789,14 @@ pub(crate) async fn connect_probe_plain_ws(
             }
         })?;
     let started = Instant::now();
-    let stream = MaybeTlsStream::Plain(tcp);
+    let stream = MaybeTlsStream::Plain(SplitTcpStream::new(tcp, TlsSplitMode::Off));
     match tokio::time::timeout(
         upgrade_timeout,
-        tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config())),
+        Box::pin(tokio_tungstenite::client_async_with_config(
+            request,
+            stream,
+            Some(ws_config()),
+        )),
     )
     .await
     {
@@ -844,6 +855,7 @@ async fn connect_probe_ws_with_config(
     target_port: u16,
     upgrade_timeout: Duration,
     outbound: &OutboundConnector,
+    tls_split: TlsSplitMode,
     tls_config: Arc<rustls::ClientConfig>,
 ) -> Result<(TgWsStream, WsProbeTiming), WsProbeError> {
     let mut timing = WsProbeTiming::default();
@@ -885,7 +897,8 @@ async fn connect_probe_ws_with_config(
     let started = Instant::now();
     let tls_stream = match tokio::time::timeout(
         PROBE_CONNECT_TIMEOUT,
-        tokio_rustls::TlsConnector::from(tls_config).connect(server_name, tcp),
+        tokio_rustls::TlsConnector::from(tls_config)
+            .connect(server_name, SplitTcpStream::new(tcp, tls_split)),
     )
     .await
     {
@@ -922,7 +935,11 @@ async fn connect_probe_ws_with_config(
     let stream = MaybeTlsStream::Rustls(tls_stream);
     let (ws, _response) = match tokio::time::timeout(
         upgrade_timeout,
-        tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config())),
+        Box::pin(tokio_tungstenite::client_async_with_config(
+            request,
+            stream,
+            Some(ws_config()),
+        )),
     )
     .await
     {
@@ -1027,6 +1044,7 @@ async fn connect_cf_with_path_mode(
     let domain_owned = domain.to_string();
     let path_owned = path.to_string();
     let route_scope_owned = route_scope.to_string();
+    let tls_split = opts.tls_split;
     let tls_server_name = if use_tls && request_binary_subprotocol {
         cf_pool_tls_name(domain).map(str::to_owned)
     } else {
@@ -1050,6 +1068,7 @@ async fn connect_cf_with_path_mode(
                     use_tls,
                     timeout,
                     outbound,
+                    tls_split,
                 )
                 .await
                 {
@@ -1273,12 +1292,19 @@ async fn cf_transport_result(
 async fn tls_handshake_and_upgrade<R>(
     tcp: TcpStream,
     request: R,
+    tls_split: TlsSplitMode,
 ) -> Result<(TgWsStream, tungstenite::handshake::client::Response), WsError>
 where
     R: IntoClientRequest + Unpin,
 {
     let connector = Connector::Rustls(verifying_rustls_config());
-    client_async_tls_with_config(request, tcp, Some(ws_config()), Some(connector)).await
+    client_async_tls_with_config(
+        request,
+        SplitTcpStream::new(tcp, tls_split),
+        Some(ws_config()),
+        Some(connector),
+    )
+    .await
 }
 
 /// Plain WebSocket по TCP без TLS: CF proxy на внешнем порту 80.
@@ -1294,7 +1320,7 @@ where
 {
     tokio_tungstenite::client_async_with_config(
         request,
-        MaybeTlsStream::Plain(tcp),
+        MaybeTlsStream::Plain(SplitTcpStream::new(tcp, TlsSplitMode::Off)),
         Some(ws_config()),
     )
     .await
@@ -1303,7 +1329,7 @@ where
 /// Ошибка TLS/WebSocket-upgrade: слой TLS отделён от HTTP-ответа и прочих сбоев.
 #[derive(Debug)]
 enum WsUpgradeError {
-    Http(tungstenite::handshake::client::Response),
+    Http(Box<tungstenite::handshake::client::Response>),
     Tls,
     Other(WsError),
 }
@@ -1324,12 +1350,14 @@ async fn tls_handshake_and_upgrade_with_name(
     tcp: TcpStream,
     request: tungstenite::http::Request<()>,
     server_name: &str,
+    tls_split: TlsSplitMode,
 ) -> Result<(TgWsStream, tungstenite::handshake::client::Response), WsUpgradeError> {
     tls_handshake_and_upgrade_with_name_and_config(
         tcp,
         request,
         server_name,
         verifying_rustls_config(),
+        tls_split,
     )
     .await
 }
@@ -1339,12 +1367,13 @@ async fn tls_handshake_and_upgrade_with_name_and_config(
     request: tungstenite::http::Request<()>,
     server_name: &str,
     config: Arc<rustls::ClientConfig>,
+    tls_split: TlsSplitMode,
 ) -> Result<(TgWsStream, tungstenite::handshake::client::Response), WsUpgradeError> {
     let server_name =
         ServerName::try_from(server_name.to_string()).map_err(|_| WsUpgradeError::Tls)?;
     let connector = tokio_rustls::TlsConnector::from(config);
     let tls = connector
-        .connect(server_name, tcp)
+        .connect(server_name, SplitTcpStream::new(tcp, tls_split))
         .await
         .map_err(|_| WsUpgradeError::Tls)?;
     tokio_tungstenite::client_async_with_config(
@@ -1371,15 +1400,19 @@ const WS_MAX_FRAME: usize = 4 * 1024 * 1024;
 const WS_WRITE_BUFFER: usize = 16 * 1024;
 /// Предел исходящей очереди: один MTProto-пакет максимального размера и запас.
 const WS_MAX_WRITE_BUFFER: usize = WS_MAX_FRAME + WS_WRITE_BUFFER;
+/// Буфер чтения WebSocket на одно соединение.
+///
+/// В tungstenite 0.25+ значение по умолчанию — 128 КиБ, что на роутере с
+/// десятками соединений недопустимо; 8 КиБ сохраняют баланс скорости и памяти.
+const WS_READ_BUFFER: usize = 8 * 1024;
 
 fn ws_config() -> WebSocketConfig {
-    WebSocketConfig {
-        write_buffer_size: WS_WRITE_BUFFER,
-        max_write_buffer_size: WS_MAX_WRITE_BUFFER,
-        max_frame_size: Some(WS_MAX_FRAME),
-        max_message_size: Some(WS_MAX_FRAME),
-        ..WebSocketConfig::default()
-    }
+    WebSocketConfig::default()
+        .read_buffer_size(WS_READ_BUFFER)
+        .write_buffer_size(WS_WRITE_BUFFER)
+        .max_write_buffer_size(WS_MAX_WRITE_BUFFER)
+        .max_frame_size(Some(WS_MAX_FRAME))
+        .max_message_size(Some(WS_MAX_FRAME))
 }
 
 const WORKER_5222_PATH: &str = "/d2o/apiws/5222";
@@ -1715,8 +1748,11 @@ pub(crate) async fn connect_cf_worker_ws_for_dc_with_outbound_opts(
     .await
 }
 /// Отправить двоичное сообщение WebSocket и очистить буфер.
-pub async fn ws_send(ws: &mut TgWsStream, data: Vec<u8>) -> Result<(), String> {
-    ws.send(Message::Binary(data))
+pub async fn ws_send<S>(ws: &mut WebSocketStream<S>, data: Vec<u8>) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    ws.send(Message::Binary(data.into()))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1724,11 +1760,14 @@ pub async fn ws_send(ws: &mut TgWsStream, data: Vec<u8>) -> Result<(), String> {
 /// Получить следующее двоичное сообщение WebSocket.
 /// Вернуть `None`, если соединение закрыто штатно.
 #[allow(dead_code)]
-pub async fn ws_recv(ws: &mut TgWsStream) -> Option<Vec<u8>> {
+pub async fn ws_recv<S>(ws: &mut WebSocketStream<S>) -> Option<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     loop {
         match ws.next().await {
-            Some(Ok(Message::Binary(b))) => return Some(b),
-            Some(Ok(Message::Text(t))) => return Some(t.into_bytes()),
+            Some(Ok(Message::Binary(b))) => return Some(b.to_vec()),
+            Some(Ok(Message::Text(t))) => return Some(t.as_str().as_bytes().to_vec()),
             Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
             Some(Ok(Message::Close(_))) | None => return None,
             Some(Err(_)) => return None,
@@ -1780,7 +1819,27 @@ pub(crate) fn verifying_rustls_config() -> Arc<rustls::ClientConfig> {
             let mut root_store = rustls::RootCertStore::empty();
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-            let mut config = rustls::ClientConfig::builder()
+            // Порядок шифров как в Chrome: TLS 1.3 AES-128, AES-256, ChaCha20,
+            // затем TLS 1.2 ECDHE-пары. Это сближает JA4 с браузерным профилем,
+            // не меняя проверку сертификатов и возобновление сеансов.
+            let mut provider = rustls::crypto::ring::default_provider();
+            {
+                use rustls::crypto::ring::cipher_suite as cs;
+                provider.cipher_suites = vec![
+                    cs::TLS13_AES_128_GCM_SHA256,
+                    cs::TLS13_AES_256_GCM_SHA384,
+                    cs::TLS13_CHACHA20_POLY1305_SHA256,
+                    cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                    cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                    cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                    cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                    cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                    cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                ];
+            }
+            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .expect("ring поддерживает TLS 1.2 и TLS 1.3")
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
             config.resumption =

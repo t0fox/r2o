@@ -66,8 +66,8 @@ enum Lookup {
 }
 
 impl R2oRouteMonitor {
-    /// Snapshot of the marked local verifier route. Its source, gateway and
-    /// interface name distinguish uplinks without persisting a bare ifindex.
+    /// Снимок отмеченного локального маршрута проверки. Его источник, шлюз и имя интерфейса
+    /// различают восходящие каналы, не сохраняя пустой ifindex.
     pub fn r2o_local_probe_route(
         &mut self,
         destination: IpAddr,
@@ -308,7 +308,7 @@ fn parse_path(body: &[u8], destination: Address) -> Option<Lookup> {
     ))
 }
 
-/// Routing inputs captured at the execution of the client's ClientHello.
+/// Входные данные маршрутизации захватываются при выполнении клиента ClientHello.
 #[derive(Clone, Copy, Debug)]
 pub struct R2oClientRoute {
     query: R2oRouteCheck,
@@ -322,7 +322,7 @@ impl R2oClientRoute {
         input: Option<u32>,
         gate: &R2oRouteGate,
     ) -> Option<Self> {
-        // The main loop invalidates policy before its asynchronous refresh.
+        // Основной цикл делает политику недействительной перед ее асинхронным обновлением.
         gate.r2o_context[usize::from(context.family == R2oRouteFamily::Ipv6)].as_ref()?;
         Some(Self {
             query: R2oRouteCheck::new(packet, context, 0)?,
@@ -331,7 +331,7 @@ impl R2oClientRoute {
     }
 }
 
-/// The same key is used by the local verifier and by comparable client evidence.
+/// Один и тот же ключ используется локальным проверяющим и сопоставимыми свидетельствами клиента.
 pub fn r2o_probe_route_key(
     mark: u32,
     interface: &str,
@@ -352,7 +352,8 @@ pub fn r2o_probe_route_key(
 }
 
 impl R2oRouteMonitor {
-    /// Observe once on explicit client evidence. This result never gates packet execution.
+    /// Понаблюдайте один раз за явными показаниями клиента. Этот результат никогда не запрещает
+    /// выполнение пакета.
     pub fn r2o_client_verifier_path(
         &mut self,
         gate: &R2oRouteGate,
@@ -364,8 +365,8 @@ impl R2oRouteMonitor {
         let Some(rules) = &gate.r2o_context[usize::from(ipv6)] else {
             return Unknown;
         };
-        // The lookup has no L4/UID selectors. Without observed ingress it is
-        // meaningful only when policy cannot distinguish transit interfaces.
+        // В поиске нет селекторов L4/UID. Без наблюдаемого входа это имеет смысл только тогда,
+        // когда политика не может различать транзитные интерфейсы.
         if rules
             .iter()
             .any(|rule| rule.opaque || rule.contextual && context.input.is_none())

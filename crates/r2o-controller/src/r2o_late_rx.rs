@@ -79,8 +79,8 @@ struct VoiceReset {
 }
 
 impl R2oLateRxCache {
-    /// Only called with the hello of the exact reset flow. A second failure is
-    /// grounds for a trial, not proof that the connection is blocked.
+    /// Вызывается только с приветом точного потока сброса. Второй сбой является основанием для
+    /// судебного разбирательства, а не доказательством того, что соединение заблокировано.
     pub fn voice_recheck_due(
         &mut self,
         input: &R2oLateRxInput,
@@ -429,8 +429,8 @@ impl R2oLateRxCache {
     }
 }
 
-// The reset identifies the server end. A public suffix is only needed for
-// domain grouping, not for a measurement of a validated SNI at one endpoint.
+// Сброс идентифицирует конец сервера. Публичный суффикс необходим только для группировки доменов, а
+// не для измерения проверенного SNI в одной конечной точке.
 fn exact_rx_target(
     hello: &HelloEvent,
     host: &str,

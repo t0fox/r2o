@@ -119,7 +119,7 @@ pub fn r2o_tls12_write_all(writer: &mut impl Write, buf: &[u8]) -> Result<(), St
     Ok(())
 }
 
-/// C `tls12_prf_for_test`: P_SHA256(secret, label || seed).
+/// C `tls12_prf_for_test`: P_SHA256(секрет, метка || начальное число).
 pub fn tls12_prf_for_test(secret: &[u8], label: &str, seed: &[u8], out_len: usize) -> Vec<u8> {
     let mut label_seed = Vec::with_capacity(label.len() + seed.len());
     label_seed.extend_from_slice(label.as_bytes());
@@ -173,7 +173,7 @@ pub fn tls12_nonce(salt: [u8; 4], sequence: u64) -> [u8; 12] {
     nonce
 }
 
-/// C `aad_of`: seq BE64 ‖ type ‖ 0x03 0x03 ‖ length BE16.
+/// C `aad_of`: seq BE64 ‖ тип ‖ 0x03 0x03 ‖ длина BE16.
 pub fn tls12_aad(sequence: u64, content_type: u8, payload_len: usize) -> [u8; 13] {
     let mut aad = [0_u8; 13];
     aad[..8].copy_from_slice(&sequence.to_be_bytes());
@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn tls12_u16_helpers_and_dispose_match_c_contract() {
-        // C `put16`/`get16`: network byte order, включая границы.
+        // C `put16`/`get16`: сетевой порядок байтов, включая границы.
         for value in [0u16, 1, 0x00ff, 0x1234, 0xffff] {
             let encoded = value.to_be_bytes();
             assert_eq!(u16::from_be_bytes(encoded), value);

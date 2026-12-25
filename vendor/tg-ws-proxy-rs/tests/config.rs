@@ -43,6 +43,28 @@ fn transparent_mark_accepts_only_one_firewall_bit() {
 }
 
 #[test]
+fn transparent_allow_mark_accepts_only_exact_packet_marks() {
+    let default = Config::try_parse_from(["proxy", "--transparent"]).unwrap();
+    assert!(default.transparent_allow_mark.is_empty());
+    let config = Config::try_parse_from([
+        "proxy",
+        "--transparent",
+        "--transparent-allow-mark",
+        "0x100,512",
+        "--transparent-allow-mark",
+        "0x40000100",
+    ])
+    .unwrap();
+    assert_eq!(config.transparent_allow_mark, [0x100, 0x200, 0x40000100]);
+    for input in ["0x100/0x3f00", "*", "4294967296", "0x100,invalid"] {
+        assert!(
+            Config::try_parse_from(["proxy", "--transparent-allow-mark", input]).is_err(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn both_ipv6_wildcard_spellings_advertise_a_concrete_address() {
     let advertised = |host: &str| {
         Config::try_parse_from(["proxy", "--host", host])
@@ -142,8 +164,8 @@ fn multiple_secrets_are_parsed_and_primary_link_uses_first_secret() {
 
 #[test]
 fn cf_worker_domain_accepts_python_alias_and_normalizes_url() {
-    // The Python reference uses --cfproxy-worker-domain; keep that spelling
-    // working while advertising the shorter Rust-style --cf-worker-domain.
+    // В справочнике Python используется --cfproxy-worker-domain; сохраняйте это написание
+    // работаю, рекламируя более короткий --cf-worker-domain в стиле Rust.
     let cfg = Config::try_parse_from([
         "tg-ws-proxy",
         "--cfproxy-worker-domain",
@@ -221,21 +243,21 @@ fn cf_ips_reject_non_ip_values() {
 
 #[test]
 fn default_host_binds_and_links_to_the_same_address() {
-    // Regression test for https://github.com/valnesfjord/tg-ws-proxy-rs/issues/82:
-    // without --host, the listener must bind to whatever address link_host()
-    // advertises (or 127.0.0.1 if no LAN IP is detectable), never a mismatch
-    // like binding 127.0.0.1 while advertising a LAN IP that isn't reachable.
+    // Регрессионный тест для https://github.com/valnesfjord/tg-ws-proxy-rs/issues/82:
+    // без --host прослушиватель должен привязаться к любому адресу link_host()
+    // объявляет (или 127.0.0.1, если IP-адрес LAN не обнаружен), никогда не совпадает
+    // например, привязка 127.0.0.1 при объявлении IP-адреса LAN, который недоступен.
     let cfg = Config::try_parse_from(["tg-ws-proxy"]).unwrap();
 
     let bind_host = cfg.bind_host();
     let link_host = cfg.link_host();
 
     if bind_host == "0.0.0.0" {
-        // A LAN IP was detected: the link must show that concrete address,
-        // and 0.0.0.0 actually listens on it (unlike 127.0.0.1 before this fix).
+        // Обнаружен IP-адрес LAN: ссылка должна показывать этот конкретный адрес,
+        // и 0.0.0.0 фактически прослушивает его (в отличие от 127.0.0.1 до этого исправления).
         assert_ne!(link_host, "0.0.0.0");
     } else {
-        // No LAN connectivity: both must fall back to loopback consistently.
+        // Нет подключения LAN: оба должны последовательно возвращаться к шлейфу.
         assert_eq!(bind_host, "127.0.0.1");
         assert_eq!(link_host, "127.0.0.1");
     }
@@ -293,7 +315,7 @@ fn per_secret_links_are_generated_for_every_configured_secret() {
     ])
     .unwrap();
 
-    // Every secret gets an ee-form link for the same camouflage domain.
+    // Каждый секрет получает ссылку в электронной форме на один и тот же домен камуфляжа.
     let host_hex = hex::encode("www.yandex.ru");
     assert_eq!(cfg.link_secret_for(first), format!("ee{first}{host_hex}"));
     assert_eq!(cfg.link_secret_for(second), format!("ee{second}{host_hex}"));
@@ -323,7 +345,7 @@ fn cf_worker_domain_is_none_when_nothing_is_configured() {
     assert!(cfg.cf_worker_domains().is_empty());
 }
 
-// ─── DC targets ──────────────────────────────────────────────────────────────
+// ─── Цели DC ─────────────────────────────────────────────────────────────
 
 #[test]
 fn dc_ip_flags_are_parsed_and_looked_up_individually() {
@@ -339,7 +361,7 @@ fn dc_ip_flags_are_parsed_and_looked_up_individually() {
     assert_eq!(cfg.dc_target_ip(2), Some("149.154.167.220"));
     assert_eq!(cfg.dc_target_ip(4), Some("149.154.167.91"));
     assert_eq!(cfg.dc_target_ip(1), None);
-    // The single-DC lookup and the whole map must agree.
+    // Поиск по одному контроллеру домена и вся карта должны согласовываться.
     assert_eq!(
         cfg.dc_redirects().get(&2).map(String::as_str),
         cfg.dc_target_ip(2)
@@ -348,9 +370,9 @@ fn dc_ip_flags_are_parsed_and_looked_up_individually() {
 
 #[test]
 fn a_repeated_dc_ip_resolves_to_the_last_one_given() {
-    // The pool warms itself from `dc_redirects()` (a HashMap, so last wins)
+    // Пул нагревается от `dc_redirects()` (HashMap, поэтому побеждает последний)
     // while routing uses `dc_target_ip`. If the two disagreed, the pool would
-    // pre-connect to one IP and the connect path use another.
+    // предварительно подключитесь к одному IP, а путь подключения используйте другой.
     let cfg = Config::try_parse_from([
         "tg-ws-proxy",
         "--dc-ip",
@@ -379,8 +401,8 @@ fn dc_ip_rejects_malformed_values() {
 
 #[test]
 fn default_dc_ips_are_only_used_when_no_cf_routing_is_configured() {
-    // With neither --dc-ip nor CF routing, the built-in DC 2/4 targets apply
-    // so a bare `tg-ws-proxy` still works.
+    // При отсутствии маршрутизации --dc-ip и CF применяются встроенные цели DC 2/4.
+    // так что голый `tg-ws-proxy` все еще работает.
     let bare = Config::try_parse_from(["tg-ws-proxy"])
         .unwrap()
         .with_defaults();
@@ -388,7 +410,7 @@ fn default_dc_ips_are_only_used_when_no_cf_routing_is_configured() {
     assert_eq!(bare.dc_target_ip(4), Some("149.154.167.220"));
     assert_eq!(bare.dc_target_ip(1), None);
 
-    // With CF routing the defaults are dropped: CF becomes the primary path
+    // При маршрутизации CF значения по умолчанию отбрасываются: CF становится основным путем.
     // for every DC, and a stale --dc-ip list would misroute it.
     let cf = Config::try_parse_from(["tg-ws-proxy", "--cf-domain", "example.net"])
         .unwrap()
@@ -400,7 +422,7 @@ fn default_dc_ips_are_only_used_when_no_cf_routing_is_configured() {
         .with_defaults();
     assert_eq!(defaults.dc_target_ip(2), None);
 
-    // An explicit --dc-ip is never overwritten by the defaults.
+    // Явный --dc-ip никогда не перезаписывается значениями по умолчанию.
     let explicit = Config::try_parse_from(["tg-ws-proxy", "--dc-ip", "3:1.2.3.4"])
         .unwrap()
         .with_defaults();
@@ -415,12 +437,12 @@ fn a_random_secret_is_generated_only_when_none_was_given() {
         .with_defaults();
 
     assert_eq!(generated.secrets.len(), 1);
-    // Must be a usable 16-byte MTProto secret, not a placeholder.
+    // Должен быть пригодным для использования 16-байтовым секретом MTProto, а не заполнителем.
     assert_eq!(
         hex::decode(generated.primary_secret()).map(|s| s.len()),
         Ok(16)
     );
-    // Two runs must not produce the same secret.
+    // Два запуска не должны давать один и тот же секрет.
     let other = Config::try_parse_from(["tg-ws-proxy"])
         .unwrap()
         .with_defaults();
@@ -463,7 +485,7 @@ fn normalized_secrets_and_faketls_domain_reuse_startup_storage() {
     );
 }
 
-// ─── Upstream MTProto proxies ────────────────────────────────────────────────
+// ─── Восходящие прокси-серверы MTProto ───────────────────────────────────────────────
 
 #[test]
 fn mtproto_proxy_triplets_are_parsed() {
@@ -529,7 +551,7 @@ fn mtproto_proxy_rejects_malformed_triplets() {
     }
 }
 
-// ─── Timeout defaults ────────────────────────────────────────────────────────
+// ─── Тайм-аут по умолчанию ──────────────────────────────────────────────────────
 
 #[test]
 fn timeout_and_cooldown_defaults_match_the_documented_values() {
@@ -548,6 +570,9 @@ fn timeout_and_cooldown_defaults_match_the_documented_values() {
     assert_eq!(cfg.fronting_fail_cooldown, 60);
     assert_eq!(cfg.pool_size, 4);
     assert_eq!(cfg.pool_max_age, 55);
+    assert!(!cfg.pool_auto_renew);
+    assert!(!cfg.faketls_mask);
+    assert_eq!(cfg.faketls_replay_cache_size, 4096);
     assert_eq!(cfg.port, 1443);
 }
 
@@ -590,8 +615,8 @@ fn media_inherits_the_non_media_pin_when_not_pinned_itself() {
         cfg.forced_upstreams(false),
         Some(&[UpstreamTier::Cfproxy, UpstreamTier::Tcp][..])
     );
-    // Without its own pin, media must not silently fall back to the default
-    // ladder — that would undo the egress decision the operator made.
+    // Без собственного PIN-кода средства массовой информации не должны молча возвращаться к настройкам по умолчанию.
+    // лестница — это отменит решение о выходе, принятое оператором.
     assert_eq!(
         cfg.forced_upstreams(true),
         Some(&[UpstreamTier::Cfproxy, UpstreamTier::Tcp][..])
@@ -618,10 +643,10 @@ fn a_media_pin_overrides_the_inherited_one() {
 
 #[test]
 fn legacy_cf_priority_expands_into_a_pin() {
-    // --cf-priority is undocumented sugar kept for deployed configs.  Only
-    // the tiers actually configured make it into the expansion — the legacy
-    // flag was always a no-op for a missing tier, and pinning one would make
-    // startup refuse instead.  An explicit pin is never overridden.
+    // --cf-priority — это недокументированный сахар, хранящийся для развернутых конфигураций. Только
+    // фактически настроенные уровни попадают в расширение — наследие
+    // флаг всегда был невозможен для отсутствующего уровня, и его закрепление означало бы
+    // Вместо этого отказ от запуска. Явный вывод никогда не переопределяется.
     let full = Config::try_parse_from([
         "tg-ws-proxy",
         "--cf-priority",
@@ -645,7 +670,7 @@ fn legacy_cf_priority_expands_into_a_pin() {
     assert_eq!(full.forced_upstreams(false), Some(&expected[..]));
     assert_eq!(full.forced_upstreams(true), Some(&expected[..]));
 
-    // The most common legacy combo: CF proxy only, no Worker / upstream.
+    // Самая распространенная устаревшая комбинация: только прокси-сервер CF, без Worker/upstream.
     let cf_only = Config::try_parse_from([
         "tg-ws-proxy",
         "--cf-priority",
@@ -659,8 +684,8 @@ fn legacy_cf_priority_expands_into_a_pin() {
         Some(&[UpstreamTier::Cfproxy, UpstreamTier::Ws, UpstreamTier::Tcp][..])
     );
 
-    // Nothing CF configured at all: the flag used to be a plain no-op, so the
-    // expansion must not name a tier startup would reject.
+    // В CF вообще ничего не настроено: раньше флаг был просто неактивным, поэтому
+    // расширение не должно называть уровень, который стартап отклонит.
     let bare = Config::try_parse_from(["tg-ws-proxy", "--cf-priority"])
         .unwrap()
         .with_defaults();
@@ -670,8 +695,8 @@ fn legacy_cf_priority_expands_into_a_pin() {
     );
     assert!(bare.validate_pinned_upstreams().is_ok());
 
-    // --default-domains alone still earns the cfproxy slot (the list arrives
-    // with the startup fetch).
+    // Один только --default-domains еще зарабатывает слот cfproxy (список приходит
+    // с начальной выборкой).
     let fetched = Config::try_parse_from(["tg-ws-proxy", "--cf-priority", "--default-domains"])
         .unwrap()
         .with_defaults();
@@ -709,8 +734,8 @@ fn pinned_upstreams_reject_unknown_tier_names() {
 
 #[test]
 fn pinned_upstream_validation_rejects_unconfigured_tiers() {
-    // cfworker / cfproxy / mtproto pinned with nothing behind them must be
-    // refused; each tier becomes valid once its own flag is present.
+    // cfworker / cfproxy / mtproto закреплены, за ними ничего не должно быть
+    // отказался; каждый уровень становится действительным при наличии своего собственного флага.
     let cases = [
         (
             "--pinned-upstream",
@@ -753,8 +778,8 @@ fn pinned_upstream_validation_rejects_unconfigured_tiers() {
 
 #[test]
 fn pinned_upstream_validation_exempts_ws_and_tcp() {
-    // Whether ws is usable depends on the per-DC --dc-ip target, and tcp
-    // always has the built-in fallback IP — neither can be judged at startup.
+    // Возможность использования ws зависит от цели --dc-ip для каждого контроллера домена и TCP
+    // всегда имеет встроенный резервный IP-адрес — ни один из них не может быть определен при запуске.
     let cfg = Config::try_parse_from([
         "tg-ws-proxy",
         "--pinned-upstream",
@@ -908,4 +933,19 @@ fn media_h2_is_enabled_by_default_and_can_be_disabled() {
     assert!(!config.no_h2);
     let config = Config::try_parse_from(["tg-ws-proxy", "--no-h2"]).unwrap();
     assert!(config.no_h2);
+}
+
+#[test]
+fn pool_renewal_and_faketls_options_parse() {
+    let cfg = Config::try_parse_from([
+        "tg-ws-proxy",
+        "--pool-auto-renew",
+        "--faketls-mask",
+        "--faketls-replay-cache-size",
+        "100",
+    ])
+    .unwrap();
+    assert!(cfg.pool_auto_renew);
+    assert!(cfg.faketls_mask);
+    assert_eq!(cfg.faketls_replay_cache_size, 100);
 }

@@ -1,4 +1,4 @@
-//! M6: Rust trace crypto.c — SHA/HMAC/HKDF/AES-128-ECB/AES-128-GCM.
+//! M6: Трассировка ржавчины crypto.c — SHA/HMAC/HKDF/AES-128-ECB/AES-128-GCM.
 
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit};

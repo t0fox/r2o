@@ -185,8 +185,8 @@ fn openwrt_resolvers() -> Option<ResolverSnapshot> {
             if instances.iter().any(|instance| instance.matches(entry)) {
                 Some(true)
             } else if let Some(service) = procd.get(source) {
-                // A running instance with an unrecognized or changed upstream cannot
-                // establish whether this configured endpoint is running.
+                // Работающий экземпляр с нераспознанным или измененным восходящим потоком не может
+                // определить, работает ли эта настроенная конечная точка.
                 service
                     .get("instances")?
                     .as_object()?
@@ -339,8 +339,8 @@ fn unique_doh_listener() -> impl FnMut(SocketAddr) -> Option<DnsService> {
     }
 }
 
-/// Resolve the exact active profile. A shared or ambiguous route is not
-/// sufficient evidence for a particular upstream.
+/// Разрешите точный активный профиль. Общий или неоднозначный маршрут не является достаточным
+/// доказательством наличия конкретного восходящего потока.
 pub(super) fn doh_proxy(service: &DnsService) -> Option<SocketAddr> {
     if !service.source.starts_with("keenetic-") || service.protocol != "doh" {
         return None;
@@ -656,7 +656,7 @@ fn dot_forwarder(value: &str, port: &str, sni: &str, source: &str) -> Option<Dns
 }
 
 fn stubby_upstreams(text: &str) -> Vec<DnsService> {
-    // OpenWrt generates this flat section of stubby.yml from UCI.
+    // OpenWrt генерирует плоское сечение stubby.yml из UCI.
     let Some((_, transports)) = config_sections(text).find(|(key, _)| *key == "dns_transport_list")
     else {
         return Vec::new();

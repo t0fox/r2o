@@ -1129,8 +1129,8 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
             }
         }
 
-        // A DNS outage does not invalidate a previously installed address that
-        // just passed its own HTTPS check. Keep it eligible for family fallback.
+        // Сбой DNS не отменяет ранее установленный адрес, который только что
+        // прошёл собственную HTTPS-проверку. Он остаётся доступен для резерва семейства.
         for (host, addresses) in retained_verified {
             if !self.network.includes_host(&host) {
                 continue;
@@ -3300,8 +3300,8 @@ esac
         let _ = std::fs::remove_dir_all(paths.r2o_dir);
     }
 
-    // These cases supply all candidates and HTTPS results. An extra address
-    // from the runner's DNS would also be eligible for verification and pinning.
+    // Эти тесты задают все кандидаты и результаты HTTPS. Лишний адрес
+    // из DNS исполнителя тоже мог бы попасть на проверку и закрепление.
     fn offline_meta_network(host: &str) -> DirectMetaNetwork {
         let mut network = DirectMetaNetwork::new(None);
         network.offline_dns = true;
@@ -3398,7 +3398,7 @@ esac
         let mut network = offline_meta_network(host);
         network.seed_knowledge(&Knowledge::load(&state));
         assert_eq!(network.saved[host], [edge]);
-        // Stub the exact-host verifier's successful result for this refresh.
+        // Подменяем успешный результат проверки точного хоста для этого обновления.
         network
             .checks
             .lock()
@@ -3832,7 +3832,7 @@ esac
             hhmm: "1200".into(),
             epoch: 100_000,
         };
-        // Initial use, including a successful batch without any changed pins.
+        // Первое использование, включая успешную пачку без изменённых закреплений.
         scheduler
             .tick_with_refresh(first.clone(), false, refresh)
             .await
@@ -3843,7 +3843,7 @@ esac
             Some("2026-11-28")
         );
 
-        // Restarting the scheduler does not discard the daily success marker.
+        // Перезапуск планировщика не сбрасывает суточный маркер успеха.
         let mut scheduler = test_scheduler(&paths);
         scheduler
             .tick_with_refresh(

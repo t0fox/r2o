@@ -14,7 +14,7 @@ fn insert_tri_state(
     props.insert(key.into(), serde_json::json!(value));
 }
 
-/// JSON report fields emitted by the classifier.
+/// Поля отчета JSON, созданные классификатором.
 pub fn result_json_value(result: &ClassifyResult, trigger_len: usize) -> serde_json::Value {
     let mut props = serde_json::Map::new();
     insert_tri_state(&mut props, "reassembles", result.props.reassembles);

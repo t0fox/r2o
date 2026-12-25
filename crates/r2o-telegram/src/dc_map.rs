@@ -264,7 +264,7 @@ impl DcMapStore {
         self.snapshot.load_full()
     }
 
-    /// Allow a firewall map pair outside the static CIDRs only for its published port.
+    /// Разрешать пару адрес:порт из firewall-карты вне статических CIDR только на опубликованном порту.
     pub(crate) fn has_exact_endpoint(&self, destination: std::net::SocketAddr) -> bool {
         let snapshot = self.snapshot.load();
         let Some(snapshot) = snapshot.as_ref() else {
@@ -430,8 +430,8 @@ impl DcMapStore {
 
         let (id, media_only) = crate::config::default_dc_route_for_ip(address)
             .or_else(|| {
-                // The embedded Telegram engine also tracks exact media endpoints.
-                // Its address table carries no permission for other ports.
+                // Встроенный движок Telegram также отслеживает точные медиа-адреса.
+                // Его таблица адресов не даёт разрешения на другие порты.
                 if original_port != 443 {
                     return None;
                 }

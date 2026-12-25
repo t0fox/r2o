@@ -1,11 +1,11 @@
 use tg_ws_proxy_rs::limits::{auto_max_connections, soft_nofile_limit};
 
-/// The floor `auto_max_connections` never goes below.
+/// Пол `auto_max_connections` никогда не опускается ниже.
 const MIN_MAX_CONNECTIONS: usize = 4;
 
 #[test]
 fn auto_max_connections_leaves_room_for_the_pool_and_runtime() {
-    // 1024 − (1 listener + 4×4×2 pool + 32 runtime) = 959 → 479 connections.
+    // 1024 — (1 прослушиватель + пул 4×4×2 + 32 среды выполнения) = 959 → 479 подключений.
     assert_eq!(auto_max_connections(1024, 4, 4), 479);
 }
 
@@ -16,7 +16,7 @@ fn auto_max_connections_grows_with_the_fd_limit() {
 
 #[test]
 fn a_bigger_pool_reserves_fewer_client_slots() {
-    // The pool's own descriptors come out of the same budget.
+    // Собственные дескрипторы пула выделяются из того же бюджета.
     assert!(auto_max_connections(1024, 16, 4) < auto_max_connections(1024, 4, 4));
 }
 
@@ -27,16 +27,16 @@ fn auto_max_connections_caps_an_unlimited_budget() {
 
 #[test]
 fn auto_max_connections_stays_serviceable_on_a_tiny_budget() {
-    // A pool that alone over-subscribes the FD limit must not yield a zero
-    // (or underflowed) cap — the proxy still has to accept some clients.
+    // Пул, который сам по себе превышает лимит FD, не должен давать нулевой результат.
+    // (или недополнение) — прокси все равно должен принимать часть клиентов.
     assert_eq!(auto_max_connections(64, 64, 12), MIN_MAX_CONNECTIONS);
     assert_eq!(auto_max_connections(0, 0, 0), MIN_MAX_CONNECTIONS);
 }
 
 #[test]
 fn auto_max_connections_survives_an_overflowing_pool_config() {
-    // `--pool-size` and the DC count are user-controlled; their product must
-    // not overflow into a bogus (huge) connection cap.
+    // `--pool-size` и счетчик постоянного тока управляются пользователем; их продукт должен
+    // не переливаться в фиктивную (огромную) соединительную крышку.
     assert_eq!(
         auto_max_connections(1024, usize::MAX, usize::MAX),
         MIN_MAX_CONNECTIONS
@@ -45,8 +45,8 @@ fn auto_max_connections_survives_an_overflowing_pool_config() {
 
 #[test]
 fn soft_nofile_limit_reports_a_usable_budget() {
-    // The exact value is host-dependent (parsed from /proc on Linux, a fixed
-    // fallback elsewhere); what matters is that it yields a servable cap.
+    // Точное значение зависит от хоста (анализируется из /proc в Linux, фиксированное значение).
+    // запасной вариант в другом месте); важно то, что это дает обслуживаемый предел.
     let limit = soft_nofile_limit();
 
     assert!(limit > 0);

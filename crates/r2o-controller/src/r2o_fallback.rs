@@ -68,7 +68,7 @@ impl TriedHash {
         }
     }
 
-    /// Accept complete lines or the whole text so the header cannot straddle writes.
+    /// Принимайте полные строки или весь текст, чтобы заголовок не мог пересекать записи.
     pub(crate) fn write(&mut self, text: &str) {
         if !self.replaced_header
             && let Some((prefix, suffix)) = text.split_once("r2o-plan")
@@ -150,7 +150,7 @@ impl FallbackQueue {
     }
 
     pub fn next_candidate(&mut self, shape: u8, send_cap: usize) -> Option<(u8, String)> {
-        // refill_from_fallback snapshots send_cap for each SCHED_MAX_PLANS batch.
+        // refill_from_fallback создает снимки send_cap для каждого пакета SCHED_MAX_PLANS.
         if self.pending.is_empty() {
             while self.pending.len() < 8 && self.next < MAX_FALLBACK_ARMS {
                 let index = self.next;

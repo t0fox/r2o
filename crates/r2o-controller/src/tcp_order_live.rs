@@ -167,7 +167,8 @@ fn tcp_order_nfq_lifecycle() {
                     && last_trial != Some(*trial_id)
                 {
                     last_trial = Some(*trial_id);
-                    // Ready IPC frames for unrelated trials, without additional network traffic.
+                    // Готовые кадры IPC для несвязанных испытаний, без дополнительного сетевого
+                    // трафика.
                     let mut other_trial = *trial_id;
                     other_trial[0] ^= 1;
                     let key = r2o_ask_flow_key(

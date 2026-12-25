@@ -30,7 +30,7 @@ fn set_name_sends_a_c_compatible_plan_after_matching_the_wire_version() {
     let socket_path = work.join("control.sock");
     let plan_path = work.join("plan.r2op");
     let records = [
-        0x00, 0x02, 0x00, 0x02, 0x06, 0x01, // TCP TLS plan
+        0x00, 0x02, 0x00, 0x02, 0x06, 0x01, // план TCP TLS
         0x00, 0x10, 0x00, 0x06, 0x00, 0x01, b'F', b'A', b'K', b'E', // payload
         0x00, 0x11, 0x00, 0x08, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // poison
         0x01, 0x01, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -67,7 +67,7 @@ fn set_name_sends_a_c_compatible_plan_after_matching_the_wire_version() {
         assert_eq!(kind, 0x0081);
         let mut expected = vec!["example.test".len() as u8];
         expected.extend_from_slice(b"example.test");
-        expected.extend_from_slice(&[1, 4]); // modern ClientHello, IPv4
+        expected.extend_from_slice(&[1, 4]); // современный ClientHello, IPv4
         expected.extend_from_slice(&expected_plan);
         assert_eq!(body, expected);
 
@@ -840,7 +840,7 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
 
     let work = temporary_directory();
     fs::create_dir(&work).unwrap();
-    // WSL DrvFS cannot host AF_UNIX sockets; keep only the ephemeral socket in tmpfs.
+    // WSL DrvFS не   может содержать сокеты AF_UNIX; оставьте в tmpfs только эфемерный сокет.
     let socket_root = PathBuf::from("/dev/shm").join(work.file_name().unwrap());
     fs::create_dir(&socket_root).unwrap();
     let socket_path = socket_root.join("control.sock");

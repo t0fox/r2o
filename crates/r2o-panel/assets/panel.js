@@ -1238,7 +1238,7 @@
         input.focus();
       }
     });
-    // Resolve the role before following a deep link or polling private APIs.
+    // Решите роль, прежде чем переходить по глубокой ссылке или опрашивать частные API.
     this.initView = function () {
       self.doc.body.toggleAttribute("data-monitor", self.monitorOnly);
       self.initLayout();
@@ -3047,7 +3047,8 @@
     var stale = this.lastOk && now - this.lastOk > STALE_MS;
     doc.body.setAttribute("data-stale", String(!!(this.failed && (this.accessDenied || stale || !this.lastOk))));
     if (this.failed && this.accessDenied) {
-      // Keep the original tab and its drafts. A new login restores polling on return.
+      // Сохраните исходную вкладку и ее черновики. Новый логин восстанавливает опрос по
+      // возвращении.
       var login = this.accessDenied === 401;
       var link = el(doc, "a", "btn", login ? "Войти снова" : "Проверить доступ");
       link.href = "/";
@@ -3343,8 +3344,8 @@
         if (!button || button.getAttribute("aria-pressed") === "true") return;
         for (var option of ranges.children) option.setAttribute("aria-pressed", String(option === button));
         span = Number(button.dataset.seconds) * 1000;
-        axis.firstElementChild.textContent = span === 60000 ? "−60 с" : "−5 мин";
-        axis.children[1].textContent = span === 60000 ? "−30 с" : "−2,5 мин";
+        axis.firstElementChild.textContent = span === 60000 ? "-60 с" : "-5 мин";
+        axis.children[1].textContent = span === 60000 ? "-30 с" : "-2,5 мин";
         plot.refresh();
         if (discoveryMotion(svg)) svg.animate([{ opacity: .35 }, { opacity: 1 }], { duration: 180 });
       }
@@ -4791,7 +4792,7 @@
     var editing = -1, page = 0, pageSize = 5, raw = false, busy = false, writable = false;
     var entries = [], saved, indexedText;
 
-    // The TXT draft remains authoritative, including blank lines and standalone comments.
+    // Черновой вариант TXT остается авторитетным, включая пустые строки и отдельные комментарии.
     function indexDraft() {
       entries = [];
       if (!saved || self.exclusionText !== indexedText) {
@@ -6043,7 +6044,7 @@
             return;
           }
         } catch (_) {
-          // Keep the link selected when the browser blocks copying.
+          // Сохраняйте ссылку выбранной, когда браузер блокирует копирование.
         }
         status.textContent = "Ссылка выделена. Скопируйте её вручную.";
       }

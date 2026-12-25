@@ -1,4 +1,5 @@
 use super::*;
+use crate::inbound::CLIENT_READ_BUF_SIZE;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Barrier;
@@ -245,7 +246,7 @@ async fn bridge_preserves_ciphers_and_faketls_across_fragmented_packets() {
                 40
             };
             let mut packet = reply_header(length, proto);
-            // A quick-ack request must be stripped with the transport header.
+            // Запрос быстрого подтверждения должен быть отделен от транспортного заголовка.
             if proto == ProtoTag::Abridged {
                 packet[0] |= 0x80;
             } else {

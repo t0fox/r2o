@@ -1,4 +1,4 @@
-//! Bounded evidence for ranking discovery candidates.
+//! Ограниченные доказательства для ранжирования кандидатов на открытие.
 
 mod client;
 #[cfg(test)]
@@ -1046,8 +1046,8 @@ impl Outcomes {
             if entry.scope != scope || !entry.fresh_success(now) {
                 continue;
             }
-            // A rejection only withdraws our extra preference for the same
-            // target and local route. It never changes eligibility or catalog proof.
+            // Отказ только лишает нас дополнительного предпочтения той же цели и локального
+            // маршрута. Это никогда не меняет права на участие или подтверждения каталога.
             if entry.rejected_here(target, now) {
                 continue;
             }
@@ -2183,8 +2183,8 @@ mod tests {
         );
         assert!(decode_snapshot(format!("[{full}] null").as_bytes()).is_err());
 
-        // Invalid JSON after row 65 distinguishes early rejection from reading
-        // the entire snapshot and inspecting its length afterwards.
+        // Недопустимый JSON после строки 65 отличает раннее отклонение от чтения всего снимка и
+        // последующей проверки его длины.
         let oversized = format!("[{full},{row},!");
         assert!(oversized.len() as u64 <= MAX_FILE_BYTES);
         let error = decode_snapshot(oversized.as_bytes()).unwrap_err();

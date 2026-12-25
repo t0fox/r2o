@@ -280,8 +280,8 @@ fn panel_probe_response(mut response: impl std::io::BufRead) -> Result<(), Box<d
     response.read_line(&mut line)?;
     match line.split_ascii_whitespace().nth(1) {
         Some("200") => return Ok(()),
-        // Only a challenge issued by the protected R2O update endpoint is
-        // healthy. A generic 401, a disabled network or a broken file isn't.
+        // Только запрос, отправленный защищенной конечной точкой обновления R2O, является
+        // работоспособным. Общий код 401, отключенная сеть или поврежденный файл — нет.
         Some("401") => loop {
             line.clear();
             if response.read_line(&mut line)? == 0 || line == "\r\n" {

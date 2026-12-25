@@ -151,7 +151,7 @@ impl DnsTask {
     }
 }
 
-/// C `dns_service_live` (`core/sched.c:1276-1305`).
+/// С `dns_service_live` (`core/sched.c:1276-1305`).
 #[derive(Clone, Debug)]
 pub struct DnsServiceLive {
     pub generation: u64,
@@ -3506,7 +3506,7 @@ mod tests {
         live[1].reason = "DoT: получен корректный DNS-ответ".into();
         snapshot(&live, &tasks, "dot_health_success");
 
-        // DoQ IPv6: 413, binding transport 17/family 6.
+        // DoQ IPv6: 413, привязка транспорта 17/семейство 6.
         live[2].state = DnsServiceState::Failed;
         live[2].checked_at = Some(2005);
         live[2].tcp_reachable = true;
@@ -4588,7 +4588,7 @@ mod tests {
         );
 
         // DNS-состояние: detected (без адреса/с адресом), checking,
-        // direct_ok, plan_applied, bypass_ok, no_bypass, failed,
+        // direct_ok, plan_applied, bypass_ok, no_bypass, не удалось,
         // candidate-without-answer и DoQ IPv6.
         use crate::live::{DnsServiceLive, DnsServiceState, DnsTask, DnsTaskState, DnsTaskVerify};
         use r2o_core::dns_config::DnsService;

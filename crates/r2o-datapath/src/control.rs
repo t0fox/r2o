@@ -5777,7 +5777,8 @@ impl ControlServer {
         self.flush()
     }
 
-    /// Queue an event only when it can be retained for the connected controller.
+    /// Ставьте событие в очередь только в том случае, если оно может быть сохранено для
+    /// подключенного контроллера.
     pub fn try_send_event(&mut self, kind: u16, body: &[u8]) -> io::Result<bool> {
         self.note_discovery_event(kind);
         if self.peer.is_none() {
@@ -5912,7 +5913,8 @@ impl ControlServer {
         }
     }
 
-    /// ARM_SHAPE: serve a matching cached ClientHello immediately or arm one capture.
+    /// ARM_SHAPE: немедленно обслужите соответствующий кэшированный ClientHello или активируйте
+    /// один захват.
     ///
     /// C хранит снимки отдельно по транспорту и семейству (`shape_slot`);
     /// пустое имя — wildcard, подходящий любому сохранённому приветствию
@@ -5975,7 +5977,8 @@ impl ControlServer {
         }
     }
 
-    /// Retain the latest TCP ClientHello per family and satisfy a matching one-shot arm.
+    /// Сохраните последнюю версию TCP ClientHello для каждого семейства и получите подходящую
+    /// одноразовую руку.
     pub fn observe_client_shape(&mut self, body: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
         let event = decode_client_shape(&Frame {
             kind: control::EVENT_CLIENT_SHAPE,
@@ -8394,7 +8397,7 @@ mod tests {
         body.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         body.extend_from_slice(&[0; 16]);
         body.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, 0x01]);
-        // POISON: id=1, ttl=64, flags=POISON_IPID_ZERO, seq_shift=0.
+        // POISON: id=1, ttl=64, флаги=POISON_IPID_ZERO, seq_shift=0.
         body.extend_from_slice(&[0x00, 0x11, 0x00, 0x08, 0x00, 0x01, 0x40, 0x04]);
         body.extend_from_slice(&[0, 0, 0, 0]);
 

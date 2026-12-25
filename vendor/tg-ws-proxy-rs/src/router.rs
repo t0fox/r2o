@@ -1,4 +1,4 @@
-//! Embedding hooks for a router that owns its REDIRECT rules and DC map.
+//! Точки встраивания для роутера, который сам владеет правилами REDIRECT и картой DC.
 
 use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
@@ -38,6 +38,14 @@ pub struct RouteRequest {
     pub worker_port: WorkerPort,
 }
 
+impl Clone for RouteRequest {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl Copy for RouteRequest {}
+
 pub enum RouterUpstream {
     Ws {
         stream: TgWsStream,
@@ -65,12 +73,16 @@ pub enum BridgeEnd {
     ClientReadError,
     ClientWriteError,
     UpstreamClosed,
-    /// End of the WebSocket stream without a Close frame.
+    /// Конец потока WebSocket без кадра Close.
     UpstreamEof,
     UpstreamReadError,
     UpstreamSendError,
     Stalled,
     TaskFailed,
+    /// Сегмент Worker-туннеля штатно заменён новым WSS-соединением.
+    UpstreamRecycled,
+    /// Переоткрыть Worker-туннель не удалось, клиентское соединение закрыто.
+    ReconnectUnavailable,
 }
 
 pub trait WsObserver: Send + Sync {
@@ -107,4 +119,13 @@ pub trait RouterPolicy: Debug + Send + Sync {
     ) -> Option<InterceptedRoute>;
     fn dc_destination(&self, dc: u32, media: bool) -> Option<SocketAddr>;
     fn select_upstream(&self, request: RouteRequest) -> BoxFuture<'_, Option<RouterUpstream>>;
+    /// Открыть замену WSS-туннеля Worker без создания новой сессии
+    /// телеметрии и наблюдателя: их состояние остаётся у исходного соединения.
+    ///
+    /// `None` означает, что переоткрытие недоступно; вызывающий мост закроет
+    /// клиентское соединение, чтобы клиент выбрал маршрут заново.
+    fn reconnect_ws(&self, request: RouteRequest) -> BoxFuture<'_, Option<TgWsStream>> {
+        let _ = request;
+        Box::pin(async { None })
+    }
 }

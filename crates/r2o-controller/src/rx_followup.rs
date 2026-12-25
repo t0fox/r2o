@@ -1,4 +1,5 @@
-//! One passive, endpoint-specific client observation after an ambiguous CDN probe.
+//! Одно пассивное наблюдение клиента, специфичное для конечной точки, после неоднозначного
+//! зондирования CDN.
 use super::{R2oLateRxInput, R2oLateRxKey, R2oLateRxOutcome, flow_socket_addresses};
 use r2o_controller::discovery::DiscoveryTarget;
 use r2o_controller::fetch::{FetchOptions, R2oFetchHttpOutcome};
@@ -71,8 +72,8 @@ impl Transfer {
         if sample.id != base.id || reset {
             return Verdict::Lost;
         }
-        // Conntrack counts wire bytes, including retransmissions. This is
-        // evidence of traffic only and must never confirm a catalog binding.
+        // Conntrack подсчитывает байты передачи, включая повторные передачи. Это свидетельствует
+        // только о трафике и никогда не должно подтверждать привязку каталога.
         if self.tls && sample.received >= threshold && sample.received > base.received {
             return Verdict::Progress;
         }
@@ -138,7 +139,8 @@ impl Followups {
         if self.slots.is_empty() || hello.key[37] != 6 {
             return;
         }
-        // A fresh HELLO on a reused tuple invalidates the previous observation.
+        // Новый HELLO для повторно используемого кортежа делает предыдущее наблюдение
+        // недействительным.
         for slot in &mut self.slots {
             if matches!(&slot.state, State::Watching(flow) if flow.key == hello.key) {
                 slot.state = State::Finished;

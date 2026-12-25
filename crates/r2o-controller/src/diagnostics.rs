@@ -1457,8 +1457,8 @@ impl Recorder {
             self.oversized_events = self.oversized_events.saturating_add(1);
             return;
         }
-        // Preserve terminal evidence on both limits. A large intermediate
-        // measurement must never evict a terminal or flush the whole queue.
+        // Сохраните окончательные доказательства по обоим пределам. Большое промежуточное измерение
+        // никогда не должно исключать терминал или очищать всю очередь.
         if !terminal
             && (self.events.len() >= EVENT_CAPACITY || self.event_bytes + length > EVENT_BYTES)
         {
@@ -1616,8 +1616,8 @@ impl Recorder {
         if !self.enabled {
             return;
         }
-        // Download uses the existing runtime request. Publish queued events and
-        // live counters once, without shifting or advancing the minute rings.
+        // Загрузка использует существующий запрос времени выполнения. Публикуйте события в очереди
+        // и текущие счетчики один раз, не сдвигая и не продвигая минутные кольца.
         let periodic = self
             .sampled
             .is_none_or(|last| now.saturating_duration_since(last) >= SAMPLE_INTERVAL);
@@ -1756,7 +1756,7 @@ impl Recorder {
                 self.cpu_ticks_per_second,
                 periodic,
             );
-            // A restart between procfs reads invalidates the entire sample.
+            // Перезапуск между чтениями procfs делает весь образец недействительным.
             if ticks.is_some() && process_memory::start_ticks(&base) != ticks {
                 processes.push(empty_process(name));
                 self.process_growth[index].reset_window();
@@ -2580,7 +2580,7 @@ fn diagnostics_session(dir: &Path) -> Option<(u64, u64, SystemTime)> {
     }
 }
 
-/// The panel renames a private regular file containing one decimal timestamp.
+/// Панель переименовывает частный обычный файл, содержащий одну десятичную метку времени.
 fn refresh_request(dir: &Path) -> Option<u64> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -2794,7 +2794,7 @@ mod tests {
     #[cfg(unix)]
     impl Recorder {
         fn remove_test_dir(self, dir: std::path::PathBuf) {
-            // The Linux sampler can still be publishing runtime.json after tick returns.
+            // Сэмплер Linux все еще может публиковать runtime.json после возврата тика.
             #[cfg(target_os = "linux")]
             if let Some(worker) = self.runtime {
                 worker.stop_and_join();
@@ -2979,7 +2979,7 @@ mod tests {
         }
         assert_eq!(memory_snapshot(), before_release);
 
-        // Корректный release: live−=bytes, objects−=1, destroyed+=1, peak не падает.
+        // Корректный release: live-=bytes, objects-=1, destroyed+=1, peak не падает.
         memory_release(0, 100, true);
         let after_release = memory_snapshot();
         assert_eq!(
@@ -3009,7 +3009,7 @@ mod tests {
             );
         }
 
-        // counts: tcp = site0+site3, tls = site1+site2, quic = site4+site5.
+        // учитывается: tcp = site0+site3, tls = site1+site2, quic = site4+site5.
         let counts_before = tracked_memory_bytes();
         for (site, bytes) in [(0, 11), (1, 22), (2, 33), (3, 44), (4, 55), (5, 66)] {
             assert!(memory_acquire(site, bytes));
@@ -3179,7 +3179,7 @@ mod tests {
         assert_eq!(compact_bytes_kib(i32::MAX as u64 * 1024), Some(i32::MAX));
         assert_eq!(compact_bytes_kib(i32::MAX as u64 * 1024 + 1), None);
 
-        // C `compact_bytes`: bytes>INT32_MAX → -1.
+        // C `compact_bytes`: байты>INT32_MAX → -1.
         assert_eq!(compact_bytes(i32::MAX as u64), Some(i32::MAX));
         assert_eq!(compact_bytes(i32::MAX as u64 + 1), None);
 
@@ -3200,7 +3200,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn smaps_rollup_statuses_match_c() {
-        // C `read_status`: 1 unavailable, 2 ok, 3 parse-error, 4 unsupported,
+        // C `read_status`: 1 недоступен, 2 нормально, 3 ошибка анализа, 4 не поддерживается,
         // иначе not-read.
         assert_eq!(rollup_status_text(1), "unavailable");
         assert_eq!(rollup_status_text(2), "ok");
@@ -4266,7 +4266,7 @@ mod tests {
 
     #[test]
     fn json_string_escaping_matches_c() {
-        // C `write_json_string`/`json_string`: 7 escape, control <0x20 →
+        // C `write_json_string`/`json_string`: 7 escape, управление <0x20 →
         // `\u00xx`, валидный UTF-8 как есть. serde_json даёт те же escape.
         let value = json!("a\"b\\c\n\r\t\u{8}\u{c}\u{1}\u{1f}пример");
         let text = serde_json::to_string(&value).unwrap();

@@ -128,9 +128,9 @@ fn concurrent_merge_keeps_first_duplicate_and_stable_order() {
 
 #[test]
 fn catalog_survives_a_save_by_the_pre_raw_controller() {
-    // Actual 24f2c1ac `--mark-recheck absent.invalid 4 1` output from a
-    // catalog with a RAW entry and ordinary address bindings. Set
-    // R2O_TEST_LEGACY_CONTROLLER to replay the round trip with that binary.
+    // Фактический вывод 24f2c1ac `--mark-recheck absent.invalid 4 1` из каталога с записью RAW и
+    // обычными привязками адресов. Установите R2O_TEST_LEGACY_CONTROLLER для повторного
+    // воспроизведения этого двоичного файла.
     let legacy = include_bytes!("fixtures/raw_catalog_24f2c1ac.json");
     let mut input: Value = serde_json::from_slice(legacy).unwrap();
     let raw = &mut input["boxes"][0]["bindings"][0];
@@ -181,7 +181,7 @@ fn catalog_survives_a_save_by_the_pre_raw_controller() {
     assert_eq!(Catalog::load(&path).unwrap(), recovered);
     fs::remove_dir_all(dir).unwrap();
 
-    // Recovery must not loosen validation of supplied RAW metadata.
+    // Восстановление не должно ослаблять проверку предоставленных метаданных RAW.
     input["boxes"][0]["bindings"][0]["raw_profile"] = "malformed".into();
     assert!(Catalog::parse(&serde_json::to_vec(&input).unwrap()).is_err());
 }
@@ -975,7 +975,7 @@ fn fingerprint_slack_boundaries_match_c() {
     // C same_evidence: допуск объёма не больше 4.
     assert!(print(signal("volume", 64, 20)).is_compatible_with(&print(signal("volume", 64, 24))));
     assert!(!print(signal("volume", 64, 20)).is_compatible_with(&print(signal("volume", 64, 25))));
-    // ttl delta <= 2.
+    // ttl дельта <= 2.
     assert!(print(signal("rst", 90, 0)).is_compatible_with(&print(signal("rst", 92, 0))));
     assert!(!print(signal("rst", 90, 0)).is_compatible_with(&print(signal("rst", 93, 0))));
     // tos/ipid сравниваются точно.

@@ -1,5 +1,5 @@
-//! A TCP handshake or a WebSocket upgrade can succeed while the DC is
-//! unreachable. Rank a path only after it answers an MTProto request.
+//! Подтверждение TCP или обновление WebSocket могут быть успешными, пока DC недоступен. Ранжируйте
+//! путь только после того, как он ответит на запрос MTProto.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -62,7 +62,7 @@ impl Health {
         }
     }
 
-    /// Remember exact client destinations, including nonstandard ports.
+    /// Запомните точные пункты назначения клиентов, включая нестандартные порты.
     pub(crate) fn observe(&self, destination: SocketAddr, dc: i16) -> bool {
         let mut state = self.measurements.lock().unwrap();
         if !state.observed.iter().any(|&(addr, _)| addr == destination) {
@@ -526,8 +526,8 @@ pub(crate) async fn monitor(
         tokio::select! {
             _ = pick.recv() => {}
             _ = tokio::time::sleep(delay) => {}
-            // The one-shot domain fetch can close its sender. The last
-            // configuration still serves until shutdown.
+            // Одноразовая выборка домена может закрыть отправителя. Последняя конфигурация
+            // по-прежнему действует до отключения.
             Ok(()) = config_rx.changed() => {}
         }
     }

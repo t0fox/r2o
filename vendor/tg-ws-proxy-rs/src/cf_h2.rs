@@ -1,10 +1,12 @@
-//! Telegram's HTTP endpoint accepts bare MTProto envelopes, without transport
-//! headers or obfuscation. Each POST supplies one receive opportunity for that
-//! session; multiplexing these requests avoids a TLS socket per media client.
+//! Конечная точка Telegram HTTP принимает чистые конверты MTProto без транспортных заголовков или
+//! обфускации. Каждый POST предоставляет одну возможность приема для этого сеанса;
+//! мультиплексирование этих запросов позволяет избежать использования сокета TLS для каждого
+//! медиаклиента.
 //!
-//! Lanes live in Runtime, so embedders cannot reuse sockets after restart or
-//! across outbound configurations. Flow control, bounded request concurrency,
-//! and a shared byte budget keep slow clients from growing unbounded buffers.
+//! Дорожки находятся в среде выполнения, поэтому специалисты по внедрению не могут повторно
+//! использовать сокеты после перезапуска или в исходящих конфигурациях. Управление потоком,
+//! ограниченный параллелизм запросов и общий байтовый бюджет не позволяют медленным клиентам
+//! увеличивать неограниченные буферы.
 
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -23,13 +25,13 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
 use crate::crypto::{AesCtr256, ProtoTag};
-use crate::inbound::{CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter};
+use crate::inbound::{ClientReader, ClientWriter};
 use crate::runtime::Runtime;
 use crate::ws_client::{cf_ip_start, no_verify_rustls_config, verifying_rustls_config};
 
 const MAX_PACKET: usize = 4 * 1024 * 1024;
-// Before auth-key negotiation, the inner message length lets us separate up
-// to 256 bytes of transport padding. Encrypted messages use block alignment.
+// Перед согласованием ключа аутентификации длина внутреннего сообщения позволяет нам отделить до
+// 256 байт транспортного заполнения. Зашифрованные сообщения используют выравнивание блоков.
 const MAX_PLAIN_PADDING: usize = 256;
 const LANE_BYTES: usize = 16 * 1024 * 1024;
 const LANE_REQUESTS: usize = 16;
@@ -99,8 +101,8 @@ impl Pool {
                 return Ok(lane.clone());
             }
             slot.lane = None;
-            // Set this before awaiting: cancellation of a stalled preflight must
-            // also suppress a new handshake for every arriving media client.
+            // Установите это перед ожиданием: отмена остановленной предполетной проверки должна
+            // также подавлять новое рукопожатие для каждого прибывающего медиа-клиента.
             slot.failed_until = Some(Instant::now() + connect_timeout + runtime.cf_fail_cooldown());
             match Lane::connect(host, runtime, skip_verify, connect_timeout).await {
                 Ok(lane) => {
@@ -223,8 +225,9 @@ impl Lane {
             .send_request(request, true)
             .map_err(|e| e.to_string())?;
         let status = response.await.map_err(|e| e.to_string())?.status();
-        // Telegram can reject HEAD even when POST works. Match upstream's
-        // preflight, but do not treat redirects as an available /api endpoint.
+        // Telegram может отклонить HEAD, даже если POST работает. Сопоставьте предварительную
+        // проверку восходящего потока, но не рассматривайте перенаправления как доступную конечную
+        // точку /api.
         if status.is_redirection()
             || matches!(status.as_u16(), 403 | 429)
             || (status.is_server_error() && status.as_u16() != 501)
@@ -356,8 +359,8 @@ impl Lane {
     }
 }
 
-// Dropping a completed upload alone does not reset a response still in flight.
-// Explicit cancellation also releases peer resources on timeout/client EOF.
+// Удаление только завершенной загрузки не приводит к сбросу ответа, который все еще находится в
+// работе. Явная отмена также освобождает одноранговые ресурсы на тайм-ауте/клиенте EOF.
 struct ResetOnDrop(h2::SendStream<Bytes>);
 impl Drop for ResetOnDrop {
     fn drop(&mut self) {
@@ -372,7 +375,7 @@ impl Drop for Receiving {
 }
 struct Upload {
     bytes: Bytes,
-    // Charged before enqueueing, including while waiting for an H2 stream.
+    // Взимается плата перед постановкой в   очередь, в том числе во время ожидания потока H2.
     budget: OwnedSemaphorePermit,
 }
 struct Reply {
@@ -394,7 +397,7 @@ impl PacketReader {
         let mut written = 0;
         while written < dst.len() {
             if self.offset == self.filled {
-                self.filled = self.reader.read(&mut self.buffer).await?;
+                self.filled = self.reader.read_relay(&mut self.buffer).await?;
                 self.offset = 0;
                 if self.filled == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
@@ -483,8 +486,8 @@ fn reply_header(length: usize, proto: ProtoTag) -> Vec<u8> {
             header.to_vec()
         }
     } else {
-        // Zero padding is legal for padded-intermediate; HTTP already hides
-        // packet boundaries under TLS, and no random allocation is needed.
+        // Заполнение нулями допустимо для промежуточного уровня; HTTP уже скрывает границы пакетов
+        // под TLS, и случайное распределение не требуется.
         (length as u32).to_le_bytes().to_vec()
     }
 }
@@ -501,9 +504,9 @@ pub(crate) async fn bridge(
     let upload_lane = lane.clone();
     let upload = async move {
         let mut reader = PacketReader {
+            buffer: reader.relay_buffer(),
             reader,
             cipher: dec,
-            buffer: vec![0; CLIENT_READ_BUF_SIZE],
             offset: 0,
             filled: 0,
         };
@@ -525,10 +528,10 @@ pub(crate) async fn bridge(
             tokio::select! {
                 packet = rx.recv(), if pending.len() < CHANNEL_REQUESTS - 1 => {
                     let Some(packet) = packet else { return Ok(()); };
-                    // An HTTP response may only acknowledge a request, leaving
-                    // the RPC reply queued. Reposting the same encrypted message
-                    // opens another receive slot; Telegram deduplicates msg_id.
-                    // Never replay auth-key setup or retain media upload bodies.
+                    // Ответ HTTP может только подтвердить запрос, оставив ответ RPC в очереди.
+                    // Повторная публикация того же зашифрованного сообщения открывает другой слот
+                    // приема; Telegram дедуплицирует msg_id. Никогда не воспроизводите настройку
+                    // ключа аутентификации и не сохраняйте тела загрузки мультимедиа.
                     replay = if packet.bytes.len() <= REPLAY_BYTES && packet.bytes[..8] != [0; 8] {
                         Some((packet.bytes.clone(), Instant::now(), 0))
                     } else { None };

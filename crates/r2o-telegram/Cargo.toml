@@ -47,12 +47,12 @@ glass_pumpkin = "=2.0.0-rc0"
 socket2 = "0.6.5"
 
 # WebSocket-протокол с поддержкой TLS.
-tokio-tungstenite = { version = "0.24", default-features = false, features = [
+tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "rustls-tls-webpki-roots",
     "connect",
     "handshake",
 ] }
-tungstenite = { version = "0.24", default-features = false, features = [
+tungstenite = { version = "0.30", default-features = false, features = [
     "handshake",
 ] }
 
@@ -78,7 +78,7 @@ clap = { version = "4", features = ["derive", "env"] }
 httparse = "1"
 
 # Структурированное журналирование.
-tracing = "0.1"
+tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Утилиты асинхронных потоков (SinkExt, StreamExt).

@@ -270,7 +270,7 @@ pub fn r2o_trigger_offers_ts(options: &[u8]) -> bool {
     false
 }
 
-/// C `bridge_input`'s clone of a snapped ClientHello with the control SNI
+/// C Клон `bridge_input` снятого ClientHello с элементом управления SNI
 /// (`detect/bridge.c:215-235`). Возвращает (байты приманки, признак клона);
 /// `None` — приманка-клон не собралась, и `d2k_opts_decoy` берёт control.
 pub(crate) fn select_bridge_decoy(
@@ -1032,7 +1032,7 @@ impl ProbeError {
 pub struct ProbeTarget {
     pub host: String,
     pub port: u16,
-    /// Original TLS name, independent of the control payload used in a question.
+    /// Исходное имя TLS, независимое от управляющей нагрузки, используемой в вопросе.
     pub(crate) tls_name: String,
 }
 
@@ -1322,22 +1322,23 @@ pub struct ClassifyOptions {
     pub long_gap: Duration,
     pub allow_loopback: bool,
     pub no_raw: bool,
-    /// Use `d2k_classify_run` semantics instead of the core cancelable path.
+    /// Используйте семантику `d2k_classify_run` вместо основного отменяемого пути.
     pub full_detect_semantics: bool,
-    /// Confirm a successful clear with two additional probes.
+    /// Подтвердите успешную очистку с помощью двух дополнительных датчиков.
     pub confirm_clear: bool,
     /// Остановить базовую серию после подтверждённых противоположных исходов.
     pub stop_on_mixed_baseline: bool,
-    /// Limit the raw poison sweep to one hypothesis, as D2O `--only` does.
+    /// Ограничьте чистую ядовую очистку одной гипотезой, как это делает D2O `--only`.
     pub only_poison: Option<String>,
-    /// Skip these exact names in property, composed, and normal poison sweeps.
+    /// Пропустите эти точные имена в свойствах, составлении и обычных проверках на яды.
     pub skip_poisons: Vec<String>,
     pub control: Option<Trigger>,
     pub white: Option<Trigger>,
     pub control_vouched: bool,
     /// Снятый с клиентского потока профиль, а не созданный профиль-заготовка.
     pub trigger_snapped: bool,
-    /// TCP timestamp profile captured with the client trigger; `None` uses the local stack profile.
+    /// Профиль временной метки TCP, полученный с помощью триггера клиента; `None` использует
+    /// профиль локального стека.
     pub client_tcp_has_timestamps: Option<bool>,
     /// `None` использует метку обхода r2o; `Some(0)` отключает маркировку.
     pub mark: Option<u32>,
@@ -1449,8 +1450,8 @@ pub struct SeedWhole {
 }
 
 impl SeedWhole {
-    /// A partial exchange, an unmarked probe or a local error cannot
-    /// replace any live controls on the next run.
+    /// Частичная замена, немаркированный датчик или локальная ошибка не могут заменить какие-либо
+    /// элементы управления в следующем запуске.
     pub fn all_rejected(&self) -> bool {
         self.repeats > 1
             && self.marked
@@ -1462,7 +1463,7 @@ impl SeedWhole {
     }
 }
 
-/// Result of the donor's standalone whole-ClientHello question.
+/// Результат автономного вопроса целиком-ClientHello донора.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BaseProbe {
     pub seed_whole: Option<SeedWhole>,
@@ -2132,9 +2133,9 @@ fn measure_series<B: ProbeBackend>(
             }
         }
         progress(spec.name, result.probes, tally.pass, tally.fail);
-        // A fresh, marked rejection is the only result that can
-        // corroborate a recent complete negative series. Otherwise keep
-        // this answer and finish all three controls as usual.
+        // Свежее, заметное отторжение — единственный результат, который может подтвердить недавнюю
+        // полную отрицательную серию. В противном случае сохраните этот ответ и завершите все три
+        // элемента управления как обычно.
         if recheck
             && result.probes == 1
             && tally.fail == 1
@@ -2274,8 +2275,9 @@ pub fn run_with_backend<B: ProbeBackend>(
     run_with_backend_progress(address, trigger, options, backend, &mut |_, _, _, _| {})
 }
 
-/// Run the classifier while reporting each active question and completed probe.
-/// The callback runs on the measuring worker so callers can publish live progress.
+/// Запустите классификатор, сообщая о каждом активном вопросе и завершенном тесте. Обратный вызов
+/// выполняется на измерительном работнике, поэтому вызывающие абоненты могут публиковать прогресс в
+/// реальном времени.
 pub fn run_with_backend_progress<B: ProbeBackend>(
     address: &str,
     trigger: &Trigger,
@@ -2798,7 +2800,7 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
         result.verdict = Verdict::Opaque;
         result.reason = if !result.raw_usable {
             if raw_available {
-                // C `d2k_classify_run` (`detect/classify.c:1374-1378`):
+                // С `d2k_classify_run` (`detect/classify.c:1374-1378`):
                 // провал самопроверки называется теми же словами и не
                 // выдаёт отрицательный вывод за измеренный.
                 "разрез не помогает, контроль проходит; сырые зонды НЕ РАБОТАЮТ (самопроверка не прошла) — про отравление вывода нет".into()
@@ -2934,9 +2936,9 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
     result
 }
 
-/// Run only the donor's whole-trigger question so confirmed catalog plans can
-/// be tried before the full classifier. A complete result can seed that later
-/// classifier without repeating these same probes.
+/// Задавайте только триггерный вопрос донора, чтобы можно было опробовать подтвержденные планы
+/// каталога до полного классификатора. Полный результат может засеять этот более поздний
+/// классификатор без повторения тех же самых тестов.
 pub fn run_base_with_backend_progress<B: ProbeBackend>(
     address: &str,
     trigger: &Trigger,

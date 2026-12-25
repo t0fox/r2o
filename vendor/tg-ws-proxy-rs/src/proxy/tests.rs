@@ -20,6 +20,17 @@ fn client_handler_future_stays_compact() {
 }
 
 #[test]
+fn session_long_bridges_only_retain_download_state() {
+    fn size<P, F>(_: fn(ClientReader, ClientWriter, P) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    for (name, bytes) in [("WS", size(bridge_ws)), ("TCP/MTProxy", size(bridge_relay))] {
+        assert!(bytes <= 4096, "{name} bridge grew to {bytes} bytes");
+    }
+}
+
+#[test]
 fn balanced_rotates_the_starting_domain() {
     let counter = AtomicUsize::new(0);
     let workers = vec![
@@ -61,7 +72,7 @@ fn balanced_leaves_short_lists_untouched() {
 
     assert_eq!(balance_offset(&[], true, &counter), 0);
     assert_eq!(balance_offset(&single, true, &counter), 0);
-    // A list that cannot be rotated must not consume a counter tick either.
+    // Список, который нельзя вращать, также не должен использовать счетчик.
     assert_eq!(counter.load(Ordering::Relaxed), 0);
 }
 
@@ -110,8 +121,8 @@ fn cooldown_keys_include_the_media_flag() {
     cooldowns.set((2, false), Duration::from_secs(60));
 
     assert!(cooldowns.active(&(2, false)));
-    // The media flag is part of the key — a non-media cooldown must not leak
-    // into the media bucket for the same DC.
+    // Флаг носителя является частью ключа — время восстановления, не связанное с носителем, не
+    // должно просачиваться в корзину носителя для того же DC.
     assert!(!cooldowns.active(&(2, true)));
 }
 
@@ -148,11 +159,51 @@ async fn an_aborted_direction_still_reports_the_bytes_it_moved() {
         BridgeEnd::UpstreamClosed
     };
 
-    let closed_by = join_bridge(upload, download).await;
+    let closed_by = join_bridge(AbortOnDrop(upload), download).await;
 
     assert_eq!((*bytes_up.lock().unwrap(), bytes_down), (4096, 1024));
-    // The upload direction ran out first, which means the client stopped.
+    // Первым завершилось направление выгрузки: клиент закрыл соединение.
     assert!(matches!(closed_by, BridgeEnd::ClientClosed));
+}
+
+#[tokio::test]
+async fn dropping_a_bridge_before_its_first_poll_cancels_the_upload() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (inbound, label) = listener.accept().await.unwrap();
+    let outbound = TcpStream::connect(addr).await.unwrap();
+    let (mut upstream, _) = listener.accept().await.unwrap();
+    let (reader, writer) = inbound.into_split();
+    let (rem_reader, rem_writer) = outbound.into_split();
+    let (tg_enc, tg_dec) = build_raw_ciphers(&generate_relay_init(ProtoTag::Intermediate, 2));
+    drop(bridge_relay(
+        ClientReader::new(reader, None),
+        ClientWriter::new(writer, false),
+        RelayParams {
+            label,
+            rem_reader,
+            rem_writer,
+            ciphers: BridgeCiphers {
+                clt_dec: ClientCipher(None),
+                clt_enc: ClientCipher(None),
+                tg_enc,
+                tg_dec,
+            },
+            faketls: false,
+            kind: "TCP",
+            dc: 2,
+            is_media: false,
+            observer: None,
+        },
+    ));
+    // Держите клиента открытым. Только отмена может освободить автора загрузки.
+    let n = tokio::time::timeout(Duration::from_secs(2), upstream.read(&mut [0]))
+        .await
+        .expect("unpolled bridge leaked an upload task")
+        .unwrap();
+    assert_eq!(n, 0);
+    drop(client);
 }
 
 #[tokio::test]
@@ -160,9 +211,12 @@ async fn cancelling_a_bridge_cancels_its_upload() {
     let (sender, dropped) = tokio::sync::oneshot::channel::<()>();
     let upload = tokio::spawn(async move {
         let _sender = sender;
-        std::future::pending().await
+        std::future::pending::<BridgeEnd>().await
     });
-    let mut bridge = Box::pin(join_bridge(upload, std::future::pending()));
+    let mut bridge = Box::pin(join_bridge(
+        AbortOnDrop(upload),
+        std::future::pending::<BridgeEnd>(),
+    ));
     assert!(futures_util::poll!(bridge.as_mut()).is_pending());
     drop(bridge);
 
@@ -176,32 +230,32 @@ async fn cancelling_a_bridge_cancels_its_upload() {
 
 #[tokio::test]
 async fn the_side_that_stops_first_is_the_one_reported() {
-    // A session that transfers nothing looks identical whichever side hung
-    // up; this is what tells a client-side timeout apart from an upstream
-    // that dropped us right after the handshake.
-    let upload = tokio::spawn(std::future::pending());
+    // Сеанс, в котором ничего не передается, выглядит одинаково, вне зависимости от того, на какой
+    // стороне повесили трубку; это то, что отличает тайм-аут на стороне клиента от восходящего
+    // потока, который отключил нас сразу после рукопожатия.
+    let upload = tokio::spawn(std::future::pending::<BridgeEnd>());
     let download = async { BridgeEnd::UpstreamClosed };
     assert!(matches!(
-        join_bridge(upload, download).await,
+        join_bridge(AbortOnDrop(upload), download).await,
         BridgeEnd::UpstreamClosed
     ));
 
     let upload = tokio::spawn(async { BridgeEnd::UpstreamSendError });
-    let download = std::future::pending();
+    let download = std::future::pending::<BridgeEnd>();
     assert!(matches!(
-        join_bridge(upload, download).await,
+        join_bridge(AbortOnDrop(upload), download).await,
         BridgeEnd::UpstreamSendError
     ));
 }
 
-// ─── WebSocket framing ───────────────────────────────────────────────────────
+// ─── WebSocket кадр ────────────────────────────────────────────────────
 
-/// Bridge one client payload through `bridge_ws` and report the size of every
-/// WebSocket message the upstream received.
+/// Соедините полезную нагрузку одного клиента через `bridge_ws` и сообщите размер каждого сообщения
+/// WebSocket, полученного восходящим потоком.
 ///
-/// Both ends are plain TCP: the framing decision under test happens above the
-/// transport, so wrapping the stream in `MaybeTlsStream::Plain` exercises the
-/// same code a real TLS connection would.
+/// Оба конца представляют собой простой TCP: тестируемое решение о кадрировании происходит над
+/// транспортом, поэтому обертывание потока в `MaybeTlsStream::Plain` выполняет тот же код, что и
+/// реальное соединение TLS.
 async fn upstream_frame_sizes(framing: WsFraming, payload: &[u8]) -> Vec<usize> {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{MaybeTlsStream, accept_async, client_async};
@@ -225,11 +279,17 @@ async fn upstream_frame_sizes(framing: WsFraming, payload: &[u8]) -> Vec<usize> 
     });
 
     let tcp = TcpStream::connect(upstream_addr).await.unwrap();
-    let (ws, _) = client_async("ws://127.0.0.1/apiws", MaybeTlsStream::Plain(tcp))
-        .await
-        .unwrap();
+    let (ws, _) = client_async(
+        "ws://127.0.0.1/apiws",
+        MaybeTlsStream::Plain(crate::tls_split::SplitTcpStream::new(
+            tcp,
+            crate::tls_split::TlsSplitMode::Off,
+        )),
+    )
+    .await
+    .unwrap();
 
-    // The client half of the bridge, driven from this test.
+    // Клиентская половина моста, пригнанная из этого теста.
     let clients = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let clients_addr = clients.local_addr().unwrap();
     let mut client = TcpStream::connect(clients_addr).await.unwrap();
@@ -255,10 +315,10 @@ async fn upstream_frame_sizes(framing: WsFraming, payload: &[u8]) -> Vec<usize> 
                 framing,
                 relay_init,
                 ciphers: Some(ciphers),
-                observer: None,
                 proto: ProtoTag::PaddedIntermediate,
                 dc: 2,
                 is_media: false,
+                observer: None,
             },
         )
         .await;
@@ -273,12 +333,12 @@ async fn upstream_frame_sizes(framing: WsFraming, payload: &[u8]) -> Vec<usize> 
 
 #[tokio::test]
 async fn a_worker_tunnel_never_emits_an_oversized_frame() {
-    // Regression for the upload bug upstream fixed in v1.9.1: packet-aligning
-    // a Worker tunnel produces one WebSocket message per MTProto packet, and a
-    // media upload's packets run past Cloudflare's 1 MiB message cap, which
-    // kills the connection mid-transfer. A tunnel is a raw TCP socket at the
-    // far end, so it is chunked by client reads instead — and the relay init
-    // still goes out as its own first frame.
+    // Регрессия для ошибки загрузки в восходящем направлении исправлена   в версии 1.9.1:
+    // выравнивание пакетов в рабочем туннеле создает одно сообщение WebSocket на пакет MTProto, а
+    // пакеты загрузки мультимедиа проходят мимо ограничения 1 сообщения MiB Cloudflare, что
+    // приводит к разрыву соединения в середине передачи. Туннель представляет собой необработанный
+    // сокет TCP на дальнем конце, поэтому вместо этого он разбивается на фрагменты операций чтения
+    // клиента — и инициализация реле по-прежнему выходит как собственный первый кадр.
     const CF_MESSAGE_CAP: usize = 1024 * 1024;
     let payload = vec![0xA5; 3 * CF_MESSAGE_CAP];
 
@@ -296,12 +356,12 @@ async fn a_worker_tunnel_never_emits_an_oversized_frame() {
     );
 }
 
-// ─── A pinned ladder and a cooled `--dc-ip` ──────────────────────────────────
+// ─── Прикрепленная лестница и охлаждаемый `--dc-ip` ─────────────────────────────────
 
-// `WS_FAIL` and `IP_FAIL` are process-global maps shared by every test in this
-// binary, so each ladder test uses its own DC number (non-canonical test DCs)
-// and its own IP address to prevent concurrent runs in libtest from wiping each
-// other's state.
+// `WS_FAIL` и `IP_FAIL` — это глобальные карты процесса, общие для каждого теста в этом двоичном
+// файле, поэтому каждый лестничный тест использует свой собственный номер DC (неканонические
+// тестовые DC) и свой собственный IP-адрес, чтобы предотвратить одновременные запуски в libtest от
+// уничтожения состояния друг друга.
 const LADDER_DC_STEP_OVER: u32 = 201;
 const LADDER_IP_STEP_OVER: &str = "192.0.2.10"; // RFC 5737
 
@@ -309,15 +369,15 @@ const LADDER_DC_NO_LATER_RUNG: u32 = 202;
 const LADDER_IP_NO_LATER_RUNG: &str = "192.0.2.11";
 
 const LADDER_DC_RE_PROBE: u32 = 203;
-const LADDER_IP_RE_PROBE: &str = "192.0.2.12";
+const LADDER_IP_RE_PROBE: &str = "127.0.0.1";
 
 fn ladder_config(extra: &[&str]) -> Config {
     let mut args = vec![
         "tg-ws-proxy",
         "--secret",
         "00112233445566778899aabbccddeeff",
-        // A dial to a blackholed address has to be bounded by the test, not by
-        // the default ten seconds.
+        // Дозвон по скрытому адресу должен быть ограничен тестом, а не десятью секундами по
+        // умолчанию.
         "--ws-connect-timeout",
         "1",
         "--pool-size",
@@ -352,11 +412,10 @@ fn ladder_route<'a>(
 
 #[tokio::test]
 async fn a_pinned_ladder_steps_over_a_cooled_dc_ip() {
-    // A pin replaces the default ladder, and the cooldown skip lives in the
-    // default ladder.  Without it here, `--pinned-upstream ws,…` re-dials an
-    // address that has already timed out on every cold-pool client, and each of
-    // those waits out `--ws-connect-timeout` once per `kws` record before the
-    // pin's next rung gets a turn.
+    // Значок заменяет лестницу по умолчанию, а пропуск восстановления находится в лестнице по
+    // умолчанию. Без него `--pinned-upstream ws,…` повторно набирает адрес, время ожидания которого
+    // уже истекло на каждом клиенте холодного пула, и каждый из них ожидает `--ws-connect-timeout`
+    // один раз для каждой записи `kws`, прежде чем следующая цепочка контакта получит ход.
     let config = ladder_config(&[]);
     let runtime = Arc::new(Runtime::new(OutboundConnector::direct()));
     let pool = Arc::new(WsPool::with_runtime(
@@ -377,9 +436,9 @@ async fn a_pinned_ladder_steps_over_a_cooled_dc_ip() {
         )
         .await;
 
-    // A dial is what arms `WS_FAIL`, so leaving it clear is proof that the
-    // cooled address never reached the connector -- the same signal the log's
-    // "skipping direct WS" line carries, without needing a network.
+    // Циферблат - это то, что активирует `WS_FAIL`, поэтому если оставить это ясно, это будет
+    // доказательством того, что охлажденный адрес никогда не достиг разъема - тот же сигнал,
+    // который несет линия журнала "пропуск прямого WS", без необходимости в сети.
     let dialled_the_cooled_ip = WS_FAIL.active(&ws_fail_key);
     IP_FAIL.clear(LADDER_IP_STEP_OVER);
 
@@ -395,10 +454,10 @@ async fn a_pinned_ladder_steps_over_a_cooled_dc_ip() {
 
 #[tokio::test]
 async fn a_pin_with_no_later_rung_dials_its_cooled_dc_ip_anyway() {
-    // Stepped over, not written off: the cooldown is worth honouring only while
-    // a later rung can connect.  A `ws`-only pin has no later rung, so the
-    // cooled address is the client's only way out, and the doomed attempt beats
-    // dropping the connection.
+    // Перешагнул, а не списал: время восстановления стоит соблюдать только тогда, когда может
+    // подключиться более поздняя ступень. Пин, предназначенный только для `ws`, не имеет более
+    // поздней цепочки, поэтому охлажденный адрес — единственный выход для клиента, и обреченная
+    // попытка лучше разрыва соединения.
     let config = ladder_config(&[]);
     let runtime = Arc::new(Runtime::new(OutboundConnector::direct()));
     let pool = Arc::new(WsPool::with_runtime(
@@ -429,12 +488,11 @@ async fn a_pin_with_no_later_rung_dials_its_cooled_dc_ip_anyway() {
 
 #[tokio::test]
 async fn a_pinned_ladder_re_probes_a_cooled_dc_ip_when_every_rung_fails() {
-    // The other half of the rule: a skip must not become a dead end for the
-    // rest of the cooldown.  An `--mtproto-proxy` on a closed local port fails
-    // without a network the way a dead upstream does, so the last thing the
-    // ladder has left is the address it stepped over — and asking it is what
-    // keeps the cooldown self-healing, since only a successful direct connect
-    // clears it.
+    // Другая половина правила: пропуск не должен становиться тупиком на оставшуюся часть кулдауна.
+    // `--mtproto-proxy` на закрытом локальном порту выходит из строя без сети, как это происходит с
+    // мертвым восходящим потоком, поэтому последнее, что остается в лестнице, — это адрес, через
+    // который он перешагнул — и запрос на него — это то, что поддерживает самовосстановление
+    // времени восстановления, поскольку только успешное прямое соединение очищает его.
     let config = ladder_config(&[
         "--mtproto-proxy",
         "127.0.0.1:1:00112233445566778899aabbccddeeff",
@@ -573,11 +631,11 @@ async fn outbound_faketls_sends_client_ccs_before_the_mtproto_init() {
     assert!(connection.is_some());
 }
 
-// ─── The background probe of a cooled `--dc-ip` ──────────────────────────────
+// ─── Фоновый зонд охлажденного `--dc-ip` ──────────────────────────────
 
-/// An outbound HTTP proxy that counts CONNECTs and either holds them open
-/// without a word — a dark address, as far as the dialler can tell — or
-/// refuses them, which is an address that answers.
+/// Исходящий прокси-сервер HTTP, который подсчитывает соединения CONNECT и либо удерживает их
+/// открытыми без единого слова (темный адрес, насколько может судить дозвонщик), либо отклоняет их,
+/// то есть адрес, который отвечает.
 async fn probe_outbound(answer: bool) -> (Arc<Runtime>, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -614,6 +672,26 @@ fn probe(runtime: &Arc<Runtime>, ip: &str, cooldown: Duration) -> IpProbe {
     }
 }
 
+#[tokio::test]
+async fn a_queued_refill_rechecks_the_ip_cooldown_without_another_pool_lookup() {
+    const IP: &str = "192.0.2.23";
+    let (runtime, dials) = probe_outbound(true).await;
+    let pool = Arc::new(WsPool::with_runtime(1, Duration::from_secs(60), runtime));
+    assert!(pool.get(2, false, IP, true, true).await.is_none());
+    // Пополнение поставлено в очередь в этой теме. Другой контроллер домена, использующий этот
+    // адрес, может сообщить о тайм-ауте, прежде чем задача получит возможность начать набор номера.
+    IP_FAIL.set(IP.to_string(), Duration::from_secs(60));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&pool) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("refill did not finish");
+    IP_FAIL.clear(IP);
+    assert_eq!(dials.load(Ordering::SeqCst), 0);
+}
+
 async fn probe_finished(ip: &str) -> bool {
     for _ in 0..60 {
         if !IP_PROBES.lock().unwrap().contains(ip) {
@@ -626,19 +704,19 @@ async fn probe_finished(ip: &str) -> bool {
 
 #[tokio::test]
 async fn a_cooled_dc_ip_stays_cooled_while_the_probe_finds_it_dark() {
-    // #148: the cooldown used to simply run out, and the next client dialled
-    // the address on the full connect timeout.  The entry now outlives the
-    // window until the probe has its answer, and a probe that times out again
-    // re-arms it.
+    // #148: раньше время восстановления просто заканчивалось, и следующий клиент набирал адрес по
+    // полному таймауту соединения. Запись теперь переживает окно до тех пор, пока зонд не получит
+    // ответ, а зонд, время которого истекло, снова повторно активирует его.
     const IP: &str = "192.0.2.20";
     let (runtime, dials) = probe_outbound(false).await;
     let cooldown = Duration::from_millis(200);
 
     probe(&runtime, IP, cooldown).arm();
-    // A second timeout while the first probe waits must not start another.
+    // Второй тайм-аут, пока ожидает первый зонд, не должен начинать другой.
     probe(&runtime, IP, cooldown).arm();
 
-    // Mid-probe: past the bare cooldown, before the 500 ms connect gives up.
+    // Середина исследования: после минимального времени восстановления, прежде чем соединение за
+    // 500 мс прервется.
     tokio::time::sleep(Duration::from_millis(450)).await;
     assert!(
         IP_FAIL.active(IP),
@@ -646,19 +724,19 @@ async fn a_cooled_dc_ip_stays_cooled_while_the_probe_finds_it_dark() {
     );
     assert_eq!(dials.load(Ordering::SeqCst), 1, "one probe per address");
 
-    // The probe gave up at ~700 ms and re-armed the entry.
+    // Зонд сдался примерно через 700 мс и снова поставил вход на охрану.
     tokio::time::sleep(Duration::from_millis(550)).await;
     assert!(IP_FAIL.active(IP), "a dark address came back by itself");
 
-    // A client's direct connect clearing the entry ends the probe.
+    // Прямое соединение клиента с очисткой записи завершает проверку.
     IP_FAIL.clear(IP);
     assert!(probe_finished(IP).await, "the probe outlived its entry");
 }
 
 #[tokio::test]
 async fn a_cooled_dc_ip_that_answers_the_probe_comes_back() {
-    // Any answer clears it, exactly as in `direct_ws`: only a connect that ran
-    // out the clock says the address itself is gone.
+    // Любой ответ очищает его, точно так же, как в `direct_ws`: только коннект, у которого
+    // кончились часы, говорит, что самого адреса нет.
     const IP: &str = "192.0.2.21";
     let (runtime, dials) = probe_outbound(true).await;
 
@@ -674,8 +752,8 @@ async fn a_cooled_dc_ip_that_answers_the_probe_comes_back() {
 
 #[tokio::test]
 async fn a_zero_ip_fail_cooldown_starts_no_probe() {
-    // `--ip-fail-cooldown 0` turns the skipping off.  Holding the entry for a
-    // probe's grace period would quietly turn it back on.
+    // `--ip-fail-cooldown 0` отключает пропуск. Удерживание записи в течение льготного периода
+    // зонда автоматически включит его снова.
     const IP: &str = "192.0.2.22";
     let (runtime, dials) = probe_outbound(false).await;
 
@@ -687,14 +765,14 @@ async fn a_zero_ip_fail_cooldown_starts_no_probe() {
     assert_eq!(dials.load(Ordering::SeqCst), 0);
 }
 
-// ─── Pool spares under `--cf-balance` ────────────────────────────────────────
+// ─── Запасные части для пула под `--cf-balance` ──────────────────────────────────────
 
 #[test]
 fn a_balanced_cf_proxy_spare_is_dialled_at_the_kws_record() {
-    // #161: with `--cf-balance` the spare's domain comes from the rotation,
-    // which holds bare zones.  The pool dials it as-is, so every balanced
-    // spare went to the zone apex — no record there, a 530 from Cloudflare,
-    // and half of the `/apiws` requests in the reporter's analytics failing.
+    // #161: с `--cf-balance` запасной домен получается из ротации, которая удерживает пустые зоны.
+    // Пул набирает его как есть, поэтому каждый сбалансированный резерв отправляется в вершину зоны
+    // — там нет записи, 530 от Cloudflare, и половина запросов `/apiws` в аналитике репортера
+    // терпят неудачу.
     let config = ladder_config(&[
         "--cf-domain",
         "a.example",
@@ -726,7 +804,7 @@ fn a_balanced_cf_proxy_spare_is_dialled_at_the_kws_record() {
         .collect();
     assert_eq!(picks, ["kws203.a.example", "kws203.b.example"]);
 
-    // A Worker is dialled at its own name; there is no record to expand.
+    // Рабочий набирается под своим именем; нет записей для расширения.
     let workers = vec!["w.example".to_string()];
     let worker = route.cf_target(
         CfTier::Worker,
@@ -757,4 +835,244 @@ fn an_unbalanced_cf_proxy_spare_keeps_the_record_that_answered() {
         &AtomicUsize::new(0),
     );
     assert_eq!(target.domain, "kws2.b.example");
+}
+
+// ─── Переоткрытие Worker-туннеля ─────────────────────────────────────────────
+
+#[derive(Debug)]
+struct TestReconnectRouter {
+    streams: StdMutex<std::collections::VecDeque<TgWsStream>>,
+}
+
+impl crate::router::RouterPolicy for TestReconnectRouter {
+    fn interception_ip(&self) -> Option<std::net::IpAddr> {
+        None
+    }
+
+    fn original_destination(&self, _: &TcpStream) -> Option<SocketAddr> {
+        None
+    }
+
+    fn intercepted_route(
+        &self,
+        _: SocketAddr,
+        _: &mut [u8; 64],
+    ) -> Option<crate::router::InterceptedRoute> {
+        None
+    }
+
+    fn dc_destination(&self, _: u32, _: bool) -> Option<SocketAddr> {
+        None
+    }
+
+    fn select_upstream(
+        &self,
+        _: RouteRequest,
+    ) -> futures_util::future::BoxFuture<'_, Option<RouterUpstream>> {
+        Box::pin(async { None })
+    }
+
+    fn reconnect_ws(
+        &self,
+        _: RouteRequest,
+    ) -> futures_util::future::BoxFuture<'_, Option<TgWsStream>> {
+        Box::pin(async move { self.streams.lock().unwrap().pop_front() })
+    }
+}
+
+struct TestObserver;
+
+impl WsObserver for TestObserver {
+    fn start(&self, _: ProtoTag, _: Option<AesCtr256>) {}
+    fn upload(&self, _: usize) {}
+    fn download(&self, _: &[u8]) {}
+    fn client_write_resumed(&self) {}
+    fn finished(&self, _: BridgeEnd) {}
+    fn wait_for_stall(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn intermediate_packet(payload_len: usize, fill: u8) -> Vec<u8> {
+    let mut packet = (payload_len as u32).to_le_bytes().to_vec();
+    packet.resize(4 + payload_len, fill);
+    packet
+}
+
+async fn accept_worker_ws(
+    listener: &tokio::net::TcpListener,
+) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+    let (tcp, _) = listener.accept().await.unwrap();
+    tokio_tungstenite::accept_async(tcp).await.unwrap()
+}
+
+async fn connect_worker_ws(addr: SocketAddr) -> TgWsStream {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (ws, _) = tokio_tungstenite::client_async(
+        "ws://127.0.0.1/apiws",
+        tokio_tungstenite::MaybeTlsStream::Plain(crate::tls_split::SplitTcpStream::new(
+            tcp,
+            crate::tls_split::TlsSplitMode::Off,
+        )),
+    )
+    .await
+    .unwrap();
+    ws
+}
+
+async fn read_worker_binary(ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>) -> Vec<u8> {
+    loop {
+        match ws.next().await.unwrap().unwrap() {
+            Message::Binary(data) => return data.to_vec(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("неожиданное сообщение Worker: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_tunnel_reopens_at_mtproto_packet_boundary() {
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let clients = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let clients_addr = clients.local_addr().unwrap();
+
+    // Клиентская сторона: обычный TCP и обфускация obfuscated2 без секрета.
+    let client_init = generate_relay_init(ProtoTag::Intermediate, 2);
+    let (mut client_out, mut client_in) = build_raw_ciphers(&client_init);
+    let (bridge_dec, bridge_enc) = build_raw_ciphers(&client_init);
+    let client = TcpStream::connect(clients_addr).await.unwrap();
+    let (server_tcp, peer) = clients.accept().await.unwrap();
+    let (reader, writer) = server_tcp.into_split();
+
+    // A и B вместе превышают порог 16 байт, C остаётся на границе пакета
+    // и должен быть доставлен уже после переоткрытия.
+    let packet_a = intermediate_packet(6, 0xa1);
+    let packet_b = intermediate_packet(6, 0xb2);
+    let packet_c = intermediate_packet(6, 0xc3);
+    let packet_d = intermediate_packet(6, 0xd4);
+    let packet_u1 = intermediate_packet(6, 0x11);
+    let expected_response: Vec<u8> = [
+        packet_a.as_slice(),
+        packet_b.as_slice(),
+        packet_c.as_slice(),
+        packet_d.as_slice(),
+    ]
+    .concat();
+    let expected_u1 = packet_u1.clone();
+
+    let server = tokio::spawn(async move {
+        let mut worker1 = accept_worker_ws(&upstream).await;
+        // Второе соединение принимаем сразу: тест открывает оба WebSocket до
+        // запуска моста, а рукопожатие требует работающего accept на сервере.
+        let mut worker2 = accept_worker_ws(&upstream).await;
+        let init1 = read_worker_binary(&mut worker1).await;
+        assert_eq!(init1.len(), HANDSHAKE_LEN);
+        let (mut worker1_dec, mut worker1_enc) = build_raw_ciphers(&init1[..].try_into().unwrap());
+        let uploaded = read_worker_binary(&mut worker1).await;
+        let mut uploaded_plain = uploaded;
+        worker1_dec.apply_keystream(&mut uploaded_plain);
+        assert_eq!(uploaded_plain, expected_u1);
+
+        let mut response = [
+            packet_a.as_slice(),
+            packet_b.as_slice(),
+            packet_c.as_slice(),
+        ]
+        .concat();
+        worker1_enc.apply_keystream(&mut response);
+        worker1
+            .send(Message::Binary(response.into()))
+            .await
+            .unwrap();
+        // Держим первое соединение открытым, пока мост не переоткроет туннель.
+        while let Some(Ok(message)) = worker1.next().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+
+        let init2 = read_worker_binary(&mut worker2).await;
+        assert_eq!(init2.len(), HANDSHAKE_LEN);
+        assert_ne!(
+            init1, init2,
+            "новое соединение должно иметь новый relay init"
+        );
+        let (_worker2_dec, mut worker2_enc) = build_raw_ciphers(&init2[..].try_into().unwrap());
+        let mut response = packet_d.clone();
+        worker2_enc.apply_keystream(&mut response);
+        worker2
+            .send(Message::Binary(response.into()))
+            .await
+            .unwrap();
+        // Не закрываем соединение, пока тест не прочитает ответ.
+        std::future::pending::<()>().await;
+    });
+
+    let ws1 = connect_worker_ws(upstream_addr).await;
+    let ws2 = connect_worker_ws(upstream_addr).await;
+
+    let router = Arc::new(TestReconnectRouter {
+        streams: StdMutex::new(std::collections::VecDeque::from([ws2])),
+    });
+    let bridge = tokio::spawn(bridge_reconnecting_tunnel(ReconnectingTunnelParams {
+        label: peer,
+        reader: ClientReader::new(reader, None),
+        writer: ClientWriter::new(writer, false),
+        router,
+        request: RouteRequest {
+            peer,
+            destination: upstream_addr,
+            dc: 2,
+            media: false,
+            intercepted: false,
+            worker_port: WorkerPort::Standard,
+        },
+        clt_dec: bridge_dec,
+        clt_enc: bridge_enc,
+        proto: ProtoTag::Intermediate,
+        dc: 2,
+        dc_idx: 2,
+        is_media: false,
+        chunk_bytes: 16,
+        ws: ws1,
+        observer: Arc::new(TestObserver),
+    }));
+
+    let (mut client_read, mut client_write) = client.into_split();
+    let mut encrypted_u1 = packet_u1.clone();
+    client_out.apply_keystream(&mut encrypted_u1);
+    client_write.write_all(&encrypted_u1).await.unwrap();
+
+    let mut received = vec![0u8; expected_response.len()];
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client_read.read_exact(&mut received),
+    )
+    .await
+    .expect("туннель не переоткрылся и не доставил все пакеты")
+    .unwrap();
+    client_in.apply_keystream(&mut received);
+    assert_eq!(received, expected_response);
+
+    drop(client_write);
+    bridge.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn tunnel_packet_tracker_finds_boundaries_across_fragments() {
+    let mut tracker = TunnelPacketTracker::new(ProtoTag::Intermediate);
+    let p1 = intermediate_packet(4, 1);
+    let p2 = intermediate_packet(5, 2);
+    let joined = [&p1[..2], &p1[2..], &p2[..3], &p2[3..]].concat();
+    assert_eq!(tracker.scan_to_boundary(&joined, 0), Some(p1.len()));
+    assert!(tracker.at_boundary());
+    // Граница после p2 находится за пределами первого пакета.
+    assert_eq!(
+        tracker.scan_to_boundary(&joined[p1.len()..], 0),
+        Some(p2.len())
+    );
+    assert!(tracker.at_boundary());
+    assert_eq!(tracker.scan_all(&p1), (p1.len(), 1));
 }

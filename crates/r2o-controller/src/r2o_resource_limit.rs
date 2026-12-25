@@ -2521,7 +2521,7 @@ mod tests {
             total_kb: 512_000,
         });
         let sample = |scale: u64, cores: &[&str]| R2oResourceReading {
-            // Host has one saturated CPU and one idle CPU.
+            // Хост имеет один насыщенный CPU и один простаивающий CPU.
             cpu: Some(cpu_counts(100 * scale, 200 * scale)),
             cpu_cores: cores
                 .iter()
@@ -3340,8 +3340,8 @@ mod tests {
         let slots = fields[1].parse::<usize>().unwrap();
         let other_active = fields[2].parse::<usize>().unwrap();
         let gate = R2oMeasurementGate::new(slots);
-        // This fixture checks the donor's TCP/QUIC turn policy at a fixed
-        // capacity; live host memory pressure is covered by separate AIMD tests.
+        // Этот прибор проверяет политику поворота TCP/QUIC донора с фиксированной мощностью;
+        // Нехватка памяти живого хоста рассматривается отдельными тестами AIMD.
         gate.shared.state.lock().unwrap().last_sample =
             Some(Instant::now() + Duration::from_secs(60));
         let mut quic = gate.r2o_try_acquire().unwrap();
@@ -3404,7 +3404,8 @@ mod tests {
                 break;
             }
             if second_started_rx.try_recv().is_ok() {
-                // The QUIC send can occur between the two channel reads above.
+                // Отправка QUIC может происходить между двумя операциями чтения каналов, описанными
+                // выше.
                 quic_resumed_first = quic_rx.try_recv().is_ok();
                 second_started_first = !quic_resumed_first;
                 break;

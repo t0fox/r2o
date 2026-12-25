@@ -64,8 +64,8 @@ fn read_listing(version: u8, table: &str) -> Result<Output> {
         .get_or_init(|| command(binary, &["--version"], None).is_ok_and(|s| supports_wait(&s)));
     let args = ["-w", "-t", table, "-S"];
     let args = &args[usize::from(!wait)..];
-    // Entware 1.4.21 polls the xtables lock at one-second intervals. NDM can
-    // still be holding it when the ordinary two-second command deadline fires.
+    // Entware 1.4.21 опрашивает блокировку xtables с интервалом в одну секунду. NDM все еще может
+    // удерживать его, когда сработает обычный двухсекундный срок выполнения команды.
     if wait && Kind::detect() == Kind::Keenetic {
         invoke_before(binary, args, None, Instant::now() + Duration::from_secs(5))
     } else {
@@ -243,9 +243,9 @@ impl Rules {
     }
 }
 
-// D2K user_rules_save/user_rules_restore. An absent chain was lost during a
-// rebuild, while a readable chain is authoritative even if its owner removed
-// every exception. Keep the snapshots independent across chains and families.
+// D2K user_rules_save/user_rules_restore. Отсутствующая цепочка была потеряна во время перестройки,
+// а читаемая цепочка является авторитетной, даже если ее владелец удалил все исключения. Сохраняйте
+// снимки независимыми между цепочками и семействами.
 fn owner_rules(
     platform: &Platform,
     version: u8,
@@ -444,8 +444,8 @@ fn mangle(
     let early = format!("0:{}", platform.early);
     let voice = format!("{}:{}", platform.voice_window.0, platform.voice_window.1);
     let late = format!("{}:", u32::from(platform.early) + 1);
-    // HTTP keepalive/portal inspected for the first late packets only; a
-    // download body after them must not consume the single NFQUEUE thread.
+    // HTTP Keepalive/портал проверяется только на наличие первых поздних пакетов; тело загрузки
+    // после них не должно использовать один поток NFQUEUE.
     let late_http = format!(
         "{}:{}",
         u32::from(platform.early) + 1,
@@ -596,7 +596,7 @@ fn mangle(
         }
         rules.push(chain, capture("udp", &platform.voice, &voice, ""));
         if matches.late_stun {
-            // Beyond the initial window only queue control signatures.
+            // За пределами начального окна только очередь контрольных подписей.
             let cookie = if version == 4 {
                 "0>>22&0x3C@12=0x2112A442"
             } else {
@@ -919,7 +919,7 @@ pub(super) fn forget(endpoint: Endpoint) -> Result<()> {
 fn nat(platform: &Platform, before: &Rules, listing: &str) -> Rules {
     let mut rules = Rules::default();
     let index = if platform.kind == Kind::Keenetic {
-        // NDM's existing source-specific SNAT rules take precedence.
+        // Существующие правила SNAT, специфичные для источника NDM, имеют приоритет.
         listing
             .lines()
             .filter(|line| line.starts_with("-A POSTROUTING "))
@@ -1238,8 +1238,8 @@ fn diagnostic_counters_count_owned_hooks_and_queue_rules() {
     );
 }
 
-// Retry a complete reconciliation against a fresh listing, never the same
-// --noflush script. NDM may have changed the table while it owned the lock.
+// Повторите попытку полной сверки с новым листингом, а не с тем же сценарием --noflush. NDM мог
+// изменить таблицу, пока ему принадлежала блокировка.
 fn xtables_busy(err: &io::Error) -> bool {
     let message = err.to_string();
     message.contains("tables")

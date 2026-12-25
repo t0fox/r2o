@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run as root on Linux with iproute2, nftables, Python 3 and OpenSSL.
+# Запускайте от root в Linux с iproute2, nftables, Python 3 и OpenSSL.
 set -euo pipefail
 
 binary="$(realpath "${1:?pass the path to the Linux tg-ws-proxy binary}")"
@@ -57,7 +57,7 @@ ip -n "$client" -6 route add 2001:67c:4e8:f002::a via fd42:1::1
 ip -n "$server" -6 route add fd42:1::/64 via fd42:2::1
 ip netns exec "$router" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 
-# Tailscale's lookup can otherwise take a marked Telegram packet out to WAN.
+# Иначе поиск Tailscale может отправить помеченный пакет Telegram наружу, в WAN.
 ip -n "$router" -4 route add 149.154.167.51/32 via 198.18.0.2 table 52
 ip -n "$router" -6 route add 2001:67c:4e8:f002::a/128 via fd42:2::2 table 52
 for family in -4 -6; do ip -n "$router" "$family" rule add priority 5270 lookup 52; done
@@ -81,7 +81,7 @@ NFT
 
 inbound_flags=(--transparent)
 run_proxy() {
-    # shellcheck disable=SC2016 # The inner shell expands its own arguments.
+    # shellcheck disable=SC2016 # Внутренняя оболочка сама разворачивает свои аргументы.
     exec ip netns exec "$router" unshare -m sh -c '
         set -e
         mount --make-rprivate /
@@ -96,7 +96,7 @@ run_proxy() {
 
 start_proxy() {
     run_proxy "$@" >"$work/proxy.log" 2>&1 &
-    # Signal the Rust process, not the shell process running the wrapper.
+    # Сигнал процессу Rust, а не процессу оболочки, запускающему обёртку.
     proxy_pid=$!
     for _ in {1..100}; do
         if [[ -s "$work/state/transparent.json" ]]; then
@@ -125,12 +125,13 @@ PY
 
 empty_rules() {
     local family
-    if ip netns exec "$router" nft list tables | grep -q tg_ws_proxy_rs; then
+    # Вычитывайте эти каналы. Ранний выход grep может дать ip SIGPIPE при pipefail.
+    if ip netns exec "$router" nft list tables | grep tg_ws_proxy_rs >/dev/null; then
         return 1
     fi
     for family in -4 -6; do
-        if ip -n "$router" "$family" rule show | grep -Eq '^727:|10443' ||
-            ip -n "$router" "$family" route show table all | grep -q 10443; then
+        if ip -n "$router" "$family" rule show | grep -E '^727:|10443' >/dev/null ||
+            ip -n "$router" "$family" route show table all | grep 10443 >/dev/null; then
             return 1
         fi
     done
@@ -143,7 +144,7 @@ route_via() {
         python3 -c 'import json, sys; route = json.load(sys.stdin)[0]; assert route["dev"] == sys.argv[1], route' "$device"
 }
 
-# Leave the on-disk journal and policy objects an interrupted 2.8.0 would leave.
+# Оставьте на диске журнал и объекты политики, как после прерывания 2.8.0.
 ip netns exec "$router" nft 'create table inet tg_ws_proxy_rs { comment "tg-ws-proxy-rs 1122334455667788"; }'
 for family in -4 -6; do
     ip -n "$router" "$family" route add local default dev lo table 10443 proto 242
@@ -243,6 +244,37 @@ start_proxy --pinned-upstream cfworker "${worker_flags[@]}" --socks-dc 2:203.0.1
 exchange 149.154.167.51 work || { cat "$work/"*.log >&2; exit 1; }
 exchange 95.161.76.100 work
 exchange 203.0.113.42 work
+
+# Смоделируйте выбор WAN до TPROXY. Метки пакета и соединения могут различаться.
+ip netns exec "$router" nft -f - <<'NFT'
+table inet wan_select {
+    chain select_wan {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname "lan" ip daddr 149.154.167.51 meta mark set 0x100 ct mark set ct mark | 0x40000100
+        iifname "lan" ip daddr 95.161.76.100 meta mark set 0x40000100
+        iifname "lan" ip daddr 203.0.113.42 meta mark set 0x80000100
+        iifname "lan" ip6 daddr 2001:67c:4e8:f002::a meta mark set 0x200
+    }
+    chain check_marks {
+        type filter hook prerouting priority -89; policy accept;
+        iifname "lan" ip daddr 149.154.167.51 meta mark 0x01000000 ct mark != 0x41000100 drop
+    }
+}
+NFT
+exchange 149.154.167.51 orig
+kill -TERM "$proxy_pid"
+wait "$proxy_pid"
+proxy_pid=
+empty_rules
+
+TG_TRANSPARENT_ALLOW_MARK=0x100,0x200,0x40000100 start_proxy \
+    --pinned-upstream cfworker "${worker_flags[@]}" --socks-dc 2:203.0.113.42
+exchange 149.154.167.51 work
+exchange 95.161.76.100 work
+exchange 2001:67c:4e8:f002::a work
+exchange 203.0.113.42 orig
+ip netns exec "$router" nft delete table inet wan_select
+exchange 149.154.167.51 work
 ip netns exec "$router" nft flush ruleset
 exchange 149.154.167.51 orig
 kill -TERM "$proxy_pid"
@@ -266,7 +298,7 @@ inbound_flags=(--transparent-port 1444)
 start_proxy --host 127.0.0.1 --port 49152 --secret "$secret" \
     --listen-faketls-domain "$hostname" --pinned-upstream tcp
 inbound_flags=(--transparent)
-# Keep an intercepted connection open while the authenticated FakeTLS check runs.
+# Держите перехваченное соединение открытым, пока выполняется проверка FakeTLS.
 ip netns exec "$client" python3 - "$work" <<'PYCLIENT' &
 import pathlib, socket, sys, time
 work = pathlib.Path(sys.argv[1])
@@ -295,13 +327,21 @@ wait "$proxy_pid"
 proxy_pid=
 empty_rules
 
+if (run_proxy --transparent-mark 0x100 --transparent-allow-mark 0x40000100 --pinned-upstream tcp) \
+    >"$work/overlap.log" 2>&1; then
+    echo "Expected overlapping packet and interception marks to prevent startup" >&2
+    exit 1
+fi
+grep -q -- '--transparent-allow-mark must leave the transparent bit' "$work/overlap.log"
+empty_rules
+
 ip -n "$router" rule add priority 727 lookup main
 if (run_proxy --pinned-upstream tcp) >"$work/collision.log" 2>&1; then
     echo "Expected collision to prevent startup" >&2
     exit 1
 fi
-grep -q 'conflicts with an existing' "$work/collision.log"
-ip -n "$router" rule show | grep -q '727:.*lookup main'
+grep -q 'transparent mode failed: .*conflicts with an existing' "$work/collision.log"
+ip -n "$router" rule show | grep '727:.*lookup main' >/dev/null
 ip -n "$router" rule del priority 727 lookup main
 empty_rules
 
@@ -316,7 +356,7 @@ exchange 149.154.167.51 work || { cat "$work/"*.log >&2; exit 1; }
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"
 proxy_pid=
-ip -n "$router" rule show | grep -q '^2000:.*fwmark 0x1000000/0xff000000'
+ip -n "$router" rule show | grep '^2000:.*fwmark 0x1000000/0xff000000' >/dev/null
 ip -n "$router" rule del priority 2000 fwmark 0x01000000/0xff000000 lookup main
 empty_rules
 
@@ -349,8 +389,8 @@ fi
 grep -q 'fixture failure after policy routing' "$work/rollback.log"
 empty_rules
 
-# Both instances finish their preflight before either applies, while their
-# state directories and listening ports are independent.
+# Оба экземпляра завершают предварительную проверку до применения любого из них, а их
+# каталоги состояния и порты прослушивания независимы.
 mkdir "$work/gates"
 for slot in 1 2; do
     mkdir -m 700 "$work/race-$slot"
@@ -388,7 +428,7 @@ wait "${racers[winner]}"
 racers=()
 empty_rules
 for family in -4 -6; do
-    ip -n "$router" "$family" rule show | grep -q '^5270:.*lookup 52'
+    ip -n "$router" "$family" rule show | grep '^5270:.*lookup 52' >/dev/null
 done
 
-printf 'PASS: transparent IPv4/IPv6, scoped routes and DNS bypass, 2.8.0 recovery, TCP health and replay, pins and FakeTLS checks, mark changes, crash and flush recovery, concurrent startup, collision and rollback\n'
+printf 'PASS: transparent IPv4/IPv6, scoped routes and DNS bypass, 2.8.0 recovery, TCP health and replay, pins and FakeTLS checks, WAN marks, mark changes, crash and flush recovery, concurrent startup, collision and rollback\n'

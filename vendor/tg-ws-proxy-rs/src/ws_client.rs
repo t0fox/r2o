@@ -1,20 +1,19 @@
-//! WebSocket client for Telegram DC connections.
+//! Клиент WebSocket для подключений Telegram DC.
 //!
-//! Telegram exposes WebSocket endpoints at `wss://kwsN.web.telegram.org/apiws`
-//! (where N is the DC id).  The proxy connects TCP to the configured **IP**
-//! while using the **domain** as the TLS SNI / HTTP Host, matching the Python
-//! reference implementation.
+//! Telegram предоставляет конечные точки WebSocket по адресу `wss://kwsN.web.telegram.org/apiws`
+//! (где N — идентификатор контроллера домена). Прокси-сервер подключает TCP к настроенному
+//! **IP-адресу**, используя **домен** в качестве хоста TLS SNI / HTTP, что соответствует эталонной
+//! реализации Python.
 //!
-//! DC numbers that don't have dedicated WebSocket hostnames (e.g. DC 203, the
-//! test DC) are remapped to their canonical counterpart via
-//! `config::websocket_dc()` before the domain is constructed, so the TLS
-//! certificate presented by Telegram's servers remains valid.
+//! Номера контроллеров домена, у которых нет выделенных имен хостов WebSocket (например, DC 203,
+//! тестовый контроллер домена), переназначаются на их канонический аналог через
+//! `config::websocket_dc()` до создания домена, поэтому сертификат TLS, представленный серверами
+//! Telegram, остается действительным.
 //!
-//! TLS certificate verification is controlled by `Config::skip_tls_verify`.
-//! When disabled (default), verification uses the bundled WebPKI root store.
-//! When enabled (via `--danger-accept-invalid-certs`), a no-op verifier is
-//! used — matching the Python reference implementation which always passes
-//! `verify_mode = CERT_NONE`.
+//! Проверка сертификата TLS контролируется `Config::skip_tls_verify`. Если отключено (по
+//! умолчанию), проверка использует встроенное корневое хранилище WebPKI. При включении (через
+//! `--danger-accept-invalid-certs`) используется бездействующий верификатор, соответствующий
+//! эталонной реализации Python, которая всегда проходит проверку `verify_mode = CERT_NONE`.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -26,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::websocket_dc;
 use crate::outbound::OutboundConnector;
+use crate::tls_split::{SplitTcpStream, TlsSplitMode};
 
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -44,21 +44,21 @@ use tungstenite::Error as WsError;
 use tungstenite::Message;
 use tungstenite::protocol::WebSocketConfig;
 
-/// A live WebSocket connection to a Telegram DC.
-pub type TgWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// Живое соединение WebSocket с Telegram DC.
+pub type TgWsStream = WebSocketStream<MaybeTlsStream<SplitTcpStream>>;
 
-/// Suffix that marks a media DC in log lines (`DC2` vs `DC2m`).
+/// Суффикс, который отмечает медиа-DC в строках журнала (`DC2` или `DC2m`).
 ///
-/// Every DC is logged together with its media flag, so this keeps the format
-/// arguments readable at the ~30 call sites across the proxy.
+/// Каждый контроллер домена регистрируется вместе со своим медиа-флагом, поэтому аргументы формата
+/// остаются читаемыми примерно на 30 сайтах вызовов через прокси.
 pub(crate) fn media_tag(is_media: bool) -> &'static str {
     if is_media { "m" } else { "" }
 }
 
-// ─── Preferred Cloudflare edge IPs (--cf-ip) ─────────────────────────────────
+// ─── Предпочитаемые IP-адреса Cloudflare Edge (--cf-ip) ────────────────────────────────
 
-/// Round-robin counter for `--cf-ip`, shared by every dial site so the load
-/// spreads across the preferred edges instead of hammering the first one.
+/// Счетчик циклического перебора для `--cf-ip`, общий для всех узлов набора, поэтому нагрузка
+/// распределяется по предпочтительным краям, а не забивает первый.
 static CF_IP_ROTATION: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) struct CooldownMap<K> {
@@ -106,7 +106,8 @@ impl<K: Eq + Hash> CooldownMap<K> {
 static CF_EDGE_TLS_FAIL: CooldownMap<IpAddr> = CooldownMap::new();
 static CF_EDGE_PLAINTEXT_FAIL: CooldownMap<IpAddr> = CooldownMap::new();
 
-/// Cloudflare-specific dial settings shared by proxy, Worker, and pool paths.
+/// Настройки набора номера, специфичные для Cloudflare, общие для путей прокси-сервера, рабочего
+/// процесса и пула.
 #[derive(Clone, Copy)]
 pub struct CfDialOpts<'a> {
     pub cf_ips: &'a [IpAddr],
@@ -122,9 +123,8 @@ impl CfDialOpts<'_> {
     };
 }
 
-/// Starting index for one logical Cloudflare connection. Every configured IP
-/// is still tried before failure; rotating only spreads which one gets first
-/// chance.
+/// Начальный индекс для одного логического соединения Cloudflare. Каждый настроенный IP-адрес
+/// по-прежнему проверяется перед сбоем; вращаются только те спреды, которые получают первый шанс.
 pub(crate) fn cf_ip_start(ips: &[IpAddr]) -> usize {
     if ips.len() <= 1 {
         return 0;
@@ -159,15 +159,14 @@ where
         .collect()
 }
 
-/// WebSocket domains for a given DC.
+/// Домены WebSocket для данного DC.
 ///
-/// Telegram provides two hostnames per DC; trying both increases resilience.
-/// Media DCs prefer the `kwsN-1` variant first.
+/// Telegram предоставляет два имени хоста для каждого DC; попытка обоих повышает устойчивость.
+/// Медиа-DC в первую очередь предпочитают вариант `kwsN-1`.
 ///
-/// Non-standard DC numbers (e.g. DC 203, the test/alternate DC) are remapped
-/// to their canonical WebSocket DC via `config::websocket_dc()` so that TLS
-/// certificate validation succeeds — Telegram's wildcard cert only covers the
-/// real DC numbers (1-5).
+/// Нестандартные номера DC (например, DC 203, тестовый/альтернативный DC) переназначаются на их
+/// канонический DC WebSocket через `config::websocket_dc()`, чтобы проверка сертификата TLS прошла
+/// успешно — сертификат подстановочного знака Telegram охватывает только реальные номера DC (1-5).
 pub fn ws_domains(dc: u32, is_media: bool) -> Vec<String> {
     let effective_dc = websocket_dc(dc);
 
@@ -178,8 +177,8 @@ pub fn ws_domains(dc: u32, is_media: bool) -> Vec<String> {
     )
 }
 
-/// Order a `kws{N}` / `kws{N}-1` record pair by preference: media DCs prefer
-/// the `-1` variant, everything else prefers the base record.
+/// Заказывайте пару записей `kws{N}`/`kws{N}-1` по предпочтениям: медиа-DC предпочитают вариант
+/// `-1`, все остальные предпочитают базовую запись.
 fn ordered_records(base: String, dash_one: String, is_media: bool) -> Vec<String> {
     if is_media {
         vec![dash_one, base]
@@ -188,30 +187,28 @@ fn ordered_records(base: String, dash_one: String, is_media: bool) -> Vec<String
     }
 }
 
-/// Outcome of a WebSocket connection attempt.
+/// Результат попытки подключения WebSocket.
 #[derive(Debug)]
-// Keep the successful stream unboxed to preserve the public API.
+// Оставьте успешный поток распакованным, чтобы сохранить общедоступный API.
 #[allow(clippy::large_enum_variant)]
 pub enum WsConnectResult {
-    /// Successful WebSocket upgrade.
+    /// Успешное обновление WebSocket.
     Connected(TgWsStream),
-    /// The server returned a redirect (301/302/303/307/308).
-    /// Telegram sometimes does this when WS is unavailable — the caller
-    /// should fall back to direct TCP.
+    /// Сервер вернул перенаправление (301/302/303/307/308). Telegram иногда делает это, когда WS
+    /// недоступен — вызывающему абоненту следует вернуться к прямому TCP.
     Redirect(u16),
-    /// Any other non-101 status code or transport error.
+    /// Любой другой код состояния, отличный от 101, или ошибка транспорта.
     Failed(String),
-    /// The TCP connect ran out the clock: nothing at `ip:443` answered.
+    /// Время соединения TCP истекло: на `ip:443` ничего не ответило.
     ///
-    /// Distinct from [`Self::TimedOut`] because the two call for opposite
-    /// responses. Nothing answered here, so the address is treated as blocked
-    /// and skipped — swapping the SNI cannot conjure up a route to it.
+    /// Отличается от [`Self::TimedOut`], поскольку оба требуют противоположных ответов. Здесь нет
+    /// ответа, поэтому адрес считается заблокированным и пропущенным — замена SNI не   может
+    /// создать маршрут к нему.
     ConnectTimedOut(String),
-    /// The TLS handshake or WebSocket upgrade ran out the clock.
+    /// При рукопожатии TLS или обновлении WebSocket истекло время.
     ///
-    /// The address *did* answer and then the handshake stalled, which is what
-    /// SNI-based DPI looks like — so this is the one that triggers domain
-    /// fronting.
+    /// Адрес *отвечал*, а затем рукопожатие застопорилось, как выглядит DPI на базе SNI — так что
+    /// именно он запускает фронтинг домена.
     TimedOut,
 }
 
@@ -250,21 +247,20 @@ impl WsConnectResult {
     }
 }
 
-/// The outcome of walking one DC's WebSocket hostnames.
+/// Результат прохождения имен хостов WebSocket одного контроллера домена.
 ///
-/// The three flags are what the routing ladder backs off on, and they are
-/// deliberately not collapsed into one "it failed" bit: each points at a
-/// different fallback (fronting, skipping the address, plain TCP).
+/// Три флага — это то, от чего отказывается лестница маршрутизации, и они намеренно не сжимаются в
+/// один бит «не удалось»: каждый указывает на отдельный запасной вариант (выход вперед, пропуск
+/// адреса, простой TCP).
 pub struct WsAttempt {
     pub ws: Option<TgWsStream>,
-    /// Every hostname answered with a redirect — Telegram has taken the
-    /// WebSocket path away for this DC rather than the network blocking it.
+    /// Каждое имя хоста ответило перенаправлением — Telegram забрал путь WebSocket для этого DC, а
+    /// не сеть заблокировала его.
     pub all_redirects: bool,
-    /// A TLS/upgrade handshake stalled: the address answers, the handshake
-    /// does not finish.  The SNI-blocking signature that domain fronting is
-    /// for.
+    /// Подтверждение TLS/upgrade застопорилось: адрес отвечает, согласование не завершается.
+    /// Сигнатура, блокирующая SNI, для которой предназначен фронтинг домена.
     pub upgrade_timed_out: bool,
-    /// A TCP connect stalled: nothing at the address answered at all.
+    /// Соединение TCP застопорилось: по адресу вообще ничего не ответило.
     pub connect_timed_out: bool,
 }
 
@@ -279,10 +275,10 @@ impl WsAttempt {
     }
 }
 
-/// Try to establish a WebSocket connection to one Telegram DC domain.
+/// Попробуйте установить соединение WebSocket с одним доменом Telegram DC.
 ///
-/// Connects TCP to `ip:443`, performs TLS with `domain` as SNI, then does
-/// the WebSocket upgrade to `wss://{domain}/apiws`.
+/// Подключает TCP к `ip:443`, выполняет TLS с `domain` как SNI, затем выполняет обновление
+/// WebSocket до `wss://{domain}/apiws`.
 pub async fn connect_ws(
     ip: &str,
     domain: &str,
@@ -300,12 +296,11 @@ pub async fn connect_ws(
     .await
 }
 
-/// Same as [`connect_ws`], but routes the TCP connection through the supplied
-/// outbound connector.
+/// То же, что и [`connect_ws`], но маршрутизирует соединение TCP через прилагаемый исходящий
+/// разъем.
 ///
-/// `sni_override`, when set, presents that hostname as the TLS SNI instead of
-/// `domain` while still using `domain` as the HTTP `Host` — see
-/// [`connect_ws_with_path`] for why and how.
+/// `sni_override`, если он установлен, представляет это имя хоста как TLS SNI вместо `domain`, при
+/// этом по-прежнему используя `domain` как HTTP `Host` — почему и как см. [`connect_ws_with_path`].
 pub async fn connect_ws_with_outbound(
     ip: &str,
     domain: &str,
@@ -326,9 +321,9 @@ pub async fn connect_ws_with_outbound(
     .await
 }
 
-/// Same as [`connect_ws_with_outbound`], optionally using plaintext `ws://` on
-/// port 80. Only Cloudflare tiers should pass `disable_tls = true`; Telegram's
-/// direct WebSocket endpoint requires TLS.
+/// То же, что и [`connect_ws_with_outbound`], опционально с использованием открытого текста `ws://`
+/// на порту 80. Только уровни Cloudflare должны передавать `disable_tls = true`; Прямая конечная
+/// точка Telegram WebSocket требует TLS.
 pub async fn connect_ws_with_outbound_mode(
     ip: &str,
     domain: &str,
@@ -353,23 +348,21 @@ pub async fn connect_ws_with_outbound_mode(
     .outcome
 }
 
-/// Connect to the DC endpoint and perform the WebSocket upgrade to
+/// Подключитесь к конечной точке DC и выполните обновление WebSocket до
 /// `{ws|wss}://{domain}{path}`.
 ///
-/// Normally the TLS SNI is `domain` (matching the `Host` header). When
-/// `sni_override` is set, the TLS handshake instead presents that unrelated
-/// hostname as SNI — domain fronting — while the HTTP request still targets
-/// `domain` as `Host`. DPI that filters by SNI sees the fronted name; the
-/// actual (TLS-encrypted) request still reaches the real `domain` normally.
-/// Because the server's real certificate can never match a fronted SNI,
-/// certificate verification is unconditionally skipped in that case,
-/// regardless of `skip_tls_verify`.
+/// Обычно TLS SNI — это `domain` (соответствует заголовку `Host`). Когда установлен `sni_override`,
+/// рукопожатие TLS вместо этого представляет это несвязанное имя хоста как SNI — фронт домена — в
+/// то время как запрос HTTP по-прежнему нацелен на `domain` как `Host`. DPI, который фильтрует по
+/// SNI, видит имя на передней панели; фактический (зашифрованный TLS) запрос по-прежнему нормально
+/// достигает реального `domain`. Поскольку реальный сертификат сервера никогда не может
+/// соответствовать внешнему сертификату SNI, проверка сертификата в этом случае безоговорочно
+/// пропускается, независимо от `skip_tls_verify`.
 ///
-/// `disable_tls` (`--cf-disable-tls`) turns the whole TLS layer off: the TCP
-/// dial goes to port 80 and the upgrade request is built for plaintext
-/// `ws://`. Only the Cloudflare tiers ever pass it — Cloudflare's edge serves
-/// plaintext HTTP on 80 for proxied hostnames whose SSL mode does not force
-/// HTTPS.
+/// `disable_tls` (`--cf-disable-tls`) отключает весь уровень TLS: набор TCP переходит на порт 80, а
+/// запрос на обновление создается для открытого текста `ws://`. Только уровни Cloudflare когда-либо
+/// проходят его — край Cloudflare предоставляет открытый текст HTTP на 80 для проксируемых имен
+/// хостов, режим SSL которых не требует использования HTTPS.
 #[allow(clippy::too_many_arguments)]
 async fn connect_ws_with_path(
     ip: &str,
@@ -382,7 +375,7 @@ async fn connect_ws_with_path(
     sni_override: Option<&str>,
     disable_tls: bool,
 ) -> WsUpgrade {
-    // ── TCP connection to the configured IP ──────────────────────────────
+    // ── TCP подключение к настроенному IP ──────────────────────────────
     let port = if disable_tls { 80 } else { 443 };
     let tcp = match outbound.connect(ip, port, timeout).await {
         Ok(s) => s,
@@ -390,10 +383,10 @@ async fn connect_ws_with_path(
         Err(e) => return WsConnectResult::Failed(e.reason).into(),
     };
 
-    // Disable Nagle algorithm for lower latency.
+    // Отключите алгоритм Нэгла для уменьшения задержки.
     let _ = tcp.set_nodelay(true);
 
-    // ── Build WebSocket request with Telegram-required headers ───────────
+    // ── Создание запроса WebSocket с заголовками, необходимыми для Telegram ───────────
     let scheme = if disable_tls { "ws" } else { "wss" };
     let url = format!("{}://{}{}", scheme, domain, path);
     let mut request = match url.into_client_request() {
@@ -420,18 +413,24 @@ async fn connect_ws_with_path(
         );
     }
 
-    // ── TLS handshake + WebSocket upgrade ─────────────────────────────────
+    // ── Рукопожатие TLS + обновление WebSocket ───────────────────────────────
     let upgrade = async {
         if disable_tls {
-            // Plaintext ws:// — no TLS handshake at all, just the HTTP
-            // upgrade. Wrapping in MaybeTlsStream::Plain keeps the
-            // connection type identical for the bridge.
-            client_async_with_config(request, MaybeTlsStream::Plain(tcp), Some(ws_config())).await
+            // Plaintext ws:// — никакого рукопожатия TLS вообще, только обновление HTTP.
+            // Обертывание в MaybeTlsStream::Plain сохраняет тип соединения для моста идентичным.
+            client_async_with_config(
+                request,
+                MaybeTlsStream::Plain(SplitTcpStream::new(tcp, TlsSplitMode::Off)),
+                Some(ws_config()),
+            )
+            .await
         } else {
             tls_handshake_and_upgrade(tcp, request, skip_tls_verify, sni_override).await
         }
     };
-    let result = tokio::time::timeout(timeout, upgrade).await;
+    // Обновление TLS содержит гораздо больше информации о состоянии, чем ожидающий набор TCP.
+    // Держите его подальше от резервной лестницы, пока не появится сокет для обновления.
+    let result = tokio::time::timeout(timeout, Box::pin(upgrade)).await;
 
     match result {
         Ok(Ok((ws, response))) => {
@@ -446,9 +445,9 @@ async fn connect_ws_with_path(
             }
         }
         Ok(Err(e)) => {
-            // tungstenite returns `Error::Http(response)` when the server
-            // sends a non-101 HTTP response.  Extract the status code from
-            // the structured error rather than doing fragile string matching.
+            // tungstenite возвращает `Error::Http(response)`, когда сервер отправляет ответ HTTP,
+            // отличный от 101. Извлекайте код состояния из структурированной ошибки, а не
+            // выполняйте хрупкое сопоставление строк.
             if let WsError::Http(ref resp) = e {
                 let status = resp.status().as_u16();
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -473,12 +472,12 @@ async fn connect_ws_with_path(
     .into()
 }
 
-/// Connect to a Cloudflare hostname through the configured preferred edges.
+/// Подключитесь к имени хоста Cloudflare через настроенные предпочтительные ребра.
 ///
-/// With no preferred IPs, the hostname is dialled normally and DNS chooses
-/// Cloudflare's anycast edge. With `--cf-ip`, DNS is never used for the TCP
-/// destination: every configured address is attempted, starting at a rotating
-/// offset. `domain` remains the TLS SNI and HTTP `Host` on every attempt.
+/// При отсутствии предпочтительных IP-адресов имя хоста набирается обычным образом, и DNS выбирает
+/// границу произвольной рассылки Cloudflare. При использовании `--cf-ip` DNS никогда не
+/// используется для назначения TCP: используется каждый настроенный адрес, начиная с вращающегося
+/// смещения. `domain` остается TLS SNI и HTTP `Host` при каждой попытке.
 #[allow(clippy::too_many_arguments)]
 async fn connect_cf_with_path(
     domain: &str,
@@ -532,7 +531,7 @@ async fn connect_cf_with_path(
             opts.disable_tls,
         )
         .await;
-        // A Worker quota belongs to its hostname, including on preferred edges.
+        // Квота Worker принадлежит его имени хоста, в том числе на предпочтительных ребрах.
         if upgrade.retry_after.is_some() {
             cooldowns.clear(&ip);
             return upgrade;
@@ -570,12 +569,12 @@ async fn connect_cf_with_path(
         .into()
 }
 
-/// Perform the TLS handshake (with optional SNI override) and the WebSocket
-/// upgrade over an already-connected TCP stream.
+/// Выполните подтверждение связи TLS (с дополнительным переопределением SNI) и обновление WebSocket
+/// через уже подключенный поток TCP.
 ///
-/// Split out from `connect_ws_with_path` so it can be exercised in tests
-/// against a stream connected to an arbitrary local port — the public
-/// connect functions always dial `:443`, Telegram's real WS port.
+/// Отделиться от `connect_ws_with_path`, чтобы его можно было использовать в тестах с потоком,
+/// подключенным к произвольному локальному порту — функции общедоступного подключения всегда
+/// используют `:443`, настоящий WS-порт Telegram.
 #[expect(
     clippy::result_large_err,
     reason = "passes tokio-tungstenite's own result through; the caller matches on it at once"
@@ -590,16 +589,15 @@ where
     R: IntoClientRequest + Unpin,
 {
     if let Some(sni) = sni_override {
-        // Domain fronting: TLS SNI = `sni`, Host stays whatever `request`
-        // already carries. Manual TLS is required here because
-        // `client_async_tls_with_config` always derives the SNI from the
-        // request's own host, with no way to override it.
+        // Фронт домена: TLS SNI = `sni`, Хост остается тем, что уже несет `request`. Здесь
+        // требуется ручной TLS, поскольку `client_async_tls_with_config` всегда получает SNI от
+        // собственного хоста запроса, без возможности его переопределить.
         let server_name = ServerName::try_from(sni)
             .map_err(|_| WsError::Url(tungstenite::error::UrlError::NoHostName))?
             .to_owned();
         let tls_connector = tokio_rustls::TlsConnector::from(no_verify_rustls_config());
         let tls_stream = tls_connector
-            .connect(server_name, tcp)
+            .connect(server_name, SplitTcpStream::new(tcp, TlsSplitMode::Off))
             .await
             .map_err(WsError::Io)?;
         client_async_with_config(
@@ -610,37 +608,49 @@ where
         .await
     } else {
         let connector = build_tls_connector(skip_tls_verify);
-        client_async_tls_with_config(request, tcp, Some(ws_config()), Some(connector)).await
+        client_async_tls_with_config(
+            request,
+            SplitTcpStream::new(tcp, TlsSplitMode::Off),
+            Some(ws_config()),
+            Some(connector),
+        )
+        .await
     }
 }
 
-/// Ceiling for one incoming WebSocket frame and its reassembled message.
+/// Потолок для одного входящего кадра WebSocket и его пересобранного сообщения.
 ///
-/// Tungstenite otherwise permits 16 MiB frames and 64 MiB messages, while its
-/// input buffer retains the largest capacity reached by a connection. Telegram
-/// media parts are at most 1 MiB, so 4 MiB leaves protocol headroom without
-/// letting one unusual frame park tens of megabytes for the session lifetime.
+/// В противном случае Tungstenite допускает 16 кадров MiB и 64 сообщения MiB, в то время как его
+/// входной буфер сохраняет наибольшую емкость, достигаемую при соединении. Медиа-части Telegram
+/// составляют не более 1 MiB, поэтому 4 MiB оставляют запас протокола, не позволяя одному
+/// необычному кадру парковать десятки мегабайт на время существования сеанса.
 const WS_MAX_FRAME: usize = 4 * 1024 * 1024;
 
-/// Target size of tungstenite's per-connection write buffer.
+/// Целевой размер буфера записи для каждого соединения вольфстенита.
 ///
-/// Every send in the bridge is awaited and flushed before the next message, so
-/// the default 128 KiB batching target only increases the retained footprint.
+/// Каждая отправка в мосте ожидается и сбрасывается перед следующим сообщением, поэтому цель
+/// пакетной обработки по умолчанию 128 KiB только увеличивает сохраняемый объем.
 const WS_WRITE_BUFFER: usize = 16 * 1024;
 
+/// Буфер чтения WebSocket на одно соединение.
+///
+/// В tungstenite 0.25+ значение по умолчанию — 128 КиБ; для роутера с десятками
+/// соединений это слишком много, поэтому ограничиваем его 8 КиБ.
+const WS_READ_BUFFER: usize = 8 * 1024;
+
 fn ws_config() -> WebSocketConfig {
-    WebSocketConfig {
-        write_buffer_size: WS_WRITE_BUFFER,
-        max_frame_size: Some(WS_MAX_FRAME),
-        max_message_size: Some(WS_MAX_FRAME),
-        ..WebSocketConfig::default()
-    }
+    WebSocketConfig::default()
+        .read_buffer_size(WS_READ_BUFFER)
+        .write_buffer_size(WS_WRITE_BUFFER)
+        .max_write_buffer_size(WS_MAX_FRAME + WS_WRITE_BUFFER)
+        .max_frame_size(Some(WS_MAX_FRAME))
+        .max_message_size(Some(WS_MAX_FRAME))
 }
 
-/// Path used by the Cloudflare Worker TCP-tunnel mode.
+/// Путь, используемый Cloudflare Worker TCP-туннельным режимом.
 ///
-/// The Worker accepts a WebSocket at `/apiws`, opens a raw TCP connection to
-/// `dst:443`, and forwards every WebSocket message payload as TCP bytes.
+/// Worker принимает WebSocket в `/apiws`, открывает необработанное соединение TCP с `dst:443` и
+/// пересылает каждую полезную нагрузку сообщения WebSocket в виде байтов TCP.
 pub fn cf_worker_path(dst: &str, dc: u32, is_media: bool) -> String {
     format!(
         "/apiws?dst={}&dc={}&media={}",
@@ -650,12 +660,12 @@ pub fn cf_worker_path(dst: &str, dc: u32, is_media: bool) -> String {
     )
 }
 
-/// Try all domains for a DC in order; return the first success or the last error.
-/// A TCP connect that times out ends the walk: every domain shares the address.
+/// Попробуйте все домены DC по порядку; вернуть первый успех или последнюю ошибку. Соединение TCP,
+/// по истечении которого истекло время, завершает прогулку: каждый домен имеет общий адрес.
 ///
-/// Returns `(Some(stream), all_redirects)`:
-/// - `all_redirects = true` when every domain returned a redirect (WS is
-///   blacklisted for this DC by Telegram).
+/// Возвращает `(Some(stream), all_redirects)`:
+/// - `all_redirects = true`, когда каждый домен возвращал перенаправление (WS
+/// внесен в черный список этого DC Telegram).
 pub async fn connect_ws_for_dc(
     ip: &str,
     dc: u32,
@@ -677,14 +687,13 @@ pub async fn connect_ws_for_dc(
     (attempt.ws, attempt.all_redirects)
 }
 
-/// Same as [`connect_ws_for_dc`], but routes each TCP connection through the
-/// supplied outbound connector.
+/// То же, что и [`connect_ws_for_dc`], но маршрутизирует каждое соединение TCP через прилагаемый
+/// исходящий разъем.
 ///
-/// `sni_override` is forwarded to every domain attempt — see
-/// [`connect_ws_with_path`] for what it does. Returns a [`WsAttempt`] whose
-/// flags say *how* the attempt failed, which is what the caller's next step
-/// hangs on (as opposed to a
-/// redirect or other failure) — used to trigger the domain-fronting fallback.
+/// `sni_override` пересылается при каждой попытке домена — см. [`connect_ws_with_path`], что он
+/// делает. Возвращает [`WsAttempt`], флаги которого указывают, *как* попытка не удалась, и от чего
+/// зависит следующий шаг вызывающего абонента (в отличие от перенаправления или другого сбоя) —
+/// используется для запуска резервного перехода на фронт домена.
 pub async fn connect_ws_for_dc_with_outbound(
     ip: &str,
     dc: u32,
@@ -722,12 +731,12 @@ pub async fn connect_ws_for_dc_with_outbound(
                     "WS DC{}{} got {} from {} (redirect)",
                     dc, media, code, domain
                 );
-                // Keep trying next domain; still counts as all_redirects.
+                // Продолжайте пробовать следующий домен; по-прежнему считается all_redirects.
             }
             WsConnectResult::Failed(reason) => {
                 warn!("WS DC{}{} failed on {}: {}", dc, media, domain, reason);
 
-                all_redirects = false; // a real failure, not just a redirect
+                all_redirects = false; // настоящая ошибка, а не просто перенаправление
             }
             WsConnectResult::TimedOut => {
                 warn!("WS DC{}{} timed out on {}", dc, media, domain);
@@ -741,11 +750,10 @@ pub async fn connect_ws_for_dc_with_outbound(
                 all_redirects = false;
                 any_connect_timed_out = true;
 
-                // Every record is dialled at the same `ip` — the hostname only
-                // reaches the SNI and Host header, after the TCP connect.  A
-                // connect that ran out the clock would run it out again for
-                // the next record, so the second attempt only doubled what a
-                // client waits before the fallback chain gets a turn (#148).
+                // Каждая запись набирается по одному и тому же `ip` — имя хоста достигает заголовка
+                // SNI и Host только после подключения TCP. Соединение, у которого истекло время,
+                // снова истощит его для следующей записи, поэтому вторая попытка только удвоит
+                // время, которое клиент ожидает, прежде чем резервная цепочка получит ход (# 148).
                 break;
             }
         }
@@ -759,28 +767,28 @@ pub async fn connect_ws_for_dc_with_outbound(
     }
 }
 
-/// WebSocket domains for a given DC when routing through one or more
-/// Cloudflare-proxied domains.
+/// Домены WebSocket для данного DC при маршрутизации через один или несколько прокси-доменов
+/// Cloudflare.
 ///
-/// Each DNS record `kws{N}.{cf_domain}` should be an **orange-cloud** (proxied)
-/// A record in Cloudflare pointing at the corresponding Telegram DC IP, with
-/// the zone's SSL/TLS mode set to **Flexible**.  Cloudflare then terminates TLS
-/// from our side and forwards the WebSocket traffic as plain HTTP to Telegram.
+/// Каждая запись DNS `kws{N}.{cf_domain}` должна быть записью **оранжевого облака** (проксируемой)
+/// A в Cloudflare, указывающей на соответствующий IP-адрес Telegram DC, с режимом зоны SSL/TLS,
+/// установленным на **Гибкий**. Затем Cloudflare завершает TLS с нашей стороны и перенаправляет
+/// трафик WebSocket в виде простого HTTP в Telegram.
 ///
-/// Unlike `ws_domains()`, the raw DC number is used **without** applying
-/// the `config::websocket_dc()` remap.  The user controls the Cloudflare DNS zone and
-/// creates explicit records for every DC — including non-canonical ones like
-/// DC 203 (`kws203.{cf_domain}`).  Remapping 203 → 2 would incorrectly route
-/// traffic to DC 2 instead of DC 203 (they have different IPs/servers).
+/// В отличие от `ws_domains()`, необработанный номер DC используется **без** применения
+/// переназначения `config::websocket_dc()`. Пользователь управляет зоной Cloudflare DNS и создает
+/// явные записи для каждого DC, включая неканонические, такие как DC 203 (`kws203.{cf_domain}`).
+/// Переназначение 203 → 2 будет неправильно направлять трафик на DC 2 вместо DC 203 (у них разные
+/// IP-адреса/серверы).
 ///
-/// Only the base `kws{N}` record is used, never a `kws{N}-1` one.  Through
-/// Cloudflare the hostname only selects the origin IP, and both records point
-/// at the same DC, so a `-1` record buys nothing — while the shared
-/// `--default-domains` zones do not define it at all, which made every lookup
-/// a guaranteed NXDOMAIN.  `is_media` is accepted for API compatibility only.
+/// Используется только базовая запись `kws{N}`, а не `kws{N}-1`. Через Cloudflare имя хоста
+/// выбирает только исходный IP-адрес, и обе записи указывают на один и тот же DC, поэтому запись
+/// `-1` ничего не покупает — в то время как общие зоны `--default-domains` вообще не определяют
+/// его, что делает каждый поиск гарантированным NXDOMAIN. `is_media` принимается только для
+/// совместимости с API.
 ///
-/// When multiple CF domains are given, they are returned in order — the first
-/// domain has highest priority.
+/// Если задано несколько доменов CF, они возвращаются по порядку — первый домен имеет наивысший
+/// приоритет.
 pub fn cf_ws_domains(dc: u32, cf_domains: &[String], _is_media: bool) -> Vec<String> {
     cf_domains
         .iter()
@@ -788,30 +796,29 @@ pub fn cf_ws_domains(dc: u32, cf_domains: &[String], _is_media: bool) -> Vec<Str
         .collect()
 }
 
-/// The `kws{N}` record of one `--cf-domain` zone — the only name in the zone
-/// that is ever dialled.
+/// Запись `kws{N}` одной зоны `--cf-domain` — единственное имя в зоне, которое когда-либо
+/// набиралось.
 pub(crate) fn cf_record(dc: u32, cf_domain: &str) -> String {
     format!("kws{}.{}", dc, cf_domain)
 }
 
-/// Ordering policy for the Cloudflare connect loop.
+/// Политика заказа для цикла подключения Cloudflare.
 ///
-/// Each configured domain's `kws{N}` record is attempted twice in a row, and
-/// duplicate domains are skipped.  The second attempt is skipped when the
-/// first ran out the clock — retrying it just buys another full connect
-/// timeout before the fallback chain can move on.
+/// Запись `kws{N}` каждого настроенного домена предпринимается дважды подряд, а повторяющиеся
+/// домены пропускаются. Вторая попытка пропускается, когда время первой истекло — повторная попытка
+/// просто покупает еще один тайм-аут полного соединения, прежде чем резервная цепочка сможет
+/// продолжить работу.
 ///
-/// That second attempt is load-bearing, not an accident.  It used to happen
-/// implicitly, as the fallback for a missing `kws{N}-1` record, and
-/// deduplicating it away measurably pushed connections into the (often
-/// blocked) TCP fallback: on one tester's network the fallback share nearly
-/// doubled, 5.9% -> 11.4%, each costing a full `--tcp-fallback-timeout`.
+/// Эта вторая попытка является несущей, а не случайностью. Раньше это происходило неявно, как
+/// запасной вариант для отсутствующей записи `kws{N}-1`, и ее дедупликация заметно перемещала
+/// соединения в (часто блокируемую) резервную копию TCP: в сети одного тестера доля резервной копии
+/// почти удвоилась, 5,9% -> 11,4%, каждое из которых стоило полного `--tcp-fallback-timeout`.
 struct CfAttempts<'a> {
     dc: u32,
     domains: &'a [String],
     first_domain: usize,
     next_ordinal: usize,
-    /// The domain just attempted for the first time, until its retry is due.
+    /// Домен только что предпринял первую попытку, пока не настало время повторной попытки.
     pending_retry: Option<usize>,
 }
 
@@ -835,7 +842,7 @@ impl<'a> CfAttempts<'a> {
         }
     }
 
-    /// The next record to attempt.
+    /// Следующая попытка установить рекорд.
     fn next_domain(&mut self) -> Option<String> {
         if let Some(domain_index) = self.pending_retry.take() {
             return Some(self.hostname(domain_index));
@@ -859,8 +866,8 @@ impl<'a> CfAttempts<'a> {
         None
     }
 
-    /// Record that the attempt just returned by `next_domain` hit the connect
-    /// timeout, so it is not retried.
+    /// Запишите, что попытка, только что возвращенная `next_domain`, достигла тайм-аута соединения,
+    /// поэтому она не повторяется.
     fn note_timed_out(&mut self) {
         self.pending_retry = None;
     }
@@ -870,16 +877,16 @@ impl<'a> CfAttempts<'a> {
     }
 }
 
-/// Try all Cloudflare-proxy domains for a DC in order.
+/// Попробуйте все домены Cloudflare-прокси для DC по порядку.
 ///
-/// The hostname serves as both the TCP destination (DNS resolves to Cloudflare's
-/// anycast IP, not directly to Telegram) and the TLS SNI, so no separate DC IP
-/// is required.
+/// Имя хоста служит как местом назначения TCP (DNS преобразуется в произвольный IP-адрес
+/// Cloudflare, а не непосредственно в Telegram), так и в качестве TLS SNI, поэтому отдельный
+/// IP-адрес DC не требуется.
 ///
-/// Returns `(Some(stream), record, all_redirects)`, where `record` is the
-/// expanded `kws{N}` hostname that answered — the caller can reconnect straight
-/// to it with [`connect_cf_record_with_outbound`] instead of walking the list
-/// again.  `all_redirects` has the same semantics as [`connect_ws_for_dc`].
+/// Возвращает `(Some(stream), record, all_redirects)`, где `record` — это расширенное имя
+/// ответившего хоста `kws{N}` — вызывающий абонент может повторно подключиться напрямую к нему с
+/// помощью [`connect_cf_record_with_outbound`] вместо повторного просмотра списка. `all_redirects`
+/// имеет ту же семантику, что и [`connect_ws_for_dc`].
 pub async fn connect_cf_ws_for_dc(
     dc: u32,
     cf_domains: &[String],
@@ -899,8 +906,8 @@ pub async fn connect_cf_ws_for_dc(
     .await
 }
 
-/// Same as [`connect_cf_ws_for_dc`], but routes each TCP connection through the
-/// supplied outbound connector.
+/// То же, что и [`connect_cf_ws_for_dc`], но маршрутизирует каждое соединение TCP через прилагаемый
+/// исходящий разъем.
 pub async fn connect_cf_ws_for_dc_with_outbound(
     dc: u32,
     cf_domains: &[String],
@@ -921,8 +928,8 @@ pub async fn connect_cf_ws_for_dc_with_outbound(
     .await
 }
 
-/// Same as [`connect_cf_ws_for_dc_with_outbound`], optionally using plaintext
-/// `ws://` on port 80.
+/// То же, что и [`connect_cf_ws_for_dc_with_outbound`], опционально с использованием открытого
+/// текста `ws://` на порту 80.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_cf_ws_for_dc_with_outbound_mode(
     dc: u32,
@@ -948,7 +955,7 @@ pub async fn connect_cf_ws_for_dc_with_outbound_mode(
     .await
 }
 
-/// Same as [`connect_cf_ws_for_dc_with_outbound`], with Cloudflare dial options.
+/// То же, что и [`connect_cf_ws_for_dc_with_outbound`], с опциями набора номера Cloudflare.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_cf_ws_for_dc_with_outbound_opts(
     dc: u32,
@@ -1026,11 +1033,11 @@ pub(crate) async fn connect_cf_ws_for_dc_with_outbound_ordered(
     (None, None, all_redirects)
 }
 
-/// Reconnect to a single already-expanded `kws{N}` Cloudflare record.
+/// Повторно подключитесь к одной уже расширенной записи `kws{N}` Cloudflare.
 ///
-/// Used by the pool to re-open the exact route that just served a client,
-/// skipping the per-DC domain walk and the retry that
-/// [`connect_cf_ws_for_dc_with_outbound`] performs on a cold connect.
+/// Используется пулом для повторного открытия точного маршрута, который только что обслуживал
+/// клиента, пропуская обход домена для каждого DC и повторную попытку, которую
+/// [`connect_cf_ws_for_dc_with_outbound`] выполняет при холодном подключении.
 pub async fn connect_cf_record_with_outbound(
     record: &str,
     skip_tls_verify: bool,
@@ -1047,8 +1054,8 @@ pub async fn connect_cf_record_with_outbound(
     .await
 }
 
-/// Same as [`connect_cf_record_with_outbound`], optionally using plaintext
-/// `ws://` on port 80.
+/// То же, что и [`connect_cf_record_with_outbound`], опционально с использованием открытого текста
+/// `ws://` на порту 80.
 pub async fn connect_cf_record_with_outbound_mode(
     record: &str,
     skip_tls_verify: bool,
@@ -1069,7 +1076,7 @@ pub async fn connect_cf_record_with_outbound_mode(
     .await
 }
 
-/// Same as [`connect_cf_record_with_outbound`], with Cloudflare dial options.
+/// То же, что и [`connect_cf_record_with_outbound`], с опциями набора номера Cloudflare.
 pub async fn connect_cf_record_with_outbound_opts(
     record: &str,
     skip_tls_verify: bool,
@@ -1122,18 +1129,18 @@ pub(crate) async fn connect_cf_proxy_record(
         if matches!(retry, WsConnectResult::Connected(_)) {
             return retry;
         }
-        // Keep the original timeout so the domain walk advances after this retry.
+        // Сохраните исходный тайм-аут, чтобы обход домена продолжился после повторной попытки.
         debug!("CF proxy {} plaintext retry failed: {:?}", record, retry);
     }
     initial
 }
 
-/// Connect through a Cloudflare Worker TCP tunnel.
+/// Подключитесь через туннель Cloudflare Worker TCP.
 ///
-/// Unlike `--cf-domain`, the Worker does not expose `kws{N}` subdomains.  We
-/// connect to the Worker domain and pass the real Telegram DC destination in
-/// the query string. The returned stream is the outer WebSocket to the Worker;
-/// the Worker forwards its binary frames to Telegram as raw TCP bytes.
+/// В отличие от `--cf-domain`, Worker не предоставляет субдомены `kws{N}`. Мы подключаемся к домену
+/// Worker и передаем реальный пункт назначения Telegram DC в строке запроса. Возвращенный поток —
+/// это внешний WebSocket для Worker; Worker пересылает свои двоичные кадры в Telegram в виде
+/// необработанных байтов TCP.
 pub async fn connect_cf_worker_ws_for_dc(
     worker_domain: &str,
     dst: &str,
@@ -1155,8 +1162,8 @@ pub async fn connect_cf_worker_ws_for_dc(
     .await
 }
 
-/// Same as [`connect_cf_worker_ws_for_dc`], but routes the TCP connection
-/// through the supplied outbound connector.
+/// То же, что и [`connect_cf_worker_ws_for_dc`], но маршрутизирует соединение TCP через прилагаемый
+/// исходящий разъем.
 pub async fn connect_cf_worker_ws_for_dc_with_outbound(
     worker_domain: &str,
     dst: &str,
@@ -1179,8 +1186,8 @@ pub async fn connect_cf_worker_ws_for_dc_with_outbound(
     .await
 }
 
-/// Same as [`connect_cf_worker_ws_for_dc_with_outbound`], optionally using
-/// plaintext `ws://` on port 80.
+/// То же, что и [`connect_cf_worker_ws_for_dc_with_outbound`], опционально с использованием
+/// открытого текста `ws://` на порту 80.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_cf_worker_ws_for_dc_with_outbound_mode(
     worker_domain: &str,
@@ -1208,8 +1215,7 @@ pub async fn connect_cf_worker_ws_for_dc_with_outbound_mode(
     .await
 }
 
-/// Same as [`connect_cf_worker_ws_for_dc_with_outbound`], with Cloudflare dial
-/// options.
+/// То же, что и [`connect_cf_worker_ws_for_dc_with_outbound`], с опциями набора номера Cloudflare.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_cf_worker_ws_for_dc_with_outbound_opts(
     worker_domain: &str,
@@ -1299,21 +1305,21 @@ pub(crate) async fn connect_cf_worker(
     }
 }
 
-/// Send a binary WebSocket message and flush.
+/// Отправьте двоичное сообщение WebSocket и выполните сброс.
 pub async fn ws_send(ws: &mut TgWsStream, data: Vec<u8>) -> Result<(), String> {
-    ws.send(Message::Binary(data))
+    ws.send(Message::Binary(data.into()))
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Receive the next binary message from the WebSocket.
-/// Returns `None` when the connection is closed gracefully.
+/// Получите следующее двоичное сообщение от WebSocket. Возвращает `None`, когда соединение
+/// корректно закрывается.
 #[allow(dead_code)]
 pub async fn ws_recv(ws: &mut TgWsStream) -> Option<Vec<u8>> {
     loop {
         match ws.next().await {
-            Some(Ok(Message::Binary(b))) => return Some(b),
-            Some(Ok(Message::Text(t))) => return Some(t.into_bytes()),
+            Some(Ok(Message::Binary(b))) => return Some(b.to_vec()),
+            Some(Ok(Message::Text(t))) => return Some(t.as_str().as_bytes().to_vec()),
             Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
             Some(Ok(Message::Close(_))) | None => return None,
             Some(Err(_)) => return None,
@@ -1322,42 +1328,41 @@ pub async fn ws_recv(ws: &mut TgWsStream) -> Option<Vec<u8>> {
     }
 }
 
-// ─── TLS connector helpers ───────────────────────────────────────────────────
+// ─── TLS Помощники для разъемов ────────────────────────────────────────────────
 
-// Both client configs are built once and shared by every connection.
+// Обе конфигурации клиента создаются один раз и используются всеми соединениями.
 //
-// Rebuilding them per connection — as this used to — cost a fresh copy of the
-// ~150-entry WebPKI root store each time, and, far worse, a fresh TLS session
-// cache: `rustls` keeps resumption tickets in the `ClientConfig`, so a config
-// that lives for one connection can never resume anything. Every single
-// connection therefore paid a full TLS 1.3 handshake. Sharing the config lets
-// repeat connections to the same DC or CF domain resume instead, which is the
-// difference between a key exchange plus certificate verification and almost
-// nothing — the dominant CPU cost on the routers and phones this runs on.
+// Их восстановление для каждого соединения — как это было раньше — каждый раз требует создания
+// новой копии корневого хранилища WebPKI с ~150 записями и, что гораздо хуже, нового кэша сеансов
+// TLS: `rustls` хранит билеты возобновления в `ClientConfig`, поэтому конфигурация, которая
+// существует для одного соединения, никогда не сможет ничего возобновить. Таким образом, каждое
+// отдельное соединение оплачивалось полным рукопожатием TLS 1.3. Совместное использование
+// конфигурации позволяет вместо этого возобновлять повторные подключения к одному и тому же домену
+// DC или CF, в чем разница между обменом ключами и проверкой сертификата и почти ничем —
+// доминирующая стоимость CPU на маршрутизаторах и телефонах, на которых он работает.
 //
-// `ClientConfig` is `Sync` and its session store is internally locked, so
-// sharing one across connections is the intended usage.
+// `ClientConfig` — это `Sync`, и его хранилище сеансов внутренне заблокировано, поэтому его
+// предполагаемое использование является общим для всех подключений.
 static VERIFYING_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 static NO_VERIFY_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
-/// How many TLS sessions to keep for resumption — `rustls`'s own default,
-/// stated explicitly because it is easy to assume it is oversized and shrink
-/// it. It is not: it leaves headroom over the largest realistic config.
+/// Сколько сеансов TLS следует сохранить для возобновления — собственное значение по умолчанию для
+/// `rustls`, указанное явно, потому что легко предположить, что он слишком велик, и сжать его. Это
+/// не так: он оставляет запас по сравнению с самой большой реалистичной конфигурацией.
 ///
-/// The cache holds one entry per *hostname*, and this proxy dials a lot of
-/// them. Each CF domain contributes `kws{N}` for every DC in play (media and
-/// non-media share that name), plus `kws{1..5}[-1].web.telegram.org` for the
-/// direct path and one name per Worker. With `--default-domains` that is
-/// roughly:
+/// Кэш содержит одну запись для каждого *имя_хоста*, и этот прокси-сервер дозванивается до многих
+/// из них. Каждый домен CF вносит `kws{N}` для каждого контроллера домена в игре (медиа и немедиа
+/// используют это имя), плюс `kws{1..5}[-1].web.telegram.org` для прямого пути и одного имени для
+/// каждого работника. С `--default-domains` это примерно так:
 ///
 /// ```text
-///   21 domains x 3 DCs + 10 + 1  ~=  75 names
-///   21 domains x 6 DCs + 10 + 1  ~= 140 names
+///   21 домен × 3 DC + 10 + 1  ≈  75 имён
+///   21 домен × 6 DC + 10 + 1  ≈ 140 имён
 /// ```
 ///
-/// and `--cf-balance` deliberately keeps every one of them hot. Undersizing
-/// the cache is the worst outcome available: the memory is still spent, and
-/// entries get evicted before they can be reused, so the handshakes come back.
+/// и `--cf-balance` намеренно поддерживает температуру каждого из них. Уменьшение размера кэша —
+/// худший возможный результат: память по-прежнему расходуется, а записи удаляются до того, как их
+/// можно будет использовать повторно, поэтому рукопожатия возобновляются.
 const TLS_SESSION_CACHE_SIZE: usize = 256;
 
 fn build_tls_connector(skip_verify: bool) -> Connector {
@@ -1370,8 +1375,8 @@ fn build_tls_connector(skip_verify: bool) -> Connector {
     Connector::Rustls(config)
 }
 
-/// The shared certificate-verifying client config, using the bundled WebPKI
-/// root store.
+/// Общая конфигурация клиента для проверки сертификатов с использованием встроенного корневого
+/// хранилища WebPKI.
 pub(crate) fn verifying_rustls_config() -> Arc<rustls::ClientConfig> {
     VERIFYING_CONFIG
         .get_or_init(|| {
@@ -1389,11 +1394,11 @@ pub(crate) fn verifying_rustls_config() -> Arc<rustls::ClientConfig> {
         .clone()
 }
 
-/// The shared `rustls::ClientConfig` that accepts any certificate, regardless
-/// of hostname or trust chain. Used by `--danger-accept-invalid-certs` and by
-/// the domain-fronting path, which *always* needs it: the real certificate
-/// presented by Telegram can never match a fronted (spoofed) SNI hostname, so
-/// hostname verification would fail even for an otherwise-legitimate server.
+/// Общий `rustls::ClientConfig`, который принимает любой сертификат, независимо от имени хоста или
+/// цепочки доверия. Используется `--danger-accept-invalid-certs` и доменным путем, который *всегда*
+/// нуждается в нем: настоящий сертификат, представленный Telegram, никогда не может совпадать с
+/// фронтальным (поддельным) именем хоста SNI, поэтому проверка имени хоста не удастся даже для
+/// легитимного сервера.
 pub(crate) fn no_verify_rustls_config() -> Arc<rustls::ClientConfig> {
     NO_VERIFY_CONFIG
         .get_or_init(|| {
@@ -1409,7 +1414,7 @@ pub(crate) fn no_verify_rustls_config() -> Arc<rustls::ClientConfig> {
         .clone()
 }
 
-// ── No-op certificate verifier for `--danger-accept-invalid-certs` ──────────
+// ── Недействующий верификатор сертификата для `--danger-accept-invalid-certs` ──────────
 
 #[derive(Debug)]
 struct NoVerifier;

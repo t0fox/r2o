@@ -90,12 +90,12 @@ fn cf_ip_attempts_ignore_direct_cooldowns_for_proxied_edges() {
     );
 }
 
-/// Regression test for the domain-fronting fallback (issue #81): the TLS SNI
-/// sent on the wire must be the fronted domain, while the WebSocket upgrade's
-/// `Host` header must still be the real one — and the handshake must succeed
-/// even though the server's certificate only covers the real domain (proving
-/// certificate verification is skipped for fronted connections, since a real
-/// cert can never match a spoofed SNI).
+/// Регрессионный тест для резервного варианта фронтального домена (проблема № 81): TLS SNI,
+/// отправленный по сети, должен быть фронтальным доменом, в то время как заголовок `Host`
+/// обновления WebSocket должен по-прежнему быть реальным, а рукопожатие должно быть успешным, даже
+/// если сертификат сервера распространяется только на реальный домен (доказательство того, что
+/// проверка сертификата пропускается для фронтальных подключений, поскольку настоящий сертификат
+/// никогда не может соответствовать поддельному). SNI).
 #[tokio::test]
 #[allow(clippy::result_large_err)]
 async fn sni_override_presents_fronted_sni_but_keeps_real_host() {
@@ -116,9 +116,8 @@ async fn sni_override_presents_fronted_sni_but_keeps_real_host() {
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
 
-        // Peek at the ClientHello's SNI before picking a server config —
-        // this is the only way to observe what SNI the client actually sent
-        // on the wire.
+        // Взгляните на SNI ClientHello, прежде чем выбирать конфигурацию сервера — это единственный
+        // способ увидеть, что SNI клиент на самом деле отправил по сети.
         let acceptor =
             tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
         tokio::pin!(acceptor);
@@ -167,10 +166,10 @@ async fn sni_override_presents_fronted_sni_but_keeps_real_host() {
     assert_eq!(observed_host.lock().unwrap().as_deref(), Some(real_domain));
 }
 
-/// Without an override, SNI and Host both stay the real domain (unchanged
-/// existing behavior) — and, unlike the fronted path, this goes through the
-/// normal certificate-verified connector, so it must fail against a
-/// self-signed cert that isn't in the trust store.
+/// Без переопределения SNI и Host остаются реальным доменом (существующее поведение не меняется) —
+/// и, в отличие от фронтального пути, он проходит через обычный коннектор, проверенный
+/// сертификатом, поэтому он должен потерпеть неудачу при использовании самозаверяющего сертификата,
+/// которого нет в хранилище доверенных сертификатов.
 #[tokio::test]
 async fn no_sni_override_uses_domain_for_both_and_verifies_the_certificate() {
     install_rustls_provider();
@@ -188,9 +187,9 @@ async fn no_sni_override_uses_domain_for_both_and_verifies_the_certificate() {
             .with_single_cert(vec![cert], key)
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        // The client is expected to abort during the TLS handshake because
-        // it doesn't trust this self-signed cert, so the accept here may
-        // legitimately fail — that's the point of the assertion below.
+        // Ожидается, что клиент прервет работу во время рукопожатия TLS, поскольку он не доверяет
+        // этому самозаверяющему сертификату, поэтому принятие здесь может законно завершиться
+        // неудачей — в этом суть утверждения ниже.
         let _ = acceptor.accept(stream).await;
     });
 
@@ -215,9 +214,10 @@ async fn no_sni_override_uses_domain_for_both_and_verifies_the_certificate() {
 fn tls_client_configs_are_built_once_and_shared() {
     install_rustls_provider();
 
-    // Rebuilding the config per connection re-copied the ~150-entry root store
-    // and, worse, threw away the TLS session cache — so no connection could
-    // ever resume. Both configs must be the same allocation every time.
+    // При пересборке конфигурации для каждого соединения повторно копировалось корневое хранилище,
+    // содержащее около 150 записей, и, что еще хуже, удалялся кэш сеанса TLS, поэтому ни одно
+    // соединение не могло быть возобновлено. Обе конфигурации должны каждый раз иметь одинаковое
+    // распределение.
     let first = verifying_rustls_config();
     let second = verifying_rustls_config();
     assert!(Arc::ptr_eq(&first, &second));
@@ -226,7 +226,7 @@ fn tls_client_configs_are_built_once_and_shared() {
     let second_no_verify = no_verify_rustls_config();
     assert!(Arc::ptr_eq(&first_no_verify, &second_no_verify));
 
-    // The two are genuinely different configs, not one aliased twice.
+    // Это действительно разные конфигурации, а не одна с двойным псевдонимом.
     assert!(!Arc::ptr_eq(&first, &first_no_verify));
 }
 
@@ -234,17 +234,19 @@ fn tls_client_configs_are_built_once_and_shared() {
 fn websocket_buffers_are_bounded_for_many_connections() {
     let config = ws_config();
 
+    assert_eq!(config.read_buffer_size, 8 * 1024);
     assert_eq!(config.write_buffer_size, 16 * 1024);
+    assert_eq!(config.max_write_buffer_size, 4 * 1024 * 1024 + 16 * 1024);
     assert_eq!(config.max_frame_size, Some(4 * 1024 * 1024));
     assert_eq!(config.max_message_size, Some(4 * 1024 * 1024));
 }
 
-/// Regression test for TLS session resumption.
+/// Регрессионный тест на возобновление сеанса TLS.
 ///
-/// The shared `ClientConfig` owns the session cache, so a config rebuilt per
-/// connection — as this used to be — could never resume: every handshake was a
-/// full one. Two connections through one config must produce a full handshake
-/// then a resumed one.
+/// Общий `ClientConfig` владеет кэшем сеанса, поэтому конфигурация, перестраиваемая для каждого
+/// соединения, как это было раньше, никогда не могла возобновиться: каждое рукопожатие было полным.
+/// Два соединения через одну конфигурацию должны произвести полное рукопожатие, а затем
+/// возобновленное.
 #[tokio::test]
 async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -258,7 +260,7 @@ async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)
         .unwrap();
-    // Hand out a ticket so the client has something to resume with.
+    // Раздайте билет, чтобы клиенту было с чем продолжить.
     server_config.send_tls13_tickets = 1;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
 
@@ -275,8 +277,8 @@ async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
         }
     });
 
-    // Trust the test certificate, but otherwise the same resumption defaults
-    // the shared config uses.
+    // Доверяйте тестовому сертификату, но в противном случае то же возобновление по умолчанию
+    // используется в общей конфигурации.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let config = Arc::new(
@@ -291,8 +293,8 @@ async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
     for _ in 0..2 {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut tls = connector.connect(name.clone(), tcp).await.unwrap();
-        // Read the server's greeting; the session ticket arrives with it and
-        // has to be processed before it can be reused.
+        // Прочитайте приветствие сервера; Билет сеанса приходит вместе с ним и должен быть
+        // обработан, прежде чем его можно будет использовать повторно.
         let mut buf = [0u8; 2];
         tls.read_exact(&mut buf).await.unwrap();
         kinds.push(tls.get_ref().1.handshake_kind());
@@ -310,7 +312,7 @@ async fn a_second_connection_to_the_same_host_resumes_its_tls_session() {
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
 }
 
-// ─── Cloudflare attempt ordering ─────────────────────────────────────────────
+// ─── Заказ попытки вспышки облака ───────────────────────────────────────────
 
 fn drain(attempts: &mut CfAttempts) -> Vec<String> {
     std::iter::from_fn(|| attempts.next_domain()).collect()
@@ -318,8 +320,8 @@ fn drain(attempts: &mut CfAttempts) -> Vec<String> {
 
 #[test]
 fn every_base_record_gets_a_second_attempt() {
-    // Regression test: deduplicating this retry away measurably pushed
-    // connections into the TCP fallback (see CfAttempts' docs).
+    // Регрессионный тест: дедупликация этой повторной попытки значительно переместила соединения в
+    // резервный вариант TCP (см. документацию CfAttempts).
     let domains = ["a.example".to_string(), "b.example".to_string()];
     let mut attempts = CfAttempts::new(2, &domains);
 
@@ -336,9 +338,8 @@ fn every_base_record_gets_a_second_attempt() {
 
 #[test]
 fn no_dash_one_record_is_ever_attempted() {
-    // Through Cloudflare a `-1` record reaches the same origin as the base
-    // one, and the shared default domains do not define it, so every lookup
-    // was a wasted NXDOMAIN (issue #139).
+    // Через Cloudflare запись `-1` достигает того же источника, что и базовая, и общие домены по
+    // умолчанию не определяют ее, поэтому каждый поиск был напрасным NXDOMAIN (проблема № 139).
     let domains = ["a.example".to_string(), "b.example".to_string()];
     let mut attempts = CfAttempts::new(203, &domains);
 
@@ -347,8 +348,8 @@ fn no_dash_one_record_is_ever_attempted() {
 
 #[test]
 fn a_record_that_timed_out_is_not_retried() {
-    // Retrying a record that ran out the clock just buys another full connect
-    // timeout before the fallback chain can move on.
+    // Повторная попытка записи, у которой истекло время, просто покупает еще один тайм-аут полного
+    // соединения, прежде чем резервная цепочка сможет продолжить работу.
     let domains = ["a.example".to_string(), "b.example".to_string()];
     let mut attempts = CfAttempts::new(2, &domains);
 
@@ -398,11 +399,11 @@ fn no_domains_means_no_attempts() {
 
 #[tokio::test]
 async fn a_connect_timeout_is_not_repeated_for_the_second_record() {
-    // Both `kws{N}` records are dialled at the same address, so once its TCP
-    // connect has run out the clock the other record can only run it out
-    // again — which is what made a cold direct tier cost twice the connect
-    // timeout before any fallback (#148).  An outbound proxy that accepts and
-    // never answers turns each dial into an observable, network-free stall.
+    // Обе записи `kws{N}` набираются по одному и тому же адресу, поэтому, как только время ее
+    // соединения TCP истечет, другая запись сможет запустить его только снова - именно из-за этого
+    // уровень холодного прямого доступа стоит в два раза больше тайм-аута соединения перед любым
+    // откатом (# 148). Исходящий прокси-сервер, который принимает и никогда не отвечает, превращает
+    // каждый вызов в наблюдаемый, свободный от сети киоск.
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
     let dials = Arc::new(AtomicUsize::new(0));

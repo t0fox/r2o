@@ -243,7 +243,7 @@ impl Kind {
     }
 
     fn checks_effective_routes(self) -> bool {
-        // Keenetic uses the existing fwmark and egress-interface gate.
+        // Keenetic использует существующий fwmark и шлюз egress-interface.
         self != Self::Keenetic
     }
 }
@@ -598,8 +598,8 @@ impl Platform {
             Backend::Iptables => {
                 iptables::install(self, ipv6, leases, exclusions)?;
                 if self.kind == Kind::Keenetic {
-                    // The legacy adapter records the verified signature before
-                    // releasing its rollback snapshots.
+                    // Устаревший адаптер записывает проверенную подпись перед выпуском снимков
+                    // отката.
                     return Ok(());
                 }
             }
@@ -992,7 +992,8 @@ fn sample_accounting(reader: impl BufRead) -> Result<(usize, usize, bool)> {
         }
         let line = line?;
         let fields = line.split_whitespace();
-        // Both formats have a source field for each direction. Ignore non-flow rows.
+        // Оба формата имеют поле источника для каждого направления. Игнорируйте строки, не
+        // связанные с потоком.
         if fields.clone().filter(|f| f.starts_with("src=")).count() != 2 {
             continue;
         }

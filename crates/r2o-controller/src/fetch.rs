@@ -297,8 +297,8 @@ pub enum DnsTcpProtocol {
 }
 
 impl FetchResult {
-    /// Only the TLS-only and ClientHello replay probes may finish at this level.
-    /// An HTTP status or body belongs to the application verifier.
+    /// Только зонды воспроизведения TLS и ClientHello могут завершиться на этом уровне. Статус или
+    /// тело HTTP принадлежит верификатору приложения.
     pub fn verified_tls_only(&self) -> bool {
         self.handshake_verified
             && self.dns_probe.is_none()
@@ -1023,8 +1023,8 @@ pub fn r2o_verification_encoding(path: &str) -> R2oFetchEncoding {
     }
 }
 
-/// Candidate checks after the volume probe use d2o's RX verifier only when
-/// the incoming cut was proved. A TX-only cut keeps the ordinary verifier.
+/// Кандидатские проверки после проверки объема используют верификатор RX d2o только тогда, когда
+/// входящее сокращение было подтверждено. При обрезке только TX сохраняется обычный верификатор.
 pub fn r2o_volume_candidate_encoding(path: &str, rx_cut: bool) -> R2oFetchEncoding {
     if rx_cut {
         R2oFetchEncoding::Identity
@@ -1335,8 +1335,9 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
     )
 }
 
-/// Laboratory-only trust seam for a controlled QEMU origin. Production runs
-/// leave `R2O_LAB_CA_FILE` unset and use only the compiled WebPKI roots.
+/// Доверительный шов, предназначенный только для лабораторных работ, для контролируемого
+/// происхождения QEMU. При производственных запусках `R2O_LAB_CA_FILE` не   устанавливается и
+/// используются только скомпилированные корни WebPKI.
 pub fn r2o_fetch_connected_stream_with_optional_lab_ca(
     options: &FetchOptions,
     stream: TcpStream,
@@ -1386,8 +1387,8 @@ pub fn r2o_fetch_connected_stream_with_optional_lab_ca(
     )
 }
 
-/// Run the same HTTP verifier with a TLS connection that can reproduce the
-/// exact measured layout. A preparation error occurs before any TLS write.
+/// Запустите тот же верификатор HTTP с соединением TLS, который сможет воспроизвести точную
+/// измеренную компоновку. Перед записью TLS возникает ошибка подготовки.
 pub fn fetch_tcp_order(
     options: &FetchOptions,
     stream: TcpStream,
@@ -1853,7 +1854,7 @@ pub fn r2o_verify_probe_ech_origin_on_with_config(
     )
 }
 
-/// Bounded HTTPS-RR resolve of origin с
+/// Ограниченное разрешение HTTPS-RR источника с
 /// `dns_mark`, затем сверка `outer_name == config.public_name`.
 #[allow(clippy::too_many_arguments)]
 pub fn r2o_verify_probe_ech_origin_on(
@@ -2040,7 +2041,7 @@ fn r2o_verify_probe_with_encoding(
     .map_err(|error| error.message)
 }
 
-/// Закрыть fd и обнулить его (−1), идемпотентно.
+/// Закрыть fd и обнулить его (-1), идемпотентно.
 pub fn r2o_verify_close(fd: &mut i32) {
     if *fd >= 0 {
         // SAFETY: вызывающий передал владение этим fd и просит его закрыть,
@@ -4652,7 +4653,7 @@ impl R2oFetchVolumeStream {
             Self::Tls(stream) => {
                 stream.write_all(request)?;
                 stream.flush()?;
-                // rustls may buffer the plaintext before TCP accepts the record.
+                // Rustles может буферизовать открытый текст до того, как TCP примет запись.
                 *sent += request.len();
                 Ok(())
             }

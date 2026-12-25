@@ -786,7 +786,7 @@ fn link_wrappers_emit_c_family4_frames() {
     assert_eq!(&frame.body[54..58], &5000_u32.to_be_bytes());
     assert_eq!(&frame.body[58..], &quic[..]);
 
-    // `d2k_link_del_addr_probe`: flow + trial.
+    // `d2k_link_del_addr_probe`: поток + триал.
     let frame = read_frame(&mut Cursor::new(
         encode_delete_addr_probe(source, destination, trial).unwrap(),
     ))

@@ -705,7 +705,8 @@ fn dns_exclusions(
     if !fallback {
         return Ok((updated, unresolved));
     }
-    // A legacy proxy-config dump can omit secure upstreams represented by loopback sockets.
+    // Устаревший дамп конфигурации прокси-сервера может не включать защищенные восходящие потоки,
+    // представленные сокетами обратной связи.
     let mut union = updated.lines().collect::<BTreeSet<_>>();
     union.extend(previous.lines());
     Ok((

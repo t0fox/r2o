@@ -30,7 +30,7 @@ fn recipe_selection_reads_each_index_once_and_applies_late_vetoes() {
     }
     record(&mut h, 1, Some(a), ResultKind::Application, 110);
     record(&mut h, 2, Some(b), ResultKind::Application, 109);
-    // A negative occurrence in another row vetoes the identical descriptor.
+    // Отрицательное появление в другой строке накладывает вето на идентичный дескриптор.
     record(&mut h, 65, Some(a), ResultKind::Rejected, 111);
     assert_eq!(h.preferred_recipe(Some(SCOPE), 1, 112), Ok(b));
     assert_eq!(h.diagnostics().recipe.last_rows, 3);
@@ -410,7 +410,8 @@ fn recipe_restart_corruption_and_explicit_catalog_rollback() {
         Ok(r)
     );
 
-    // Existing snapshots predate the portable ID. A missing optional hint is ordinary history.
+    // Существующие снимки появились раньше портативного идентификатора. Отсутствующая
+    // необязательная подсказка — это обычная история.
     let hint = rows[0]
         .as_object_mut()
         .unwrap()
@@ -476,7 +477,7 @@ fn recipe_restart_corruption_and_explicit_catalog_rollback() {
     );
     assert_eq!(fs::read(&disk.path).unwrap(), bytes);
 
-    // A failed flush leaves the dirty state eligible for a retry.
+    // Неудачная очистка оставляет грязное состояние пригодным для повторной попытки.
     record(&mut h.lock().unwrap(), 3, None, ResultKind::Application, 12);
     let saved_path = disk.path.clone();
     disk.path = dir.join("absent/failed");

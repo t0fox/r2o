@@ -25,8 +25,8 @@ pub(super) const RETRY: Duration = Duration::from_secs(300);
 // При очереди один TCP-сервис уступает слот, сохраняя полный бюджет без соседей.
 const TCP_SEARCH_WITH_WAITERS: Duration = Duration::from_secs(90);
 
-/// Only an exhausted DoH network deadline counts here. An early reset,
-/// certificate error or a server DNS policy response is a different result.
+/// Здесь учитывается только исчерпанный дедлайн сети DoH. Ранний сброс, ошибка сертификата или
+/// ответ политики сервера DNS — это другой результат.
 pub(super) fn doh_timeout(failure: Option<DnsHealthFailure>, elapsed: Option<u64>) -> bool {
     failure == Some(DnsHealthFailure::Network) && elapsed.is_some_and(|ms| ms >= 3999)
 }
@@ -53,8 +53,8 @@ fn proxy_reply(listener: SocketAddr) -> Option<r2o_controller::dns_health::Plain
     r2o_controller::dns_health::probe_plain_dns_udp_on(&socket, id, Duration::from_millis(650)).ok()
 }
 
-/// Retain at most two alternatives per family and recheck the full HTTP/DNS
-/// exchange with the original SNI, path, SPKI policy, port and socket mark.
+/// Сохраните не более двух альтернатив на семейство и перепроверьте полный обмен HTTP/DNS с
+/// исходным SNI, путем, политикой SPKI, меткой порта и сокета.
 #[derive(Default)]
 pub(super) struct Alternatives(Vec<std::net::IpAddr>);
 

@@ -215,8 +215,8 @@ pub(crate) fn prepare_download(
     let run =
         |source| prepare_archive_inner(root, path, manifest, signature, key, architecture, source);
     let volume = space::volume(root)?;
-    // The signed expanded size is an upper bound because some binaries
-    // become hard links. Avoid an unnecessary second write on small volumes.
+    // Расширенный размер со знаком является верхней границей, поскольку некоторые двоичные файлы
+    // становятся жесткими ссылками. Избегайте ненужной второй записи на небольших объемах.
     let disk_cache = path.parent() == Some(root.join("state/update-download").as_path());
     let tight = disk_cache
         && expanded.is_some_and(|size| {
@@ -230,7 +230,7 @@ pub(crate) fn prepare_download(
         return run(ArchiveSource::Constrained(budget()));
     }
     let result = run(ArchiveSource::Download);
-    // A compressed filesystem or concurrent allocation can invalidate the estimate.
+    // Сжатая файловая система или параллельное выделение могут сделать оценку недействительной.
     if matches!(&result, Err(InstallError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
         && disk_cache
         && let limit @ 1.. = budget()

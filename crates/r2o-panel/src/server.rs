@@ -21,7 +21,7 @@ const WORKER_CONFIG_MAX: usize = 1024 * 1024;
 const TELEGRAM_BODY_MAX: usize = 4096;
 const WORKER_MAX: usize = 8;
 const TELEGRAM_DIAGNOSTICS_MAX: usize = 256 * 1024;
-// D2O reserves the last byte of its 131072-byte buffer and requires a separate EOF read.
+// D2O резервирует последний байт своего 131072-байтового буфера и требует отдельного чтения EOF.
 const TELEGRAM_STATS_MAX: usize = 131_071;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const LISTS_REFRESH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -517,7 +517,7 @@ fn panel_asset(config: &Config, request: &Request<'_>) -> Response {
     let Some(name) = request.path.strip_prefix("/assets/") else {
         return text_response(404, "not found\n");
     };
-    // Only serve names in the allowlist. Fonts use flat URLs too.
+    // Подавайте только имена из белого списка. Шрифты также используют плоские URL-адреса.
     const ASSETS: &[(&str, &[&str])] = &[
         ("image/svg+xml", &["favicon.svg", "refresh-mask.svg"]),
         ("image/webp", &["meta-marks.webp"]),
@@ -1984,8 +1984,9 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
         .as_ref()
         .is_some_and(|revision| query.strip_prefix("catalog_revision=") == Some(revision.as_str()));
 
-    // Build the overview from counters, not from a redacted copy of a live report.
-    // Unknown fields, host names, configuration and per-process IDs stay private.
+    // Создавайте обзор на основе счетчиков, а не на основе отредактированной копии текущего отчета.
+    // Неизвестные поля, имена хостов, конфигурация и идентификаторы процессов остаются
+    // конфиденциальными.
     let mut snapshot = snapshot(config, linked, have_catalog, monitor);
     if !monitor {
         let mut meta_searches = Vec::new();
@@ -2310,7 +2311,7 @@ fn merge_live_dynamic(primary: &mut Value, extra: &Value, use_extra_catalog: boo
     add_live_counter(primary, extra, "confirms");
 }
 
-// Old live files can still be read while the controller is being updated.
+// Старые живые файлы все еще можно читать во время обновления контроллера.
 fn normalize_dns_profiles(snapshot: &mut Value) {
     let Some(rows) = snapshot
         .get_mut("dns_services")
@@ -2700,7 +2701,7 @@ fn recipe_panel_state(value: &Value) -> &str {
         .unwrap_or_default()
 }
 
-// Compare the original JSON fields without allocating a formatted key for each pair.
+// Сравните исходные поля JSON, не выделяя форматированный ключ для каждой пары.
 fn recipe_row_key(row: &Value) -> [&Value; 6] {
     let scope = &row["scope"];
     [
@@ -2874,7 +2875,8 @@ fn snapshot(config: &Config, linked: bool, have_catalog: bool, monitor: bool) ->
         .is_some_and(telegram_mtproto_enabled);
     let tg_status = telegram_status(config, tg_enabled || tg_mtproto, tg_configured, tg_running);
     if monitor {
-        // Only accept a known state, even from a legacy or malformed stats socket.
+        // Принимайте только известное состояние, даже из устаревшего или некорректного сокета
+        // статистики.
         let status = match tg_status {
             "local" | "connecting" | "connected" => {
                 let reply = read_telegram_socket(
@@ -3315,9 +3317,9 @@ fn same_origin(request: &Request<'_>) -> bool {
     {
         return false;
     }
-    // KeenDNS can remove Origin and replace Host. A cross-site form cannot
-    // supply this header, and R2O never grants CORS preflights. A legacy
-    // password still requires an exact match against the configured name.
+    // KeenDNS может удалить Origin и заменить Host. Межсайтовая форма не может предоставить этот
+    // заголовок, и R2O никогда не предоставляет предварительную проверку CORS. Устаревший пароль
+    // по-прежнему требует точного соответствия настроенному имени.
     if (request.any_network || request.keendns_host.is_some())
         && request.header("X-R2O-Origin").is_some()
     {
@@ -3618,8 +3620,8 @@ where
     Ok(())
 }
 
-/// Read the daemon's validated dcOption cache, not the firewall manifest:
-/// the latter also expands port-flexible 443 entries to 5222.
+/// Прочтите проверенный кеш dcOption демона, а не манифест брандмауэра: последний также расширяет
+/// гибкие для портов записи 443 до 5222.
 fn worker_5222_targets(state_dir: &Path) -> Option<Value> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4496,8 +4498,8 @@ fn telegram_mtproto_link(config: &Config, request: &Request<'_>) -> Response {
     for byte in secret {
         write!(link, "{byte:02x}").expect("writing to a string");
     }
-    // Phone cameras recognize an HTTPS URL and the Telegram app handles
-    // this proxy link. The local action button uses the tg: scheme directly.
+    // Камеры телефона распознают HTTPS URL, и приложение Telegram обрабатывает эту прокси-ссылку.
+    // Кнопка локального действия напрямую использует схему tg:.
     let qr_link = link.replacen("tg://", "https://t.me/", 1);
     let Ok(qr) = QrCode::encode_text(&qr_link, QrCodeEcc::Medium) else {
         return unavailable();
@@ -4632,8 +4634,8 @@ fn telegram_attempts(value: &mut Value) -> bool {
     true
 }
 
-// Filter nested candidates and sessions separately. The proxy emits only the
-// Telegram destination here, never a client address, edge host or error text.
+// Фильтруйте вложенных кандидатов и сеансы отдельно. Прокси-сервер передает здесь только пункт
+// назначения Telegram, но не адрес клиента, пограничный хост или текст ошибки.
 fn filter_telegram_fields(row: &mut Value, attempt: bool) -> bool {
     let Some(fields) = row.as_object_mut() else {
         return false;
@@ -4840,7 +4842,7 @@ mod http_tests {
                 assert_eq!(send(status, host, proxy, "").status, 200);
                 for origin in ["", "Origin: https://r2o.home.keenetic.pro\r\n"] {
                     let headers = format!("{proxy}{origin}{page}Sec-Fetch-Site: same-origin\r\n");
-                    // MODE=off reaches the control handler without starting a service.
+                    // MODE=off достигает обработчика управления без запуска службы.
                     assert_eq!(send(post, host, &headers, "").status, 409);
                 }
             }
@@ -5017,9 +5019,9 @@ mod http_tests {
         );
         let enable = b"POST /api/panel/keendns HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nOrigin: http://127.0.0.1:8090\r\nContent-Type: application/json\r\n\r\n{\"host\":\"r2o.home.keenetic.pro\",\"password\":\"long-password-129\"}";
         assert_eq!(handle_request(&config, enable).status, 403);
-        // Existing deployments retain their HTTPS-only password and session contract.
+        // Существующие развертывания сохраняют пароль и контракт сеанса только для HTTPS.
         remote_access::legacy_fixture(&config);
-        // A separate KeenDNS password survives turning off the any-network mode.
+        // Отдельный пароль KeenDNS сохраняется при отключении режима любой сети.
         r2o_write_config_atomically(
             &root.join("state/panel-access.json"),
             br#"{"any_network":true,"without_key":true}"#,
@@ -5120,7 +5122,7 @@ mod http_tests {
         let control = format!(
             "POST /api/control/start HTTP/1.1\r\nHost: r2o.home.keenetic.pro\r\nCookie: {cookie}\r\nOrigin: https://r2o.home.keenetic.pro\r\n\r\n"
         );
-        // MODE=off reaches the control handler without starting a service in this test.
+        // MODE=off достигает обработчика управления без запуска службы в этом тесте.
         assert_eq!(
             handle_request_at(&config, control.as_bytes(), Some(&proxy)).status,
             409
@@ -6919,6 +6921,8 @@ pub fn parse_config(
         "TG_CF_WORKER_DOMAIN",
         "TG_CF_DOMAIN",
         "TG_CF_PROXY_MODE",
+        "TG_CF_WORKER_CHUNK_BYTES",
+        "TG_CF_TLS_SPLIT",
         "TG_DEFAULT_DOMAINS",
         "R2O_PPE_DEOFFLOAD",
         "R2O_EARLY_TCP_PREFLIGHT",
@@ -6959,6 +6963,8 @@ pub fn parse_config(
         "TG_CF_WORKER_DOMAIN",
         "TG_CF_DOMAIN",
         "TG_CF_PROXY_MODE",
+        "TG_CF_WORKER_CHUNK_BYTES",
+        "TG_CF_TLS_SPLIT",
         "TG_DEFAULT_DOMAINS",
         "R2O_EARLY_TCP_PREFLIGHT",
         "R2O_EXCLUDE_RU",

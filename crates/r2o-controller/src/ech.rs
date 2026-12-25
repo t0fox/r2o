@@ -241,7 +241,7 @@ fn r2o_hpke_extract(salt: &[u8], suite: &[u8], label: &str, ikm: &[u8]) -> [u8; 
     crate::r2o_tls::r2o_hmac_sha256(salt, &input)
 }
 
-/// C `hpke_expand`: HPKE-v1 labeled HKDF-Expand, out_len 1..32.
+/// C `hpke_expand`: HPKE-v1 с маркировкой HKDF-Expand, out_len 1..32.
 #[allow(dead_code)]
 fn r2o_hpke_expand(
     prk: &[u8; 32],

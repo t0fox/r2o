@@ -13,9 +13,9 @@ use common::{
     silent_mtproto_acceptor, tunneling_http_proxy,
 };
 
-/// Build a `--check` config that routes through `proxy_addr` and disables
-/// environment proxy discovery so the test is not affected by the host's
-/// `HTTPS_PROXY` / `NO_PROXY` settings.
+/// Создайте конфигурацию `--check`, которая маршрутизируется через `proxy_addr` и отключает
+/// обнаружение прокси-сервера среды, поэтому на тест не влияет хост
+/// Настройки `HTTPS_PROXY`/`NO_PROXY`.
 fn check_config(proxy_addr: &str, extra: &[&str]) -> Config {
     let mut args = vec![
         "tg-ws-proxy",
@@ -32,7 +32,7 @@ fn check_config(proxy_addr: &str, extra: &[&str]) -> Config {
     ];
     args.extend_from_slice(extra);
 
-    // Same normalization the binary applies before running a check.
+    // Та же нормализация, что и двоичный файл, применяется перед запуском проверки.
     Config::try_parse_from(args).unwrap().with_defaults()
 }
 
@@ -98,7 +98,7 @@ async fn check_cf_worker_probes_the_dc2_tunnel_through_the_outbound_proxy() {
     let outbound = config.outbound_connector().unwrap();
 
     assert!(!run_check_with_outbound(&config, &outbound, None).await);
-    // The scheme and trailing slash are normalized away before the connect.
+    // Схема и конечная косая черта нормализуются перед соединением.
     let request = await_proxy_request(proxy_task).await;
     assert!(request.starts_with("CONNECT worker.example.dev:443 HTTP/1.1"));
 }
@@ -139,8 +139,8 @@ async fn check_upstream_mtproto_successfully_tunnels_through_proxy() {
     await_unit_task(upstream_task).await;
 }
 
-/// The 16 bytes `--mtproto-proxy` is given as hex below, decoded — the secret
-/// the fixture upstream has to parse the handshake with.
+/// 16 байт `--mtproto-proxy` представлены в шестнадцатеричном виде ниже в декодированном виде — секрет.
+/// восходящий прибор должен проанализировать рукопожатие.
 fn upstream_secret_bytes() -> Vec<u8> {
     vec![
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
@@ -150,9 +150,9 @@ fn upstream_secret_bytes() -> Vec<u8> {
 
 #[tokio::test]
 async fn check_upstream_mtproto_fails_when_it_never_answers() {
-    // An upstream that accepts the handshake and then says nothing, as one
-    // whose own route to a data centre is dead does.  Before the probe read a
-    // reply it passed, which is exactly the weakness this pins.
+    // Восходящий поток, который принимает рукопожатие, а затем ничего не говорит, как один
+    // чей собственный маршрут к дата-центру не работает, делает это. Прежде чем зонд прочтет
+    // ответ прошел, и это именно то слабое место, которое это связывает.
     let (upstream, upstream_task) = silent_mtproto_acceptor().await;
     let (proxy_addr, proxy_task) = tunneling_http_proxy(upstream).await;
     let config = check_config(
@@ -171,8 +171,8 @@ async fn check_upstream_mtproto_fails_when_it_never_answers() {
 
 #[tokio::test]
 async fn check_fails_fast_on_an_invalid_upstream_secret() {
-    // `--mtproto-proxy` validates the hex at parse time, so an odd-length
-    // secret must never reach the probe.
+    // `--mtproto-proxy` проверяет шестнадцатеричный код во время анализа, поэтому
+    // секрет никогда не должен дойти до зонда.
     let parsed = Config::try_parse_from([
         "tg-ws-proxy",
         "--check",
@@ -183,10 +183,10 @@ async fn check_fails_fast_on_an_invalid_upstream_secret() {
     assert!(parsed.is_err());
 }
 
-/// A `--check --check-listener` config with every connect timeout at a second,
-/// so a probe that has to give up costs seconds instead of the sum of the
-/// defaults, and with proxy discovery off so the host's environment cannot
-/// change the outcome.
+/// Конфигурация `--check --check-listener` с таймаутом каждого соединения в секунду,
+/// поэтому зонд, который должен сдаться, стоит секунды, а не сумму
+/// значения по умолчанию и отключено обнаружение прокси-сервера, чтобы среда хоста не могла
+/// изменить результат.
 fn listener_config(extra: &[&str]) -> Config {
     let mut args = vec![
         "tg-ws-proxy",
@@ -208,14 +208,14 @@ fn listener_config(extra: &[&str]) -> Config {
     Config::try_parse_from(args).unwrap().with_defaults()
 }
 
-/// A fake listener speaking the server half of the transport with the crate's
-/// own parsing and cipher construction: it reads the client handshake,
-/// decrypts the request with `clt_dec`, and answers with a `resPQ` frame
-/// encrypted with `clt_enc`.
+/// Фальшивый слушатель, говорящий с сервером половину транспорта с ящиком
+/// собственный анализ и построение шифрования: он читает рукопожатие клиента,
+/// расшифровывает запрос с помощью `clt_dec` и отвечает с помощью кадра `resPQ`
+/// зашифрован с помощью `clt_enc`.
 ///
-/// That is what pins the round trip.  A swapped `enc`/`dec`, a wrong
-/// constructor offset or a mis-framed request fails here rather than only on a
-/// real network.
+/// Вот что делает поездку туда и обратно. Перепутанный `enc`/`dec`, ошибка.
+/// смещение конструктора или неправильно сформированный запрос завершается сбоем здесь, а не только на
+/// настоящая сеть.
 async fn res_pq_listener(secret: Vec<u8>) -> (SocketAddr, JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -228,8 +228,8 @@ async fn res_pq_listener(secret: Vec<u8>) -> (SocketAddr, JoinHandle<()>) {
     (addr, task)
 }
 
-/// A listener that answers with `resPQ` is a pass — the round trip the probe
-/// exists for.
+/// Слушатель, который отвечает с помощью `resPQ`, является пропуском — зонд туда и обратно.
+/// существует для.
 #[tokio::test]
 async fn check_listener_reports_ok_when_the_listener_answers() {
     let config = listener_config(&["--secret", "00112233445566778899aabbccddeeff"]);
@@ -240,16 +240,16 @@ async fn check_listener_reports_ok_when_the_listener_answers() {
     await_task(server).await;
 }
 
-/// A listener that accepts the connection and never answers is a failure: a
-/// handshake that was merely accepted is not a working proxy.
+/// Слушатель, который принимает соединение и никогда не отвечает, является неудачником:
+/// рукопожатие, которое было просто принято, не является рабочим прокси.
 #[tokio::test]
 async fn check_listener_fails_when_nothing_answers() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let held = tokio::spawn(async move {
         let (_stream, _) = listener.accept().await.unwrap();
-        // Hold the connection open, so the probe has to time out instead of
-        // reading a close.
+        // Держите соединение открытым, чтобы у зонда был тайм-аут, а не
+        // читая конец.
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     });
 
@@ -260,9 +260,9 @@ async fn check_listener_fails_when_nothing_answers() {
     held.abort();
 }
 
-/// A FakeTLS listener is skipped rather than failed — the plain probe cannot
-/// speak to it — but a run whose only probe was skipped has verified nothing,
-/// so it must not report success.
+/// Прослушиватель FakeTLS скорее пропускается, чем выходит из строя — простой зонд не может
+/// поговорите с ним - но прогон, единственный зонд которого был пропущен, ничего не подтвердил,
+/// поэтому он не должен сообщать об успехе.
 #[tokio::test]
 async fn check_listener_skips_a_faketls_listener_and_fails_the_run() {
     let config = listener_config(&[
@@ -272,7 +272,7 @@ async fn check_listener_skips_a_faketls_listener_and_fails_the_run() {
         "ee00112233445566778899aabbccddeeff7777772e6578616d706c652e636f6d",
     ]);
     let outbound = config.outbound_connector().unwrap();
-    // Never dialled: the FakeTLS branch is decided before the probe connects.
+    // Никогда не набирается: ветвь FakeTLS определяется до подключения зонда.
     let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
     assert!(!run_check_with_outbound(&config, &outbound, Some(addr)).await);

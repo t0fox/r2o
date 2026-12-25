@@ -13,6 +13,7 @@ pub mod router;
 pub mod runtime;
 pub mod server;
 pub mod splitter;
+pub mod tls_split;
 #[cfg(target_os = "linux")]
 mod transparent;
 pub mod ws_client;

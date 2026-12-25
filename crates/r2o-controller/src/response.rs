@@ -388,7 +388,8 @@ impl rustls::client::danger::ServerCertVerifier for HttpsProbeVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        // The donor classifies leaf SANs without a trust store; TLS signatures remain verified.
+        // Донор классифицирует конечные сети SAN без хранилища доверенных сертификатов; Подписи TLS
+        // остаются проверенными.
         if !https_certificate_der_is_parseable(end_entity.as_ref()) {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::BadEncoding,
@@ -1090,8 +1091,8 @@ pub(crate) fn probe_trigger(
 }
 
 fn raw_split_enabled(cuts: &[usize], no_raw: bool, raw_supported: impl FnOnce() -> bool) -> bool {
-    // On Linux d2o assumes raw support; a permission failure is a local probe
-    // error, not a reason to reinterpret the measured split as socket writes.
+    // В Linux d2o предполагает полную поддержку; ошибка разрешения — это ошибка локального зонда, а
+    // не повод для повторной интерпретации измеренного разделения при записи сокета.
     !cuts.is_empty() && !no_raw && (cfg!(target_os = "linux") || raw_supported())
 }
 
@@ -1496,7 +1497,7 @@ fn count_handshakes(
             break;
         }
         *probes = (*probes).saturating_add(1);
-        // D2O resolves every attempt and counts lookup failures as failed handshakes.
+        // D2O разрешает каждую попытку и считает неудачные попытки поиска неудачными рукопожатиями.
         let Ok(address) = resolve_address(target) else {
             continue;
         };
@@ -2553,7 +2554,7 @@ mod connect_bounded_tests {
 
     #[test]
     fn connect_bounded_matches_c() {
-        // C `connect_bounded` (`core/meas.c:142-173`): nonblock connect,
+        // C `connect_bounded` (`core/meas.c:142-173`): неблокируемое соединение,
         // success/refused, затем poll+SO_ERROR. C-оракул —
         // `scripts/r2o-connect-bounded-differential.sh`.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2631,7 +2632,7 @@ mod nap_tests {
         // тестовый harness многопоточен: signal может уйти не спящему
         // потоку. Шлём его адресно в текущий поток, как это делает
         // однопоточный C-стенд.
-        // musl represents pthread_t as an opaque pointer.
+        // musl представляет pthread_t как непрозрачный указатель.
         let thread = unsafe { libc::pthread_self() } as usize;
         let kick = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(20));

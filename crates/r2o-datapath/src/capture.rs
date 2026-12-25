@@ -418,8 +418,8 @@ impl CaptureSlot {
         mode: CaptureMode,
         visible: bool,
     ) {
-        // Readers only use the written prefix. Sparse bytes are read only
-        // when their bits are set for the current generation.
+        // Читатели используют только письменный префикс. Разреженные байты читаются только тогда,
+        // когда их биты установлены для текущего поколения.
         if self.bitmap_dirty {
             self.present[..usize::from(self.high).div_ceil(8)].fill(0);
             self.bitmap_dirty = false;
@@ -1453,7 +1453,7 @@ mod tests {
             assert!(slot.store(0, &payload[..2]));
             expected[..2].fill(Some(generation as u8));
 
-            // Leave a hole at the start and exercise the last bitmap octet.
+            // Оставьте пробел в начале и используйте последний октет растрового изображения.
             assert!(slot.store(CAPTURE_BYTES - 7, &payload[CAPTURE_BYTES - 7..]));
             expected[CAPTURE_BYTES - 7..].fill(Some(generation as u8));
             for round in 0..64 {

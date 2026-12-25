@@ -242,7 +242,7 @@ fn parse_hello_layout(bytes: &[u8]) -> HelloLayout {
         handshake_end = available;
     }
 
-    // client_version(2) + random(32)
+    // client_version(2) + случайный(32)
     if offset + 34 > handshake_end {
         return layout;
     }
@@ -508,10 +508,9 @@ fn locate_sni_for_record(bytes: &[u8]) -> Option<SniLayout> {
         return locate_sni(bytes);
     }
 
-    // D2O wraps trigger[5..] in a record whose length covers the entire
-    // trigger body, while its ClientHello parser stops at the handshake length.
-    // Parse the same handshake prefix and keep any following record bytes in
-    // the clone.
+    // D2O оборачивает триггер[5..] в запись, длина которой охватывает все тело триггера, а его
+    // анализатор ClientHello останавливается на длине рукопожатия. Проанализируйте тот же префикс
+    // рукопожатия и сохраните все последующие байты записи в клоне.
     let mut handshake = bytes[..handshake_end].to_vec();
     write_len(&mut handshake, 3, 2, handshake_end.checked_sub(5)?)?;
     locate_sni(&handshake)

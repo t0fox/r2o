@@ -25,6 +25,14 @@ opt-level = 3
 [profile.release.package.r2o-core]
 opt-level = 3
 
+# Telegram-тракт чувствителен к задержке и CPU (шифрование, WSS, метрики);
+# как и upstream tg-ws-proxy-rs, оптимизируем его по скорости.
+[profile.release.package.r2o-telegram]
+opt-level = 3
+
+[profile.release.package.tg-ws-proxy-rs]
+opt-level = 3
+
 [profile.dev.package.zopfli]
 opt-level = 3
 

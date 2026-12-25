@@ -184,8 +184,8 @@ impl ClientTls {
             && tcp.acknowledgment == flow.client_end
             && matches!(payload, [21, 3, 1..=3, 0, 2, 2, 1..=255])
         {
-            // An explicit pre-handshake protocol rejection for this exchange.
-            // Its source is a TCP peer observation, not authenticated HTTPS.
+            // Явное отклонение протокола предварительного установления связи для этого обмена. Его
+            // источником является равноправное наблюдение TCP, а не аутентифицированный HTTPS.
             Level::FatalAlert
         } else if payload.len() < 5 {
             Level::Ack

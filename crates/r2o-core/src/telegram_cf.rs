@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-// Limits for the on-demand Telegram history response, separate from snapshots.
+// Ограничения на ответ истории Telegram по требованию, отдельно от снимков.
 pub const HISTORY_LIMIT: usize = 24;
 pub const ATTEMPT_LIMIT: usize = 8;
 pub const HISTORY_BYTES: usize = 64 * 1024;

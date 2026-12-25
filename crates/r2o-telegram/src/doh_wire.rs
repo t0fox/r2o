@@ -6,7 +6,7 @@ use crate::cf_proxy_doh::is_usable_edge_ip;
 
 pub const MAX_ADDRESSES: usize = 8;
 
-/// C `dns_encode_question`: QDCOUNT=1, random/literal ID, A/AAAA.
+/// Аналог C `dns_encode_question`: QDCOUNT=1, случайный/заданный ID, A/AAAA.
 pub fn encode_question(domain: &str, qtype: u16, id: u16) -> Result<Vec<u8>, String> {
     if domain.is_empty() {
         return Err("пустой DoH-домен".to_string());

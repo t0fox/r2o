@@ -42,8 +42,8 @@ pub fn target_from_portal(event: &HttpPortalEvent) -> Option<(String, SocketAddr
     target_from_http_key(&event.key, &event.host)
 }
 
-/// Returns the HTTPS target for an unsolicited HTTP portal observation, which
-/// the datapath reports as HTTP_RESPONSE rather than HTTP_PORTAL.
+/// Возвращает цель HTTPS для незапрошенного наблюдения портала HTTP, о котором путь данных сообщает
+/// как HTTP_RESPONSE, а не как HTTP_PORTAL.
 pub fn target_from_http_response(event: &HttpResponseEvent) -> Option<(String, SocketAddr)> {
     if event.code != 3
         || event.trial_id.iter().any(|byte| *byte != 0)

@@ -916,11 +916,11 @@ impl Catalog {
         Ok(removed)
     }
 
-    /// Combine the local changes made since `base` with a newer persisted snapshot.
+    /// Объедините локальные изменения, внесенные после `base`, с новым сохраненным снимком.
     ///
-    /// Catalog persistence is intentionally delayed. Family-specific controllers
-    /// can therefore hold stale in-memory snapshots at the same time; applying
-    /// only one full snapshot would discard the other controller's changes.
+    /// Сохранение каталога намеренно задерживается. Таким образом, контроллеры конкретных семейств
+    /// могут одновременно хранить в памяти устаревшие снимки; применение только одного полного
+    /// моментального снимка приведет к отмене изменений другого контроллера.
     pub fn merge_concurrent_changes(
         base: &Self,
         local: &Self,
@@ -992,8 +992,8 @@ impl Catalog {
             domain_state,
             network_whitelist: decoded.network_whitelist,
         };
-        // Schema 1 controllers predating RAW keep the binding kind but omit
-        // raw_profile on save. Its exact scope cannot be recovered.
+        // Контроллеры схемы 1, предшествующие RAW, сохраняют тип привязки, но опускают raw_profile
+        // при сохранении. Его точный объем не может быть восстановлен.
         for record in &mut catalog.boxes {
             record
                 .bindings
@@ -1715,7 +1715,8 @@ fn merge_optional<T: Clone + PartialEq>(
     }
     match (local, latest) {
         (Some(local), Some(latest)) => Some(merge(base, local, latest)),
-        // A deletion based on the shared baseline wins over a stale edit.
+        // Удаление, основанное на общей базовой линии, имеет преимущество над устаревшим
+        // редактированием.
         _ => None,
     }
 }
@@ -2001,8 +2002,8 @@ fn merge_domain_state(
         merge_domain_observation,
     );
 
-    // A non-failure observation replaces another plan's non-failure observation
-    // for the same domain and group, matching DomainState::learn's bounded slots.
+    // Наблюдение за безотказностью заменяет наблюдение за безотказность другого плана для того же
+    // домена и группы, соответствующее ограниченным слотам DomainState::learn.
     let mut normalized = Vec::with_capacity(observations.len());
     for observation in observations.drain(..) {
         if observation.evidence & 4 == 0

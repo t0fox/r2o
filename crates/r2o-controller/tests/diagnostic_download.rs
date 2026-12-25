@@ -1,4 +1,4 @@
-//! Exercise the real panel and both recorders in the same Linux process.
+//! Испытайте реальную панель и оба рекордера в одном процессе Linux.
 #![cfg(target_os = "linux")]
 
 use r2o_controller::diagnostics::{Counts, Recorder};

@@ -27,8 +27,8 @@ pub struct QueueReception {
 
 impl QueueReception {
     fn after(self, previous: Self) -> bool {
-        // NFQUEUE assigns packet IDs per queue. This comparison is only used
-        // inside one datapath epoch and a short-lived flow generation.
+        // NFQUEUE назначает идентификаторы пакетов каждой очереди. Это сравнение используется
+        // только в пределах одной эпохи пути данных и кратковременной генерации потока.
         self.id.wrapping_sub(previous.id) as i32 > 0
     }
 
@@ -78,7 +78,7 @@ struct Candidate {
 }
 
 impl Candidate {
-    // A close before transmission leaves only the original, non-renewable permit.
+    // При закрытии перед передачей остается только оригинальное невозобновляемое разрешение.
     fn detach_unused(&mut self) -> bool {
         if let Stage::Armed(t, b, n) = self.stage {
             self.stage = Stage::Waiting(t, b, n);
@@ -87,9 +87,9 @@ impl Candidate {
     }
 }
 
-/// Prefer a bounded length field or a stable transition from a binary header
-/// into a printable run. Unstructured input gets a length-dependent interior
-/// cut. This is a hypothesis, never proof that a middlebox reads this prefix.
+/// Предпочитайте поле ограниченной длины или стабильный переход от двоичного заголовка к печатному
+/// выпуску. Неструктурированный ввод подвергается внутреннему сокращению в зависимости от длины.
+/// Это гипотеза, а не доказательство того, что промежуточный блок читает этот префикс.
 fn boundary(payload: &[u8]) -> u16 {
     let n = payload.len();
     for i in 2..=n.min(12) {
@@ -241,7 +241,7 @@ impl RawDiscovery {
             }
             let end = i32::from(entry.sample.profile.length);
             if acked < end && matches!(entry.stage, Stage::Executed(..)) && payload.is_empty() {
-                // A TCP stack may ACK the first piece separately.
+                // Стек TCP может ACK первой части отдельно.
                 return None;
             }
             if acked < end && !entry.rebased && payload.is_empty() {
@@ -249,14 +249,14 @@ impl RawDiscovery {
                 entry.stage = Stage::Rebase(tcp.acknowledgment);
                 return None;
             }
-            // Keep the execution pending across a pure ACK. Only the exact
-            // reverse sequence carrying data can complete this attempt.
+            // Оставьте выполнение в чистом ACK. Только точная обратная последовательность, несущая
+            // данные, может завершить эту попытку.
             if acked == end
                 && let Stage::Executed(trial, execution, sent_from, executed_ns) = entry.stage
             {
                 let endpoint = trial.sample.server();
-                // Dequeue time cannot distinguish an ACK already waiting in
-                // NFQUEUE from an ACK received after the candidate was sent.
+                // Время удаления из очереди не может отличить ACK, уже ожидающий в NFQUEUE, от ACK,
+                // полученного после отправки кандидата.
                 if reception.batch == sent_from.batch
                     || !reception.after(sent_from)
                     || !reception.kernel_ns.is_some_and(|stamp| stamp > executed_ns)
@@ -364,8 +364,8 @@ impl RawDiscovery {
             profile,
             cut: boundary(payload),
         };
-        // One permit may move to the first compatible fresh connection of the
-        // same client. Do not extend its deadline or reuse an executed trial.
+        // Одно разрешение может быть перенесено на первое совместимое новое соединение того же
+        // клиента. Не продлевайте срок и не используйте повторно выполненное испытание.
         for entry in &mut self.active {
             if let Stage::Armed(mut trial, batch, at) | Stage::Waiting(mut trial, batch, at) =
                 entry.stage

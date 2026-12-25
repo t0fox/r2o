@@ -1021,7 +1021,7 @@ fn r2o_ask_all_unknown(properties: &r2o_controller::classify::DpiProps) -> bool 
         .all(|pos| r2o_ask_pos_value(properties, pos) == r2o_controller::classify::TriState::Unset)
 }
 
-/// C `print_header`.
+/// С `print_header`.
 #[cfg(unix)]
 fn r2o_ask_header(ip: std::net::IpAddr, port: u16, sni: &str, control: &str, mark: u32) -> String {
     format!(
@@ -1033,7 +1033,7 @@ fn r2o_ask_header(ip: std::net::IpAddr, port: u16, sni: &str, control: &str, mar
     )
 }
 
-/// C `print_snapshot`.
+/// С `print_snapshot`.
 #[cfg(unix)]
 fn r2o_ask_snapshot(
     label: &str,
@@ -1069,7 +1069,7 @@ fn r2o_ask_snapshot(
     }
 }
 
-/// C `print_not_asked_at_all`.
+/// С `print_not_asked_at_all`.
 #[cfg(unix)]
 fn r2o_ask_not_asked_at_all(reason: &str) -> String {
     const FIELDS: [&str; 5] = [
@@ -1089,7 +1089,7 @@ fn r2o_ask_not_asked_at_all(reason: &str) -> String {
     out
 }
 
-/// C `print_vector`.
+/// С `print_vector`.
 #[cfg(unix)]
 fn r2o_ask_vector(properties: &r2o_controller::classify::DpiProps) -> String {
     format!(
@@ -1102,7 +1102,7 @@ fn r2o_ask_vector(properties: &r2o_controller::classify::DpiProps) -> String {
     )
 }
 
-/// C `print_plans`.
+/// С `print_plans`.
 #[cfg(unix)]
 fn r2o_ask_plans(plans: &[String], decoy: Option<&str>, no_decoy_reason: &str) -> String {
     if plans.is_empty() {
@@ -3502,7 +3502,7 @@ fn r2o_read_dns_service_files(
     ))
 }
 
-/// C `SCHED_MAX_TASKS`.
+/// С `SCHED_MAX_TASKS`.
 #[cfg(unix)]
 const R2O_DNS_TASK_CAPACITY: usize = 64;
 
@@ -3706,7 +3706,7 @@ impl R2oDnsServices {
         self.generation
     }
 
-    /// C `task_free_slot`.
+    /// С `task_free_slot`.
     fn task_free_slot(&self) -> Option<usize> {
         self.tasks
             .iter()
@@ -3938,7 +3938,7 @@ impl R2oDnsServices {
     }
 
     /// Синхронизировать DNS task-ячейки с настоящим lifecycle Discovery:
-    /// active/pending → Queued/Asking/Planning/Verify, completed → Watching,
+    /// активный/ожидающий → В очереди/Запрос/Планирование/Проверка, завершено → Просмотр,
     /// failure-cooldown → Resting. Никаких вычислений из финального outcome:
     /// состояние задачи — это состояние реального поиска.
     fn sync_discovery_tasks(&mut self, worker: &DiscoveryWorker, now: std::time::Instant) {
@@ -4573,7 +4573,7 @@ impl R2oDnsHealth {
                     self.checked_doh.shrink_to(target);
                 }
                 if failed && available {
-                    // Local availability cannot be attributed to this direct IP.
+                    // Локальная доступность не может быть связана с этим прямым IP-адресом.
                     state.live[index].recovery_retry_at = Some(now + dns_recovery::RETRY);
                 }
             }
@@ -4894,7 +4894,8 @@ const R2O_VERBY_REPLAY_HANDSHAKE: u8 = 6;
 
 #[cfg(unix)]
 fn r2o_catalog_budget_rank(budget: u8) -> u8 {
-    // Match core/sched.c::budget_rank: proven pass, unchecked, then cut.
+    // Соответствует core/sched.c::budget_rank: подтвержденный проход, непроверенный, затем
+    // отрезанный.
     match budget {
         R2O_CAT_BUDGET_PASSED => 2,
         R2O_CAT_BUDGET_CUT => 0,
@@ -5154,7 +5155,7 @@ fn catalog_commands_with_send_cap(
                 skipped += 1;
                 continue;
             }
-            // RAW bindings are offered only after a fresh flow measurement.
+            // Крепления RAW предлагаются только после измерения свежего потока.
             if binding.kind == "raw" {
                 continue;
             }
@@ -5360,8 +5361,8 @@ fn catalog_commands_with_send_cap(
             install_order.push(CatalogInstallOp::Command(commands.len() - 1));
         }
     }
-    // Keep the same selection order while borrowing the catalog immutably.
-    // A previously visited unfit binding stops suppressing older bindings.
+    // Сохраняйте тот же порядок выбора при неизменном заимствовании каталога. Ранее посещенная
+    // непригодная привязка перестает подавлять старые привязки.
     let catalog_changed = !unfit.is_empty();
     let marked_at = now.max(1);
     for ((box_index, binding_index), marked_mono) in unfit {
@@ -9968,7 +9969,7 @@ struct R2oQuicConfirmProof {
 
 #[cfg(unix)]
 impl R2oQuicConfirmProof {
-    /// The caller has already checked the HTTP/3 verdict and exact APPLIED.
+    /// Вызывающий абонент уже проверил вердикт HTTP/3 и точный APPLIED.
     fn confirmed_http3(data: &r2o_controller::r2o_quic_http3::R2oQuicHttp3Result) -> Self {
         let result = if data.complete {
             ResultKind::Application
@@ -10564,8 +10565,8 @@ fn r2o_quic_snapshot_server_name(snapshot: &[u8], server: std::net::SocketAddr) 
     }
 }
 
-/// A reusable Initial belongs to one named UDP service. Never retarget
-/// captured datagrams to another address, including another port on that IP.
+/// Многоразовый инициал принадлежит сервису с именем UDP. Никогда не перенаправляйте захваченные
+/// датаграммы на другой адрес, включая другой порт на этом IP-адресе.
 #[cfg(unix)]
 #[derive(Default)]
 struct R2oQuicNamedCache {
@@ -10692,7 +10693,7 @@ fn r2o_quic_named_cache() -> &'static std::sync::Mutex<R2oQuicNamedCache> {
 #[cfg(unix)]
 fn quic_hello_server(key: &[u8; r2o_core::control::KEY_LEN]) -> Option<std::net::SocketAddr> {
     let (a, b) = flow_socket_addresses(key, true);
-    // Legacy HELLO has no UDP direction. Leave ambiguous pairs uncached.
+    // Устаревший HELLO не   имеет направления UDP. Оставьте неоднозначные пары некэшированными.
     match (matches!(a.port(), 443 | 853), matches!(b.port(), 443 | 853)) {
         (true, false) => Some(a),
         (false, true) => Some(b),
@@ -11045,7 +11046,7 @@ struct R2oLateRxKey {
 #[cfg(unix)]
 fn r2o_late_rx_failure_key(input: &R2oLateRxInput) -> Option<R2oLateRxKey> {
     let target = input.discovery_target.as_ref()?;
-    // An unmarked direct measurement uses the ordinary routing table.
+    // Немаркированное прямое измерение использует обычную таблицу маршрутизации.
     let mark = input.options.mark.unwrap_or(0);
     Some(R2oLateRxKey {
         target: target.clone(),
@@ -12773,7 +12774,7 @@ fn r2o_confirm_volume_ladder_gate(
     rejected.then_some(budget != R2oConfirmBudget::Cut)
 }
 
-/// C `quic_text_is_split` (`core/sched.c:3446-3448`).
+/// С `quic_text_is_split` (`core/sched.c:3446-3448`).
 #[cfg(unix)]
 fn r2o_quic_text_is_split(text: &str) -> bool {
     text.contains("\nquicsplit ")
@@ -14027,7 +14028,7 @@ impl<'a> R2oCandidateTrialPolicy<'a> {
         }
     }
 
-    /// Both windows start at the same instant, including across batches.
+    /// Оба окна запускаются одновременно, в том числе в разных пакетах.
     fn saved_plans(
         self,
         target: &r2o_controller::discovery::DiscoveryTarget,
@@ -14299,7 +14300,7 @@ fn r2o_outcomes_ranking(
     ))
 }
 
-// One sample for ranking, then at most four pairs around candidate trials.
+// Одна выборка для ранжирования, затем не более четырех пар по испытаниям-кандидатам.
 const R2O_DISCOVERY_ROUTE_LOOKUPS: u8 = 9;
 
 #[derive(Default)]
@@ -14413,8 +14414,8 @@ fn r2o_own_plan_failed(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
     evidence: R2oCandidateTrialEvidence,
 ) -> bool {
-    // A trial with APPLIED is still only an attempt if the peer's result is
-    // ambiguous. Only a complete, authenticated rejection persists as failed.
+    // Пробное использование APPLIED по-прежнему остается лишь попыткой, если результат партнера
+    // неоднозначен. Только полный, подтвержденный отказ считается неудачным.
     evidence.transport_established
         && !evidence.local_limit
         && !evidence.layered_rx_handled
@@ -14803,8 +14804,8 @@ fn r2o_run_discovery_candidate_trial_with_progress(
     let (result, applied, _, evidence) = r2o_repeat_candidate_trials(
         max_retries,
         || {
-            // A partial layered RX exchange finishes without a ClientHello
-            // proof and can use the slot reserved for that proof.
+            // Частичный многоуровневый обмен RX завершается без подтверждения ClientHello и может
+            // использовать слот, зарезервированный для этого подтверждения.
             let sequence_budget = probe_budget_remaining.saturating_sub(attempts.get());
             let (sequence, layered_rx_handled, _, layered_rx_evidence) =
                 r2o_discovery_layered_rx_candidate_trials(
@@ -15203,7 +15204,7 @@ fn r2o_discovery_measured_fallback_allowed(
     }
     r2o_controller::r2o_fallback::MeasuredArmFailure {
         transport: 6,
-        // This runner receives only the arm returned by the full detect provider.
+        // Этот бегун получает только руку, возвращенную поставщиком полного обнаружения.
         search_owned: true,
         owned_fallback: false,
         own_first: 0,
@@ -15957,9 +15958,9 @@ impl R2oLateRxWorker {
                 }
                 return false;
             }
-            // Without a measured route use the existing endpoint fallback.
-            // Otherwise only an exact completed observation or a challenge
-            // can suppress this diagnostic on another connection.
+            // Без измеренного маршрута используйте существующий резервный вариант конечной точки. В
+            // противном случае только точное завершенное наблюдение или запрос могут подавить эту
+            // диагностику на другом соединении.
             if worker.r2o_discovery_challenge_active(&failure_key.target, now)
                 || (failure_key.route.is_none()
                     && worker.r2o_late_trigger_blocked(&failure_key.target, now))
@@ -18463,7 +18464,8 @@ const R2O_VIDEO_SEARCH_LIFETIME: std::time::Duration = std::time::Duration::from
 #[cfg(unix)]
 const R2O_VIDEO_PROGRESS_LIFETIME: std::time::Duration = std::time::Duration::from_secs(180);
 #[cfg(unix)]
-// Include the longest active search and retry delay, without sliding on reuse.
+// Включите самую длинную задержку активного поиска и повторной попытки без смещения при повторном
+// использовании.
 const R2O_VIDEO_BASE_RECHECK: std::time::Duration = R2O_DISCOVERY_TASK_LIFETIME;
 #[cfg(unix)]
 const R2O_DISCOVERY_BRIDGE_WAIT_MS: u32 = 2500;
@@ -18565,7 +18567,7 @@ fn r2o_discovery_late_trigger(signal_code: Option<u8>) -> bool {
 }
 #[cfg(unix)]
 const R2O_DISCOVERY_CANDIDATE_VERIFY_RETRIES: u8 = 2;
-// 5 property questions + 8 queued plans + 5 RX variants + 49 fallback arms.
+// 5 вопросов о недвижимости + 8 планов в очереди + 5 вариантов приема + 49 резервных вариантов.
 #[cfg(unix)]
 const R2O_DISCOVERY_PROBE_CAP: usize = 67;
 
@@ -18670,8 +18672,8 @@ struct R2oDiscoveryVolumeSearchCache {
 
 #[cfg(unix)]
 impl R2oDiscoveryVolumeSearchCache {
-    // Reuse the existing RX handoff. Keep only confirmed measurements and
-    // refresh the symptom timestamp independently of the measurement age.
+    // Повторно используйте существующую передачу обслуживания RX. Сохраняйте только подтвержденные
+    // измерения и обновляйте временную метку симптомов независимо от давности измерений.
     fn late_episode(
         &mut self,
         task: &R2oDiscoveryTaskKey,
@@ -18856,8 +18858,8 @@ impl R2oDiscoveryVolumeSearchCache {
         if let Some(carried) = self.carried_rx.get(task_key)
             && carried.late.is_some()
         {
-            // An independent volume search can start while a late observation for
-            // another profile or a completed direct transfer is still retained.
+            // Независимый поиск объема может начаться, пока сохраняется позднее наблюдение для
+            // другого профиля или завершенный прямой перенос.
             if carried.search.rx.evidence.is_none() || carried.late.as_ref()?.key.target != *target
             {
                 return self.get(target, key, now);
@@ -19230,7 +19232,7 @@ fn r2o_say_quiet(key: &str, line: String) {
     }
 }
 
-/// Direction inferred for clean-handshake and legacy events without a side bit.
+/// Направление указано для «чистого рукопожатия» и традиционных мероприятий без побочного бита.
 #[cfg(unix)]
 fn r2o_clean_handshake_client_is_low(key: &[u8; r2o_core::control::KEY_LEN]) -> bool {
     let low_port = u16::from_be_bytes([key[33], key[34]]);
@@ -19250,7 +19252,8 @@ fn r2o_handshake_endpoints(
     (client.ip(), server)
 }
 
-/// Evidence is shared by connections to one server endpoint from the same client IP.
+/// Доказательства передаются при подключении к одной конечной точке сервера с одного и того же
+/// IP-адреса клиента.
 #[cfg(unix)]
 struct R2oCleanHandshakeEntry {
     name: String,
@@ -19347,7 +19350,7 @@ fn r2o_suspect_clean_handshake_suppressed(
     code: u8,
     now: std::time::Instant,
 ) -> bool {
-    // A clean handshake only counters a prior unplanned early reset.
+    // Чистое рукопожатие противодействует только предыдущему незапланированному раннему сбросу.
     code == 1 && !planned && cache.r2o_recent(name, 6, family, endpoints, now)
 }
 
@@ -19472,8 +19475,8 @@ impl R2oTcpHelloCache {
         let sni = hello.host.as_deref()?;
         let shape = hello.shape?;
         let profile = control::tcp_profile_from_has_timestamp(hello.tcp_has_timestamp);
-        // Named HELLO usually has no direction. The measured digest determines
-        // which endpoint to use, independently of the cached direction.
+        // Имя HELLO обычно не имеет направления. Измеренный дайджест определяет, какую конечную
+        // точку использовать, независимо от направления кэширования.
         let client_is_low = [false, true].into_iter().find(|&side| {
             control::client_tls_target_digest(sni, shape, profile, side)
                 == Some(event.target_digest)
@@ -19879,7 +19882,7 @@ fn возврат_к_классификации_сохраняет_длител�
 
 #[cfg(unix)]
 struct R2oDiscoverySearch {
-    // Bound by the existing search slots. Neither field retains a ClientHello.
+    // Связано с существующими поисковыми слотами. Ни в одном поле не сохраняется ClientHello.
     video_cursor: Option<(std::time::Instant, (u64, i64))>,
     video_base: Option<Box<R2oVideoBase>>,
     target: r2o_controller::discovery::DiscoveryTarget,
@@ -20272,8 +20275,8 @@ impl R2oDiscoverySearches {
         true
     }
 
-    // Completion queues the terminal report before the polling loop sees
-    // the measurement. Merge only the same search and the same evidence.
+    // При завершении отчет терминала ставится в очередь до того, как цикл опроса увидит измерение.
+    // Сливайте только тот же поиск и те же доказательства.
     fn merge_pending_measurement(&mut self, measurement: &serde_json::Value) -> bool {
         if !measurement["id"].is_u64() || measurement["terminal_already_reported"] != true {
             return false;
@@ -20721,8 +20724,8 @@ impl R2oDiscoverySearches {
         if search.phase != phase {
             search.enter_phase(phase, std::time::Instant::now());
         }
-        // pass/fail are cumulative per question. Reports 1, 2, 3 must
-        // not become six probes. The run counter also covers TCP controls.
+        // баллы «пройден/не пройден» суммируются для каждого вопроса. Отчеты 1, 2, 3 не должны
+        // превращаться в шесть зондов. Счетчик пробега также охватывает элементы управления TCP.
         let uncounted = search
             .ask_base
             .saturating_add(probes)
@@ -21233,7 +21236,8 @@ fn r2o_new_quic_candidate_probe<'a>(
     snapshot: &[u8],
     mark: Option<u32>,
 ) -> Result<&'a mut r2o_controller::quic_replay::QuicReplayProbe, Box<dyn Error>> {
-    // Each trial needs a fresh conntrack tuple; nft only queues a flow's first eight packets.
+    // Для каждого испытания требуется новый кортеж conntrack; nft ставит в очередь только первые
+    // восемь пакетов потока.
     probes.push(r2o_controller::quic_replay::QuicReplayProbe::prepare(
         server, snapshot, mark,
     )?);
@@ -21577,8 +21581,8 @@ impl R2oDiscoveryCooldownRing {
             .map(|entry| (entry.expires_at, entry.cause == R2oCooldownCause::LateRstOnly))
     }
 
-    // Same scope as r2o_discovery_failure_key, without allocating a name or
-    // endpoint on every observed ClientHello. Shape and trigger are not keys.
+    // Та же область действия, что и r2o_discovery_failure_key, без выделения имени или конечной
+    // точки для каждого наблюдаемого ClientHello. Форма и триггер не являются ключевыми моментами.
     fn http_refusal_until(
         &self,
         target: &r2o_controller::discovery::DiscoveryTarget,
@@ -25181,7 +25185,7 @@ impl DiscoveryWorker {
             let lifetime = r2o_tls_search_lifetime(&target);
             let runner_deadline = runner_started + lifetime;
             let trial_policy = R2oCandidateTrialPolicy::until(&cancel, runner_deadline);
-            // The closures recording outcomes must see the same deadline as the verifier.
+            // Результаты регистрации закрытий должны иметь тот же срок, что и проверяющий.
             let active_lifetime = std::cell::Cell::new(lifetime);
             let video_tls = r2o_video_tls_target(&target);
             let mut catalog_progress = false;
@@ -25609,8 +25613,8 @@ impl DiscoveryWorker {
                     })
                 })
                 .flatten();
-            // The verification budget gate applies only to the plan of
-            // the suspect flow. A priority hint must not alter that gate.
+            // Ворота бюджета проверки применяются только к плану подозрительного потока. Подсказка
+            // о приоритете не должна изменять эти ворота.
             let own_bound_plan_id = trigger_planned.then(|| priority_plan.clone()).flatten();
             let mut own_seen = Vec::new();
             let resume_after;
@@ -25731,8 +25735,8 @@ impl DiscoveryWorker {
                 && let Ok(trigger) =
                     r2o_discovery_trigger(&target, client_hello.as_deref(), ech_config.as_ref())
             {
-                // The direct socket may have a different policy mark. Its
-                // two lookups must not use up the verifier's route samples.
+                // Прямой сокет может иметь другую метку политики. Два его поиска не должны
+                // использовать образцы маршрутов верификатора.
                 let direct_scope = || r2o_local_probe_scope(&target, mark);
                 let previous_scope = (video_tls
                     && learn_tls
@@ -25745,8 +25749,9 @@ impl DiscoveryWorker {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     searches.update(&target, "проверяем целое приветствие", 0, 0, "", "");
-                    // Register the first video batch before the first progress callback.
-                    // Another worker may confirm the same plan during the direct control.
+                    // Зарегистрируйте первый пакет видео перед первым обратным вызовом прогресса.
+                    // Другой работник может подтвердить тот же план во время непосредственного
+                    // контроля.
                     if video_tls && let Some(batch) = &first_own_batch {
                         searches.offer_own_batch(&task_key, batch);
                     }
@@ -25779,7 +25784,8 @@ impl DiscoveryWorker {
                         let mut options = base_options;
                         options.cancel = Some(task_cancel);
                         if r2o_video_tls_target(&target) {
-                            // Make the seeded baseline and the full classifier use the same timeout.
+                            // Сделайте так, чтобы исходная базовая линия и полный классификатор
+                            // использовали один и тот же тайм-аут.
                             options.timeout = std::time::Duration::from_millis(
                                 R2O_DISCOVERY_BRIDGE_WAIT_MS.into(),
                             );
@@ -25804,7 +25810,8 @@ impl DiscoveryWorker {
                     && let Some(seed) = seed_whole.as_ref().filter(|seed| seed.all_rejected())
                 {
                     if direct_scope() != Some(scope) {
-                        // Never carry a stale result into the full classifier on a new path.
+                        // Никогда не переносите устаревший результат в полный классификатор по
+                        // новому пути.
                         seed_whole = None;
                     } else if let Some(search) = runner_searches
                         .lock()
@@ -26807,8 +26814,8 @@ group_block_proven: false,
                 return outcome;
             }
             if direct_http_pending {
-                // An incomplete HTTP exchange without a proved cut does
-                // not justify a plan search or a direct-clear cooldown.
+                // Неполный обмен HTTP без доказанного разреза не оправдывает поиск плана или
+                // кулдаун для прямой очистки.
                 return outcome;
             }
             let mut owned_fallback_queue = None;
@@ -29283,8 +29290,8 @@ group_block_proven: false,
         let submitted = if let Some(active) = self.active.get(&task) {
             active == &key.target
         } else {
-            // A measured transfer cut is stronger evidence than a previous
-            // reset or a complete rejection of the controller's test GET.
+            // Измеренное отключение передачи является более сильным доказательством, чем предыдущий
+            // сброс или полный отказ от теста контроллера GET.
             let endpoint = r2o_discovery_failure_key(&key.target);
             let now = std::time::Instant::now();
             if self
@@ -29345,8 +29352,8 @@ group_block_proven: false,
             .is_some_and(|until| *until > now)
     }
 
-    // A confirmed failure normally resets ordinary backoff. Repeating the
-    // same rejected GET after a different TCP symptom yields no new evidence.
+    // Подтвержденный сбой обычно сбрасывает обычную отсрочку. Повторение того же отвергнутого GET
+    // после другого симптома TCP не   дает новых доказательств.
     fn r2o_http_retry_blocked(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
@@ -29592,7 +29599,7 @@ group_block_proven: false,
     }
 
     fn r2o_outstanding_task_count(&self, now: std::time::Instant) -> usize {
-        // A canceled task may keep a deferred recheck until its outcome arrives.
+        // Отмененная задача может сохранять отложенную повторную проверку до получения результата.
         let mut task_keys = self
             .active
             .keys()
@@ -30161,8 +30168,9 @@ group_block_proven: false,
                     }
                 }
             } else {
-                // Keep the ordinary endpoint delay for a retry that actually
-                // starts. Clearing admission state must not reset its backoff.
+                // Сохраните обычную задержку конечной точки для повторной попытки, которая
+                // действительно начинается. Очистка состояния допуска не должна сбрасывать
+                // отсрочку.
                 if !self.clear_streaks.contains_key(&failure_key)
                     && self
                         .cooldown_ring
@@ -30183,8 +30191,8 @@ group_block_proven: false,
             self.admission_block = AdmissionBlock::NoSlot;
             return false;
         };
-        // Reconciliation at entry already used this timestamp. Only an
-        // expired failure removed above can have freed another task slot.
+        // Эта временная метка уже использовалась при сверке при входе. Только удаленный выше сбой с
+        // истекшим сроком действия мог освободить еще один слот задачи.
         if cleared_failure {
             self.r2o_reconcile_task_slots(now);
             let Some(reconciled) = self.r2o_reusable_task_slot(&task_key) else {
@@ -31053,9 +31061,9 @@ group_block_proven: false,
                     && !binding.partial
                     && self.family_client_hello(&target).is_some()
             });
-            // With a large snapshot, excluding the offered batch also
-            // exposes older plans from the next batch. Only the plan that
-            // actually received the ACK can justify restarting a video task.
+            // При большом снимке исключение предложенного пакета также открывает доступ к более
+            // старым планам из следующего пакета. Только план, который фактически получил ACK,
+            // может оправдать перезапуск видеозадачи.
             let video_ack = acknowledged.filter(|_| r2o_video_tls_target(&target));
             let mut candidates = r2o_controller::discovery::own_first_plans(
                 catalog,
@@ -31291,7 +31299,7 @@ group_block_proven: false,
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&task_key);
-        // C regrades GREASE in the same task; retain ownership across the shape change.
+        // C переоценивает GREASE в той же задаче; сохранить право собственности на изменение формы.
         if work.requested_target != outcome.target
             && self.active.get(&task_key) == Some(&work.requested_target)
         {
@@ -31307,8 +31315,8 @@ group_block_proven: false,
                 }
             }
         }
-        // The snapshot may have raced a finished probe. Keep the complete
-        // response for this endpoint instead of discarding it for a reask.
+        // Снимок, возможно, представлял собой законченный зонд. Сохраните полный ответ для этой
+        // конечной точки, а не отбрасывайте его из-за запроса.
         if outcome.application_refused()
             && self
                 .pending_rechecks
@@ -32292,7 +32300,7 @@ fn failure_backoff_covers_ech_canary_and_full_rx_cut() {
 }
 
 /// Вердикты, для которых имеет смысл искать план, меняющий содержимое
-/// ClientHello. Address/Response/Unreachable/Clear/NoQuic/LocalAddress
+/// ClientHello. Адрес/Ответ/Недоступно/Очистить/NoQuic/LocalAddress
 /// доказывают, что разрез или fake не могут исправить отказ.
 #[cfg(unix)]
 fn r2o_discovery_content_bypass_allowed(verdict: Verdict) -> bool {
@@ -33368,7 +33376,7 @@ fn r2o_discovery_address_direct_clear(outcome: &DiscoveryOutcome) -> bool {
 
 #[cfg(unix)]
 fn r2o_discovery_volume_recovery_eligible(outcome: &DiscoveryOutcome) -> bool {
-    // The C worker runs the ordinary volume probe only after a CLEAR verdict.
+    // Рабочий C запускает обычный зонд объема только после вердикта CLEAR.
     !outcome.queue_expired
         && outcome.direct_clear
         && outcome.target.address_key().is_none()
@@ -34492,7 +34500,7 @@ fn r2o_ask_print_seen_types(mask: u8) -> String {
     }
 }
 
-/// C `step_rc_str`.
+/// С `step_rc_str`.
 #[cfg(unix)]
 fn r2o_ask_step_rc_str(rc: u8) -> &'static str {
     match rc {
@@ -34522,7 +34530,7 @@ fn r2o_ask_ack_code_str(code: u8) -> &'static str {
     }
 }
 
-/// C `pos_decided`.
+/// С `pos_decided`.
 #[cfg(unix)]
 fn r2o_ask_pos_decided(properties: &r2o_controller::classify::DpiProps, pos: usize) -> bool {
     use r2o_controller::classify::TriState;
@@ -34554,7 +34562,7 @@ struct R2oAskStep {
     err: String,
 }
 
-/// C `print_step`.
+/// С `print_step`.
 #[cfg(unix)]
 fn r2o_ask_print_step(step: &R2oAskStep) -> String {
     let mut out = String::new();
@@ -40396,7 +40404,7 @@ impl ControlClient {
                     if let Some((host, address)) = &https_target {
                         let now = std::time::Instant::now();
                         https_state = https_probe.cached_state(host, now);
-                        // C `http_portal`: answered = ev->code == 1.
+                        // C `http_portal`: ответил = ev->код == 1.
                         match https_probe.portal(host, *address, response.code == 1, now) {
                             HttpsPortalOutcome::Queued => {
                                 https_pending = https_probe.is_pending(host)
@@ -40433,7 +40441,7 @@ impl ControlClient {
                                 if revoked {
                                     if let Some(worker) = http_search.as_ref() {
                                         worker.record_repeat_path(&target, &response.path);
-                                        // C `d2k_httpsearch_bound_failure`:
+                                        // С `d2k_httpsearch_bound_failure`:
                                         // живой отказ запоминается до отзыва.
                                         if let Some(key) = live_failure_key {
                                             let _ = worker.remember_live_failure(
@@ -41506,8 +41514,8 @@ impl ControlClient {
                             group.suffix, group.plan_id, target.host
                         );
                     } else {
-                        // As in d2o, HELLO is only remembered. A search starts
-                        // when a separate SUSPECT event confirms a failure.
+                        // Как и в d2o, запоминается только HELLO. Поиск начинается, когда отдельное
+                        // событие SUSPECT подтверждает сбой.
                         println!(
                             "ClientHello для {} сохранён; Discovery ждёт подтверждённого подозрения",
                             target.host
@@ -42994,8 +43002,9 @@ impl ControlClient {
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if nonblocking {
-                // Keep ready frames ahead of APPLIED in the same command. Otherwise each
-                // unrelated frame costs a separate worker poll and its sleep interval.
+                // Сохраняйте готовые кадры перед APPLIED в той же команде. В противном случае
+                // каждый несвязанный кадр требует отдельного опроса рабочего процесса и его
+                // интервала ожидания.
                 if ready_budget == 0 || self.pending_events.len() >= MAX_PENDING_EVENTS {
                     return Ok(events);
                 }
@@ -43789,7 +43798,7 @@ impl ControlClient {
             .unwrap_or(0);
         let plan_text = if let Some(text) = candidate.plan_text.as_deref() {
             // Полный текст собран production `r2o_quic_compose_plan`
-            // (C `d2k_quic_compose_plan`/`arm_plan/split_plan_text`).
+            // (С `d2k_quic_compose_plan`/`arm_plan/split_plan_text`).
             r2o_controller::discovery::plan_text_for_trial(text, plan_id)?
         } else {
             let plan_id_text = plan_id
@@ -44057,8 +44066,8 @@ impl ControlClient {
     ) -> Result<Option<(String, String, R2oQuicConfirmProof)>, Box<dyn Error>> {
         use r2o_controller::quic_replay::{QuicReplayProbe, r2o_quic_address_is_local};
 
-        // d2o's test harness explicitly enables local targets for loopback
-        // fixtures; production keeps its default `allow_local = false`.
+        // Тестовая программа d2o явно разрешает локальные цели для устройств обратной связи;
+        // производство сохраняет значение по умолчанию `allow_local = false`.
         if !cfg!(test) && scoped_dns.is_none() && r2o_quic_address_is_local(server) {
             eprintln!(
                 "вердикт: {} — QUIC HTTP/3-проба пропущена: адрес {} локальный или не является публичной целью",
@@ -44840,8 +44849,9 @@ impl ControlClient {
             }
         }
 
-        // Raw baseline probes bypass NFQUEUE. Candidate confirmation uses a
-        // fresh unmarked socket so the temporary plan can emit exact APPLIED.
+        // Необработанные датчики базовой линии обходят NFQUEUE. Для подтверждения кандидата
+        // используется новый немаркированный сокет, поэтому временный план может выдавать точный
+        // APPLIED.
         let mut candidate_probes = Vec::new();
         // Первый Initial обрезан по CRYPTO —
         // разрез такому клиенту не предлагаем (плюс quic_multi ниже).
@@ -47396,7 +47406,7 @@ fn r2o_props_bind_any(
     r2o_props_bind_socket(socket_type, family, None, false)
 }
 
-/// IPv4/IPv6 TCP wildcard.
+/// Подстановочный знак IPv4/IPv6 TCP.
 #[cfg(all(unix, test))]
 fn r2o_props_bind_family(family: u8) -> std::io::Result<(std::os::fd::OwnedFd, u16)> {
     r2o_props_bind_any(libc::SOCK_STREAM, family)
@@ -47408,7 +47418,7 @@ fn r2o_props_bind() -> std::io::Result<(std::os::fd::OwnedFd, u16)> {
     r2o_props_bind_family(4)
 }
 
-/// IPv4/IPv6 UDP wildcard.
+/// Подстановочный знак IPv4/IPv6 UDP.
 #[cfg(all(unix, test))]
 fn r2o_props_bind_udp_family(family: u8) -> std::io::Result<(std::os::fd::OwnedFd, u16)> {
     r2o_props_bind_any(libc::SOCK_DGRAM, family)
@@ -50210,7 +50220,7 @@ mod tests {
         snapshot(&state, "generic_watching");
 
         // T_RESTING после исчерпанного поиска: no_bypass с собственным
-        // t->ver.reason.
+        // t->версия.причина.
         set_task(
             &mut state,
             r2o_controller::live::DnsTaskState::Resting,
@@ -52373,7 +52383,7 @@ mod tests {
         let now = Instant::now();
         let mut output = String::new();
 
-        // 1. task_reset -> local-abort.
+        // 1. task_reset -> локальное прерывание.
         let mut worker = r2o_test_discovery_worker_without_threads();
         let abort = target("abort.example", "198.51.100.60", 1);
         insert(
@@ -52396,7 +52406,7 @@ mod tests {
         write_event(&mut output, &event, 1000, 200);
         worker.searches.lock().unwrap().entries.clear();
 
-        // 2. task_fail -> failed.
+        // 2. task_fail -> не удалось.
         let failed = target("failed.example", "198.51.100.61", 1);
         insert(
             &mut worker.searches.lock().unwrap(),
@@ -52435,7 +52445,7 @@ mod tests {
         write_event(&mut output, &event, 2000, 300);
         worker.searches.lock().unwrap().entries.clear();
 
-        // 3. task_done -> cancelled (production helper).
+        // 3. task_done -> отменено (помощник по производству).
         let cancelled = target("cancelled.example", "198.51.100.62", 1);
         insert(
             &mut worker.searches.lock().unwrap(),
@@ -52457,7 +52467,7 @@ mod tests {
         write_event(&mut output, &event, 3000, 400);
         worker.searches.lock().unwrap().entries.clear();
 
-        // 4. remeasure_snapped -> superseded.
+        // 4. remeasure_snapped -> заменено.
         let superseded = target("superseded.example", "198.51.100.63", 1);
         insert(
             &mut worker.searches.lock().unwrap(),
@@ -54818,7 +54828,7 @@ mod tests {
     /// C `budget_cut_reject` при `t->vol.rx_cut=1`: лучший partial
     /// подтверждается одним планом с бюджетом «оборван», дальнейшего
     /// перебора нет. C-оракул — production `budget_cut_reject`/`partial_finish`;
-    /// Rust — production `r2o_budget_partial_update`/`r2o_budget_partial_finish`
+    /// Ржавчина — производство `r2o_budget_partial_update`/`r2o_budget_partial_finish`
     /// и полный `apply_discovery_outcome` (запись привязки с бюджетом CUT).
     #[cfg(unix)]
     #[test]
@@ -55092,7 +55102,7 @@ mod tests {
                 }],
                 ..Catalog::default()
             };
-            // C `record_shape(t)`: TCP shape 1, QUIC shape 4.
+            // C `record_shape(t)`: TCP форма 1, QUIC форма 4.
             let cut_shape = if transport == 17 { 4 } else { 1 };
             super::r2o_budget_cut_reject(&mut catalog, &target, &plan_id, cut_shape, transport);
             writeln!(output, "{name}={}", catalog.boxes[0].bindings[0].budget).unwrap();
@@ -57547,7 +57557,7 @@ mod tests {
 
     #[test]
     fn verifier_and_measurement_marks_follow_the_cli_split() {
-        // --mark 0x2e --measure-mark 0x2f — verifier 0x2e,
+        // --mark 0x2e --measure-mark 0x2f — верификатор 0x2e,
         // измерение 0x2f.
         let (confirm, measure) = super::r2o_serve_probe_marks(Some(0x2e), Some(0x2f));
         assert_eq!(confirm, Some(0x2e));
@@ -61773,7 +61783,7 @@ mod tests {
             }
         };
 
-        // applied → exchange.
+        // применён → обмен.
         let mut state = R2oPropsState::default();
         state.begin_question(
             AskQuestion::LeftOverlap,
@@ -69216,8 +69226,8 @@ mod tests {
         .write_tls(&mut hello)
         .unwrap();
 
-        // The first case leaves spare budget with retries disabled. The
-        // second forces a retry and leaves exactly one probe for the proof.
+        // В первом случае остается резервный бюджет с отключенными повторными попытками. Второй
+        // вызывает повторную попытку и оставляет ровно один зонд для доказательства.
         for (retry, fail_first_exchange, cancel_after_exchange, budget, expected) in [
             (false, false, false, 4, 2),
             (true, true, false, 3, 3),
@@ -69327,7 +69337,7 @@ mod tests {
                     let mut replay = vec![0; snapshot.len()];
                     socket.read_exact(&mut replay).unwrap();
                     assert_eq!(replay, snapshot);
-                    // The replay verifier only needs the TLS ServerHello prefix.
+                    // Верификатору повтора нужен только префикс TLS ServerHello.
                     socket.write_all(&[22, 3, 3, 0, 4, 2, 0]).unwrap();
                 }
             });
@@ -71406,8 +71416,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn http_refusal_survives_confirmed_failure_retries() {
-        // Eight intervals from the two exports of the same history. Exercise
-        // the forced path explicitly; the original logs don't record the caller.
+        // Восемь интервалов из двух экспортов одной и той же истории. Явно используйте
+        // принудительный путь; исходные журналы не записывают звонящего.
         let mut requeued = 0;
         for (status, seconds, before, after, shape) in [
             (404, 182, 2, 2, SHAPE_MODERN),
@@ -71546,7 +71556,7 @@ mod tests {
         assert!(!worker.is_active(&target));
         assert!(!worker.queue_after_confirmed_failure(target.clone()));
 
-        // submit_late_rx is called only after independent volume evidence.
+        // submit_late_rx вызывается только после независимого объемного подтверждения.
         let late = super::R2oLateRxKey {
             target: target.clone(),
             client: "192.0.2.3".parse().unwrap(),
@@ -75863,7 +75873,8 @@ group_block_proven: false,
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
 
-        // Close both worker pipes before joins so an early outcome cannot strand fixture threads.
+        // Закройте обе рабочие трубы перед соединением, чтобы в результате раннего результата не
+        // произошло скручивания резьбы крепежа.
         drop(client);
         drop(worker);
         let (peers, control_initials, target_initials) = udp_thread.join().unwrap();
@@ -79580,8 +79591,9 @@ group_block_proven: false,
         for mode in 0..4 {
             let target = DiscoveryTarget {
                 tcp_profile: 0,
-                // Trigger ownership is process-wide. Other shape tests drop
-                // workers for owner.example.com while this reask is pending.
+                // Владение триггером распространяется на весь процесс. Другие тесты формы удаляют
+                // рабочие файлы для владельца.example.com, пока это требование находится на
+                // рассмотрении.
                 host: "phase.example.com".into(),
                 endpoint: "198.51.100.2:443".into(),
                 family: 4,
@@ -79866,11 +79878,11 @@ group_block_proven: false,
         assert_eq!(remaining(&counts), 4);
         counts.candidates += 1; // Property question.
         assert_eq!(remaining(&counts), 3);
-        counts.candidates += 2; // Derived candidate and ClientHello proof.
+        counts.candidates += 2; // Производный кандидат и подтверждение ClientHello.
         assert_eq!(remaining(&counts), 1);
-        counts.candidates += 1; // Fallback without a captured ClientHello.
+        counts.candidates += 1; // Запасной вариант без захваченного ClientHello.
         assert_eq!(remaining(&counts), 0);
-        assert_eq!(counts.remaining(cap), cap - 4); // RX/volume budget.
+        assert_eq!(counts.remaining(cap), cap - 4); // Бюджет RX/объёма.
     }
 
     #[cfg(unix)]
@@ -82800,8 +82812,8 @@ group_block_proven: false,
             second_started.expect("свежее подозрение должно начать замер после паузы");
         assert_eq!(started, "fresh.example");
         let start_gap = second_started_at.duration_since(first_started_at);
-        // The gate's exact 250 ms admission spacing is tested in
-        // r2o_resource_limit; these timestamps are recorded after runner dispatch.
+        // Точный интервал пропуска ворот в 250 мс проверяется в r2o_resource_limit; эти временные
+        // метки записываются после отправки бегуна.
         assert!(
             start_gap >= Duration::from_millis(200),
             "новый Discovery должен дождаться отложенного старта (прошло {} мс)",
@@ -83891,8 +83903,8 @@ group_block_proven: false,
         queue(control::EVENT_HELLO, hello(&targets[0].host));
         queue(control::EVENT_APPLIED, applied.event_body().unwrap());
 
-        // B reuses the tuple and the plan. HELLO B may be absent from the
-        // controller's queue even though the execution and alert arrived.
+        // B повторно использует кортеж и план. HELLO B может отсутствовать в очереди контроллера,
+        // даже если поступило выполнение и предупреждение.
         applied.execution_id = 2;
         if !matches!(case.as_str(), "lost-hello" | "legacy-alert") {
             queue(control::EVENT_HELLO, hello(&targets[1].host));
@@ -83925,8 +83937,8 @@ group_block_proven: false,
         let mut stats = [0; control::KEY_LEN + 8];
         stats[control::KEY_LEN + 3] = 1;
         if case == "loss-between" {
-            // Only the old HELLO/APPLIED frames are in the command-side queue.
-            // Read STATS, then the alert, from the event socket.
+            // В очереди на стороне команды находятся только старые кадры HELLO/APPLIED. Прочтите
+            // STATS, а затем предупреждение из сокета событий.
             peer.write_all(&control::encode_frame(control::EVENT_STATS, &stats).unwrap())
                 .unwrap();
             peer.write_all(&control::encode_frame(EVENT_R2O_CLIENT_TLS, &body).unwrap())

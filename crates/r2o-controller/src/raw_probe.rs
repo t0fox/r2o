@@ -1445,7 +1445,7 @@ fn command_fds_cloexec_from_proc() -> std::io::Result<()> {
                 return Err(error);
             }
             let mut entries = &buffer[..count as usize];
-            // linux_dirent64: ino (8), off (8), reclen (2), type (1), name.
+            // linux_dirent64: ino (8), off (8), Reclen (2), тип (1), имя.
             while entries.len() >= 20 {
                 let length = u16::from_ne_bytes([entries[16], entries[17]]) as usize;
                 if !(20..=entries.len()).contains(&length) {
@@ -1472,8 +1472,9 @@ fn command_fds_cloexec_from_proc() -> std::io::Result<()> {
 }
 
 fn command_fds_cloexec() -> std::io::Result<()> {
-    // Keep Rust's exec-status pipe open until exec succeeds. The old-kernel
-    // path also uses only syscalls and stack storage in the forked child.
+    // Держите канал exec-status Rust открытым до тех пор, пока exec не завершится успешно. Путь
+    // старого ядра также использует только системные вызовы и хранилище стека в разветвленном
+    // дочернем элементе.
     let result = unsafe {
         libc::syscall(
             libc::SYS_close_range,
@@ -4121,7 +4122,7 @@ mod tests {
 
     #[test]
     fn prop_majority_matches_c() {
-        // Repeats>0 && pass > repeats/2.
+        // Повторы>0 && проход> повторы/2.
         assert!(!majority(0, 0));
         assert!(!majority(0, 1));
         assert!(majority(1, 1));

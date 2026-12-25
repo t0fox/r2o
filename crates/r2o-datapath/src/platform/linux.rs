@@ -21,7 +21,7 @@ pub(super) fn accounting(sysctl: &Path, module: Option<&Path>, repair: bool) -> 
 }
 
 // Адаптация CheckIPv6, CheckIPRuleSupportsV6 и checkSupportsV6Filter из
-// Tailscale util/linuxfw (Tailscale Inc & contributors, BSD-3-Clause).
+// Tailscale util/linuxfw (Tailscale Inc и участники, BSD-3-Clause).
 pub(super) fn ipv6_enabled(proc: &Path) -> Result<()> {
     let disabled = fs::read_to_string(proc.join("sys/net/ipv6/conf/all/disable_ipv6"))?;
     if disabled.trim() != "0" {

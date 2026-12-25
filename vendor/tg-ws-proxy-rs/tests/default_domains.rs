@@ -12,8 +12,8 @@ use common::{await_proxy_request, install_rustls_provider, rejecting_http_proxy}
 
 #[test]
 fn deobfuscate_restores_the_real_suffix_and_shift() {
-    // Every alphabetic character in the prefix is shifted back by the number
-    // of alphabetic characters it contains, and `.com` maps to `.co.uk`.
+    // Каждый буквенный символ в префиксе сдвигается назад на число.
+    // алфавитных символов, которые он содержит, и `.com` отображается в `.co.uk`.
     assert_eq!(deobfuscate("virkgj.com").as_deref(), Some("pclead.co.uk"));
 }
 
@@ -34,12 +34,12 @@ async fn default_domain_fetch_attempts_github_through_outbound_proxy_before_fall
 
     let domains = fetch_default_domains_with_outbound(&outbound).await;
 
-    // The fetch went through the outbound proxy...
+    // Извлечение прошло через исходящий прокси-сервер...
     let request = await_proxy_request(proxy_task).await;
     assert!(request.starts_with("CONNECT raw.githubusercontent.com:443 HTTP/1.1"));
 
-    // ...and its failure fell back to the built-in list rather than leaving
-    // the proxy with no CF domains at all.
+    // ...и его ошибка вернулась во встроенный список, а не покинула его
+    // прокси вообще без доменов CF.
     assert!(!domains.is_empty());
     assert!(
         domains.iter().all(|domain| domain.ends_with(".co.uk")),
@@ -49,9 +49,9 @@ async fn default_domain_fetch_attempts_github_through_outbound_proxy_before_fall
 
 #[test]
 fn refetch_backs_off_to_a_cap_and_gives_up_after_about_an_hour() {
-    // #159: a boot without WAN used to leave the whole run on the built-in
-    // list.  The retry has to start soon enough to catch the uplink coming up,
-    // and stop once it is clear GitHub itself is what is unreachable.
+    // #159: раньше загрузка без WAN оставляла весь запуск на встроенном
+    // список. Повторная попытка должна начаться достаточно скоро, чтобы успеть поймать восходящее соединение.
+    // и остановимся, как только станет ясно, что сам GitHub недостижим.
     let delays: Vec<_> = refetch_delays().collect();
 
     assert_eq!(delays[0], Duration::from_secs(15));

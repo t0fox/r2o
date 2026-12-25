@@ -13,7 +13,7 @@ use crate::classify::{
     run_with_backend_progress,
 };
 
-/// C `R2O_BYPASS_MARK` (`detect/include/d2k_detect.h:34`).
+/// С `R2O_BYPASS_MARK` (`detect/include/d2k_detect.h:34`).
 const R2O_BYPASS_MARK: u32 = 0x4000_0000;
 const R2O_SKIP_MAX: usize = 32;
 

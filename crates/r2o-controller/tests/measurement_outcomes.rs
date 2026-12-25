@@ -1,4 +1,4 @@
-//! Response and local-error outcomes from a single measurement.
+//! Результаты реакции и локальных ошибок в результате одного измерения.
 //!
 //! Rust-ветвь использует production `response::probe_trigger` через
 //! `TcpProbeBackend`, как и остальные meas differential.

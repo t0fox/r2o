@@ -167,7 +167,7 @@ mod tests {
         assert!(accepts(&bytes));
         assert!(check_elf(&mut File::open(&path).unwrap(), "mipsel").is_err());
         for (index, value) in [
-            (5, 1),     // ELF little endian
+            (5, 1),     // ELF, прямой порядок байтов
             (36, 0x50), // MIPS32r1
             (39, 0x25), // n32
             (55, 3),    // PT_INTERP

@@ -27,7 +27,7 @@ pub fn r2o_verify_tcp_timestamps_get() -> i8 {
 
 /// C `r2o_verify_tcp_timestamps_set`: записать значение потока.
 pub fn r2o_verify_tcp_timestamps_set(value: i8) {
-    // C `enabled in -1..1 ? enabled : -1`.
+    // С `enabled in -1..1 ? enabled : -1`.
     let value = if (-1..=1).contains(&value) { value } else { -1 };
     VERIFY_TCP_TIMESTAMPS.with(|cell| cell.set(value));
 }

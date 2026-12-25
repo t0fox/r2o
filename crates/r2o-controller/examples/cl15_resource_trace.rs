@@ -1,4 +1,4 @@
-//! CL15: Rust trace d2k_resource_* (HTML/CSS hints).
+//! CL15: трассировка ржавчины d2k_resource_* (подсказки HTML/CSS).
 
 use r2o_controller::r2o_resource::R2oResourceScan;
 

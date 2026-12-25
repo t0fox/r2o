@@ -78,8 +78,8 @@ mod linux {
         }
 
         pub(crate) async fn changed(&self, state: &NetworkState) -> io::Result<()> {
-            // Only change notifications matter. Truncated datagrams still imply a
-            // full refresh and ENOBUFS means the kernel dropped some notifications.
+            // Важны только уведомления об изменениях. Усечённые датаграммы всё равно означают
+            // полное обновление, а ENOBUFS означает, что ядро отбросило часть уведомлений.
             loop {
                 let mut ready = self.0.readable().await?;
                 match ready.try_io(|socket| receive(socket.get_ref())) {

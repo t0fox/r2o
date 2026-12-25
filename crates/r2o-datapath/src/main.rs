@@ -78,11 +78,11 @@ mod app {
     static STOP: AtomicBool = AtomicBool::new(false);
     static R2O_SEND_FAIL_BUSY_LINES: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
-    /// C `st.hold_owned/hold_resent/hold_resend_fail`.
+    /// С `st.hold_owned/hold_resent/hold_resend_fail`.
     static R2O_HOLD_OWNED: R2oAtomicU64 = R2oAtomicU64::new(0);
     static R2O_HOLD_RESENT: R2oAtomicU64 = R2oAtomicU64::new(0);
     static R2O_HOLD_RESEND_FAIL: R2oAtomicU64 = R2oAtomicU64::new(0);
-    /// C `st.deferred/emitted_late/stale_deferred`.
+    /// С `st.deferred/emitted_late/stale_deferred`.
     static R2O_DEFERRED: R2oAtomicU64 = R2oAtomicU64::new(0);
     static R2O_EMITTED_LATE: R2oAtomicU64 = R2oAtomicU64::new(0);
     static R2O_STALE_DEFERRED: R2oAtomicU64 = R2oAtomicU64::new(0);
@@ -989,9 +989,9 @@ mod app {
     fn r2o_process_cost() -> (u64, u64) {
         let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
         let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
-        // SAFETY: sysconf reads constant system values and takes no pointers.
+        // SAFETY: sysconf считывает постоянные системные значения и не принимает указателей.
         let clock_ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        // SAFETY: sysconf reads constant system values and takes no pointers.
+        // SAFETY: sysconf считывает постоянные системные значения и не принимает указателей.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         r2o_process_cost_from_proc(&stat, &statm, clock_ticks, page_size)
     }
@@ -2805,7 +2805,7 @@ mod app {
             let route_snapshot = match route_snapshots.try_recv() {
                 Ok((generation, snapshot, status)) => {
                     route_refresh_pending = false;
-                    // A dump begun before invalidation cannot authorize a packet.
+                    // Дамп, начатый до признания недействительным, не может авторизовать пакет.
                     if generation == route_generation {
                         Some((snapshot, status))
                     } else {
@@ -2958,7 +2958,8 @@ mod app {
                     if let Some(opaque) = opaque_flows.as_mut() {
                         opaque.disconnect();
                     }
-                    // Keep voice proofs for the bounded retry window after a short IPC reconnect.
+                    // Сохраняйте голосовые подтверждения для ограниченного окна повтора после
+                    // короткого повторного подключения IPC.
                 }
             }
             if control.as_ref().is_some_and(ControlServer::is_connected) {
@@ -3620,9 +3621,8 @@ mod app {
                                     })
                                 });
                                 if !sent {
-                                    // The controller cannot decide: return the
-                                    // original SYN exactly once and do not let
-                                    // the ordinary path issue a second verdict.
+                                    // Контроллер не может решить: вернуть исходный SYN ровно один
+                                    // раз и не позволить обычному пути выдать второй вердикт.
                                     let released = early_tcp.release(&event.key);
                                     release_accepting(&mut socket, &released);
                                     continue;
@@ -3633,9 +3633,8 @@ mod app {
                                 continue;
                             }
                             if verdict == EarlyVerdict::Hold {
-                                // The id intentionally has no verdict yet. The
-                                // controller release or the deadline sweep will
-                                // return this exact original with NF_ACCEPT.
+                                // У id намеренно пока нет вердикта. Релиз контроллера или окончание
+                                // срока вернут именно этот оригинал с NF_ACCEPT.
                                 continue;
                             }
                         }
@@ -4023,7 +4022,7 @@ mod app {
                             {
                                 let _ = control.send_event(kind, &response);
                             }
-                            // C `first_hello = named && !saw_hello`: HELLO
+                            // С `first_hello = named && !saw_hello`: HELLO
                             // уходит ровно один раз, даже если снимок полёта
                             // снят следующим Initial.
                             if hello.r2o_first_hello
@@ -5525,7 +5524,7 @@ mod app {
         Ok(())
     }
 
-    /// C `--log` (`d2kd.c:1236-1245`): `freopen(path, "a", stdout/stderr)`
+    /// С `--log` (`d2kd.c:1236-1245`): `freopen(path, "a", stdout/stderr)`
     /// до первой печати. В Rust перенаправляем fd 1/2 на один append-файл;
     /// stderr в Rust небуферизован, stdout — построчный, как `_IOLBF`.
     fn r2o_install_log(path: &std::path::Path) -> io::Result<()> {
@@ -5578,7 +5577,7 @@ mod app {
     }
 
     /// `D2KH1 pid start_ticks mono_ms boot_id
-    /// release_id wire peer connected ready external`.
+    /// release_id проводной одноранговый узел подключен, готов к внешнему подключению.
     fn r2o_heartbeat_body(
         pid: u32,
         start_ticks: u64,
@@ -5736,7 +5735,7 @@ mod app {
             plan_path: PathBuf::from("/etc/r2o/plans/current.r2op"),
             queue: None,
             protocol_family: libc::AF_INET as u16,
-            mode: RuntimeMode::Observe, // D2O keeps traffic unchanged unless apply is requested.
+            mode: RuntimeMode::Observe, // D2O не меняет трафик, если не запрошен режим применения.
             mark: 0,
             interface: None,
             probe_mark: 0,
@@ -6047,7 +6046,7 @@ mod app {
 
     fn print_help() {
         // Общие с C флаги и их умолчания печатаются дословно как в
-        // `usage()` (`datapath/d2kd.c:834-861`): C/Rust differential
+        // `usage()` (`datapath/d2kd.c:834-861`): дифференциал C/Rust
         // `test-datapath-usage-differential.sh` сверяет этот блок.
         // Дополнительные флаги R2O идут отдельной секцией.
         println!(
@@ -6980,7 +6979,7 @@ mod app {
         mode == RuntimeMode::Observe || admitted
     }
 
-    /// C `handle_udp`: `seen_shape = voice ? D2K_PLAN_SHAPE_VOICE :
+    /// C `handle_udp`: `seen_shape = голос ? D2K_PLAN_SHAPE_VOICE :
     /// D2K_PLAN_SHAPE_QUIC`. Журнальный отказ несёт эту форму потока.
     fn r2o_udp_client_shape(packet: &[u8]) -> u8 {
         let Some(view) = r2o_core::packet::PacketView::parse(packet) else {
@@ -7978,7 +7977,7 @@ mod app {
                             }
                             r2o_note_counter(&R2O_STALE_DEFERRED, 1);
                         }
-                        // C `d2k_udp_out_owned_emit(..., ECANCELED)`:
+                        // С `d2k_udp_out_owned_emit(..., ECANCELED)`:
                         // ненулевая ошибка → NF_ACCEPT, чтобы ID не остался
                         // без вердикта. Raw — только stale.
                         ScheduledOwner::Owned(owner_id) => {
@@ -10356,7 +10355,7 @@ mod app {
 
         #[test]
         fn session_new_plan_capacity_comes_from_flow_slots_like_c() {
-            // Plans capacity = d2k_track_capacity(flows).
+            // Плановая мощность = d2k_track_capacity(flows).
             let options = parse_options(&["--r2o-flow-capacity".into(), "64".into()]).unwrap();
             let plans =
                 r2o_datapath::control::NamePlans::with_capacity(options.flow_capacity.slots());

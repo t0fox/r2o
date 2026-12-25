@@ -10,8 +10,8 @@ fn parse_domain_list_skips_blank_lines_and_comments() {
 
 #[test]
 fn parse_domain_list_drops_entries_that_do_not_decode() {
-    // A line that is not a `.com` entry cannot be deobfuscated and must be
-    // skipped rather than passed through as a bogus domain.
+    // Строка, которая не является записью `.com`, не может быть деобфускирована, и ее следует
+    // пропустить, а не передать как поддельный домен.
     let domains = parse_domain_list("virkgj.com\nnot-encoded.org\nnocomhere\n");
 
     assert_eq!(domains, vec!["pclead.co.uk"]);
@@ -19,8 +19,8 @@ fn parse_domain_list_drops_entries_that_do_not_decode() {
 
 #[test]
 fn fallback_domains_are_all_decodable() {
-    // The built-in list is what users fall back to when GitHub is unreachable,
-    // so every entry has to survive deobfuscation.
+    // Встроенный список — это то, к чему пользователи обращаются, когда GitHub недоступен, поэтому
+    // каждая запись должна пережить деобфускацию.
     let domains = fallback_domains();
 
     assert_eq!(domains.len(), FALLBACK_ENCODED.len());

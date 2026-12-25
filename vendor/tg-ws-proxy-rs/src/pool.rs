@@ -1,25 +1,25 @@
-//! Pre-warmed WebSocket connection pool.
+//! Предварительно подогретый пул соединений WebSocket.
 //!
-//! Maintaining a small pool of idle WebSocket connections to each Telegram DC
-//! eliminates the TLS + WebSocket handshake latency on the critical path of a
-//! new client connection (typical saving: 100–400 ms).
+//! Поддержание небольшого пула простаивающих подключений WebSocket к каждому контроллеру домена
+//! Telegram устраняет задержку рукопожатия TLS + WebSocket на критическом пути нового клиентского
+//! подключения (типичная экономия: 100–400 мс).
 //!
-//! The pool is keyed by `(dc_id, is_media)`.  Background refill tasks run
-//! after each pool hit to keep the bucket at `pool_size` connections.
+//! Пул управляется `(dc_id, is_media)`. Задачи фонового пополнения выполняются после каждого
+//! обращения к пулу, чтобы сегмент оставался на соединениях `pool_size`.
 //!
-//! The Cloudflare tiers are pooled in the same struct but held to a much
-//! tighter budget — see [`CF_POOL_MAX`].  They matter more than the direct pool
-//! does: a client that reaches Telegram through Cloudflare pays *two*
-//! handshakes (to the Cloudflare edge, then Cloudflare's own connection onward)
-//! before its first byte moves, and Telegram opens a fresh connection per media
-//! transfer, so on a blocked network that cost lands on every download.
+//! Уровни Cloudflare объединены в одну структуру, но имеют гораздо более ограниченный бюджет — см.
+//! [`CF_POOL_MAX`]. Они имеют большее значение, чем прямой пул: клиент, который обращается к
+//! Telegram через Cloudflare, платит *два* рукопожатия (на периферию Cloudflare, а затем на
+//! собственное соединение Cloudflare) перед перемещением первого байта, и Telegram открывает новое
+//! соединение для каждой передачи мультимедиа, поэтому в заблокированной сети стоимость снижается
+//! при каждой загрузке.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
@@ -35,24 +35,25 @@ use crate::ws_client::{
     connect_ws_for_dc_with_outbound, media_tag,
 };
 
-/// Idle Cloudflare connections kept per `(tier, dc, is_media)`.
+/// Неактивные соединения Cloudflare сохраняются согласно `(tier, dc, is_media)`.
 ///
-/// One, regardless of `--pool-size`.  Each one holds a connection open on
-/// someone else's account — a Worker request against its free-plan daily quota,
-/// or a socket on whichever `--cf-domain` served it, which with
-/// `--default-domains` is a community-run zone.  The pool is there to cover the
-/// *next* connection, not a burst.  Upstream settled on the same number for its
-/// Worker pool in v1.9.1.
+/// Один, независимо от `--pool-size`. Каждый из них поддерживает открытое соединение с чужой
+/// учетной записью — запрос Worker на его ежедневную квоту бесплатного плана или сокет на том
+/// `--cf-domain`, который его обслуживал, что в случае `--default-domains` является зоной,
+/// управляемой сообществом. Пул предназначен для покрытия *следующего* соединения, а не пакета.
+/// Upstream остановился на том же числе для своего пула Worker в версии 1.9.1.
 const CF_POOL_MAX: usize = 1;
 
-/// Keep startup and refill latency bounded without making a large
-/// `--pool-size` fan out into an equally large TCP/TLS handshake burst.
+/// Держите задержку при запуске и пополнении лимитированной, не превращая большой `--pool-size` в
+/// такой же большой пакет рукопожатий TCP/TLS.
 const POOL_CONNECT_CONCURRENCY: usize = 2;
 const WARMUP_BUCKET_CONCURRENCY: usize = 2;
+/// Через какое время после истечения срока действия подключений будет обновлено теплое ведро.
+const RENEW_AFTER_EXPIRY: Duration = Duration::from_secs(1);
 
-/// Which Cloudflare tier a pooled connection belongs to.  Pooled separately
-/// because the two are not interchangeable at the far end: a Worker is a raw
-/// TCP tunnel, a `--cf-domain` fronts Telegram's own WebSocket endpoint.
+/// К какому уровню Cloudflare принадлежит пуловое соединение. Объединены отдельно, поскольку они не
+/// являются взаимозаменяемыми на дальнем конце: Worker — это необработанный туннель TCP,
+/// `--cf-domain` выходит на собственную конечную точку WebSocket Telegram.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum CfTier {
     Worker,
@@ -73,37 +74,37 @@ struct PoolEntry {
     created: Instant,
 }
 
-/// A pooled Cloudflare connection, tagged with the domain it was opened
-/// through so a pool hit logs like a fresh connect.
+/// Соединение Cloudflare в пуле, помеченное доменом, через который оно было открыто, поэтому пул
+/// попадает в журналы как новое соединение.
 struct CfEntry {
     ws: TgWsStream,
     created: Instant,
     domain: String,
-    /// The transparent route's full preference order when the spare was made.
+    /// Полный порядок предпочтений прозрачного маршрута при создании запасного маршрута.
     proxy_order: Option<Arc<[String]>>,
-    /// Kept alongside the connection so taking it from the pool is enough to
-    /// describe its replacement.
+    /// Хранится рядом с соединением, поэтому достаточно взять его из пула, чтобы описать его
+    /// замену.
     dst: String,
     skip_tls_verify: bool,
     connect_timeout: Duration,
-    /// `--cf-disable-tls`, kept for the replacement dial.
+    /// `--cf-disable-tls`, оставлен для замены циферблата.
     disable_tls: bool,
 }
 
-/// Everything a background Cloudflare refill needs to reopen one connection.
+/// Все, что нужно фоновому пополнению Cloudflare для повторного открытия одного соединения.
 pub struct CfTarget {
     pub tier: CfTier,
     pub dc: u32,
     pub is_media: bool,
-    /// Telegram DC IP the Worker opens its TCP tunnel to.  Unused by
-    /// [`CfTier::Proxy`], which reaches the DC through Cloudflare's own routing.
+    /// IP-адрес Telegram DC, к которому Worker открывает свой туннель TCP. Не используется
+    /// [`CfTier::Proxy`], который достигает DC через собственную маршрутизацию Cloudflare.
     pub dst: String,
-    /// The hostname the spare is dialled at, exactly: the Worker's own name,
-    /// or the proxy tier's expanded `kws{N}` record.
+    /// Точное имя хоста, по которому набирается запасной: собственное имя работника или расширенная
+    /// запись `kws{N}` уровня прокси.
     pub domain: String,
     pub skip_tls_verify: bool,
     pub connect_timeout: Duration,
-    /// `--cf-disable-tls`: reopen the spare over plaintext `ws://` :80.
+    /// `--cf-disable-tls`: повторно открыть запасной файл поверх открытого текста `ws://` :80.
     pub disable_tls: bool,
 }
 
@@ -115,40 +116,67 @@ impl CfTarget {
 
 type CfKey = (CfTier, u32, bool);
 type PoolKey = (u32, bool);
-type Bucket = Vec<PoolEntry>;
-type PoolMap = HashMap<PoolKey, Bucket>;
+
+#[derive(Default)]
+struct Bucket {
+    entries: Vec<PoolEntry>,
+    // При попадании во время набора номера можно увидеть другой маршрут IPv6 к тому же контроллеру
+    // домена. Сохраняйте только последний запрос, включая право вето во время восстановления.
+    refill: Option<DirectTarget>,
+}
+
+#[derive(Clone)]
+struct DirectTarget {
+    ip: String,
+    skip_tls: bool,
+}
+
+type Reservations<K> = Arc<StdMutex<HashSet<K>>>;
 
 pub struct WsPool {
     pool_size: usize,
-    /// Maximum age for a pooled connection.  Connections older than this are
-    /// discarded on next use rather than handed to a client.
+    /// Максимальный возраст пулового соединения. Соединения старше этого срока отбрасываются при
+    /// следующем использовании, а не передаются клиенту.
     max_age: Duration,
     runtime: Arc<Runtime>,
-    idle: Mutex<PoolMap>,
+    idle: Mutex<HashMap<PoolKey, Bucket>>,
     cf_idle: Mutex<HashMap<CfKey, Vec<CfEntry>>>,
-    cf_refilling: StdMutex<HashSet<CfKey>>,
-    /// Tracks which (dc, is_media) buckets currently have a refill in flight.
-    /// Prevents a stampede of concurrent refill tasks when many clients arrive
-    /// simultaneously by reserving a bucket before spawning its refill task.
+    cf_refilling: Reservations<CfKey>,
+    /// Треки, ведра которых (dc, is_media) в настоящее время пополняются в полете. Предотвращает
+    /// наплыв одновременных задач пополнения, когда множество клиентов прибывают одновременно,
+    /// резервируя корзину перед созданием задачи пополнения.
     ///
-    /// Uses a standard (non-async) mutex because the critical section is tiny
-    /// (a single HashSet insert/remove) and never holds the lock across an
-    /// await point, which enables a simple Drop-based cleanup guard.
-    refilling: StdMutex<HashSet<PoolKey>>,
+    /// Использует стандартный (не асинхронный) мьютекс, поскольку критический раздел крошечный
+    /// (одна вставка/удаление HashSet) и никогда не удерживает блокировку в точке ожидания, что
+    /// обеспечивает простую защиту очистки на основе удаления.
+    refilling: Reservations<PoolKey>,
+    auto_renew: bool,
+    renewing: Reservations<PoolKey>,
     #[cfg(test)]
     refill_task_spawns: AtomicUsize,
     #[cfg(test)]
     cf_refill_task_spawns: AtomicUsize,
+    #[cfg(test)]
+    renewal_spawns: AtomicUsize,
 }
 
-/// RAII guard that removes a bucket key from a `refilling` set when dropped,
-/// guaranteeing cleanup even on early returns or panics.
-struct RefillGuard<'a, K: Eq + Hash> {
-    set: &'a StdMutex<HashSet<K>>,
+/// Зарезервируйте перед созданием, чтобы при завершении работы также были освобождены задачи,
+/// которые никогда не опрашивались.
+struct RefillGuard<K: Eq + Hash> {
+    set: Reservations<K>,
     key: K,
 }
 
-impl<K: Eq + Hash> Drop for RefillGuard<'_, K> {
+impl<K: Eq + Hash + Copy> RefillGuard<K> {
+    fn reserve(set: &Reservations<K>, key: K) -> Option<Self> {
+        set.lock().unwrap().insert(key).then(|| Self {
+            set: Arc::clone(set),
+            key,
+        })
+    }
+}
+
+impl<K: Eq + Hash> Drop for RefillGuard<K> {
     fn drop(&mut self) {
         self.set.lock().unwrap().remove(&self.key);
     }
@@ -170,35 +198,44 @@ impl WsPool {
             runtime,
             idle: Mutex::new(HashMap::new()),
             cf_idle: Mutex::new(HashMap::new()),
-            cf_refilling: StdMutex::new(HashSet::new()),
-            refilling: StdMutex::new(HashSet::new()),
+            cf_refilling: Reservations::default(),
+            refilling: Reservations::default(),
+            auto_renew: false,
+            renewing: Reservations::default(),
             #[cfg(test)]
             refill_task_spawns: AtomicUsize::new(0),
             #[cfg(test)]
             cf_refill_task_spawns: AtomicUsize::new(0),
+            #[cfg(test)]
+            renewal_spawns: AtomicUsize::new(0),
         }
+    }
+
+    /// Обновляйте теплые ведра по таймеру (`--pool-auto-renew`); выключен по умолчанию.
+    pub(crate) fn with_auto_renew(mut self, enabled: bool) -> Self {
+        self.auto_renew = enabled;
+        self
     }
 
     pub(crate) fn runtime(&self) -> &Arc<Runtime> {
         &self.runtime
     }
 
-    /// Return spare descriptors to the OS after an accept fails with EMFILE.
-    /// Active bridges own their sockets separately from these idle buckets.
+    /// Возвращайте запасные дескрипторы в ОС после сбоя принятия с помощью EMFILE. Активные мосты
+    /// владеют своими сокетами отдельно от этих простаивающих корзин.
     pub(crate) async fn discard_idle(&self) {
         self.idle.lock().await.clear();
         self.cf_idle.lock().await.clear();
     }
 
-    /// Take a pre-warmed connection from the pool, if available and fresh.
+    /// Берите предварительно подогретую пачку из бассейна, если она есть и свежую.
     ///
-    /// Returns `Some(ws)` on a pool hit, `None` if the bucket is empty or
-    /// all entries were stale.  Schedules a background refill either way.
-    /// `allow_refill` is the caller's verdict on whether `target_ip` is worth
-    /// dialling in the background at all.  A pre-connect into an address that
-    /// is currently timing out costs a connect timeout per pooled slot and can
-    /// never succeed, so the routing layer — which owns that knowledge — gets
-    /// to veto it.
+    /// Возвращает `Some(ws)` при попадании в пул, `None`, если сегмент пуст или все записи
+    /// устарели. Планирует фоновое пополнение в любом случае. `allow_refill` — это вердикт
+    /// звонящего о том, стоит ли вообще набирать номер `target_ip` в фоновом режиме.
+    /// Предварительное соединение с адресом, у которого в данный момент истекает тайм-аут, требует
+    /// тайм-аута соединения для каждого слота в пуле и никогда не может быть успешным, поэтому
+    /// уровень маршрутизации, владеющий этими знаниями, может наложить вето на него.
     pub async fn get(
         self: &Arc<Self>,
         dc: u32,
@@ -207,22 +244,38 @@ impl WsPool {
         skip_tls_verify: bool,
         allow_refill: bool,
     ) -> Option<TgWsStream> {
+        if self.pool_size == 0 {
+            return None;
+        }
         let now = Instant::now();
         let mut lock = self.idle.lock().await;
         let bucket = lock.entry((dc, is_media)).or_default();
+        if !allow_refill {
+            bucket.refill = None;
+        } else if bucket
+            .refill
+            .as_ref()
+            .is_none_or(|target| target.ip != target_ip || target.skip_tls != skip_tls_verify)
+        {
+            bucket.refill = Some(DirectTarget {
+                ip: target_ip.to_owned(),
+                skip_tls: skip_tls_verify,
+            });
+        }
 
-        // Drain from the back (LIFO) so the freshest connections are used first.
-        while let Some(mut entry) = bucket.pop() {
+        // Слив осуществляется сзади (LIFO), чтобы в первую очередь использовались самые свежие
+        // соединения.
+        while let Some(mut entry) = bucket.entries.pop() {
             if now.saturating_duration_since(entry.created) > self.max_age {
-                // Entry is stale; drop it (close happens on drop via tungstenite).
+                // Запись устарела; уроните его (закрытие происходит при падении через вольфрамит).
                 continue;
             }
 
-            // Non-blocking liveness check: if the server has already closed the
-            // WebSocket (TCP FIN received), `next()` resolves immediately with
-            // `None` or an error.  Any message arriving on an idle pre-warmed
-            // connection (close, error, or unexpected data) is treated as a sign
-            // that the connection is in an invalid state and should be discarded.
+            // Неблокирующая проверка работоспособности: если сервер уже закрыл WebSocket (получил
+            // TCP FIN), `next()` разрешается немедленно с `None` или ошибкой. Любое сообщение,
+            // поступающее по незадействованному предварительно подогретому соединению (закрытие,
+            // ошибка или непредвиденные данные), рассматривается как признак того, что соединение
+            // находится в недопустимом состоянии и должно быть отброшено.
             if entry.ws.next().now_or_never().is_some() {
                 debug!(
                     "pool: discarding stale DC{}{} connection",
@@ -232,7 +285,7 @@ impl WsPool {
                 continue;
             }
 
-            let remaining = bucket.len();
+            let remaining = bucket.entries.len();
             drop(lock);
 
             debug!(
@@ -242,30 +295,30 @@ impl WsPool {
                 remaining
             );
 
-            // Schedule a background task to refill the bucket.
+            // Запланируйте фоновую задачу, чтобы пополнить корзину.
             if allow_refill {
-                self.schedule_refill(dc, is_media, target_ip, skip_tls_verify);
+                self.schedule_refill((dc, is_media));
             }
 
             return Some(entry.ws);
         }
 
-        // Bucket is empty (or fully stale).
+        // Ведро пусто (или полностью устаревшее).
         drop(lock);
 
         if allow_refill {
-            self.schedule_refill(dc, is_media, target_ip, skip_tls_verify);
+            self.schedule_refill((dc, is_media));
         }
 
         None
     }
 
-    /// Take a pre-opened Cloudflare connection, if one is idle and fresh.
+    /// Возьмите предварительно открытое соединение Cloudflare, если оно простаивает и свежо.
     ///
-    /// Returns the connection and the domain it runs through.  Cheap on a
-    /// miss — the routing path reaches this before it knows which domain it
-    /// will end up using, so nothing is built until there is something to
-    /// re-open.
+    /// Возвращает соединение и домен, через который оно проходит. Экономия на промахе — путь
+    /// маршрутизации достигает этого места до того, как узнает, какой домен он в конечном итоге
+    /// будет использовать, поэтому ничего не создается, пока не появится что-то, что можно открыть
+    /// повторно.
     pub async fn cf_get(
         self: &Arc<Self>,
         tier: CfTier,
@@ -323,11 +376,11 @@ impl WsPool {
         None
     }
 
-    /// Start opening one spare Cloudflare connection in the background.
+    /// Начните открывать одно запасное соединение Cloudflare в фоновом режиме.
     ///
-    /// Deliberately only called off a connection that just worked, so a dead
-    /// Worker (or a network that cannot reach Cloudflare at all) is not
-    /// dialled again behind the user's back on every client connection.
+    /// Намеренно разорвано только соединение, которое только что работало, поэтому мертвый Worker
+    /// (или сеть, которая вообще не может связаться с Cloudflare) не дозванивается снова за спиной
+    /// пользователя при каждом клиентском соединении.
     pub fn cf_prefetch(self: &Arc<Self>, target: CfTarget) {
         self.cf_prefetch_for_order(target, None);
     }
@@ -341,29 +394,37 @@ impl WsPool {
             return;
         }
 
-        let key = target.key();
-        if !self.reserve_cf_refill(key) {
+        let Some(guard) = RefillGuard::reserve(&self.cf_refilling, target.key()) else {
             return;
-        }
+        };
 
         let pool = Arc::clone(self);
         #[cfg(test)]
         self.cf_refill_task_spawns.fetch_add(1, Ordering::Relaxed);
 
         tokio::spawn(async move {
-            pool.cf_refill_reserved(target, proxy_order).await;
+            pool.cf_refill_reserved(guard, target, proxy_order).await;
         });
     }
 
-    /// Warm up the pool for all configured DCs on startup.
+    pub(crate) async fn warmup_and_renew(self: &Arc<Self>, config: &Config) {
+        self.warmup(config).await;
+        if self.auto_renew {
+            for (&key, bucket) in self.idle.lock().await.iter() {
+                self.renew_from_bucket(key, bucket);
+            }
+        }
+    }
+
+    /// Прогрейте пул для всех настроенных контроллеров домена без планирования таймеров.
     pub async fn warmup(&self, config: &Config) {
         let dc_redirects = self.runtime.direct_dc_redirects(config);
         let skip_tls = config.skip_tls_verify;
         let pool_size = self.pool_size;
 
-        // A class pinned away from the ws tier never draws from its pool
-        // bucket, so pre-warming it only dials into a path no client will
-        // use.
+        // Класс, закрепленный за пределами уровня ws, никогда не извлекает данные из своего
+        // сегмента пула, поэтому предварительное прогревание позволяет ему только выбрать путь,
+        // который не будет использовать ни один клиент.
         let pinned_off_ws = |is_media: bool| {
             config
                 .forced_upstreams(is_media)
@@ -382,16 +443,26 @@ impl WsPool {
                 let connections = self
                     .connect_batch(&ip, dc, is_media, skip_tls, pool_size)
                     .await;
-                (dc, is_media, connections)
+                (dc, ip, is_media, connections)
             })
             .buffer_unordered(WARMUP_BUCKET_CONCURRENCY);
 
-        while let Some((dc, is_media, new_conns)) = batches.next().await {
+        while let Some((dc, ip, is_media, new_conns)) = batches.next().await {
+            if new_conns.is_empty() {
+                continue;
+            }
             let mut lock = self.idle.lock().await;
-            let bucket = lock.entry((dc, is_media)).or_default();
+            // Никогда не перезаписывайте маршрут или вето при попадании во время разминки.
+            let bucket = &mut lock
+                .entry((dc, is_media))
+                .or_insert_with(|| Bucket {
+                    refill: self.auto_renew.then_some(DirectTarget { ip, skip_tls }),
+                    ..Bucket::default()
+                })
+                .entries;
 
-            // A foreground request can finish refilling this bucket while
-            // the startup dials are pending.
+            // Запрос на переднем плане может завершить пополнение этого сегмента, пока ожидаются
+            // вызовы запуска.
             let room = pool_size.saturating_sub(bucket.len());
             for ws in new_conns.into_iter().take(room) {
                 bucket.push(PoolEntry {
@@ -404,88 +475,141 @@ impl WsPool {
         debug!("WS pool warmup complete");
     }
 
-    // ── Internal ─────────────────────────────────────────────────────────
+    // ── Внутреннее ────────────────────────────────────────────────────────
 
-    fn schedule_refill(self: &Arc<Self>, dc: u32, is_media: bool, target_ip: &str, skip_tls: bool) {
-        if self.pool_size == 0 || !self.reserve_refill((dc, is_media)) {
+    fn schedule_refill(self: &Arc<Self>, key: PoolKey) {
+        let Some(guard) = RefillGuard::reserve(&self.refilling, key) else {
             return;
-        }
+        };
 
         let pool = Arc::clone(self);
-        let target_ip = target_ip.to_string();
         #[cfg(test)]
         self.refill_task_spawns.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            pool.refill_reserved(dc, is_media, target_ip, skip_tls)
-                .await;
+            pool.refill_reserved(guard).await;
         });
     }
 
-    fn reserve_refill(&self, key: PoolKey) -> bool {
-        self.refilling.lock().unwrap().insert(key)
+    fn renew_from_bucket(self: &Arc<Self>, key: PoolKey, bucket: &Bucket) {
+        if self.auto_renew
+            && bucket.refill.is_some()
+            && let Some(oldest) = bucket.entries.first()
+            && let Some(at) = oldest
+                .created
+                .checked_add(self.max_age)
+                .and_then(|expiry| expiry.checked_add(RENEW_AFTER_EXPIRY))
+        {
+            self.schedule_renewal_at(key, at);
+        }
     }
 
-    fn reserve_cf_refill(&self, key: CfKey) -> bool {
-        self.cf_refilling.lock().unwrap().insert(key)
-    }
-
-    async fn refill_reserved(&self, dc: u32, is_media: bool, target_ip: String, skip_tls: bool) {
-        // The guard removes the key from `refilling` when it goes out of scope,
-        // covering all exit paths (normal return, early return, or panic).
-        let _guard = RefillGuard {
-            set: &self.refilling,
-            key: (dc, is_media),
+    // Один таймер на ведро. Замена всегда более новая, поэтому старый таймер может проснуться
+    // раньше, и в этом случае даже для полного ведра потребуется новый таймер. Не оставляйте ни
+    // пул, ни возможно устаревший маршрут активным во время сна.
+    fn schedule_renewal_at(self: &Arc<Self>, key: PoolKey, at: Instant) {
+        if !self.auto_renew || self.pool_size == 0 {
+            return;
+        }
+        let Some(guard) = RefillGuard::reserve(&self.renewing, key) else {
+            return;
         };
-
-        let needed = {
-            let lock = self.idle.lock().await;
-
-            let current = lock.get(&(dc, is_media)).map_or(0, |b| b.len());
-            if current >= self.pool_size {
-                return;
+        let pool: Weak<Self> = Arc::downgrade(self);
+        #[cfg(test)]
+        self.renewal_spawns.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+            drop(guard);
+            if let Some(pool) = pool.upgrade() {
+                pool.schedule_refill(key);
             }
+        });
+    }
 
-            self.pool_size - current
-        };
+    async fn refill_reserved(self: &Arc<Self>, guard: RefillGuard<PoolKey>) {
+        let key = guard.key;
+        let (dc, is_media) = key;
+        let mut idle = self.idle.lock().await;
+        // Срок действия снимка истекает один раз. При использовании короткого max_age погоня за
+        // соединениями, срок действия которых истекает во время набора номера, может сделать один
+        // цикл обновления вечным.
+        if self.auto_renew
+            && let Some(bucket) = idle.get_mut(&key)
+        {
+            let now = Instant::now();
+            bucket
+                .entries
+                .retain(|entry| now.saturating_duration_since(entry.created) <= self.max_age);
+        }
+        while let Some(bucket) = idle.get_mut(&key) {
+            let needed = self.pool_size.saturating_sub(bucket.entries.len());
+            if needed == 0 {
+                break;
+            }
+            let target = if self.auto_renew {
+                bucket.refill.clone()
+            } else {
+                bucket.refill.take()
+            };
+            let Some(target) = target else {
+                break;
+            };
+            // Возможно, у другого контроллера домена, использующего этот адрес, истекло время
+            // ожидания после get().
+            if !crate::proxy::direct_refill_allowed(&target.ip) {
+                break;
+            }
+            drop(idle);
 
-        let new_conns = self
-            .connect_batch(&target_ip, dc, is_media, skip_tls, needed)
-            .await;
-        if !new_conns.is_empty() {
-            let mut lock = self.idle.lock().await;
-            let bucket = lock.entry((dc, is_media)).or_default();
-
-            // Re-check available space; another path (e.g. warmup) may have
-            // filled the bucket while we were connecting.  Drop any surplus
-            // connections so their FDs are closed immediately.
-            let can_add = self.pool_size.saturating_sub(bucket.len());
-            for ws in new_conns.into_iter().take(can_add) {
-                bucket.push(PoolEntry {
+            let new_conns = self
+                .connect_batch(&target.ip, dc, is_media, target.skip_tls, needed)
+                .await;
+            let failed = new_conns.len() < needed;
+            idle = self.idle.lock().await;
+            // Восстановление EMFILE могло удалить корзину во время набора номера.
+            let Some(bucket) = idle.get_mut(&key) else {
+                break;
+            };
+            let room = self.pool_size.saturating_sub(bucket.entries.len());
+            for ws in new_conns.into_iter().take(room) {
+                bucket.entries.push(PoolEntry {
                     ws,
                     created: Instant::now(),
                 });
             }
-
             debug!(
                 "pool refilled DC{}{}: {} ready",
                 dc,
                 media_tag(is_media),
-                lock.get(&(dc, is_media)).map_or(0, |b| b.len())
+                bucket.entries.len()
             );
+            // Никогда не повторяйте неудавшуюся партию в фоновом режиме.
+            if failed {
+                break;
+            }
+        }
+        // Отпустите резервирование до того, как другое попадание сможет снять блокировку простоя.
+        drop(guard);
+        if self.auto_renew
+            && let Some(bucket) = idle.get(&key)
+        {
+            self.renew_from_bucket(key, bucket);
         }
     }
 
-    async fn cf_refill_reserved(&self, target: CfTarget, proxy_order: Option<Arc<[String]>>) {
-        let key = target.key();
-        let _guard = RefillGuard {
-            set: &self.cf_refilling,
-            key,
-        };
-
+    async fn cf_refill_reserved(
+        &self,
+        guard: RefillGuard<CfKey>,
+        target: CfTarget,
+        proxy_order: Option<Arc<[String]>>,
+    ) {
+        let key = guard.key;
         let budget = CF_POOL_MAX.min(self.pool_size);
-        if self.cf_idle.lock().await.get(&key).map_or(0, Vec::len) >= budget {
+        let idle = self.cf_idle.lock().await;
+        if idle.get(&key).map_or(0, Vec::len) >= budget {
+            drop(guard);
             return;
         }
+        drop(idle);
 
         let Some(ws) = self.cf_connect_one(&target).await else {
             return;
@@ -494,8 +618,8 @@ impl WsPool {
         let mut lock = self.cf_idle.lock().await;
         let bucket = lock.entry(key).or_default();
 
-        // The bucket may have been filled while this connect was in flight;
-        // dropping the surplus here closes its FD immediately.
+        // Ведро могло быть наполнено во время полета этого соединения; сброс излишка здесь
+        // немедленно закрывает его ФД.
         if bucket.len() < budget {
             debug!(
                 "{} pool refilled DC{}{} via {}",
@@ -515,14 +639,15 @@ impl WsPool {
                 disable_tls: target.disable_tls,
             });
         }
+        drop(guard);
     }
 
-    /// Re-open one connection of `target`'s tier through the domain that last
-    /// served this DC.
+    /// Повторно откройте одно соединение уровня `target` через домен, который последним обслуживал
+    /// этот DC.
     ///
-    /// The proxy tier is dialled with a single domain rather than the whole
-    /// `--cf-domain` list; its `kwsN` record still gets the same second
-    /// attempt as on the inline path.
+    /// Уровень прокси-сервера набирается с использованием одного домена, а не всего списка
+    /// `--cf-domain`; его запись `kwsN` по-прежнему получает ту же вторую попытку, что и для
+    /// встроенного пути.
     async fn cf_connect_one(&self, target: &CfTarget) -> Option<TgWsStream> {
         match target.tier {
             CfTier::Worker => {
@@ -569,11 +694,11 @@ impl WsPool {
         count: usize,
     ) -> Vec<TgWsStream> {
         let mut results = Vec::new();
-        // Limit pool fill timeout to avoid blocking for too long.
+        // Ограничьте время ожидания заполнения пула, чтобы избежать слишком длительной блокировки.
         let timeout = Duration::from_secs(8);
-        // Warm the pool fronted when --fronting-domain is set: a pooled
-        // connection dialed with the real SNI would leak it to the network
-        // the operator asked to hide it from (#111).
+        // Прогрейте пул, когда установлен --fronting-domain: объединенное соединение, набранное с
+        // настоящим SNI, приведет к утечке его в сеть, от которой оператор попросил скрыть его (#
+        // 111).
         let fronting_domain = self.runtime.fronting_domain();
 
         let mut attempts = stream::iter(0..count)

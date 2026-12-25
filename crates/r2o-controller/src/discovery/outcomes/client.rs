@@ -266,7 +266,7 @@ impl Outcomes {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let Some(plan) = catalog.boxes.iter().find_map(|box_record| {
-            // A real name binding and its program must both belong to this box.
+            // Привязка настоящего имени и ее программа должны принадлежать этому ящику.
             if !box_record.bindings.iter().any(|binding| {
                 binding.enabled
                     && binding.level >= 3

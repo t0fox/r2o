@@ -1,63 +1,67 @@
-//! FakeTLS (0xee-prefix) upstream proxy support.
+//! Поддержка восходящего прокси-сервера FakeTLS (префикс 0xee).
 //!
-//! Upstream MTProto proxies with `0xee` secrets use a fake TLS 1.3 handshake
-//! to disguise traffic as normal HTTPS.  The protocol works as follows:
+//! Восходящие прокси-серверы MTProto с секретами `0xee` используют поддельное рукопожатие TLS 1.3
+//! для маскировки трафика под обычный HTTPS. Протокол работает следующим образом:
 //!
-//! 1. **ClientHello** — a standard-looking TLS 1.2 ClientHello is sent with
-//!    HMAC-SHA256 authentication in the `random` field and the SNI extension
-//!    set to the hostname embedded in the secret.
+//! 1. **ClientHello** — стандартный на вид TLS 1.2 ClientHello поставляется с
+//! Аутентификация HMAC-SHA256 в поле `random` и расширение SNI, установленное на имя хоста,
+//! встроенное в секрет.
 //!
-//! 2. **Server response** — the proxy replies with ServerHello + ChangeCipherSpec
-//!    + an Application Data record (fake certificate).  All records are drained.
+//! 2. **Ответ сервера** — прокси отвечает ServerHello + ChangeCipherSpec.
+//! + запись данных приложения (поддельный сертификат). Все записи удалены.
 //!
-//! 3. **Data phase** — the client sends a compatibility ChangeCipherSpec,
-//!    then wraps all data in TLS Application Data records
-//!    (`\x17\x03\x03` + 2-byte big-endian length + payload).  Inside these
-//!    records, the standard MTProto obfuscation (AES-CTR) is used.
+//! 3. **Фаза данных** — клиент отправляет совместимость ChangeCipherSpec,
+//! затем оборачивает все данные в записи данных приложения TLS (`\x17\x03\x03` + 2-байтовая длина с
+//! прямым порядком байтов + полезная нагрузка). Внутри этих записей используется стандартная
+//! обфускация MTProto (AES-CTR).
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tracing::debug;
 
-// ─── TLS protocol constants ─────────────────────────────────────────────────
+// ─── TLS константы протокола ──────────────────────────────────────────────
 
-/// TLS record type: Handshake.
+/// Тип записи TLS: Рукопожатие.
 pub const TLS_RECORD_HANDSHAKE: u8 = 0x16;
-/// TLS record type: Change Cipher Spec.
+/// Тип записи TLS: Изменить спецификацию шифрования.
 pub const TLS_RECORD_CHANGE_CIPHER_SPEC: u8 = 0x14;
-/// TLS record type: Application Data.
+/// Тип записи TLS: Данные приложения.
 pub const TLS_RECORD_APPLICATION_DATA: u8 = 0x17;
-/// TLS record type: Alert.
+/// Тип записи TLS: Предупреждение.
 pub const TLS_RECORD_ALERT: u8 = 0x15;
 
-/// TLS 1.2 version bytes (used in ClientHello body and Application Data records).
+/// Байты версии TLS 1.2 (используются в теле ClientHello и записях данных приложения).
 pub const TLS_VERSION_12: [u8; 2] = [0x03, 0x03];
-/// TLS 1.0 version bytes (used in the ClientHello record layer for compatibility).
+/// Байты версии TLS 1.0 (используются на уровне записи ClientHello для совместимости).
 const TLS_RECORD_VERSION: [u8; 2] = [0x03, 0x01];
 
-/// Maximum TLS record payload (RFC 8446 §5.1: 2^14 bytes).
+/// Максимальная полезная нагрузка записи TLS (RFC 8446 §5.1: 2^14 байт).
 pub const TLS_MAX_RECORD_PAYLOAD: usize = 16_384;
-/// AEAD expansion allowance over a full TLS record payload (RFC 8446 §5.2
-/// caps a ciphertext record at 2^14 + 256).  The 5-byte record header is read
-/// separately and never lands in these buffers.
+/// Допуск расширения AEAD по всей полезной нагрузке записи TLS (RFC 8446 §5.2 ограничивает запись
+/// зашифрованного текста размером 2 ^ 14 + 256). Заголовок записи длиной 5 байт считывается
+/// отдельно и никогда не попадает в эти буферы.
 pub const TLS_READ_HEADROOM: usize = 256;
-/// Maximum Application Data payload per record.
+/// Максимальная полезная нагрузка данных приложения на запись.
 const TLS_MAX_APPDATA_WRITE: usize = TLS_MAX_RECORD_PAYLOAD;
-/// Maximum number of TLS records to read during the server's fake handshake.
+/// Максимальное количество записей TLS для чтения во время фальшивого рукопожатия сервера.
 const TLS_MAX_HANDSHAKE_RECORDS: usize = 20;
 
-/// Position of the `random` field in the full TLS record (after record header
-/// + handshake header + ClientHello version = 5 + 4 + 2 = 11 bytes).
+/// Позиция поля `random` в полной записи TLS (после заголовка записи + заголовка подтверждения +
+/// версия ClientHello = 5 + 4 + 2 = 11 байт).
 const TLS_DIGEST_POS: usize = 11;
-/// Length of the `random` field (= HMAC-SHA256 digest length).
+/// Длина поля `random` (= длина дайджеста HMAC-SHA256).
 pub const TLS_DIGEST_LEN: usize = 32;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS_HANDSHAKE_SERVER_HELLO: u8 = 0x02;
 const TLS_CLIENT_RANDOM_OFFSET_IN_HANDSHAKE: usize = 6;
 const TLS_SERVER_RANDOM_OFFSET_IN_PACKET: usize = 11;
 const TLS_CHANGE_CIPHER_SPEC_VALUE: u8 = 0x01;
-// MTProxy FakeTLS peers can expect a 517-byte ClientHello record.
+// Пиры MTProxy FakeTLS могут рассчитывать на запись ClientHello размером 517 байт.
 const FAKETLS_CLIENT_HELLO_LEN: usize = 517;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -70,30 +74,29 @@ pub struct FakeTlsClientHello {
     pub hostname: Option<String>,
 }
 
-// ─── ClientHello construction ───────────────────────────────────────────────
+// ─── конструкция ClientHello ─────────────────────────────────────────────
 
-/// Build a TLS 1.3-style ClientHello with the `random` field zeroed.
+/// Создайте TLS в стиле TLS 1.3 с обнуленным полем `random`.
 ///
-/// The returned record must be signed with [`sign_faketls_client_hello`]
-/// before sending — that function fills the `random` field with the
-/// HMAC-SHA256 authentication digest.
+/// Возвращенная запись должна быть подписана с помощью [`sign_faketls_client_hello`] перед
+/// отправкой — эта функция заполняет поле `random` дайджестом аутентификации HMAC-SHA256.
 ///
-/// After signing, the `random` field carries:
-/// - bytes [0..28]: first 28 bytes of `HMAC-SHA256(secret, record_with_random_zeroed)`
-/// - bytes [28..32]: `XOR(hmac[28..32], timestamp_le)`
+/// После подписания поле `random` содержит:
+/// - байты [0..28]: первые 28 байтов `HMAC-SHA256(secret, record_with_random_zeroed)`
+/// - байты [28..32]: `XOR(hmac[28..32], timestamp_le)`
 ///
-/// The `session_id` is 32 random bytes (the upstream proxy ignores it for auth).
-/// The SNI extension carries the `hostname` from the decoded secret.
+/// `session_id` состоит из 32 случайных байтов (восходящий прокси-сервер игнорирует его при
+/// аутентификации). Расширение SNI содержит `hostname` из декодированного секрета.
 pub fn build_faketls_client_hello(hostname: &str) -> Vec<u8> {
     #[rustfmt::skip]
     const FIXED_EXTENSIONS: &[u8] = &[
-        // extended_master_secret, renegotiation_info
+        // расширения extended_master_secret, renegotiation_info
         0x00, 0x17, 0x00, 0x00,
         0xff, 0x01, 0x00, 0x01, 0x00,
-        // supported_groups: x25519, secp256r1, secp384r1, secp521r1
+        // поддерживаемые группы: x25519, secp256r1, secp384r1, secp521r1
         0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08,
         0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19,
-        // ec_point_formats, session_ticket
+        // форматы точек EC, session_ticket
         0x00, 0x0b, 0x00, 0x02, 0x01, 0x00,
         0x00, 0x23, 0x00, 0x00,
         // signature_algorithms
@@ -101,15 +104,15 @@ pub fn build_faketls_client_hello(hostname: &str) -> Vec<u8> {
         0x04, 0x03, 0x08, 0x04, 0x04, 0x01,
         0x05, 0x03, 0x08, 0x05, 0x05, 0x01,
         0x08, 0x06, 0x06, 0x01, 0x02, 0x01,
-        // ALPN: h2 and http/1.1
+        // ALPN: h2 и http/1.1
         0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c,
         0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
-        // status_request: OCSP with empty responder IDs and request extensions
+        // status_request: OCSP с пустыми идентификаторами ответчика и расширениями запросов.
         0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00,
-        // signed_certificate_timestamp, psk_key_exchange_modes (psk_dhe_ke)
+        // signed_certificate_timestamp, режимы обмена PSK (psk_dhe_ke)
         0x00, 0x12, 0x00, 0x00,
         0x00, 0x2d, 0x00, 0x02, 0x01, 0x01,
-        // supported_versions: TLS 1.3 and TLS 1.2
+        // supported_versions: TLS 1.3 и TLS 1.2
         0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03,
     ];
     const KEY_SHARE_HEADER: &[u8] = &[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20];
@@ -131,7 +134,8 @@ pub fn build_faketls_client_hello(hostname: &str) -> Vec<u8> {
     let mut rng = rand::rng();
     rng.fill_bytes(&mut session_id);
     rng.fill_bytes(&mut key_share);
-    // FakeTLS authenticates with HMAC and never uses the X25519 share for key exchange.
+    // FakeTLS аутентифицируется с помощью HMAC и никогда не использует общий ресурс X25519 для
+    // обмена ключами.
     key_share[31] &= 0x7f;
 
     let hello_prefix_len = 2 + 32 + 1 + session_id.len() + 2 + CIPHER_SUITES.len() + 2 + 2;
@@ -184,29 +188,28 @@ pub fn build_faketls_client_hello(hostname: &str) -> Vec<u8> {
     record
 }
 
-/// Fill the `random` field in a pre-built ClientHello record with the
-/// HMAC-SHA256 authentication digest.
+/// Заполните поле `random` в предварительно созданной записи ClientHello дайджестом аутентификации
+/// HMAC-SHA256.
 ///
-/// The digest is computed as:
-/// `HMAC-SHA256(secret, record_with_random_zeroed)`
+/// Дайджест рассчитывается как: `HMAC-SHA256(secret, record_with_random_zeroed)`.
 ///
 /// Then:
 /// - `random[0..28] = hmac[0..28]`
 /// - `random[28..32] = hmac[28..32] XOR timestamp_le`
 pub fn sign_faketls_client_hello(record: &mut [u8], secret: &[u8]) {
-    // Zero the `random` field (it should already be zero from construction,
-    // but do it explicitly for safety).
+    // Обнулите поле `random` (оно должно быть нулевым изначально, но сделайте это явно в целях
+    // безопасности).
     record[TLS_DIGEST_POS..TLS_DIGEST_POS + TLS_DIGEST_LEN].fill(0);
 
-    // Compute HMAC-SHA256(secret, record_with_zeroed_random).
+    // Вычислите HMAC-SHA256(секрет, record_with_zeroed_random).
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts any key length");
     mac.update(record);
     let computed = mac.finalize().into_bytes();
 
-    // First 28 bytes of the HMAC go directly into the `random` field.
+    // Первые 28 байтов HMAC идут непосредственно в поле `random`.
     record[TLS_DIGEST_POS..TLS_DIGEST_POS + 28].copy_from_slice(&computed[..28]);
 
-    // Last 4 bytes are XOR'd with the current Unix timestamp (little-endian).
+    // Последние 4 байта имеют XOR с текущей меткой времени Unix (с прямым порядком байтов).
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -217,9 +220,18 @@ pub fn sign_faketls_client_hello(record: &mut [u8], secret: &[u8]) {
     }
 }
 
-// ─── Inbound ClientHello validation / ServerHello construction ─────────────
+// ─── Входящая проверка ClientHello / построение ServerHello ─────────────
 
 pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTlsClientHello> {
+    parse_faketls_client_hello_signed(record, secret).map(|(hello, _)| hello)
+}
+
+/// [`parse_faketls_client_hello`] плюс время Unix, в которое клиент подписал приветствие (последние
+/// четыре байта дайджеста XOR, прямой порядок байтов).
+pub fn parse_faketls_client_hello_signed(
+    record: &[u8],
+    secret: &[u8],
+) -> Option<(FakeTlsClientHello, u32)> {
     if record.len() < 5 + 4 + TLS_CLIENT_RANDOM_OFFSET_IN_HANDSHAKE + TLS_DIGEST_LEN {
         return None;
     }
@@ -245,10 +257,12 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
     let mut client_random = [0u8; TLS_DIGEST_LEN];
     client_random.copy_from_slice(&record[random_offset..random_offset + TLS_DIGEST_LEN]);
 
-    let mut signed = record.to_vec();
-    signed[random_offset..random_offset + TLS_DIGEST_LEN].fill(0);
+    // Аутентификация с использованием обнуленного случайного поля без копирования всего ClientHello
+    // для каждого секретного кода-кандидата.
     let mut mac = HmacSha256::new_from_slice(secret).ok()?;
-    mac.update(&signed);
+    mac.update(&record[..random_offset]);
+    mac.update(&[0; TLS_DIGEST_LEN]);
+    mac.update(&record[random_offset + TLS_DIGEST_LEN..]);
     let computed = mac.finalize().into_bytes();
 
     let mut xored = [0u8; TLS_DIGEST_LEN];
@@ -258,6 +272,7 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
     if xored[..28].iter().any(|&b| b != 0) {
         return None;
     }
+    let timestamp = u32::from_le_bytes([xored[28], xored[29], xored[30], xored[31]]);
 
     let body = &handshake[4..];
     if body.len() < 2 + 32 + 1 {
@@ -292,18 +307,21 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
 
     let hostname = parse_sni_extension(&body[p..p + extensions_len]);
 
-    Some(FakeTlsClientHello {
-        random: client_random,
-        session_id,
-        cipher_suite,
-        hostname,
-    })
+    Some((
+        FakeTlsClientHello {
+            random: client_random,
+            session_id,
+            cipher_suite,
+            hostname,
+        },
+        timestamp,
+    ))
 }
 
-/// Telegram clients list a GREASE value (RFC 8701, `0x?A?A`) first, and a real
-/// server never selects one — echoing the first entry would mark every inbound
-/// `ee` flow from a single ServerHello field.  Pick the client's first TLS 1.3
-/// suite instead, as the official MTProxy does; GREASE never matches `0x13 0x0N`.
+/// Клиенты Telegram сначала указывают значение GREASE (RFC 8701, `0x?A?A`), а реальный сервер
+/// никогда не выбирает его — повторение первой записи будет отмечать каждый входящий поток `ee` из
+/// одного поля ServerHello. Вместо этого выберите первый клиентский пакет TLS 1.3, как это делает
+/// официальный MTProxy; GREASE никогда не совпадает с `0x13 0x0N`.
 fn select_tls13_cipher_suite(cipher_suites: &[u8]) -> [u8; 2] {
     let (suites, _) = cipher_suites.as_chunks::<2>();
     suites
@@ -429,19 +447,19 @@ pub(crate) async fn read_tls_record_bytes<R: AsyncRead + Unpin>(
     Ok(Some(record))
 }
 
-// ─── Server handshake draining ──────────────────────────────────────────────
+// ─── Рукопожатие сервера истощает ────────────────────────────────────────────
 
-/// Read and discard TLS records until the fake TLS handshake is complete.
+/// Прочитайте и отбросьте записи TLS, пока не завершится поддельное рукопожатие TLS.
 ///
-/// FakeTLS proxies send:
-///   Handshake (0x16) → ChangeCipherSpec (0x14) → Application Data (0x17)
+/// Прокси FakeTLS отправляют: Рукопожатие (0x16) → ChangeCipherSpec (0x14) → Данные приложения
+/// (0x17)
 ///
-/// We discard Handshake and ChangeCipherSpec records unconditionally and stop
-/// (returning `true`) as soon as we see the first Application Data record,
-/// which is the server's synthetic "finished" / fake certificate.
+/// Мы отбрасываем записи Handshake и ChangeCipherSpec безоговорочно и останавливаемся (возвращая
+/// `true`), как только видим первую запись данных приложения, которая представляет собой
+/// синтетический «готовый»/поддельный сертификат сервера.
 pub async fn drain_faketls_server_hello<R: AsyncRead + Unpin>(reader: &mut R) -> bool {
     let mut header = [0u8; 5];
-    // One buffer reused across records instead of an allocation per record.
+    // Один буфер повторно используется между записями вместо выделения для каждой записи.
     let mut payload = Vec::new();
 
     for _ in 0..TLS_MAX_HANDSHAKE_RECORDS {
@@ -453,18 +471,18 @@ pub async fn drain_faketls_server_hello<R: AsyncRead + Unpin>(reader: &mut R) ->
         let version = [header[1], header[2]];
         let payload_len = u16::from_be_bytes([header[3], header[4]]) as usize;
 
-        // Validate version — server should respond with TLS 1.2.
+        // Подтвердите версию — сервер должен ответить TLS 1.2.
         if version != TLS_VERSION_12 {
             return false;
         }
 
-        // TLS records must not exceed max plaintext + AEAD expansion overhead.
-        // RFC 8446 §5.2: ciphertext record ≤ 2^14 + 256 bytes.
+        // Записи TLS не   должны превышать максимальное количество открытого текста + издержки
+        // расширения AEAD. RFC 8446 §5.2: запись зашифрованного текста ≤ 2^14 + 256 байт.
         if payload_len > TLS_MAX_RECORD_PAYLOAD + 256 {
             return false;
         }
 
-        // Read and discard the record payload.
+        // Прочитайте и отбросьте полезную нагрузку записи.
         payload.resize(payload_len, 0);
         if reader.read_exact(&mut payload).await.is_err() {
             return false;
@@ -472,10 +490,10 @@ pub async fn drain_faketls_server_hello<R: AsyncRead + Unpin>(reader: &mut R) ->
 
         match record_type {
             TLS_RECORD_HANDSHAKE | TLS_RECORD_CHANGE_CIPHER_SPEC => {
-                // Discard and keep reading.
+                // Отбросьте и продолжайте читать.
             }
             TLS_RECORD_APPLICATION_DATA => {
-                // Fake handshake complete — data phase begins.
+                // Ложное рукопожатие завершено — начинается этап передачи данных.
                 return true;
             }
             TLS_RECORD_ALERT => return false,
@@ -483,12 +501,12 @@ pub async fn drain_faketls_server_hello<R: AsyncRead + Unpin>(reader: &mut R) ->
         }
     }
 
-    false // too many records without reaching Application Data
+    false // слишком много записей без перехода к Application Data
 }
 
-// ─── TLS Application Data record framing ─────────────────────────────────────
+// ─── TLS Приложение. Кадрирование записи данных ────────────────────────────────────
 
-/// Send the client compatibility record and the first MTProto init together.
+/// Отправьте запись совместимости клиента и первую инициализацию MTProto вместе.
 pub(crate) async fn write_tls_client_init(
     writer: &mut (impl AsyncWrite + Unpin),
     init: &[u8; 64],
@@ -511,10 +529,10 @@ pub(crate) async fn write_tls_client_init(
     writer.write_all(&records).await
 }
 
-/// Wrap `data` in one or more TLS Application Data records.
+/// Оберните `data` в одну или несколько записей данных приложения TLS.
 ///
-/// Each record has the format: `\x17\x03\x03` + 2-byte BE length + payload.
-/// Chunks larger than `TLS_MAX_APPDATA_WRITE` are split into multiple records.
+/// Каждая запись имеет формат: `\x17\x03\x03` + 2-байтовая длина BE + полезная нагрузка. Чанки
+/// размером больше `TLS_MAX_APPDATA_WRITE` разбиваются на несколько записей.
 pub async fn write_tls_appdata(
     writer: &mut (impl AsyncWrite + Unpin),
     data: &[u8],
@@ -540,11 +558,11 @@ pub async fn write_tls_appdata(
     Ok(())
 }
 
-/// Read one TLS Application Data record's payload.
+/// Считайте полезную нагрузку одной записи данных приложения TLS.
 ///
-/// Returns `Ok(n)` with the number of payload bytes read into `buf`.
-/// Returns `Ok(0)` on EOF or if a non-Application-Data record is encountered
-/// after the handshake phase (other than ChangeCipherSpec which is skipped).
+/// Возвращает `Ok(n)` с количеством байтов полезной нагрузки, прочитанных в `buf`. Возвращает
+/// `Ok(0)` для EOF или если после фазы установления связи обнаружена запись, не относящаяся к
+/// данным приложения (кроме ChangeCipherSpec, которая пропускается).
 pub async fn read_tls_appdata(
     reader: &mut (impl AsyncRead + Unpin),
     buf: &mut [u8],
@@ -560,7 +578,7 @@ pub async fn read_tls_appdata(
         let payload_len = u16::from_be_bytes([header[3], header[4]]) as usize;
 
         if payload_len > buf.len() {
-            // Payload too large for buffer — protocol error.
+            // Полезная нагрузка слишком велика для буфера — ошибка протокола.
             return Ok(0);
         }
 
@@ -572,17 +590,190 @@ pub async fn read_tls_appdata(
                 return Ok(payload_len);
             }
             TLS_RECORD_CHANGE_CIPHER_SPEC => {
-                // Discard CCS records (shouldn't appear in data phase but
-                // handle gracefully).
+                // Отбросить записи CCS (не должны появляться на этапе данных, но обрабатываться
+                // корректно).
                 if reader.read_exact(&mut buf[..payload_len]).await.is_err() {
                     return Ok(0);
                 }
                 continue;
             }
             _ => {
-                // Unexpected record type — connection is broken.
+                // Неожиданный тип записи — соединение разорвано.
                 return Ok(0);
             }
         }
     }
 }
+
+// ─── Входящие проверки, выходящие за рамки дайджеста ──────────────────────────────────────
+
+/// Самая большая разница в секундах между временем подписания приветствия и нашим. То же окно, что
+/// и у официального MTProxy: клиент, у которого часы сбились на большее, не может подключиться, а
+/// записанное приветствие перестает работать через несколько минут.
+pub const FAKETLS_TIME_TOLERANCE_SECS: u64 = 120;
+
+/// Как долго запоминается принятый случайный клиент: после этого воспроизведенное приветствие уже
+/// не соответствует временному окну.
+const REPLAY_WINDOW: Duration = Duration::from_secs(2 * FAKETLS_TIME_TOLERANCE_SECS + 1);
+
+/// По умолчанию привязано к запоминаемым случайным числам (`--faketls-replay-cache-size`), поэтому
+/// флуд не может увеличивать память без ограничений; о самых старых забывают первыми, прежде чем им
+/// исполнится 241 год.
+pub const DEFAULT_REPLAY_CACHE_SIZE: usize = 4096;
+
+/// Является ли привет, подписанный в `timestamp`, свежим во время Unix `now`.
+pub fn faketls_timestamp_fresh(timestamp: u32, now: u64) -> bool {
+    now.abs_diff(u64::from(timestamp)) <= FAKETLS_TIME_TOLERANCE_SECS
+}
+
+/// Случайные клиентские сообщения о принятых приветах. Второе приветствие с тем же случайным
+/// значением — это повтор: наблюдатель повторно отправляет записанное приветствие, чтобы узнать,
+/// является ли это прокси.
+pub struct ReplayCache {
+    seen: HashMap<[u8; TLS_DIGEST_LEN], Instant>,
+    order: VecDeque<([u8; TLS_DIGEST_LEN], Instant)>,
+    capacity: usize,
+}
+
+impl Default for ReplayCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_REPLAY_CACHE_SIZE)
+    }
+}
+
+impl ReplayCache {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Записывает `random` и возвращает true при первом появлении в окне; false для повторения.
+    pub fn first_seen(&mut self, random: [u8; TLS_DIGEST_LEN], now: Instant) -> bool {
+        while let Some(&(key, expires)) = self.order.front() {
+            if expires > now {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&key) == Some(&expires) {
+                self.seen.remove(&key);
+            }
+        }
+        if self.seen.is_empty() && self.seen.capacity() > 0 {
+            // Всё истекло: верните память о последней всплеске.
+            self.seen = HashMap::new();
+            self.order = VecDeque::new();
+        }
+        if self.seen.contains_key(&random) {
+            return false;
+        }
+        while self.seen.len() >= self.capacity {
+            let Some((key, expires)) = self.order.pop_front() else {
+                break;
+            };
+            if self.seen.get(&key) == Some(&expires) {
+                self.seen.remove(&key);
+            }
+        }
+        let expires = now + REPLAY_WINDOW;
+        self.seen.insert(random, expires);
+        self.order.push_back((random, expires));
+        true
+    }
+}
+
+/// Подключите чужое соединение к реальному сайту за доменом FakeTLS, воспроизведя то, что клиент
+/// уже отправил, так что проверяющий увидит ответ этого сайта вместо прокси-сервера, который
+/// зависает.
+///
+/// Реле завершает работу и освобождает слот соединения, когда:
+/// - сайт закрывается или выходит из строя: всё, что у клиента ещё открыто, больше некому
+///   передать;
+/// - клиент завершается с ошибкой;
+/// - ни одна из сторон ничего не отправила для `idle_timeout` (0 отключает это,
+/// как для `--client-idle-timeout`).
+///
+/// Когда клиент только закрывает свою отправляющую сторону, сайту сообщается об этом, и он все
+/// равно может завершить ответ.
+pub async fn faketls_mask<R, W>(
+    outbound: &crate::outbound::OutboundConnector,
+    domain: &str,
+    port: u16,
+    sent: &[u8],
+    mut reader: R,
+    mut writer: W,
+    idle_timeout: Duration,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let upstream = match outbound.connect(domain, port, MASK_CONNECT_TIMEOUT).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            debug!("FakeTLS masking site {domain} unreachable: {error}");
+            return;
+        }
+    };
+    let (mut up_reader, mut up_writer) = upstream.into_split();
+    if up_writer.write_all(sent).await.is_err() {
+        return;
+    }
+    let activity = crate::inbound::ClientActivity::new();
+    let to_site = async {
+        if mask_copy(&mut reader, &mut up_writer, &activity)
+            .await
+            .is_ok()
+        {
+            // Клиент завершил отправку; дайте сайту закончить ответ.
+            let _ = up_writer.shutdown().await;
+            std::future::pending::<()>().await;
+        }
+    };
+    let to_client = async {
+        let _ = mask_copy(&mut up_reader, &mut writer, &activity).await;
+        let _ = writer.shutdown().await;
+    };
+    let idle = async {
+        if idle_timeout.is_zero() {
+            std::future::pending::<()>().await;
+        }
+        activity.wait_for_idle(idle_timeout).await;
+        debug!(
+            "FakeTLS masking to {domain} closed after {}s of inactivity",
+            idle_timeout.as_secs()
+        );
+    };
+    tokio::select! {
+        () = to_client => {}
+        () = to_site => {}
+        () = idle => {}
+    }
+}
+
+/// Копирование до EOF (`Ok`) или ошибки, записывая каждое чтение и запись.
+async fn mask_copy<R, W>(
+    from: &mut R,
+    to: &mut W,
+    activity: &crate::inbound::ClientActivity,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; MASK_BUFFER];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        activity.record();
+        to.write_all(&buf[..n]).await?;
+        to.flush().await?;
+        activity.record();
+    }
+}
+
+const MASK_BUFFER: usize = 16 * 1024;
+const MASK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

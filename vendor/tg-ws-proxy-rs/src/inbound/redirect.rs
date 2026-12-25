@@ -1,4 +1,4 @@
-//! REDIRECT input for an embedding router with an independent firewall.
+//! Вход REDIRECT для встроенного роутера со своим firewall.
 
 use std::io;
 use std::net::SocketAddr;
@@ -36,6 +36,7 @@ impl Inbound for Redirect {
         mut stream: TcpStream,
         _: SocketAddr,
         config: &Config,
+        _runtime: &crate::runtime::Runtime,
     ) -> Result<Session, Reject> {
         let router = config.router.as_ref().ok_or(Reject::Close)?;
         let destination = router.original_destination(&stream).ok_or(Reject::Close)?;

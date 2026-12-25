@@ -43,8 +43,8 @@ fn pack(bytes: &[u8]) -> io::Result<Vec<u8>> {
     })
 }
 
-// Build-time only. Keep quoted text, escapes, license comments, descendant
-// combinators and the spaces around +/- in calc(). Do not rewrite selectors.
+// Только во время сборки. Сохраняйте цитируемый текст, escape-символы, комментарии к лицензии,
+// комбинаторы потомков и пробелы вокруг +/- в calc(). Не переписывайте селекторы.
 fn compact_css(source: &[u8]) -> Vec<u8> {
     let mut css = Vec::with_capacity(source.len());
     let mut bytes = source.iter().copied().peekable();

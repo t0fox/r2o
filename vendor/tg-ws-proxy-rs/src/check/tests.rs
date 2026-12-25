@@ -1,5 +1,5 @@
-//! Unit tests for the listener probe: its request frame, its reply check, and
-//! how it classifies what a listener sends back.
+//! Модульные тесты для зонда прослушивателя: его кадр запроса, проверка ответа и то, как он
+//! классифицирует то, что прослушиватель отправляет обратно.
 
 use std::time::Duration;
 
@@ -9,9 +9,9 @@ use tokio::net::TcpListener;
 use super::{FRAME_HEADER_LEN, ProbeStatus, build_req_pq_multi, probe_listener, reply_is_res_pq};
 use crate::crypto;
 
-/// The frame a peer reads: a 4-byte length prefix, 8 zero bytes where a session
-/// would carry `auth_key_id`, the message id, the body length, and the body
-/// padded to a multiple of 4.
+/// Кадр, который читает одноранговый узел: префикс длиной 4 байта, 8 нулевых байтов, где сеанс
+/// будет передавать `auth_key_id`, идентификатор сообщения, длину тела и тело, дополненное до
+/// кратного 4.
 #[test]
 fn req_pq_multi_is_a_padded_intermediate_frame() {
     let frame = build_req_pq_multi();
@@ -47,8 +47,8 @@ fn req_pq_multi_is_a_padded_intermediate_frame() {
     );
 }
 
-/// `resPQ` with a zero `auth_key_id` is the answer we want; another
-/// constructor, a session key or a short read is not.
+/// `resPQ` с нулем `auth_key_id` — это ответ, который нам нужен; другой конструктор, сеансовый ключ
+/// или короткое чтение — нет.
 #[test]
 fn only_a_zero_key_res_pq_reply_passes() {
     let mut reply = vec![0u8; FRAME_HEADER_LEN];
@@ -73,9 +73,8 @@ fn only_a_zero_key_res_pq_reply_passes() {
     assert!(!reply_is_res_pq(&[]));
 }
 
-/// A transport error is a framed packet — a 4-byte length of 4 and the negative
-/// code — so it must be read as one, not mistaken for a truncated frame and
-/// blamed on the routing.
+/// Транспортная ошибка — это пакет с рамкой (4 байта длиной 4 и отрицательным кодом), поэтому его
+/// следует читать как один, а не путать с усеченным кадром и винить в этом маршрутизацию.
 #[tokio::test]
 async fn a_framed_transport_error_is_reported_as_one() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -92,8 +91,8 @@ async fn a_framed_transport_error_is_reported_as_one() {
         let mut ciphers =
             crypto::build_connection_ciphers(&info.prekey_and_iv, &secret, &relay_init);
 
-        // Drain the whole request, so closing afterwards cannot reset the
-        // connection and discard the error still in the probe's buffer.
+        // Слейте весь запрос, чтобы последующее закрытие не могло сбросить соединение и сбросить
+        // ошибку, все еще находящуюся в буфере зонда.
         let mut request = [0u8; 44];
         stream.read_exact(&mut request).await.unwrap();
 

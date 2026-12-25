@@ -3,8 +3,9 @@ use r2o_controller::classify::{
 };
 use std::time::{Duration, Instant};
 
-/// Run manually with --ignored --nocapture. The listener accepts TCP handshakes
-/// but never sends application data. No route lookup or privileged SO_MARK here.
+/// Запустите вручную с помощью --ignored --nocapture. Прослушиватель принимает рукопожатия TCP, но
+/// никогда не отправляет данные приложения. Здесь нет поиска маршрута или привилегированного
+/// SO_MARK.
 #[test]
 #[ignore = "uses IPv4/IPv6 loopback and real 2.5 s timeouts"]
 fn video_direct_control_on_silent_loopback() {

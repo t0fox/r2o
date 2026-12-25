@@ -1,4 +1,4 @@
-//! Metadata and optional Rust heap accounting for the existing diagnostic recorder.
+//! Метаданные и дополнительный учет кучи ржавчины для существующего диагностического регистратора.
 
 #[derive(Clone, Copy)]
 pub struct Build {
@@ -23,11 +23,12 @@ pub fn retain_build_identity() {
     std::hint::black_box(include_bytes!(concat!(env!("OUT_DIR"), "/build-identity")));
 }
 
-/// Resolves malloc to its provider at runtime for dynamically linked binaries.
+/// Разрешает malloc своему провайдеру во время выполнения для динамически связанных двоичных
+/// файлов.
 pub fn linked_allocator() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        // dladdr borrows the loader's DSO filename for the lifetime of that module.
+        // dladdr заимствует имя файла DSO загрузчика на время существования этого модуля.
         let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
         let malloc = libc::malloc as *const () as *const libc::c_void;
         if unsafe { libc::dladdr(malloc, &mut info) } != 0 && !info.dli_fname.is_null() {
@@ -97,7 +98,7 @@ pub fn publish(path: &std::path::Path, start_ticks: u64) -> std::io::Result<()> 
     result
 }
 
-/// Panel and Telegram already publish a heartbeat every second.
+/// Panel и Telegram уже каждую секунду публикуют пульс.
 #[cfg(unix)]
 pub fn from_heartbeat(path: &std::path::Path, start_ticks: u64, uptime_ms: u64, last: &mut u64) {
     if uptime_ms.saturating_sub(*last) < 10_000 || start_ticks == 0 {
@@ -173,7 +174,7 @@ mod allocator {
     #[global_allocator]
     static ALLOCATOR: CountingSystem = CountingSystem;
 
-    // Counting only accounts for layouts accepted by the underlying System allocator.
+    // Подсчет учитывает только макеты, принятые базовым распределителем системы.
     unsafe impl GlobalAlloc for CountingSystem {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let ptr = unsafe { System.alloc(layout) };

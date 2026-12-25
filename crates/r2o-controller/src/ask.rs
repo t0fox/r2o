@@ -325,9 +325,9 @@ pub fn hello_shape(bytes: &[u8]) -> Result<u8, String> {
     }
 }
 
-/// Build the candidate plan list from the measured three-valued properties.
-/// The order follows the donor's `d2k_compose`; every returned text is accepted
-/// by the same plan compiler and runtime validator used for installation.
+/// Создайте список планов-кандидатов на основе измеренных трехзначных свойств. Порядок
+/// соответствует `d2k_compose` донора; каждый возвращаемый текст принимается тем же компилятором
+/// плана и валидатором среды выполнения, которые использовались для установки.
 pub fn compose_plan_texts(
     properties: &DpiProps,
     trigger: &Trigger,

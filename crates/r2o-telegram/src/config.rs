@@ -8,8 +8,24 @@ use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use r2o_core::telegram_cf::ProxyDomainMode;
 
 use crate::outbound::OutboundConnector;
+use crate::tls_split::TlsSplitMode;
 
 const MAX_CF_WORKER_DOMAINS: usize = 8;
+/// Верхняя граница порога переоткрытия Worker-туннеля.
+const MAX_WORKER_CHUNK_BYTES: usize = 1024 * 1024;
+
+fn parse_worker_chunk_bytes(value: &str) -> Result<usize, String> {
+    let bytes = value
+        .parse::<usize>()
+        .map_err(|_| "ожидается целое число байт".to_string())?;
+    if bytes > MAX_WORKER_CHUNK_BYTES {
+        Err(format!(
+            "порог переоткрытия Worker-туннеля не должен превышать {MAX_WORKER_CHUNK_BYTES} байт"
+        ))
+    } else {
+        Ok(bytes)
+    }
+}
 
 /// Транспорт исходящего соединения с публичным Cloudflare proxy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -252,7 +268,7 @@ pub struct Config {
     )]
     pub stats_socket_path: PathBuf,
 
-    /// Heartbeat Telegram watchdog.
+    /// Файл Heartbeat для watchdog Telegram.
     #[arg(long = "health-file", env = "TG_HEALTH_FILE")]
     pub health_file: Option<PathBuf>,
 
@@ -338,6 +354,25 @@ pub struct Config {
     /// Балансировать подключения между доменами Cloudflare.
     #[arg(long = "cf-balance", env = "TG_CF_BALANCE")]
     pub cf_balance: bool,
+
+    /// Переоткрывать WSS через Cloudflare Worker после стольких байт
+    /// полученных данных на границе пакета MTProto (0 — выключено).
+    #[arg(
+        long = "cf-worker-chunk-bytes",
+        env = "TG_CF_WORKER_CHUNK_BYTES",
+        default_value_t = 6144,
+        value_parser = parse_worker_chunk_bytes
+    )]
+    pub cf_worker_chunk_bytes: usize,
+
+    /// Разбиение ClientHello для TLS к Cloudflare (обход DPI по SNI).
+    #[arg(
+        long = "cf-tls-split",
+        env = "TG_CF_TLS_SPLIT",
+        value_enum,
+        default_value = "auto"
+    )]
+    pub cf_tls_split: TlsSplitMode,
 
     /// Транспорт CF Proxy и Worker: auto, plain (WS/80) или tls (WSS/443).
     #[arg(

@@ -1,9 +1,9 @@
-//! Compile-time guards for the crate's published API.
+//! Охранники времени компиляции для опубликованного файла API крейта.
 //!
-//! `tg-ws-proxy-rs` is released as a library as well as a binary, so the
-//! pre-`_with_outbound` entry points have to keep both their names and their
-//! signatures. Nothing here asserts on behavior — the point is that these
-//! calls still type-check.
+//! `tg-ws-proxy-rs` выпускается как в виде библиотеки, так и в виде двоичного файла, поэтому
+//! Точки входа до `_with_outbound` должны сохранять как свои имена, так и
+//! подписи. Ничто здесь не говорит о поведении — дело в том, что эти
+//! звонит еще тип-проверка.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,15 +12,28 @@ use clap::Parser;
 use tg_ws_proxy_rs::check::run_check;
 use tg_ws_proxy_rs::config::{Config, default_dc_ips, default_dc_overrides};
 use tg_ws_proxy_rs::default_domains::fetch_default_domains;
+use tg_ws_proxy_rs::faketls::{FakeTlsClientHello, TLS_DIGEST_LEN};
 use tg_ws_proxy_rs::outbound::OutboundConnector;
 use tg_ws_proxy_rs::pool::WsPool;
 use tg_ws_proxy_rs::proxy::handle_client;
+use tg_ws_proxy_rs::server::RunError;
 use tg_ws_proxy_rs::ws_client::{
     TgWsStream, WsConnectResult, connect_cf_record_with_outbound, connect_cf_worker_ws_for_dc,
     connect_cf_worker_ws_for_dc_with_outbound, connect_cf_ws_for_dc,
     connect_cf_ws_for_dc_with_outbound, connect_ws, connect_ws_for_dc, connect_ws_with_outbound,
 };
 use tokio::net::{TcpListener, TcpStream};
+
+#[test]
+fn exhaustive_run_error_match_still_compiles() {
+    let _classify = |error: RunError| match error {
+        RunError::InvalidOutbound(_)
+        | RunError::InvalidPin(_)
+        | RunError::InvalidListenAddress(_) => "config",
+        RunError::Bind { addr: _, source: _ } => "bind",
+        RunError::CheckFailed => "check",
+    };
+}
 
 #[test]
 fn old_ws_client_public_signatures_still_compile() {
@@ -101,6 +114,25 @@ fn old_check_and_pool_public_signatures_still_compile() {
 }
 
 #[tokio::test]
+async fn old_pool_warmup_still_takes_a_plain_reference() {
+    let config = Config::try_parse_from(["tg-ws-proxy", "--pool-size", "0"]).unwrap();
+    let pool = WsPool::new(0, Duration::from_secs(55));
+    let by_ref: &WsPool = &pool;
+    by_ref.warmup(&config).await;
+}
+
+#[test]
+fn old_faketls_client_hello_fields_still_compile() {
+    // Структурный литерал называет каждое поле: новое общедоступное поле нарушает его.
+    let _hello = FakeTlsClientHello {
+        random: [0; TLS_DIGEST_LEN],
+        session_id: Vec::new(),
+        cipher_suite: [0x13, 0x01],
+        hostname: None,
+    };
+}
+
+#[tokio::test]
 async fn old_handle_client_public_signature_still_compiles() {
     let config = Config::try_parse_from(["tg-ws-proxy"]).unwrap();
     let pool = Arc::new(WsPool::new(0, Duration::from_secs(55)));
@@ -126,7 +158,7 @@ async fn handle_client_rejects_an_unmarked_pool_when_mark_requested() {
     );
     let _client = client.unwrap();
     let (server, peer) = accepted.unwrap();
-    // Waiting for a client handshake here means the mark mismatch was ignored.
+    // Ожидание подтверждения клиента здесь означает, что несоответствие меток было проигнорировано.
     tokio::time::timeout(
         Duration::from_secs(1),
         handle_client(server, peer, Arc::new(config), pool),
@@ -142,8 +174,8 @@ fn old_default_domain_helpers_still_compile() {
 
 #[test]
 fn dc_metadata_maps_still_agree_with_the_single_entry_lookups() {
-    // The map-returning helpers are public API; the per-DC lookups the hot
-    // path now uses must stay consistent with them.
+    // Помощниками, возвращающими карту, являются общедоступные API; поиск на каждом контроллере домена самый горячий
+    // используемые сейчас пути должны оставаться в соответствии с ними.
     let ips = default_dc_ips();
     for dc in [1, 2, 3, 4, 5, 203] {
         assert_eq!(

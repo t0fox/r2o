@@ -1,7 +1,7 @@
 const R2O_TLS13_CLIENT_HELLO_MAX: usize = 4096;
 
-/// d2o records the peer name separately and does not gate the TLS result on
-/// certificate trust or handshake-signature verification.
+/// d2o записывает имя узла отдельно и не передает результат TLS при проверке доверия сертификата
+/// или подписи рукопожатия.
 #[derive(Debug)]
 struct R2oServerCertVerifier {
     algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
@@ -529,7 +529,7 @@ pub fn r2o_t13_derive_secret(secret: &[u8; 32], label: &str, messages: &[u8]) ->
         .ok()
 }
 
-/// Early→handshake secret, c/s hs traffic.
+/// Раннее → секретное рукопожатие, трафик c/s hs.
 pub fn r2o_t13_schedule_hs(
     shared: &[u8; 32],
     transcript: &[u8],
@@ -543,7 +543,7 @@ pub fn r2o_t13_schedule_hs(
     Some((client, server, handshake))
 }
 
-/// Master secret, c/s ap traffic.
+/// Мастер-секрет, трафик c/s ap.
 pub fn r2o_t13_schedule_ap(
     handshake: &[u8; 32],
     transcript: &[u8],
@@ -851,7 +851,7 @@ fn push_u16(output: &mut Vec<u8>, value: u16) {
     output.extend_from_slice(&value.to_be_bytes());
 }
 
-// --- TLS 1.2 client (C `tls12.c`) -----------------------------------------
+// --- Клиент TLS 1.2 (C `tls12.c`) -----------------------------------------
 
 const TLS12_REC_MAX: usize = 18_432;
 const TLS12_TR_MAX: usize = TLS12_REC_MAX * 4;
@@ -1390,7 +1390,7 @@ mod tls12_client_tests {
         assert_eq!(body_len + 9, hello.len());
         assert_eq!(&hello[9..11], &[3, 3]);
         assert_eq!(&hello[11..43], &random);
-        // session_id, cipher suites, compression
+        // session_id, наборы шифров, сжатие
         assert_eq!(hello[43], 0);
         assert_eq!(&hello[44..46], &[0, 4]);
         assert_eq!(&hello[46..50], &[0xc0, 0x2b, 0xc0, 0x2f]);
@@ -1680,7 +1680,7 @@ mod tls13_schedule_tests {
 
     #[test]
     fn tls13_u16_helpers_match_c_contract() {
-        // C `put16`/`get16` (tls13.c/tls13core.c): network byte order.
+        // C `put16`/`get16` (tls13.c/tls13core.c): сетевой порядок байтов.
         for value in [0u16, 1, 0x00ff, 0x1234, 0xffff] {
             let encoded = value.to_be_bytes();
             assert_eq!(u16::from_be_bytes(encoded), value);

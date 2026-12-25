@@ -223,6 +223,10 @@ impl RouteFeedback {
         self
     }
 
+    pub(crate) fn is_cf_worker(&self) -> bool {
+        matches!(self.kind, RouteFeedbackKind::CfWorker { .. })
+    }
+
     fn edge_scope(&self) -> String {
         let (dc, media, dst) = &self.dc_key;
         match self.kind {
@@ -383,7 +387,7 @@ fn dc_route_key(dc: u32, is_media: bool, ip: &str) -> DcRouteKey {
 struct HedgePermit;
 
 impl HedgePermit {
-    // `try_update` is newer than the workspace's pinned Rust 1.98 toolchain.
+    // `try_update` новее закреплённого в workspace Rust 1.98.
     #[allow(deprecated)]
     fn try_acquire(limit: usize) -> Option<Self> {
         if limit == 0 {
@@ -1149,6 +1153,7 @@ impl Route<'_> {
                     fail_cooldown: self.timeouts.cf_fail_cooldown,
                     transport: self.runtime.cf_transport(),
                     ca_bundle: self.runtime.ca_bundle(),
+                    tls_split: self.runtime.tls_split(),
                 },
             );
             let result = match timeout_at(now + timeout, connect).await {
@@ -1353,6 +1358,7 @@ impl Route<'_> {
                             fail_cooldown: route.timeouts.cf_fail_cooldown,
                             transport: route.config.cf_transport,
                             ca_bundle: route.runtime.ca_bundle(),
+                            tls_split: route.runtime.tls_split(),
                         },
                     );
                     let outcome = tokio::time::timeout(timeout, connect).await;

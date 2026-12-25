@@ -1,6 +1,6 @@
-//! Mark only packets for which the kernel found a transparent socket. After
-//! an unclean exit the rules can still be present, but new packets then
-//! continue through the router until the next start removes our old objects.
+//! Отмечайте только те пакеты, для которых ядро   нашло прозрачный сокет. После нечистого выхода
+//! правила все еще могут присутствовать, но новые пакеты продолжают проходить через маршрутизатор
+//! до тех пор, пока следующий запуск не удалит наши старые объекты.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -25,8 +25,8 @@ const STATE_DIR: &str = "/var/run/tg-ws-proxy-rs";
 const NFT_TABLE: &str = "tg_ws_proxy_rs";
 const LEGACY_MARK: u32 = 0x20000000;
 const ROUTE_TABLE: &str = "10443";
-// Packets already accepted by TPROXY must reach their socket before a broad
-// policy lookup (such as Tailscale's table 52) can route them onward.
+// Пакеты, уже принятые TPROXY, должны достичь своего сокета, прежде чем широкий поиск по политике
+// (например, таблица 52 Tailscale) сможет направить их дальше.
 const RULE_PRIORITY: &str = "727";
 const LEGACY_RULE_PRIORITY: &str = "10443";
 const ROUTE_PROTOCOL: &str = "242";
@@ -49,6 +49,15 @@ pub(crate) fn validate(config: &Config) -> Result<(), String> {
     let mark = config.transparent_mark;
     if !mark.is_power_of_two() {
         return Err("--transparent-mark requires exactly one bit set".into());
+    }
+    if config
+        .transparent_allow_mark
+        .iter()
+        .any(|value| value & mark != 0)
+    {
+        return Err(format!(
+            "--transparent-allow-mark must leave the transparent bit {mark:#010x} clear"
+        ));
     }
     if config.outbound_mark == Some(mark) {
         return Err(format!(
@@ -99,7 +108,7 @@ impl Firewall {
             Err(error) => return Err(error),
         }
         let metadata = fs::symlink_metadata(state)?;
-        // The journal authorizes removal of persistent kernel objects.
+        // Журнал разрешает удаление постоянных объектов ядра.
         if !metadata.is_dir()
             || metadata.mode() & 0o077 != 0
             || metadata.uid() != unsafe { libc::geteuid() }
@@ -173,6 +182,7 @@ impl Firewall {
         let rules = ruleset(
             config.interception_port().expect("interception enabled"),
             mark,
+            &config.transparent_allow_mark,
             &interfaces,
             &destinations,
             v6,
@@ -228,8 +238,9 @@ impl Firewall {
         interfaces: &BTreeSet<&str>,
         destinations: &[(IpAddr, u8)],
     ) -> io::Result<()> {
-        // State directories can differ between mounts that share a network
-        // namespace. Only the owner of the nft table may add policy routes.
+        // Каталоги состояний могут различаться в зависимости от монтирования, использующего общее
+        // сетевое пространство имен. Только владелец таблицы nft может добавлять политики
+        // маршрутов.
         command("nft", &[claim], None).await?;
         self.claimed = true;
         self.write_journal()?;
@@ -243,7 +254,7 @@ impl Firewall {
             for interface in interfaces {
                 append_rule(&mut batch, "add", Some((interface, self.mark)));
             }
-            command("ip", &[family, "-batch", "-"], Some(batch.as_bytes())).await?;
+            ip_command(&[family, "-batch", "-"], Some(batch.as_bytes())).await?;
         }
         command("nft", &["-f", "-"], Some(rules.as_bytes())).await?;
         write_status(
@@ -297,6 +308,7 @@ fn telegram_destinations(config: &Config) -> Vec<(IpAddr, u8)> {
 fn ruleset(
     port: u16,
     mark: u32,
+    allowed_marks: &[u32],
     interfaces: &BTreeSet<&str>,
     destinations: &[(IpAddr, u8)],
     ipv6: bool,
@@ -322,11 +334,26 @@ fn ruleset(
     }
     writeln!(table, "add chain inet {NFT_TABLE} prerouting {{ type filter hook prerouting priority -90; policy accept; }}").unwrap();
     let rule = format!("add rule inet {NFT_TABLE} prerouting");
+    // Селектор WAN, такой как mwan3, может пометить каждый пакет LAN перед этим перехватчиком.
+    // Сопоставьте метки всего пакета, чтобы дополнительный бит политики по-прежнему обходил
+    // перехват.
+    let mut allowed = BTreeSet::from([0]);
+    allowed.extend(allowed_marks);
+    let mark_guard = if allowed.len() == 1 {
+        "meta mark != 0 return".to_owned()
+    } else {
+        let values = allowed
+            .iter()
+            .map(|m| format!("{m:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("meta mark != {{ {values} }} return")
+    };
     for expression in [
         "iifname != @lan return",
         "meta l4proto != tcp return",
         "tcp dport { 53, 853 } return",
-        "meta mark != 0 return",
+        &mark_guard,
         "ct status dnat return",
         "fib daddr type local return",
     ] {
@@ -336,8 +363,8 @@ fn ruleset(
         .into_iter()
         .take(if ipv6 { 2 } else { 1 })
     {
-        // Remember the flows we actually intercepted so turning the service
-        // on does not redirect the middle of an existing forwarded stream.
+        // Помните о потоках, которые мы фактически перехватили, поэтому включение службы не
+        // перенаправляет середину существующего пересылаемого потока.
         let redirect = format!("tproxy {family} to {local}:{port}");
         writeln!(table, "{rule} {family} daddr @{family}_telegram meta l4proto tcp ct mark & {mark:#x} != 0 {redirect} meta mark set {mark:#x} accept").unwrap();
         writeln!(table, "{rule} {family} daddr @{family}_telegram ct state new tcp flags & (syn | ack) == syn {redirect} ct mark set ct mark | {mark:#x} meta mark set {mark:#x} accept").unwrap();
@@ -384,8 +411,8 @@ async fn remove_objects(
         if !claimed {
             return Ok(());
         }
-        // A full nft flush leaves policy routes. Reclaim the table before
-        // removing them so a concurrent start cannot install its own rules.
+        // Полная очистка nft оставляет маршруты политики. Освободите таблицы перед их удалением,
+        // чтобы одновременный запуск не мог установить свои собственные правила.
         command("nft", &[&table_claim(owner)], None).await?;
     }
     let table = nft_json(&["list", "table", "inet", NFT_TABLE]).await?;
@@ -431,12 +458,7 @@ async fn remove_routing(family: &str, routing: Routing) -> io::Result<()> {
         }
     }
     if !batch.is_empty() {
-        command(
-            "ip",
-            &[family, "-force", "-batch", "-"],
-            Some(batch.as_bytes()),
-        )
-        .await?;
+        ip_command(&[family, "-force", "-batch", "-"], Some(batch.as_bytes())).await?;
     }
     Ok(())
 }
@@ -535,19 +557,26 @@ async fn nft_json(args: &[&str]) -> io::Result<Vec<Value>> {
 
 async fn ip_rules(family: &str) -> io::Result<Vec<Value>> {
     Ok(serde_json::from_slice(
-        &command("ip", &["-j", "-N", family, "rule", "show"], None).await?,
+        &ip_command(&["-j", "-N", family, "rule", "show"], None).await?,
     )?)
 }
 
 async fn ip_routes(family: &str) -> io::Result<Vec<Value>> {
     Ok(serde_json::from_slice(
-        &command(
-            "ip",
-            &["-j", "-N", family, "route", "show", "table", "all"],
-            None,
-        )
-        .await?,
+        &ip_command(&["-j", "-N", family, "route", "show", "table", "all"], None).await?,
     )?)
+}
+
+async fn ip_command(args: &[&str], input: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    // Обновление OpenWrt может указывать /sbin/ip обратно на BusyBox даже при установленном
+    // ip-full.
+    const IP_FULL: &str = "/usr/libexec/ip-full";
+    let program = if fs::metadata(IP_FULL).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0) {
+        IP_FULL
+    } else {
+        "ip"
+    };
+    command(program, args, input).await
 }
 
 async fn command(program: &str, args: &[&str], input: Option<&[u8]>) -> io::Result<Vec<u8>> {
@@ -567,7 +596,7 @@ async fn command(program: &str, args: &[&str], input: Option<&[u8]>) -> io::Resu
     let output = tokio::time::timeout(COMMAND_TIMEOUT, async {
         if let Some(input) = input {
             let mut stdin = child.stdin.take().unwrap();
-            // Read the tool's stderr even when it rejects the input early.
+            // Прочтите stderr инструмента, даже если он раньше времени отклоняет ввод.
             if let Err(error) = stdin.write_all(input).await
                 && error.kind() != io::ErrorKind::BrokenPipe
             {
@@ -579,6 +608,11 @@ async fn command(program: &str, args: &[&str], input: Option<&[u8]>) -> io::Resu
     .await
     .map_err(|_| io::Error::other(format!("{program} {} timed out", args.join(" "))))??;
     if !output.status.success() {
+        if program == "ip" && output.stderr.starts_with(b"BusyBox") {
+            return Err(io::Error::other(
+                "BusyBox ip lacks JSON support. Install iproute2 (ip-full on OpenWrt)",
+            ));
+        }
         return Err(io::Error::other(format!(
             "{program} {}: {}",
             args.join(" "),

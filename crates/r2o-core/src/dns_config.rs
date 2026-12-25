@@ -970,7 +970,7 @@ pub fn parse_doqd(text: &str, source: &str) -> Vec<DnsService> {
     items
 }
 
-/// C `port_value`: `strtoul`, 1..65535.
+/// С `port_value`: `strtoul`, 1..65535.
 fn port_value(text: &str) -> u16 {
     let text = text.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
     let digits = text.strip_prefix('+').unwrap_or(text);

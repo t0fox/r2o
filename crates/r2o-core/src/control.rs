@@ -269,7 +269,7 @@ pub enum WireProfile {
 pub const SHAPE_MODERN: u8 = 1;
 pub const SHAPE_LEGACY: u8 = 2;
 pub const SHAPE_QUIC: u8 = 3;
-/// Compatibility shape for persisted name bindings created before TLS form was recorded.
+/// Форма совместимости для постоянных привязок имен, созданных до записи формы TLS.
 pub const SHAPE_GRANDFATHER: u8 = 4;
 pub const SHAPE_VOICE: u8 = 5;
 pub const SHAPE_ECH_TCP: u8 = 6;
@@ -690,7 +690,7 @@ impl AppliedEvent {
     }
 }
 
-/// Refused or incompletely sent plan, correlated with its original trial.
+/// План отклонен или отправлен не полностью, связанный с его первоначальным испытанием.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RefusedEvent {
     pub key: [u8; KEY_LEN],
@@ -1349,7 +1349,7 @@ impl HttpResponseEvent {
     }
 }
 
-/// Request one retained or future ClientHello snapshot for a name and address family.
+/// Запросите один сохраненный или будущий снимок ClientHello для семейства имен и адресов.
 pub fn encode_arm_shape(name: &str, transport: u8, family: u8) -> Result<Vec<u8>, &'static str> {
     // Пустое имя — wildcard C `d2k_session_want_shape_family` (len==0
     // подходит любому сохранённому приветствию, `session.c:2938-2958`).
@@ -3242,8 +3242,8 @@ fn decode_applied_body(body: &[u8]) -> Result<AppliedEvent, &'static str> {
         .map_err(|_| "неверный идентификатор испытания в событии APPLIED")?;
     let context = &body[base_len..];
     let (execution_id, binding) = if context.is_empty() {
-        // d2k_link_next accepts the pre-context APPLIED form; zeroes mean
-        // unknown, matching the zero-initialized C event.
+        // d2k_link_next принимает предконтекстную форму APPLIED; нули означают неизвестное, что
+        // соответствует событию C, инициализированному нулем.
         (
             0,
             BindingContext {
@@ -4002,8 +4002,8 @@ pub fn decode_r2o_tcp_early_rst(frame: &Frame) -> Result<R2oTcpEarlyRstEvent, &'
     })
 }
 
-/// A companion to APPLIED and the TCP exchange/recheck events. Its absence
-/// leaves client evidence unknown, including with v22 and older datapaths.
+/// Сопутствует событиям обмена/перепроверки APPLIED и TCP. Его отсутствие оставляет данные клиента
+/// неизвестными, в том числе для v22 и более старых путей передачи данных.
 pub const EVENT_R2O_CLIENT_TLS: u16 = 0x0026;
 /// Первый SYN клиентского TCP-потока до ClientHello.
 pub const EVENT_R2O_TCP_SYN: u16 = 0x0027;
@@ -4151,11 +4151,11 @@ pub struct ClientTlsEvent {
     pub epoch: [u8; 16],
     pub level: ClientTlsLevel,
     pub path: ClientTlsPath,
-    /// Measured SNI, TLS form, SYN profile and client direction. Zero means absent.
+    /// Измеренная форма SNI, TLS, профиль SYN и направление клиента. Ноль означает отсутствие.
     pub target_digest: [u8; 16],
 }
 
-/// A compact equality check for the named target observed at execution.
+/// Компактная проверка равенства для именованной цели, наблюдаемой при выполнении.
 pub fn client_tls_target_digest(
     sni: &[u8],
     shape: u8,
@@ -4198,7 +4198,7 @@ impl ClientTlsEvent {
             }
         };
         if self.level == ClientTlsLevel::FatalAlert {
-            // Even without proof, older controllers must ignore this alert.
+            // Даже без доказательств старые контроллеры должны игнорировать это предупреждение.
             out[Self::LEGACY_LEN..].copy_from_slice(&self.target_digest);
             out
         } else {
@@ -5386,7 +5386,7 @@ mod binding_layout_tests {
 
     #[test]
     fn binding_write_matches_c_layout() {
-        // Generation BE u64, kind/family/shape/
+        // Поколение БЭ u64, вид/семейство/форма/
         // temporary, 16-байтная epoch. Событие кладёт те же 28 байт в хвост.
         let mut key = [0u8; KEY_LEN];
         key[0] = 4;

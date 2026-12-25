@@ -1,15 +1,15 @@
-//! MTProto message splitter.
+//! Разделитель сообщений MTProto.
 //!
-//! Each Telegram WebSocket message is expected to carry exactly **one**
-//! complete MTProto transport packet. If raw TCP chunks are forwarded without
-//! respecting packet boundaries, Telegram will reject or misparse the
-//! connection.
+//! Каждое сообщение Telegram WebSocket должно содержать ровно **один**
+//! полный транспортный пакет MTProto. Если пересылать сырые фрагменты TCP
+//! без учёта границ пакетов, Telegram отклонит соединение или неверно его
+//! разберёт.
 //!
-//! The upload bridge calls the splitter after decrypting the client stream and
-//! before encrypting it for Telegram. Packet lengths can therefore be parsed
-//! directly from the plaintext header. Only the encrypted packet currently
-//! being assembled is retained; a completed packet is moved straight into its
-//! WebSocket message without a second full-stream cipher or plaintext buffer.
+//! Мост выгрузки вызывает разделитель после расшифровки клиентского потока и
+//! перед шифрованием для Telegram. Поэтому длину пакета можно определить прямо
+//! из открытого заголовка. Хранится только собираемый зашифрованный пакет;
+//! готовый пакет сразу перемещается в сообщение WebSocket без второго шифра
+//! всего потока и без буфера открытых данных.
 
 use cipher::StreamCipher;
 
@@ -38,66 +38,84 @@ impl MsgSplitter {
         }
     }
 
-    /// Split plaintext MTProto bytes into packets and encrypt them in stream
-    /// order for the Telegram WebSocket connection.
+    /// Разделите байты открытого текста MTProto на пакеты и зашифруйте их в потоке.
+    /// порядок подключения Telegram WebSocket.
     pub fn split_and_encrypt(&mut self, plaintext: &mut [u8], enc: &mut AesCtr256) -> Vec<Vec<u8>> {
-        if plaintext.is_empty() {
-            return Vec::new();
-        }
+        self.packets(plaintext, enc).collect()
+    }
 
-        if self.disabled {
-            enc.apply_keystream(plaintext);
-            return vec![plaintext.to_vec()];
-        }
-
-        let mut parts = Vec::new();
+    /// Оставляйте только отправляемый пакет, пока сокет оказывает противодавление.
+    pub(crate) fn packets<'a>(
+        &'a mut self,
+        plaintext: &'a mut [u8],
+        enc: &'a mut AesCtr256,
+    ) -> impl Iterator<Item = Vec<u8>> + 'a {
         let mut offset = 0;
-        while offset < plaintext.len() {
-            if self.packet_len.is_none() {
-                let required = self.required_header_len();
-                let take = (required - self.header_len).min(plaintext.len() - offset);
+        std::iter::from_fn(move || {
+            if offset == plaintext.len() {
+                return None;
+            }
+            if self.disabled {
+                let tail = &mut plaintext[offset..];
+                enc.apply_keystream(tail);
+                offset += tail.len();
+                return Some(tail.to_vec());
+            }
+
+            while offset < plaintext.len() {
+                if self.packet_len.is_none() {
+                    let required = self.required_header_len();
+                    let take = (required - self.header_len).min(plaintext.len() - offset);
+                    let end = offset + take;
+                    self.header[self.header_len..self.header_len + take]
+                        .copy_from_slice(&plaintext[offset..end]);
+                    self.header_len += take;
+                    self.encrypt_into_packet(&mut plaintext[offset..end], enc);
+                    offset = end;
+
+                    if self.header_len < required {
+                        continue;
+                    }
+
+                    let Some(packet_len) = self.parsed_packet_len() else {
+                        continue;
+                    };
+                    if packet_len == 0 {
+                        self.encrypt_into_packet(&mut plaintext[offset..], enc);
+                        offset = plaintext.len();
+                        self.disabled = true;
+                        self.header_len = 0;
+                        return Some(std::mem::take(&mut self.packet));
+                    }
+                    self.packet_len = Some(packet_len);
+                }
+
+                let packet_len = self.packet_len.expect("packet length was parsed");
+                let remaining = packet_len - self.packet.len();
+                let take = remaining.min(plaintext.len() - offset);
                 let end = offset + take;
-                self.header[self.header_len..self.header_len + take]
-                    .copy_from_slice(&plaintext[offset..end]);
-                self.header_len += take;
+                // Полезная нагрузка размером 1 МБ плюс ее заголовок в противном случае могут удвоить
+                // выделение последних нескольких байтов. Никогда не резервируйте полную
+                // объявленная длина только на основании заголовка.
+                let capacity = self.packet.capacity();
+                if self.packet.len() + take > capacity && capacity.saturating_mul(2) > packet_len {
+                    self.packet.reserve_exact(remaining);
+                }
                 self.encrypt_into_packet(&mut plaintext[offset..end], enc);
                 offset = end;
 
-                if self.header_len < required {
-                    continue;
-                }
-
-                let Some(packet_len) = self.parsed_packet_len() else {
-                    continue;
-                };
-                if packet_len == 0 {
-                    self.encrypt_into_packet(&mut plaintext[offset..], enc);
-                    parts.push(std::mem::take(&mut self.packet));
-                    self.disabled = true;
+                if self.packet.len() == packet_len {
                     self.header_len = 0;
-                    return parts;
+                    self.packet_len = None;
+                    return Some(std::mem::take(&mut self.packet));
                 }
-                self.packet_len = Some(packet_len);
             }
 
-            let packet_len = self.packet_len.expect("packet length was parsed");
-            let remaining = packet_len - self.packet.len();
-            let take = remaining.min(plaintext.len() - offset);
-            let end = offset + take;
-            self.encrypt_into_packet(&mut plaintext[offset..end], enc);
-            offset = end;
-
-            if self.packet.len() == packet_len {
-                parts.push(std::mem::take(&mut self.packet));
-                self.header_len = 0;
-                self.packet_len = None;
-            }
-        }
-
-        parts
+            None
+        })
     }
 
-    /// Flush any encrypted bytes buffered for an incomplete final packet.
+    /// Сбросить все зашифрованные байты, помещенные в буфер для неполного конечного пакета.
     pub fn flush(&mut self) -> Vec<Vec<u8>> {
         if self.packet.is_empty() {
             return Vec::new();

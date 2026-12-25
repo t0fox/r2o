@@ -1,6 +1,6 @@
-//! KeeneticOS already classifies hosts, whole segments and VPN clients. Only
-//! resolve policy IDs to the marks NDM actually assigned, never infer a mark
-//! from an ordinal or rebuild the router's binding/routing tables.
+//! KeeneticOS уже классифицирует хосты, целые сегменты и клиентов VPN. Сопоставляйте идентификаторы
+//! политики только с фактически присвоенными метками NDM, никогда не делайте вывод о метке из
+//! порядкового номера и не перестраивайте таблицы привязки/маршрутизации маршрутизатора.
 use super::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -52,7 +52,7 @@ fn normalize(mut rows: Vec<Policy>) -> Option<Vec<Policy>> {
             default = true;
         }
     }
-    // A missing NFQA_MARK and a zero mark both mean unmarked traffic.
+    // Отсутствие NFQA_MARK и нулевая отметка означают немаркированный трафик.
     if !default {
         rows.insert(
             0,
@@ -189,8 +189,9 @@ impl Selection {
     }
 }
 
-// Both families share one read of NDM per TTL in merged mode. Route snapshots
-// hold only a sorted slice of allowed marks. There is no per-packet I/O.
+// Оба семейства совместно используют одно чтение NDM для каждого TTL в объединенном режиме. Снимки
+// маршрутов содержат только отсортированный фрагмент разрешенных меток. Нет попакетного
+// ввода-вывода.
 pub struct PolicyMonitor {
     selection: Selection,
     next: Instant,

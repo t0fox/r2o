@@ -1,17 +1,16 @@
-//! tg-ws-proxy-rs — Telegram MTProto WebSocket Bridge Proxy
+//! tg-ws-proxy-rs — прокси-мост Telegram MTProto через WebSocket
 //!
-//! Listens for Telegram Desktop MTProto connections and forwards them through
-//! WebSocket tunnels to Telegram's DC servers, bypassing networks that block
-//! direct Telegram TCP traffic.
+//! Прослушивает соединения Telegram Desktop MTProto и перенаправляет их через туннели WebSocket на
+//! серверы DC Telegram, минуя сети, которые блокируют прямой трафик Telegram TCP.
 //!
-//! # Architecture
+//! # Архитектура
 //!
 //! ```
-//! Telegram Desktop → MTProto (TCP 1443) → tg-ws-proxy-rs → WS (TLS 443) → Telegram DC
+//! Telegram Desktop → MTProto (TCP 1443) → tg-ws-proxy-rs → WS (TLS 443) → DC Telegram
 //! ```
 //!
-//! See [`tg_ws_proxy_rs::proxy`] for the connection handling logic and
-//! [`tg_ws_proxy_rs::crypto`] for the MTProto obfuscation details.
+//! См. [`tg_ws_proxy_rs::proxy`] для получения информации о логике обработки соединений и
+//! [`tg_ws_proxy_rs::crypto`] для получения подробной информации об обфускации MTProto.
 
 use std::io::IsTerminal as _;
 
@@ -66,9 +65,9 @@ async fn main() {
             eprintln!("invalid outbound proxy config: {e}");
             std::process::exit(2);
         }
-        // Bind and InvalidListenAddress are ordinary user mistakes -- "port
-        // already in use" must not reach the user as a panic with a
-        // RUST_BACKTRACE suggestion attached.
+        // Bind и InvalidListenAddress являются обычными ошибками пользователя: сообщение «порт уже
+        // используется» не должно доходить до пользователя в виде паники с прикрепленным
+        // предложением RUST_BACKTRACE.
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
@@ -89,7 +88,7 @@ fn init_logging(config: &Config) {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| log_level.into());
 
     if let Some(ref path) = config.log_file {
-        // File output: always disable ANSI color codes in log files.
+        // Вывод файла: всегда отключайте цветовые коды ANSI в файлах журналов.
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -101,10 +100,10 @@ fn init_logging(config: &Config) {
             .with_writer(file)
             .init();
     } else {
-        // Console output: ANSI color codes are not rendered correctly on
-        // Windows consoles that lack Virtual Terminal Processing support, so
-        // disable them there.  Also disable when stderr is not a terminal
-        // (e.g. output is piped or redirected).
+        // Вывод консоли: цветовые коды ANSI не   отображаются правильно на консолях Windows, в
+        // которых отсутствует поддержка обработки виртуального терминала, поэтому отключите их там.
+        // Также отключите, когда stderr не является терминалом (например, вывод передается по
+        // конвейеру или перенаправляется).
         let use_ansi = std::io::stderr().is_terminal() && !cfg!(windows);
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)

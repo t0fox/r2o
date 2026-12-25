@@ -23,7 +23,7 @@ pub struct R2oHttpPlanRequest {
     pub end_offset: Option<usize>,
 }
 
-/// C `d2k_http_request_stream` (`datapath/include/d2k_http_request_stream.h`):
+/// С `d2k_http_request_stream` (`datapath/include/d2k_http_request_stream.h`):
 /// инкрементальный разбор заголовка запроса без хранения значений.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct R2oHttpRequestStream {

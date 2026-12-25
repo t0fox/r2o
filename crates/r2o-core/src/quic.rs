@@ -89,7 +89,7 @@ pub fn r2o_quic_data_judge_complete(
     R2oQuicDataVerdict::NotRun
 }
 
-/// C `d2k_quic_arm_data_judge` (`core/include/d2k_quicprobe.h:454-461`):
+/// С `d2k_quic_arm_data_judge` (`core/include/d2k_quicprobe.h:454-461`):
 /// без рукопожатия — NO_HANDSHAKE; нет кода или 451 — CUT; полный ответ или
 /// порог байт — PASS; иначе CUT.
 pub fn r2o_quic_arm_data_judge(
@@ -1355,9 +1355,9 @@ pub fn r2o_quic_initial_flight_id(input: &[u8]) -> Option<(u32, Vec<u8>)> {
     Some((header.version, dcid.to_vec()))
 }
 
-/// Verify a server response with the donor's `Answer` criterion.
-/// VN and same-version Retry count as answers; a same-version Initial must
-/// authenticate with the server keys derived from the client's DCID.
+/// Проверьте ответ сервера с помощью критерия `Answer` донора. VN и повторные попытки той же версии
+/// считаются ответами; Initial той же версии должен аутентифицироваться с помощью серверных ключей,
+/// полученных из DCID клиента.
 pub fn r2o_quic_initial_verify_donor_response(client: &[u8], response: &[u8]) -> bool {
     if response.len() > MAX_DATAGRAM || !is_authenticated_initial(client) {
         return false;
@@ -1376,7 +1376,7 @@ pub fn r2o_quic_initial_verify_donor_response(client: &[u8], response: &[u8]) ->
     r2o_quic_donor_response_matches(client_header.version, original_dcid, response)
 }
 
-/// Verify a donor `Answer` using a known QUIC version and destination CID.
+/// Проверьте донорский `Answer`, используя известную версию QUIC и пункт назначения CID.
 pub fn r2o_quic_donor_response_matches(version: u32, dcid: &[u8], response: &[u8]) -> bool {
     if response.len() > MAX_DATAGRAM || dcid.len() > MAX_CID {
         return false;
@@ -2179,8 +2179,8 @@ fn find_client_hello_sni(bytes: &[u8]) -> Option<(usize, usize)> {
     find_client_hello_sni_result(bytes).ok().flatten()
 }
 
-/// Replace or remove the host-name entry in a complete TLS ClientHello.
-/// Length fields are updated in place; all other handshake bytes are retained.
+/// Замените или удалите запись имени хоста в полном TLS ClientHello. Поля длины обновляются на
+/// месте; все остальные байты подтверждения сохраняются.
 pub fn r2o_quic_client_hello_rename_sni(
     bytes: &[u8],
     server_name: Option<&str>,

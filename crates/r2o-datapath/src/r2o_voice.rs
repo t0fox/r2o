@@ -186,7 +186,7 @@ fn parse_rtp_header(payload: &[u8]) -> Option<RtpHeader> {
     if payload.len() < 12 || payload[0] >> 6 != 2 {
         return None;
     }
-    // With RTCP multiplexing, RTP payload types 64–95 overlap RTCP packet types.
+    // При мультиплексировании RTCP типы полезной нагрузки RTP 64–95 перекрывают типы пакетов RTCP.
     if (64..=95).contains(&(payload[1] & 0x7f)) {
         return None;
     }
@@ -588,7 +588,7 @@ impl R2oVoiceSessions {
         let _ = self.observe_packet_for_discovery(packet, now);
     }
 
-    /// Forget the previous execution even if selection for this new request fails.
+    /// Забудьте о предыдущем выполнении, даже если выбор для этого нового запроса не удался.
     pub fn observe_with_trials(
         &mut self,
         packet: &[u8],
@@ -598,8 +598,9 @@ impl R2oVoiceSessions {
         let mut changed = None;
         let observation = self.observe_request(packet, now, &mut changed);
         if let Some(key) = changed {
-            // ICE keepalives may overlap an IP Discovery trial. Only an
-            // actual new Discovery or a new flow invalidates its evidence.
+            // Сообщения поддержки активности ICE могут перекрывать пробную версию IP Discovery.
+            // Только фактическое новое Открытие или новый поток лишает законной силы его
+            // свидетельства.
             let keep_discovery = observation.is_none()
                 && self
                     .flows
@@ -735,7 +736,8 @@ impl R2oVoiceSessions {
                     ids.push_back(id);
                     *changed = Some(key);
                 }
-                // Rotate IDs for reply correlation, keep the silence clock across ICE attempts.
+                // Меняйте идентификаторы для корреляции ответов, сохраняйте таймер молчания во
+                // время попыток ICE.
                 return None;
             }
             if matches!(

@@ -1,4 +1,4 @@
-//! C/Rust differential: `name_same` — ASCII case-fold, no dot normalization.
+//! Дифференциал C/Rust: `name_same` — ASCII с учётом регистра, без точечной нормализации.
 
 use r2o_datapath::control::r2o_name_same;
 

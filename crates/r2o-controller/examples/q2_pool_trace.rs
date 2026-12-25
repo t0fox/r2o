@@ -1,4 +1,4 @@
-//! Q2: Rust trace address pool / next-question.
+//! Вопрос 2: Пул адресов трассировки ржавчины / следующий вопрос.
 
 use r2o_controller::quic_replay::{r2o_quic_address_pool, r2o_quic_next_question_address};
 use std::net::SocketAddr;

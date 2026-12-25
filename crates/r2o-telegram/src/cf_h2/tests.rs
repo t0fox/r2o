@@ -135,6 +135,7 @@ async fn media_post_по_tls_h2_проверяет_nonce_ошибку_http_и_п
         buffers,
         permit,
         window,
+        crate::tls_split::TlsSplitMode::Auto,
         Arc::new(client_config),
     )
     .await

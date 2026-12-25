@@ -13,7 +13,7 @@ fn unknown_destinations_warn_once_per_address_within_a_bounded_memory() {
         ));
     }
     assert_eq!(REPORTED_UNKNOWN.lock().unwrap().len(), REPORTED_UNKNOWN_CAP);
-    // Evicted by the newer addresses, so it is reported again.
+    // Выселен по более новым адресам, поэтому сообщается еще раз.
     assert!(first_report(first, ReportKind::NotTelegram));
 }
 
@@ -46,7 +46,7 @@ fn telegram_ranges_cover_the_published_cidrs_and_nothing_next_to_them() {
 fn media_addresses_seen_from_telegram_desktop_are_mapped() {
     use clap::Parser;
     let config = Config::try_parse_from(["test"]).unwrap();
-    // Reported from a live Telegram Desktop session on PR #137.
+    // Репортаж из прямой трансляции Telegram Desktop по PR №137.
     assert_eq!(
         destination_dc("149.154.165.136".parse().unwrap(), &config),
         Some(-4)

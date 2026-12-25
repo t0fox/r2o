@@ -1349,7 +1349,7 @@ mod tests {
             server,
         );
 
-        // S9: unnamed Initial -> repeat PTO -> server response -> named Initial.
+        // S9: безымянный начальный -> повтор PTO -> ответ сервера -> именованный начальный.
         let mut sequence_udp = R2oUdpSessions::new().unwrap();
         let mut sequence_quic = R2oQuicSessions::default();
         let mut sequence_exchanges = 0;

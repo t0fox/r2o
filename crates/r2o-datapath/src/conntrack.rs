@@ -673,7 +673,8 @@ impl R2oConntrackClient {
         }))
     }
 
-    /// One nonblocking read. Never join samples without a stable connection ID.
+    /// Одно неблокирующее чтение. Никогда не присоединяйтесь к образцам без стабильного
+    /// идентификатора соединения.
     pub fn tcp_download(&mut self, tuple: &R2oConntrackTuple) -> Option<(u32, u64, u64)> {
         let entry = self.query_entry(tuple).ok()??;
         let info = entry.info?;

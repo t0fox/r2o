@@ -547,7 +547,7 @@ mod tests {
             let mut request = [0; 6];
             tls.read_exact(&mut request).await.unwrap();
             assert_eq!(&request, b"HEAD /");
-            // Keep the TLS session open until the client's HTTP deadline.
+            // Держим TLS-сессию открытой до HTTP-дедлайна клиента.
             let mut buf = [0; 512];
             while let Ok(1..) = tls.read(&mut buf).await {}
         });

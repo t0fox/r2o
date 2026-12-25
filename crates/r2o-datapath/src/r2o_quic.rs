@@ -777,7 +777,8 @@ impl R2oQuicSessions {
                 }
                 flow.reverse_packets = flow.reverse_packets.saturating_add(1);
             }
-            // Short header after the handshake signals progress, even for an ACK-only packet.
+            // Короткий заголовок после подтверждения связи сигнализирует о прогрессе, даже для
+            // пакета только для ACK.
             if flow.last_reverse.is_some() && payload.len() >= 21 && payload[0] & 0xc0 == 0x40 {
                 flow.flags.insert(QuicFlowFlags::SHORT_REPLY);
             }
@@ -983,8 +984,9 @@ impl R2oQuicSessions {
             flow.last_reverse = Some(now);
             return None;
         }
-        // The baseline counts retries since the last reply. Elapsed time alone
-        // cannot turn a burst of ACKs followed by idle polls into a stall.
+        // Базовый уровень учитывает повторы с момента последнего ответа. Затраченное время само по
+        // себе не может превратить серию подтверждений, за которыми следуют опросы бездействия, в
+        // остановку.
         if previous == Some(info.original_packets)
             || (!flow.flags.contains(QuicFlowFlags::CONNTRACK_HIDDEN)
                 && !(flow.flags.contains(QuicFlowFlags::SHORT_REPLY)
@@ -1000,8 +1002,8 @@ impl R2oQuicSessions {
             .unwrap_or_default()
             .saturating_mul(3)
             .max(QUIC_STALL_MIN);
-        // Only consecutive active samples count. An idle client may resume
-        // with a single burst after the old response timer has expired.
+        // Учитываются только последовательные активные выборки. Неактивный клиент может возобновить
+        // работу с одним пакетом после истечения времени старого таймера ответа.
         let prior = flow.last_retry.replace(now);
         if prior.is_none_or(|t| now.saturating_duration_since(t) > pto.saturating_mul(3)) {
             let baseline = flow.conntrack_mark.as_mut()?;

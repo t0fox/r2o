@@ -15,7 +15,7 @@ use common::{await_proxy_request, rejecting_http_proxy};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-// ─── Domain construction ─────────────────────────────────────────────────────
+// ─── Доменная конструкция ───────────────────────────────────────────────────
 
 #[test]
 fn ws_domains_prefer_the_base_record_and_media_the_dash_one_variant() {
@@ -31,8 +31,8 @@ fn ws_domains_prefer_the_base_record_and_media_the_dash_one_variant() {
 
 #[test]
 fn ws_domains_remap_dc_203_so_telegrams_certificate_still_matches() {
-    // DC 203 has no WebSocket hostname of its own; the wildcard certificate
-    // only covers the real DC numbers, so the domain must say kws2.
+    // DC 203 не имеет собственного имени хоста WebSocket; сертификат с подстановочным знаком
+    // охватывает только реальные номера DC, поэтому в домене должно быть указано kws2.
     assert_eq!(
         ws_domains(203, false),
         ["kws2.web.telegram.org", "kws2-1.web.telegram.org"]
@@ -41,16 +41,16 @@ fn ws_domains_remap_dc_203_so_telegrams_certificate_still_matches() {
 
 #[test]
 fn cf_ws_domains_keep_the_raw_dc_number_and_domain_priority() {
-    // Unlike ws_domains, CF records are user-managed, so DC 203 must NOT be
-    // remapped — kws203.{domain} is a distinct record pointing at a different
+    // В отличие от ws_domains, записи CF управляются пользователем, поэтому DC 203 должен быть NOT.
+    // переназначено — kws203.{domain} — это отдельная запись, указывающая на другой
     // server.
     assert_eq!(
         cf_ws_domains(203, &["a.example".to_string()], false),
         ["kws203.a.example"]
     );
 
-    // Multiple domains are tried in the order given, base record only — a
-    // `-1` record would reach the same origin through Cloudflare.
+    // Несколько доменов опробуются в указанном порядке, только базовая запись —
+    // Запись `-1` достигнет того же источника через Cloudflare.
     assert_eq!(
         cf_ws_domains(2, &["a.example".to_string(), "b.example".to_string()], true),
         ["kws2.a.example", "kws2.b.example"]
@@ -64,7 +64,7 @@ fn cf_ws_domains_are_empty_without_configured_domains() {
 
 #[test]
 fn cf_worker_path_carries_destination_dc_and_media_flag() {
-    // The Worker is a TCP tunnel: dst tells it which Telegram DC IP to open,
+    // Worker — это туннель TCP: dst сообщает ему, какой IP-адрес Telegram DC открыть,
     // while dc/media are kept for compatibility with the Python Worker code.
     assert_eq!(
         cf_worker_path("149.154.167.51", 2, true),
@@ -76,7 +76,7 @@ fn cf_worker_path_carries_destination_dc_and_media_flag() {
     );
 }
 
-// ─── Outbound proxy routing ──────────────────────────────────────────────────
+// ─── Исходящая прокси-маршрутизация ────────────────────────────────────────────────
 
 #[tokio::test]
 async fn ws_client_connects_through_outbound_proxy() {
@@ -124,8 +124,8 @@ async fn telegram_ws_dc_connector_uses_outbound_proxy() {
     .await;
 
     assert!(attempt.ws.is_none());
-    // A rejected CONNECT is a hard failure, not a redirect and not a timeout —
-    // the distinction drives which fallback the proxy reaches for next.
+    // Отклоненный CONNECT — это серьезный сбой, а не редирект и не таймаут —
+    // различие определяет, к какому резервному средству обращается прокси-сервер.
     assert!(!attempt.all_redirects);
     assert!(!attempt.upgrade_timed_out);
     assert!(!attempt.connect_timed_out);
@@ -205,8 +205,8 @@ async fn disabled_cf_tls_sends_a_plaintext_websocket_upgrade() {
 
 #[tokio::test]
 async fn cloudflare_ws_connector_tries_every_domain_twice() {
-    // Two CF domains × two attempts at their kwsN record = four attempts
-    // before the caller is told the whole CF tier failed.
+    // Два домена CF × две попытки записи kwsN = четыре попытки
+    // прежде чем вызывающему абоненту сообщат, что произошел сбой всего уровня CF.
     let (proxy_addr, proxy_task) = common::rejecting_http_proxy_requests().await;
     let outbound =
         OutboundConnector::from_config(Some(&format!("http://{proxy_addr}")), None, false).unwrap();

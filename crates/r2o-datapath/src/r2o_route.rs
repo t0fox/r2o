@@ -135,7 +135,7 @@ pub struct R2oRoutesRefreshLog {
 
 impl Default for R2oRoutesRefreshLog {
     fn default() -> Self {
-        // C: last_v4=last_v6=last_r4=last_r6=1, first=1, last_trunc=0.
+        // C: last_v4=last_v6=last_r4=last_r6=1, первый=1, last_trunc=0.
         Self {
             last_fail: false,
             last: [
@@ -743,8 +743,8 @@ impl R2oRouteGate {
             {
                 return R2O_ROUTE_OUTSIDE;
             }
-            // The selected mark belongs to NDM. Keep the egress check below,
-            // including VPN and Multi-WAN changes, without a second lookup.
+            // Выбранная марка принадлежит NDM. Сохраните выходную проверку ниже, включая изменения
+            // VPN и Multi-WAN, без повторного поиска.
         } else {
             let client = self.r2o_client_mark(
                 packet.family,
@@ -821,7 +821,7 @@ impl Default for R2oRouteMonitor {
 
 #[cfg(target_os = "linux")]
 impl R2oRouteMonitor {
-    /// Keenetic can route the marked raw socket through a different uplink.
+    /// Keenetic может направить отмеченный необработанный сокет через другой восходящий канал.
     pub fn for_keenetic_egress(mark: u32) -> Self {
         Self {
             egress_mark: mark,
@@ -1099,7 +1099,7 @@ impl R2oRouteMonitor {
                     && [libc::EINVAL, libc::EOPNOTSUPP]
                         .contains(&error.raw_os_error().unwrap_or(0)) =>
             {
-                // Legacy vendor kernels can reject RTA_MARK on route queries.
+                // Ядра устаревших поставщиков могут отклонять RTA_MARK при запросах маршрутов.
                 self.r2o_lookup_egress(family, 0)
             }
             result => result,

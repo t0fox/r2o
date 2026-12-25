@@ -1,8 +1,8 @@
-//! Process-level proxy server: bind, banner, accept loop.
+//! Прокси-сервер уровня процесса: привязка, баннер, цикл принятия.
 //!
-//! Extracted from the binary so embedders (the Android app, tests) can start
-//! and stop the same accept loop the CLI runs, without spawning a process or
-//! duplicating the fallback / pool / FD-budget setup.
+//! Извлечено из двоичного файла, чтобы специалисты по внедрению (приложение Android, тесты) могли
+//! запускать и останавливать тот же цикл принятия, что и CLI, без запуска процесса или дублирования
+//! резервного варианта/пула/настройки FD-бюджета.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -22,23 +22,40 @@ use crate::limits::{auto_max_connections, soft_nofile_limit};
 use crate::pool::WsPool;
 use crate::runtime::{AbortOnDrop, Runtime};
 
-/// Why [`run`] / [`run_with_listen`] stopped before serving, or failed to start.
+/// Почему [`run`]/[`run_with_listen`] остановились перед подачей или не смогли запуститься.
 #[derive(Debug)]
 pub enum RunError {
-    /// `--outbound-proxy` / `NO_PROXY` could not be parsed.
+    /// `--outbound-proxy`/`NO_PROXY` не   удалось разобрать.
     InvalidOutbound(String),
-    /// A pinned upstream tier (`--pinned-upstream` / `--pinned-media-upstream`)
-    /// names a tier nothing configures.
+    /// Закрепленный восходящий уровень (`--pinned-upstream`/`--pinned-media-upstream`) называет
+    /// уровень, который ничего не настраивает.
     InvalidPin(String),
-    /// `{host}:{port}` is not a valid socket address.
+    /// `{host}:{port}` не   является допустимым адресом сокета.
     InvalidListenAddress(String),
-    /// The listen socket could not be bound.
+    /// Не удалось привязать прослушиватель или управлять его прозрачной маршрутизацией.
     Bind {
         addr: SocketAddr,
         source: std::io::Error,
     },
-    /// `--check` ran and at least one probe failed.
+    /// `--check` запустился, но по крайней мере один зонд вышел из строя.
     CheckFailed,
+}
+
+// Сохраняйте общедоступный RunError исчерпывающим для разработчиков, одновременно отличая ошибки
+// маршрутизации от ошибок сокетов в диагностике запуска.
+#[derive(Debug)]
+struct TransparentError(std::io::Error);
+
+impl std::fmt::Display for TransparentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "transparent mode failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for TransparentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 impl std::fmt::Display for RunError {
@@ -47,6 +64,11 @@ impl std::fmt::Display for RunError {
             Self::InvalidOutbound(e) => write!(f, "invalid outbound proxy config: {e}"),
             Self::InvalidPin(e) => write!(f, "invalid pinned upstream config: {e}"),
             Self::InvalidListenAddress(addr) => write!(f, "invalid listen address: {addr}"),
+            Self::Bind { source, .. }
+                if source.get_ref().is_some_and(|e| e.is::<TransparentError>()) =>
+            {
+                write!(f, "{source}")
+            }
             Self::Bind { addr, source } => write!(f, "cannot bind {addr}: {source}"),
             Self::CheckFailed => write!(f, "connectivity check failed"),
         }
@@ -62,28 +84,28 @@ impl std::error::Error for RunError {
     }
 }
 
-/// Bound address and `tg://` link, handed to [`run_with_listen`] once the
-/// listener is up and the startup banner has been logged.
+/// Привязанный адрес и ссылка `tg://`, передаваемые [`run_with_listen`] после включения
+/// прослушивателя и регистрации баннера запуска.
 #[derive(Clone, Debug)]
 pub struct ListenInfo {
     pub addr: SocketAddr,
     pub tg_link: String,
-    /// The optional SOCKS listener, including the actual port when binding port 0.
+    /// Дополнительный прослушиватель SOCKS, включая фактический порт при привязке порта 0.
     pub socks_addr: Option<SocketAddr>,
     pub mtproto_addr: Option<SocketAddr>,
 }
 
-/// Install the rustls `ring` provider if nothing else has yet.
+/// Установите провайдер Rusls `ring`, если еще ничего не установлено.
 ///
-/// Safe to call more than once — later calls are ignored, including when a
-/// test harness already installed a provider.
+/// Безопасно звонить более одного раза — последующие вызовы игнорируются, в том числе, когда
+/// тестовый комплект уже установлен у провайдера.
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// Every enabled listener's connection links for `config`, one
-/// `inbound<TAB>label<TAB>url` line each: what `--print-links` prints. Nothing
-/// is bound, so the links use the configured ports.
+/// Ссылки на подключение каждого включенного прослушивателя для `config`, по одной строке
+/// `inbound<TAB>label<TAB>url`: что печатает `--print-links`. Ничего не привязано, поэтому ссылки
+/// используют настроенные порты.
 pub fn connection_links(config: &Config) -> Result<Vec<String>, RunError> {
     Ok(inbound::planned(config)
         .map_err(RunError::InvalidListenAddress)?
@@ -93,12 +115,12 @@ pub fn connection_links(config: &Config) -> Result<Vec<String>, RunError> {
         .collect())
 }
 
-/// Run the proxy until `shutdown` completes.
+/// Запускайте прокси, пока `shutdown` не   завершится.
 ///
-/// Same path as the binary: fetch `--default-domains`, honour `--check`, bind,
-/// print the banner, warm the pool, then accept clients.  Completing `shutdown`
-/// breaks the accept loop and returns; in-flight connections are dropped with
-/// the Tokio runtime that called this.
+/// Тот же путь, что и у двоичного файла: выберите `--default-domains`, выберите `--check`,
+/// привяжите, распечатайте баннер, прогрейте пул, затем примите клиентов. Завершение `shutdown`
+/// разрывает цикл принятия и возвращает результат; Текущие соединения разрываются с помощью среды
+/// выполнения Tokio, вызвавшей это.
 pub async fn run(
     config: Config,
     shutdown: impl Future<Output = ()> + Send,
@@ -106,9 +128,9 @@ pub async fn run(
     run_with_listen(config, shutdown, |_| {}).await
 }
 
-/// Awaits a check's verdict when one is running, and never completes otherwise,
-/// so the accept loop can keep a single `select!` shape whether or not
-/// `--check-listener` asked for one.
+/// Ожидает вердикта проверки, когда она выполняется, и никогда не завершается в противном случае,
+/// поэтому цикл принятия может сохранять одну форму `select!` независимо от того, запрашивал ее
+/// `--check-listener` или нет.
 async fn check_verdict(rx: &mut Option<tokio::sync::oneshot::Receiver<bool>>) -> bool {
     match rx {
         Some(rx) => rx.await.unwrap_or(false),
@@ -116,10 +138,10 @@ async fn check_verdict(rx: &mut Option<tokio::sync::oneshot::Receiver<bool>>) ->
     }
 }
 
-/// [`run`] plus a one-shot callback after the listen socket is bound.
+/// [`run`] плюс одноразовый обратный вызов после привязки сокета прослушивания.
 ///
-/// `on_listen` is how an embedder learns the real port (when `--port 0`) and
-/// the `tg://proxy` link without scraping log lines.
+/// `on_listen` — это то, как специалист по внедрению узнает реальный порт (когда `--port 0`) и
+/// ссылку `tg://proxy` без очистки строк журнала.
 pub async fn run_with_listen(
     mut config: Config,
     shutdown: impl Future<Output = ()> + Send,
@@ -151,18 +173,19 @@ pub async fn run_with_listen(
 
     tokio::pin!(shutdown);
 
-    // ── Default CF domain list (--default-domains) ────────────────────────
-    // Fetch the obfuscated domain list from GitHub, deobfuscate it, and
-    // append the resulting domains to any that were supplied with --cf-domain.
-    // Done once here so both --check mode and the normal server path share
-    // the same fetched list.  The fetch selects on `shutdown` so an embedder
-    // can cancel a slow fetch instead of blocking a stop for the full timeout.
-    // A failed fetch serves from the built-in list and, once serving, keeps
-    // retrying in the background — see `default_domains::refetch_delays`.
+    // ── Список доменов CF по умолчанию (--default-domains) ─────────────────────── Получите
+    // запутанный список доменов из GitHub, деобфусцируйте его и добавьте полученные домены ко всем
+    // доменам, поставляемым с --cf-domain. Здесь это сделано один раз, поэтому и режим --check, и
+    // обычный путь к серверу используют один и тот же выбранный список. Выборка осуществляется на
+    // `shutdown`, поэтому специалист по внедрению может отменить медленную выборку вместо
+    // блокировки остановки на весь таймаут. Неудачная выборка выполняется из встроенного списка и
+    // после обработки продолжает повторять попытки в фоновом режиме — см.
+    // `default_domains::refetch_delays`.
     let mut refetch_onto = None;
     if config.default_domains && config.interception_port().is_some() && !config.check {
-        // The router can boot before WAN or DNS is ready. Start serving with
-        // the embedded list and let the existing refresh task replace it.
+        // Маршрутизатор может загрузиться до того, как WAN или DNS будет готов. Начните
+        // обслуживание с использованием встроенного списка и позвольте существующей задаче
+        // обновления заменить его.
         refetch_onto = Some(config.cf_domains.clone());
         config
             .cf_domains
@@ -195,10 +218,10 @@ pub async fn run_with_listen(
         }
     }
 
-    // ── Pinned upstream sanity ───────────────────────────────────────────
-    // After the domain fetch (so a cfproxy pin plus --default-domains is
-    // judged on the fetched list) and before anything binds: a class pinned
-    // to an unconfigured tier would drop every connection at runtime.
+    // ── Закрепленное вышестоящее здравомыслие ─────────────────────────────────────── После
+    // выборки домена (поэтому вывод cfproxy плюс --default-domains оценивается в извлеченном
+    // списке) и до того, как что-либо привязывается: класс, закрепленный на ненастроенном уровне,
+    // будет отбрасывать все соединения во время выполнения.
     config
         .validate_pinned_upstreams()
         .map_err(RunError::InvalidPin)?;
@@ -221,14 +244,13 @@ pub async fn run_with_listen(
         }
     }
 
-    // ── Connectivity check mode (--check) ────────────────────────────────
-    // Run probes for every configured CF domain and MTProto proxy, print the
-    // results, then return.  This lets the user verify their configuration
-    // before starting the proxy server.
+    // ── Режим проверки подключения (--check) ──────────────────────────────── Запустите зонды для
+    // каждого настроенного домена CF и прокси-сервера MTProto, распечатайте результаты, затем
+    // вернитесь. Это позволяет пользователю проверить свою конфигурацию перед запуском
+    // прокси-сервера.
     //
-    // With `--check-listener` there is a socket of our own to probe, so the
-    // check runs after the bind below instead, against the listener this
-    // process serves on.
+    // В `--check-listener` есть собственный сокет для проверки, поэтому проверка выполняется после
+    // привязки ниже, вместо прослушивателя, которому обслуживается этот процесс.
     if config.check && !config.check_listener {
         #[cfg(target_os = "linux")]
         if config.interception_port().is_some() {
@@ -248,7 +270,7 @@ pub async fn run_with_listen(
         };
     }
 
-    // ── Bind the server socket ────────────────────────────────────────────
+    // ── Привязка сокета сервера ───────────────────────────────────────────
     let bind_host = if config.transparent {
         String::new()
     } else {
@@ -284,7 +306,7 @@ pub async fn run_with_listen(
             Err(source) => return Err(RunError::Bind { addr, source }),
         }
     }
-    // `planned` puts MTProto first.
+    // `planned` ставит MTProto на первое место.
     let bound_addr = listeners[0].addr();
     let mtproto_addr = (!config.transparent).then_some(bound_addr);
     let mtproto_links = if config.router.is_none() {
@@ -293,21 +315,20 @@ pub async fn run_with_listen(
         Vec::new()
     };
     #[cfg(target_os = "linux")]
+    let transparent_error = |source: std::io::Error| RunError::Bind {
+        addr: bound_addr,
+        source: std::io::Error::new(source.kind(), TransparentError(source)),
+    };
+    #[cfg(target_os = "linux")]
     let transparent = if config.interception_port().is_some() && config.router.is_none() {
         let pick = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
-            .map_err(|source| RunError::Bind {
-                addr: bound_addr,
-                source,
-            })?;
+            .map_err(transparent_error)?;
         let ipv6 = listeners.iter().any(|listener| {
             listener.addr().is_ipv6() && Some(listener.addr().port()) == config.interception_port()
         });
         let firewall = crate::transparent::Firewall::install(&config, ipv6)
             .await
-            .map_err(|source| RunError::Bind {
-                addr: bound_addr,
-                source,
-            })?;
+            .map_err(transparent_error)?;
         Some((firewall, pick))
     } else {
         None
@@ -330,16 +351,16 @@ pub async fn run_with_listen(
     }
     let mut listeners = Listeners::new(listeners);
 
-    // ── FD budget & effective max_connections ────────────────────────────
-    // Each active connection uses 2 FDs: the accepted client socket and the
-    // outbound connection to Telegram (WS or TCP fallback).  The pool adds
-    // pool_size × dc_buckets × 2 FDs (idle + one in-flight refill per bucket).
-    // Auto-compute a safe default when the user has not set --max-connections,
-    // so the proxy stays within the process's soft file-descriptor limit.
+    // ── Бюджет FD и эффективный max_connections ─────────────────────────── Каждое активное
+    // соединение использует 2 FD: принятый клиентский сокет и исходящее соединение с Telegram
+    // (резервное соединение WS или TCP). В пул добавляются pool_size × dc_buckets × 2 FD (в режиме
+    // ожидания + одно пополнение в полете на каждый сегмент). Автоматическое вычисление безопасного
+    // значения по умолчанию, если пользователь не установил --max-connections, чтобы прокси
+    // оставался в пределах мягкого ограничения файлового дескриптора процесса.
     let fd_limit = soft_nofile_limit();
     let dc_redirects = runtime.direct_dc_redirects(&config);
-    // Include currently unroutable targets: IPv6 can come up after startup.
-    let dc_buckets = config.dc_redirects().len() * 2; // non-media + media per DC
+    // Включите немаршрутизируемые в данный момент цели: IPv6 может появиться после запуска.
+    let dc_buckets = config.dc_redirects().len() * 2; // без медиа + медиа на каждый DC
     let max_connections = match config.max_connections {
         Some(n) if config.router.is_some() => {
             n.min(auto_max_connections(fd_limit, config.pool_size, dc_buckets))
@@ -359,7 +380,7 @@ pub async fn run_with_listen(
         None => auto_max_connections(fd_limit, config.pool_size, dc_buckets),
     };
 
-    // ── Print startup banner ──────────────────────────────────────────────
+    // ── Печать стартового баннера ─────────────────────────────────────────────
     let (tg_link, extra_links) = match mtproto_links.split_first() {
         Some((first, rest)) => (first.url.clone(), rest),
         None => (String::new(), &[][..]),
@@ -528,17 +549,20 @@ pub async fn run_with_listen(
         mtproto_addr,
     });
 
-    // ── Connection pool warm-up ───────────────────────────────────────────
-    let pool = Arc::new(WsPool::with_runtime(
-        config.pool_size,
-        Duration::from_secs(config.pool_max_age),
-        Arc::clone(&runtime),
-    ));
-    // Shared for the rest of the process: every connection reads the same
-    // settings, so they are behind one `Arc` instead of a per-connection clone.
+    // ── Разминка пула соединений ──────────────────────────────────────────
+    let pool = Arc::new(
+        WsPool::with_runtime(
+            config.pool_size,
+            Duration::from_secs(config.pool_max_age),
+            Arc::clone(&runtime),
+        )
+        .with_auto_renew(config.pool_auto_renew),
+    );
+    // Общий для остальной части процесса: каждое соединение считывает одни и те же настройки,
+    // поэтому они находятся за одним `Arc`, а не за клоном для каждого соединения.
     let config = Arc::new(config);
-    // Connections take their settings from here, so a re-fetched domain list
-    // reaches every connection accepted after it lands.
+    // Соединения берут свои настройки отсюда, поэтому повторно полученный список доменов достигает
+    // каждого принятого соединения после его установки.
     let (config_tx, config_rx) = watch::channel(Arc::clone(&config));
     #[cfg(target_os = "linux")]
     let transparent = transparent.map(|(firewall, pick)| {
@@ -565,16 +589,15 @@ pub async fn run_with_listen(
         let pool_clone = pool.clone();
         let config_clone = Arc::clone(&config);
         tokio::spawn(async move {
-            pool_clone.warmup(&config_clone).await;
+            pool_clone.warmup_and_renew(&config_clone).await;
         });
     }
 
-    // ── Own-listener check (--check --check-listener) ─────────────────────
-    // The probes run as a task, not before the bind: the listener probe has to
-    // be accepted by the loop below, so the two run together, and the loop
-    // stops on the verdict.  The socket handed over is the one just bound, so
-    // the secret, address and inbound mode are the ones being served rather
-    // than copies the user has to repeat.
+    // ── Проверка собственного слушателя (--check --check-listener) ──────────────────── Зонды
+    // запускаются как задача, а не перед привязкой: зонд слушателя должен быть принят приведенным
+    // ниже циклом, поэтому оба выполняются вместе, и цикл останавливается на вердикте. Переданный
+    // сокет - это только что связанный, поэтому обслуживаются секрет, адрес и режим входящего
+    // трафика, а не копии, которые пользователь должен повторить.
     let (check_tx, check_rx) = tokio::sync::oneshot::channel::<bool>();
     let mut check_rx = Some(check_rx);
     let _check_keep = if config.check {
@@ -587,17 +610,16 @@ pub async fn run_with_listen(
         });
         None
     } else {
-        // Held for the life of the loop, so the receiver never resolves and the
-        // selects below keep one shape.
+        // Удерживается на протяжении всего цикла, поэтому приемник никогда не разрешается, а
+        // выбранные ниже элементы сохраняют одну форму.
         Some(check_tx)
     };
     let mut check_ok = None;
 
-    // ── Accept loop ───────────────────────────────────────────────────────
-    // Acquire a permit before each accept() to cap concurrent connections.
-    // This prevents EMFILE (too many open files) by keeping file-descriptor
-    // usage bounded: at most `max_connections` client sockets plus the pool
-    // connections can be open simultaneously.
+    // ── Принять цикл ─────────────────────────────────────────────────── Получите разрешение перед
+    // каждым accept() для ограничения одновременных соединений. Это предотвращает EMFILE (слишком
+    // много открытых файлов), ограничивая использование файлового дескриптора: максимум клиентских
+    // сокетов `max_connections` и соединений пула могут быть открыты одновременно.
     const EMFILE: i32 = 24; // too many open files (per-process fd limit)
     const ENFILE: i32 = 23; // file table overflow (system-wide fd limit)
     let semaphore = Arc::new(Semaphore::new(max_connections));
@@ -606,8 +628,8 @@ pub async fn run_with_listen(
     let mut check_fd_budget_at = Instant::now();
     let mut warn_limit_at = Instant::now();
     loop {
-        // Block here when we are already at the connection limit.  Pending
-        // TCP connections queue in the kernel backlog until capacity frees up.
+        // Заблокируйте здесь, когда мы уже достигли лимита подключений. Ожидающие соединения TCP
+        // стоят в очереди ядра до тех пор, пока не освободится емкость.
         let permit = tokio::select! {
             _ = &mut shutdown => break,
             all_ok = check_verdict(&mut check_rx) => {
@@ -632,8 +654,8 @@ pub async fn run_with_listen(
             }
             (listener, accepted) = listeners.accept() => {
                 match accepted {
-                    // The task holds the permit for the lifetime of the
-                    // connection, so the slot frees when it ends.
+                    // Задача сохраняет разрешение на время существования соединения, поэтому слот
+                    // освобождается после его завершения.
                     Ok((stream, peer_addr)) => {
                         #[cfg(target_os = "linux")]
                         if Instant::now() >= check_fd_budget_at {
@@ -650,10 +672,11 @@ pub async fn run_with_listen(
                         );
                     }
                     Err(e) => {
-                        // EMFILE / ENFILE: the process has run out of file descriptors
-                        // (e.g. from pool connections).  Back off longer to let
-                        // existing connections close, and log at warn-level to avoid
-                        // flooding the log with repeated identical messages.
+                        // EMFILE / ENFILE: у процесса закончились файловые дескрипторы (например,
+                        // из подключений к пулу). Отойдите на более длительное время, чтобы
+                        // позволить существующим соединениям закрыться, и ведите журнал на уровне
+                        // предупреждения, чтобы избежать переполнения журнала повторяющимися
+                        // одинаковыми сообщениями.
                         if matches!(e.raw_os_error(), Some(EMFILE) | Some(ENFILE)) {
                             if Instant::now() >= warn_fd_error_at {
                                 warn!("accept error: {} — discarding idle pool sockets and backing off", e);
@@ -675,10 +698,7 @@ pub async fn run_with_listen(
     if let Some((firewall, mut monitor)) = transparent {
         monitor.0.abort();
         let _ = (&mut monitor.0).await;
-        firewall.remove().await.map_err(|source| RunError::Bind {
-            addr: bound_addr,
-            source,
-        })?;
+        firewall.remove().await.map_err(transparent_error)?;
     }
     if let Some(all_ok) = check_ok {
         return if all_ok {
@@ -692,13 +712,12 @@ pub async fn run_with_listen(
     Ok(())
 }
 
-/// Re-fetch the `--default-domains` list after the startup fetch failed, and
-/// swap it in for the built-in one once it arrives.
+/// Повторно получите список `--default-domains` после сбоя при загрузке и замените его на
+/// встроенный, как только он появится.
 ///
-/// `own_domains` is the `--cf-domain` list the fetched one is appended to,
-/// exactly as at startup.  The pool's spares were opened through the built-in
-/// domains and are left alone: they still work, and refill through whichever
-/// domain the next connection answers on.
+/// `own_domains` — это список `--cf-domain`, к которому добавляется полученный файл, точно так же,
+/// как при запуске. Запасные пулы были открыты через встроенные домены и оставлены в покое: они
+/// по-прежнему работают и пополняются через тот домен, на который отвечает следующее соединение.
 async fn refetch_domains(
     config_tx: watch::Sender<Arc<Config>>,
     own_domains: Vec<String>,

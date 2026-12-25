@@ -22,14 +22,75 @@ fn test_config(port: u16) -> Config {
 }
 
 #[tokio::test]
+async fn faketls_replay_history_and_capacity_belong_to_one_server() {
+    use tg_ws_proxy_rs::faketls::{
+        build_faketls_client_hello, drain_faketls_server_hello, sign_faketls_client_hello,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let domain = "example.com";
+    let config = Config::try_parse_from([
+        "test",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--pool-size",
+        "0",
+        "--listen-faketls-domain",
+        domain,
+        "--secret",
+        "00112233445566778899aabbccddeeff",
+    ])
+    .unwrap()
+    .with_defaults();
+    let signed = || {
+        let mut hello = build_faketls_client_hello(domain);
+        sign_faketls_client_hello(&mut hello, &config.secret_bytes());
+        hello
+    };
+    let (a, b) = (signed(), signed());
+
+    // Повторно используйте одни и те же подписанные записи при перезапуске в одном процессе.
+    for capacity in [2, 1] {
+        let mut config = config.clone();
+        config.faketls_replay_cache_size = capacity;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (ready, address) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server::run_with_listen(
+            config,
+            async { stopped.await.unwrap() },
+            move |info| ready.send(info.addr).unwrap(),
+        ));
+        let addr = tokio::time::timeout(Duration::from_secs(5), address)
+            .await
+            .unwrap()
+            .unwrap();
+        for (hello, accepted) in [(&a, true), (&a, false), (&b, true), (&a, capacity == 1)] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(hello).await.unwrap();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(3),
+                drain_faketls_server_hello(&mut client),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply, accepted, "cache capacity {capacity}");
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn run_binds_then_stops_on_shutdown() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let (listen_tx, listen_rx) = tokio::sync::oneshot::channel();
 
     let server = tokio::spawn(async move {
         server::run_with_listen(
-            // Port 0 instead of a port a throwaway listener just released:
-            // on a loaded CI runner something else can grab it in between.
+            // Порт 0 вместо порта, который только что освободил одноразовый прослушиватель:
+            // на загруженном бегунке CI что-то еще может захватить его между ними.
             test_config(0),
             async {
                 let _ = shutdown_rx.await;
@@ -73,8 +134,8 @@ async fn run_binds_then_stops_on_shutdown() {
 
 #[tokio::test]
 async fn run_refuses_to_start_on_a_pinned_but_unconfigured_tier() {
-    // Pinning a class to a tier nothing configures would drop every one of
-    // its connections at runtime; startup is the place to say so.
+    // Прикрепление класса к уровню, который ничего не конфигурирует, приведет к удалению всех
+    // его соединения во время выполнения; стартап – это то место, где можно об этом сказать.
     let config = Config::try_parse_from([
         "tg-ws-proxy",
         "--host",
@@ -134,14 +195,14 @@ async fn port_zero_reports_the_real_bound_port_in_the_link() {
         .expect("server returned an error");
 }
 
-/// `--check-listener` serves, probes the socket it just bound, and stops with
-/// the check's verdict: the accept loop has to end on it rather than keep
-/// serving, and the exit code has to be the check's.
+/// `--check-listener` обслуживает, проверяет сокет, который он только что связал, и останавливается с помощью
+/// вердикт проверки: цикл принятия должен завершиться на этом, а не продолжаться
+/// обслуживается, и код выхода должен быть чеком.
 #[tokio::test]
 async fn check_listener_mode_stops_with_the_check_verdict() {
-    // A FakeTLS listener is skipped, so this run verifies nothing and has to
-    // fail — which is also the cheapest way to reach the verdict, with no
-    // network involved.
+    // Прослушиватель FakeTLS пропускается, поэтому этот запуск ничего не проверяет и должен
+    // потерпеть неудачу — что также является самым дешевым способом вынести вердикт без каких-либо
+    // задействована сеть.
     let config = Config::try_parse_from([
         "tg-ws-proxy",
         "--check-listener",
@@ -191,9 +252,9 @@ async fn socks_listener_is_optional_shares_limit_and_releases_port_on_shutdown()
     let mut response = [0; 2];
     client.read_exact(&mut response).await.unwrap();
     assert_eq!(response, [5, 0]);
-    // The second SOCKS greeting cannot be served until the first handler
-    // releases the shared permit. Unlike an invalid MTProto handshake, a
-    // SOCKS greeting has an observable reply when it actually gets accepted.
+    // Второе приветствие SOCKS не ​​может быть обслужено до тех пор, пока первый обработчик не
+    // освобождает общее разрешение. В отличие от недействительного рукопожатия MTProto,
+    // Приветствие SOCKS имеет видимый ответ, когда оно действительно принято.
     let mut second = tokio::net::TcpStream::connect(socks).await.unwrap();
     second.write_all(&[5, 1, 0]).await.unwrap();
     assert!(
@@ -262,7 +323,7 @@ fn connection_links_describe_every_enabled_listener_without_binding() {
         ]
     );
 
-    // No other device can reach a loopback SOCKS listener, so no tg:// link.
+    // Никакое другое устройство не может подключиться к прослушивателю обратной связи SOCKS, поэтому ссылка tg:// отсутствует.
     let config = Config::try_parse_from([
         "tg-ws-proxy",
         "--host",

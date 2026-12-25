@@ -40,8 +40,8 @@ pub(crate) async fn connect(
     Ok(remote)
 }
 
-/// Return the bytes already sent and any first reply. The caller retains the
-/// original bytes on failure and replays only the payload into the WS ladder.
+/// Вернуть уже отправленные байты и любой первый ответ. В случае сбоя вызывающая сторона сохраняет
+/// исходные байты и воспроизводит в лестнице WS только полезную нагрузку.
 pub(crate) async fn first_reply(
     remote: &mut TcpStream,
     client: &mut ClientReader,
@@ -52,8 +52,8 @@ pub(crate) async fn first_reply(
     let mut sent = 0;
     let mut buf = [0; 512];
 
-    // The DC normally replies only after an MTProto packet, not its header.
-    // Arm the reply deadline once the client starts supplying that packet.
+    // DC обычно отвечает только после пакета MTProto, а не после его заголовка. Установите крайний
+    // срок ответа, как только клиент начнет предоставлять этот пакет.
     let first_payload = async {
         while sent < saved.len() {
             let n = writer.write(&saved[sent..]).await?;
@@ -83,8 +83,8 @@ pub(crate) async fn first_reply(
     let send = async {
         let mut client_open = true;
         loop {
-            // A reply can arrive while a write is pending. Track writes
-            // individually so committing TCP sends only the unsent suffix.
+            // Ответ может прийти, пока ожидается запись. Дорожка записывается индивидуально,
+            // поэтому при фиксации TCP отправляется только неотправленный суффикс.
             while sent < saved.len() {
                 let n = writer.write(&saved[sent..]).await?;
                 if n == 0 {

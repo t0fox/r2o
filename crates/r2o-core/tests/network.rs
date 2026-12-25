@@ -83,7 +83,7 @@ fn parses_ipv6_padding_extensions_and_rejects_semantic_options() {
     assert_eq!(view.hop_limit, 55);
 
     let mut semantic_option = packet;
-    semantic_option[42] = 5; // Router Alert must stay outside this parser's remit.
+    semantic_option[42] = 5; // Router Alert должен оставаться вне области ответственности парсера.
     assert!(PacketView::parse(&semantic_option).is_none());
 }
 

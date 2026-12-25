@@ -13,7 +13,7 @@ const EXT_KEY_SHARE: u16 = 0x0033;
 const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 const SNI_HOST_NAME: u8 = 0;
 
-/// RTC signaling hosts are identified by both their TLS SNI and TCP port.
+/// Хосты сигнализации RTC идентифицируются как по порту TLS SNI, так и по порту TCP.
 pub fn is_discord_rtc_websocket(host: &[u8], port: u16) -> bool {
     const SUFFIX: &[u8] = b".discord.media";
     is_discord_rtc_websocket_port(port)
@@ -144,7 +144,7 @@ fn read_u16(bytes: &[u8], offset: usize) -> Option<usize> {
     Some(usize::from(u16::from_be_bytes([value[0], value[1]])))
 }
 
-/// Validate one complete ClientHello record before interpreting its SNI layout.
+/// Проверьте одну полную запись ClientHello перед интерпретацией ее макета SNI.
 pub fn complete_sni(bytes: &[u8]) -> Option<Range<usize>> {
     if bytes.get(..2)? != [TLS_HANDSHAKE, 3]
         || bytes.get(5).copied()? != HANDSHAKE_CLIENT_HELLO

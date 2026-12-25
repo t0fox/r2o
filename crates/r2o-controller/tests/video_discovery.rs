@@ -1,4 +1,4 @@
-//! Separate process: the controller loads one immutable user policy at startup.
+//! Отдельный процесс: контроллер при запуске загружает одну неизменяемую пользовательскую политику.
 #![cfg(target_os = "linux")]
 
 use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan};
@@ -60,7 +60,7 @@ fn video_dial_respects_name_and_user_networks_on_shared_addresses() {
     );
     assert!(!probe(&shared, "rr2---sn-test.private.example"));
     assert!(!probe(&shared, "normal.example"));
-    // A neutral ClientHello must still use the original destination policy.
+    // Нейтральный ClientHello должен по-прежнему использовать исходную политику назначения.
     let response = probe_response(
         "127.0.0.1",
         shared.local_addr().unwrap().port(),

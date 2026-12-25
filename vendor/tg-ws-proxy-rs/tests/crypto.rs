@@ -6,8 +6,8 @@ use tg_ws_proxy_rs::crypto::{
 
 #[test]
 fn generated_client_handshake_roundtrips_for_plain_proxy_modes() {
-    // Plain MTProto proxy links rely on the generated 64-byte init packet
-    // being readable by the existing dd/padded handshake parser.
+    // Обычные прокси-ссылки MTProto полагаются на сгенерированный 64-байтовый пакет инициализации.
+    // быть читаемым существующим анализатором рукопожатий dd/padded.
     let secret = test_secret();
 
     for proto in [
@@ -26,8 +26,8 @@ fn generated_client_handshake_roundtrips_for_plain_proxy_modes() {
 
 #[test]
 fn generated_client_handshake_preserves_media_dc_sign() {
-    // Negative DC indexes are Telegram's media-DC marker; keep that behavior
-    // independent from FakeTLS listener changes.
+    // Отрицательные индексы DC являются маркером медиа-DC Telegram; продолжай такое поведение
+    // независимо от изменений прослушивателя FakeTLS.
     let secret = test_secret();
     let (handshake, _, _) = generate_client_handshake(&secret, -4, ProtoTag::PaddedIntermediate);
     let parsed = parse_handshake(&handshake, &secret).expect("generated media handshake parses");
@@ -39,8 +39,8 @@ fn generated_client_handshake_preserves_media_dc_sign() {
 
 #[test]
 fn generated_client_handshake_rejects_wrong_secret() {
-    // A valid-looking init packet must not parse when the shared proxy secret
-    // is different.
+    // Действительный пакет инициализации не должен анализироваться, если секрет общего прокси-сервера
+    // отличается.
     let secret = test_secret();
     let wrong_secret = hex::decode("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
     let (handshake, _, _) = generate_client_handshake(&secret, 2, ProtoTag::PaddedIntermediate);
@@ -50,8 +50,8 @@ fn generated_client_handshake_rejects_wrong_secret() {
 
 #[test]
 fn connection_ciphers_match_client_handshake_ciphers() {
-    // After the handshake bytes, both sides must derive matching stream
-    // ciphers for client -> proxy and proxy -> client traffic.
+    // После байтов подтверждения обе стороны должны получить соответствующий поток.
+    // шифры для клиента -> прокси и прокси -> клиентский трафик.
     let secret = test_secret();
     let (handshake, mut client_enc, mut client_dec) =
         generate_client_handshake(&secret, 2, ProtoTag::PaddedIntermediate);
@@ -72,13 +72,13 @@ fn connection_ciphers_match_client_handshake_ciphers() {
     assert_eq!(encrypted_to_client, original_to_client);
 }
 
-// ─── Proxy secret layout ─────────────────────────────────────────────────────
+// ─── Секретная раскладка прокси ────────────────────────────────────────────────────
 
 #[test]
 fn secret_key_strips_the_dd_and_ee_mode_prefixes() {
     let key = test_secret();
 
-    // A bare 16-byte secret is already the key.
+    // Голый 16-байтовый секрет уже является ключом.
     assert_eq!(secret_key(&key), key.as_slice());
 
     let mut padded = vec![0xdd];
@@ -93,12 +93,12 @@ fn secret_key_strips_the_dd_and_ee_mode_prefixes() {
 
 #[test]
 fn secret_key_leaves_unrecognised_shapes_alone() {
-    // A secret that merely happens to start with 0xdd but is too short to
-    // carry a key must not be truncated into nonsense.
+    // Секрет, который просто начинается с 0xdd, но слишком короток, чтобы
+    // нести ключ не должно быть усечено до ерунды.
     let short = vec![0xdd, 0x01, 0x02];
     assert_eq!(secret_key(&short), short.as_slice());
 
-    // 0xab is not a mode flag, so all 17 bytes are the key material.
+    // 0xab не является флагом режима, поэтому все 17 байтов являются ключевым материалом.
     let mut not_a_flag = vec![0xab];
     not_a_flag.extend_from_slice(&test_secret());
     assert_eq!(secret_key(&not_a_flag), not_a_flag.as_slice());
@@ -115,12 +115,12 @@ fn faketls_hostname_is_only_read_from_ee_secrets() {
     faketls.extend_from_slice(b"example.com");
     assert_eq!(faketls_hostname(&faketls), Some(b"example.com".as_slice()));
 
-    // dd secrets carry no hostname...
+    // Секреты dd не имеют имени хоста...
     let mut padded = vec![0xdd];
     padded.extend_from_slice(&key);
     assert_eq!(faketls_hostname(&padded), None);
 
-    // ...and neither does an ee secret with an empty hostname.
+    // ...и секрет ee с пустым именем хоста тоже не работает.
     let mut empty_host = vec![0xee];
     empty_host.extend_from_slice(&key);
     assert_eq!(faketls_hostname(&empty_host), None);
@@ -129,7 +129,7 @@ fn faketls_hostname_is_only_read_from_ee_secrets() {
     assert_eq!(faketls_hostname(&[]), None);
 }
 
-// ─── Protocol tags ───────────────────────────────────────────────────────────
+// ───Теги протокола ──────────────────────────────────────────────────────────
 
 #[test]
 fn proto_tag_bytes_round_trip() {
@@ -145,12 +145,12 @@ fn proto_tag_bytes_round_trip() {
     assert_eq!(ProtoTag::from_bytes(&[]), None);
 }
 
-// ─── Relay init ──────────────────────────────────────────────────────────────
+// ─── Инициализация реле ────────────────────────────────────────────────────────────
 
 #[test]
 fn relay_init_never_starts_with_a_reserved_prefix() {
-    // Telegram (and any DPI in between) rejects an init packet that looks like
-    // HTTP or TLS, so the generator has to reroll those.
+    // Telegram (и любой промежуточный DPI) отклоняет пакет инициализации, который выглядит как
+    // HTTP или TLS, поэтому генератор должен их перенастроить.
     const RESERVED_STARTS: &[&[u8]] = &[
         b"HEAD",
         b"POST",
@@ -171,9 +171,9 @@ fn relay_init_never_starts_with_a_reserved_prefix() {
 
 #[test]
 fn relay_init_embeds_the_protocol_tag_and_signed_dc_index() {
-    // Decode the init the way Telegram's backend does: the key and IV are
-    // embedded raw in the packet (no secret hashing), and decrypting the whole
-    // 64 bytes with them reveals the protocol tag and signed DC index.
+    // Декодируйте init так, как это делает серверная часть Telegram: ключ и IV
+    // встроенный в пакет исходный код (без секретного хеширования) и расшифровка всего
+    // 64 байта с ними раскрывают тег протокола и подписанный индекс DC.
     for (proto, dc_idx) in [
         (ProtoTag::Abridged, 1i16),
         (ProtoTag::Intermediate, 5),
@@ -197,19 +197,19 @@ fn relay_init_is_unique_per_call() {
     assert_ne!(first, second, "init packets must not be replayable");
 }
 
-// ─── Telegram-facing ciphers ─────────────────────────────────────────────────
+// ─── Шифры, ориентированные на телеграмму ────────────────────────────────────────────────
 
 #[test]
 fn relay_ciphers_are_forwarded_past_the_init_packet() {
-    // tg_enc must start where the 64-byte relay init left off, otherwise the
-    // very first forwarded packet is encrypted with a reused keystream.
+    // tg_enc должен начинаться с того места, где остановилась 64-байтовая инициализация реле, иначе
+    // самый первый пересылаемый пакет шифруется с помощью повторно используемого потока ключей.
     let secret = test_secret();
     let (handshake, _, _) = generate_client_handshake(&secret, 2, ProtoTag::PaddedIntermediate);
     let parsed = parse_handshake(&handshake, &secret).unwrap();
     let relay_init = generate_relay_init(parsed.proto, 2);
     let mut ciphers = build_connection_ciphers(&parsed.prekey_and_iv, &secret, &relay_init);
 
-    // Telegram's view: the same raw key/IV, fast-forwarded the same way.
+    // Вид Telegram: тот же необработанный ключ/IV, ускоренная перемотка вперед таким же образом.
     let mut telegram_view = make_cipher(&relay_init[8..40], &relay_init[40..56]);
     let mut skip = [0u8; 64];
     telegram_view.apply_keystream(&mut skip);

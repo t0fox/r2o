@@ -1,4 +1,4 @@
-//! C/Rust differential: domain normalize/base/member.
+//! Дифференциал C/Rust: нормализация домена/база/член.
 
 use r2o_controller::domain::{is_member, normalize, registrable_domain};
 

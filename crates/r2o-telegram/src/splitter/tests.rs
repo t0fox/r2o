@@ -69,6 +69,21 @@ fn disabling_the_splitter_releases_assembly_state() {
 }
 
 #[test]
+fn lazy_packets_yields_packets_without_a_second_vector() {
+    let (mut splitter, mut enc) = splitter_and_encryptor(ProtoTag::PaddedIntermediate);
+    let first = intermediate_packet(16);
+    let second = intermediate_packet(24);
+    let mut plaintext = [first.as_slice(), second.as_slice()].concat();
+    {
+        let mut packets = splitter.packets(&mut plaintext, &mut enc);
+        assert_eq!(packets.next().unwrap().len(), first.len());
+        assert_eq!(packets.next().unwrap().len(), second.len());
+        assert!(packets.next().is_none());
+    }
+    assert_eq!(splitter.packet.capacity(), 0);
+}
+
+#[test]
 fn rejects_packet_larger_than_the_websocket_frame_limit() {
     const MAX_PACKET_BYTES: usize = 4 * 1024 * 1024;
     let (mut splitter, mut enc) = splitter_and_encryptor(ProtoTag::PaddedIntermediate);

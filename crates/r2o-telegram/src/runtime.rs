@@ -24,6 +24,8 @@ pub struct Runtime {
     cf_worker_domains: Vec<String>,
     /// Транспорт публичного CF proxy: auto/plain/tls.
     cf_transport: crate::config::CfTransportMode,
+    /// Разбиение ClientHello для TLS к Cloudflare.
+    tls_split: crate::tls_split::TlsSplitMode,
     cf_fail_cooldown: Duration,
     /// `TG_CA_BUNDLE`: доверенные корни для DoH, как C route_dns.
     ca_bundle: Option<std::path::PathBuf>,
@@ -43,6 +45,7 @@ impl Runtime {
             cf_ips: Vec::new(),
             cf_worker_domains: Vec::new(),
             cf_transport: crate::config::CfTransportMode::Auto,
+            tls_split: crate::tls_split::TlsSplitMode::Auto,
             cf_fail_cooldown: Duration::from_secs(60),
             ca_bundle: None,
             stats: crate::stats::global(),
@@ -109,6 +112,15 @@ impl Runtime {
 
     pub fn cf_transport(&self) -> crate::config::CfTransportMode {
         self.cf_transport
+    }
+
+    pub fn with_tls_split(mut self, mode: crate::tls_split::TlsSplitMode) -> Self {
+        self.tls_split = mode;
+        self
+    }
+
+    pub fn tls_split(&self) -> crate::tls_split::TlsSplitMode {
+        self.tls_split
     }
 
     pub fn with_cf_fail_cooldown(mut self, cooldown: Duration) -> Self {

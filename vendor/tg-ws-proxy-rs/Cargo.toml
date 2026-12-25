@@ -1,6 +1,6 @@
 [package]
 name = "tg-ws-proxy-rs"
-version = "2.8.2"
+version = "2.9.1"
 edition = "2024"
 description = "Telegram MTProto WebSocket Bridge Proxy — Rust port of Flowseal/tg-ws-proxy"
 license = "MIT"
@@ -13,7 +13,7 @@ categories = ["network-programming", "command-line-utilities"]
 
 [package.metadata.android]
 # This must match (MAJOR * 10000 + MINOR * 100 + PATCH) * 10.
-version_code = 208020
+version_code = 209010
 
 [[bin]]
 name = "tg-ws-proxy"
@@ -41,12 +41,12 @@ tokio = { version = "1", features = [
 ] }
 
 # WebSocket protocol with TLS support
-tokio-tungstenite = { version = "0.24", default-features = false, features = [
+tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "rustls-tls-webpki-roots",
     "connect",
     "handshake",
 ] }
-tungstenite = { version = "0.24", default-features = false, features = [
+tungstenite = { version = "0.30", default-features = false, features = [
     "handshake",
 ] }
 
@@ -82,7 +82,7 @@ async-http-proxy = { version = "1.2", features = [
 tokio-socks = "0.5"
 
 # Structured logging
-tracing = "0.1"
+tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Async stream utilities (SinkExt, StreamExt)

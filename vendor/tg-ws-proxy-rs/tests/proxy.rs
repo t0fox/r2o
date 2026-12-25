@@ -21,20 +21,20 @@ use common::{
 
 const SECRET: &str = "00112233445566778899aabbccddeeff";
 
-// The upstream-failure cooldown is a process-global map keyed by `host:port`,
-// and every test in this binary shares it. Tests that need the upstream tier
-// to actually be attempted therefore each use their own hostname, so a
-// sibling test failing its upstream cannot make this one skip the tier and
-// fall through to TCP instead.
+// Время восстановления после сбоя в восходящем направлении представляет собой глобальную карту процесса, определяемую `host:port`,
+// и каждый тест в этом двоичном файле разделяет его. Тесты, которым нужен вышестоящий уровень
+// фактически быть предпринята попытка, поэтому каждый использует свое собственное имя хоста, поэтому
+// родственный тест, проваливший восходящий тест, не может заставить этот пропустить уровень и
+// Вместо этого перейдите к TCP.
 const UPSTREAM_FULL_RECORD: &str = "upstream-full-record.example";
 const UPSTREAM_OVERSIZED: &str = "upstream-oversized.example";
 
-// ─── Inbound handshake framing ───────────────────────────────────────────────
+// ─── Кадр входящего рукопожатия ─────────────────────────────────────────────
 
 #[test]
 fn split_mtproto_init_keeps_coalesced_appdata_payload() {
-    // Some clients send the MTProto init and the first payload in the same TLS
-    // AppData record; the listener must preserve the extra bytes.
+    // Некоторые клиенты отправляют инициализацию MTProto и первую полезную нагрузку в одном и том же TLS.
+    // запись AppData; слушатель должен сохранить лишние байты.
     let mut data = Vec::new();
     data.extend(0u8..64);
     data.extend_from_slice(b"first payload bytes");
@@ -48,7 +48,7 @@ fn split_mtproto_init_keeps_coalesced_appdata_payload() {
 
 #[test]
 fn split_mtproto_init_accepts_exactly_64_bytes() {
-    // The normal case is exactly one 64-byte MTProto obfuscation init packet.
+    // Обычный случай — это ровно один 64-байтовый пакет инициализации обфускации MTProto.
     let data: Vec<u8> = (0u8..64).collect();
 
     let (handshake, pending) = split_mtproto_init_and_pending(&data).expect("exact init");
@@ -59,7 +59,7 @@ fn split_mtproto_init_accepts_exactly_64_bytes() {
 
 #[test]
 fn split_mtproto_init_rejects_short_input() {
-    // Less than 64 bytes cannot be a complete MTProto obfuscation init.
+    // Менее 64 байт не может быть полной инициализацией обфускации MTProto.
     let data: Vec<u8> = (0u8..63).collect();
 
     assert!(split_mtproto_init_and_pending(&data).is_none());
@@ -68,8 +68,8 @@ fn split_mtproto_init_rejects_short_input() {
 
 #[tokio::test]
 async fn a_rejected_handshake_drains_until_the_client_is_idle() {
-    // A scanner must not learn anything from when the connection ends: after
-    // a bad handshake the listener uses the same idle interval as a session.
+    // Сканер не должен ничего узнать после завершения соединения: после
+    // при плохом рукопожатии прослушиватель использует тот же интервал простоя, что и сеанс.
     let config = Config::try_parse_from([
         "tg-ws-proxy",
         "--secret",
@@ -100,11 +100,11 @@ async fn a_rejected_handshake_drains_until_the_client_is_idle() {
     await_proxy_handler(handler).await;
 }
 
-// ─── Fallback chain ──────────────────────────────────────────────────────────
+// ─── Запасная цепочка ────────────────────────────────────────────────────────
 
-/// Build a serving (non-`--check`) config routed through `proxy_addr`, with
-/// environment proxy discovery disabled so the host's own `HTTPS_PROXY` /
-/// `NO_PROXY` cannot influence the test.
+/// Создайте конфигурацию обслуживания (не `--check`), маршрутизируемую через `proxy_addr`, с
+/// Обнаружение прокси-сервера среды отключено, поэтому собственный `HTTPS_PROXY` хоста /
+/// `NO_PROXY` не ​​может повлиять на тест.
 fn proxy_config(proxy_addr: &str, extra: &[&str]) -> Config {
     let mut args = vec![
         "tg-ws-proxy",
@@ -129,8 +129,8 @@ fn proxy_config(proxy_addr: &str, extra: &[&str]) -> Config {
     Config::try_parse_from(args).unwrap()
 }
 
-/// The `CONNECT` targets a fallback chain asked the outbound proxy for, in
-/// order — the observable shape of the ladder.
+/// `CONNECT` нацелен на резервную цепочку, для которой запрошен исходящий прокси, в
+/// порядок — наблюдаемая форма лестницы.
 fn connect_targets(requests: &[String]) -> Vec<&str> {
     requests
         .iter()
@@ -198,27 +198,27 @@ async fn proxy_tcp_fallback_uses_outbound_proxy() {
 
     run_proxy_once(config).await;
 
-    // No --dc-ip and no CF/upstream tiers configured, so DC 2 falls straight
-    // through to its built-in fallback IP.
+    // Нет --dc-ip и не настроены уровни CF/восходящего потока, поэтому DC 2 падает прямо
+    // через встроенный резервный IP-адрес.
     let request = await_proxy_request(proxy_task).await;
     assert!(request.starts_with("CONNECT 149.154.167.51:443 HTTP/1.1"));
 }
 
 #[tokio::test]
 async fn cf_proxy_is_retried_fresh_on_every_connection_no_cooldown() {
-    // Regression test for issue #81: a per-DC cooldown used to block *every*
-    // CF domain for a DC after a single failed attempt, so with
-    // --cf-balance/--default-domains (many domains) one flaky domain could
-    // knock out CF entirely for --cf-fail-cooldown seconds, forcing every
-    // connection in that window straight to the (often doomed) TCP fallback.
-    // Upstream tg-ws-proxy's `_cfproxy_fallback` has no such cooldown at
-    // all — every connection retries every configured domain fresh — so we
-    // now match that. With one CF domain configured (its kwsN record tried
-    // twice) and no --dc-ip/upstream-proxy, each of 2 separate client
-    // connections should independently try both CF attempts before falling
-    // through to TCP: 3 CONNECTs per connection, 6 total.
-    // The old cooldown-gated behavior would only produce 4 (connection 2
-    // skips CF and goes straight to its single TCP-fallback attempt).
+    // Регрессионный тест для проблемы № 81: время восстановления для каждого DC используется для блокировки *каждого*
+    // Домен CF для контроллера домена после одной неудачной попытки, поэтому при
+    // --cf-balance/--default-domains (много доменов) один нестабильный домен может
+    // полностью выбить CF на --cf-fail-cooldown секунд, заставляя каждого
+    // подключение в этом окне прямо к (часто обреченному) запасному варианту TCP.
+    // `_cfproxy_fallback` восходящего tg-ws-proxy не имеет такого времени восстановления.
+    // all — каждое соединение повторяет попытку каждого настроенного домена заново — поэтому мы
+    // теперь сопоставьте это. С одним настроенным доменом CF (его запись kwsN попыталась
+    // дважды) и без --dc-ip/upstream-proxy, каждый из двух отдельных клиентов
+    // соединения должны независимо попробовать обе попытки CF, прежде чем падать
+    // до TCP: 3 CONNECT на одно соединение, всего 6.
+    // Старое поведение с ограничением времени восстановления давало только 4 (соединение 2).
+    // пропускает CF и сразу переходит к единственной попытке возврата к TCP).
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let make_config = || {
         proxy_config(
@@ -347,8 +347,8 @@ async fn worker_quota_is_shared_across_dcs_even_with_a_single_pinned_worker() {
 
 #[tokio::test]
 async fn cf_tiers_use_plaintext_without_changing_the_tcp_fallback() {
-    // The Python fallback order for a DC without --dc-ip is Worker, then CF
-    // proxy, then TCP: 1 + 2 + 1 = 4 CONNECTs.
+    // Резервный порядок Python для контроллера домена без --dc-ip — Worker, затем CF.
+    // прокси, то TCP: 1+2+1=4 ПОДКЛЮЧАЕТСЯ.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let config = proxy_config(
         &format!("http://{proxy_addr}"),
@@ -375,13 +375,13 @@ async fn cf_tiers_use_plaintext_without_changing_the_tcp_fallback() {
     );
 }
 
-// ─── Pinned per-class upstream order ─────────────────────────────────────────
+// ─── Закреплен для каждого класса в восходящем порядке ────────────────────────────────────────
 
 #[tokio::test]
 async fn pinned_media_upstream_bypasses_cf_for_media_connections() {
-    // A media handshake carries a negative DC index, and --pinned-media-upstream
-    // owns its ladder: with `tcp` pinned, the configured CF tier must not even
-    // be attempted for a media connection.
+    // Рукопожатие СМИ имеет отрицательный индекс DC, а --pinned-media-upstream
+    // владеет своей лестницей: при закрепленном `tcp` настроенный уровень CF не должен даже
+    // будет предпринята попытка подключения к среде передачи данных.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let config = proxy_config(
         &format!("http://{proxy_addr}"),
@@ -414,8 +414,8 @@ async fn pinned_media_upstream_leaves_non_media_connections_on_the_default_ladde
         ],
     );
 
-    // DC 2 with a positive index: non-media, so the default order applies —
-    // Worker, both CF domain variants, then the TCP fallback.
+    // DC 2 с положительным индексом: немедиа, поэтому применяется порядок по умолчанию —
+    // Worker, оба варианта домена CF, затем резервный вариант TCP.
     run_proxy_once_for_dc(config, 2).await;
 
     let requests = await_proxy_requests(proxy_task).await;
@@ -432,9 +432,9 @@ async fn pinned_media_upstream_leaves_non_media_connections_on_the_default_ladde
 
 #[tokio::test]
 async fn media_connections_inherit_a_non_media_only_pin() {
-    // --pinned-upstream without --pinned-media-upstream must pin media too:
-    // letting media slip back to the default ladder would undo the egress
-    // decision the operator made with the single flag.
+    // --pinned-upstream без --pinned-media-upstream также должен закреплять носитель:
+    // если позволить средствам массовой информации вернуться к лестнице по умолчанию, это отменит выход
+    // решение, принятое оператором с помощью одного флага.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let config = proxy_config(
         &format!("http://{proxy_addr}"),
@@ -462,7 +462,7 @@ async fn pinned_upstream_reorders_the_ladder_for_non_media_connections() {
             "worker-pin.example.dev",
             "--cf-domain",
             "pin.example.net",
-            // Default order would be Worker → CF; the pin flips it.
+            // Порядок по умолчанию: Рабочий → CF; булавка переворачивает его.
             "--pinned-upstream",
             "cfproxy,cfworker,tcp",
         ],
@@ -484,11 +484,11 @@ async fn pinned_upstream_reorders_the_ladder_for_non_media_connections() {
 
 #[tokio::test]
 async fn a_pinned_ladder_with_no_working_tier_drops_the_connection() {
-    // `mtproto` pinned but no --mtproto-proxy configured: nothing outbound
-    // may be attempted, and the unlisted tiers (CF, TCP) must not rescue the
-    // connection — pinning is explicit opt-in.  The probe listens for a short
-    // window rather than awaiting a shared fixture, which would block for its
-    // whole quiet period waiting for a first CONNECT that must never come.
+    // `mtproto` закреплен, но --mtproto-proxy не ​​настроен: ничего исходящего
+    // могут быть предприняты, и незарегистрированные уровни (CF, TCP) не должны спасать
+    // соединение — закрепление является явным согласием. Зонд некоторое время слушает
+    // окно, а не ждать общего прибора, который заблокировал бы его
+    // весь период затишья в ожидании первого CONNECT, который никогда не должен появиться.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
     let probe = tokio::spawn(async move {
@@ -520,11 +520,11 @@ async fn a_pinned_ladder_with_no_working_tier_drops_the_connection() {
 
 #[tokio::test]
 async fn a_single_tier_pin_redials_the_worker_through_its_cooldown() {
-    // One failed Worker dial arms CF_WORKER_FAIL for the whole cooldown
-    // window. In the default ladder that only buys a faster step to the next
-    // rung, but a `cfworker`-only pin has no next rung: the second
-    // connection must dial the Worker again rather than drop every
-    // connection at "every pinned upstream failed" for the whole window.
+    // Один неудачный рабочий набирает оружие CF_WORKER_FAIL за все время восстановления.
+    // окно. В лестнице по умолчанию, которая дает только более быстрый шаг к следующему
+    // ступенька, но вывод только для `cfworker` не ​​имеет следующей ступени: вторая
+    // соединение должно снова дозвониться до Worker, а не сбрасывать его каждый раз.
+    // соединение при «каждом закрепленном восходящем канале не удалось» для всего окна.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let make_config = || {
         proxy_config(
@@ -554,12 +554,12 @@ async fn a_single_tier_pin_redials_the_worker_through_its_cooldown() {
 
 #[tokio::test]
 async fn a_pinned_cooldown_still_steps_over_when_a_later_tier_remains() {
-    // The last-resort bypass must not disarm the cooldown's purpose: with a
-    // later attemptable tier in the pin, the earlier rung stays a
-    // "prefer to step over" hint. Connection 1 dials the Worker (fails,
-    // arms the cooldown) then the upstream. Connection 2 skips the cooled
-    // Worker and goes straight to the upstream — its own last resort, so it
-    // is dialed even though connection 1 just armed its cooldown too.
+    // Обход последней инстанции не должен обезвреживать цель восстановления: с помощью
+    // более поздний уровень в контакте, более ранняя ступень остается
+    // Подсказка «предпочитаю перешагнуть». Соединение 1 дозванивается до Рабочего (не удается,
+    // включает перезарядку), затем восходящий поток. Соединение 2 пропускает охлажденный
+    // Рабочий и идет прямо вверх по течению — это его последняя надежда, поэтому он
+    // набирается, хотя соединение 1 только что активировало время восстановления.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let make_config = || {
         proxy_config(
@@ -659,8 +659,8 @@ async fn cf_ip_bypasses_dns_and_tries_every_edge_for_the_worker() {
 
 #[tokio::test]
 async fn cf_priority_tries_the_cf_proxy_before_the_direct_websocket() {
-    // With --dc-ip set the direct WS path is normally first; --cf-priority
-    // flips that, and the CF tier is then not retried after WS also fails.
+    // Если установлен --dc-ip, прямой путь WS обычно идет первым; --cf-priority
+    // меняет это, и уровень CF не повторяется после сбоя WS.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let config = proxy_config(
         &format!("http://{proxy_addr}"),
@@ -682,13 +682,13 @@ async fn cf_priority_tries_the_cf_proxy_before_the_direct_websocket() {
     assert_eq!(
         connect_targets(&requests),
         [
-            // CF first, its record twice...
+            // Сначала CF, это дважды рекорд...
             "kws2.example.net:443",
             "kws2.example.net:443",
-            // ...then the direct WS attempt on both Telegram hostnames...
+            // ...затем прямая попытка WS на обоих именах хостов Telegram...
             "149.154.167.220:443",
             "149.154.167.220:443",
-            // ...and finally the TCP fallback. CF is not tried a second time.
+            // ... и, наконец, запасной вариант TCP. CF второй раз не пробовал.
             "149.154.167.51:443",
         ]
     );
@@ -696,12 +696,12 @@ async fn cf_priority_tries_the_cf_proxy_before_the_direct_websocket() {
 
 #[tokio::test]
 async fn cf_priority_tries_the_cf_worker_before_the_direct_websocket() {
-    // Regression for #93: --cf-priority used to cover only --cf-domain, so a
-    // Worker-only setup still paid the full direct-WS timeout on every
-    // connection before reaching the one tier that worked.
+    // Регрессия для #93: раньше --cf-priority охватывал только --cf-domain, поэтому
+    // При установке только для рабочих по-прежнему оплачивался полный тайм-аут прямого WS на каждом
+    // соединение до достижения одного работающего уровня.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
-    // The domain is given in URL form on purpose: normalization happens once
-    // at startup now, so this is what keeps the routing path covered by it.
+    // Домен специально задан в форме URL: нормализация происходит один раз.
+    // при запуске сейчас, поэтому именно это сохраняет путь маршрутизации.
     let config = proxy_config(
         &format!("http://{proxy_addr}"),
         &[
@@ -722,12 +722,12 @@ async fn cf_priority_tries_the_cf_worker_before_the_direct_websocket() {
     assert_eq!(
         connect_targets(&requests),
         [
-            // The Worker comes first...
+            // Рабочий на первом месте...
             "worker-priority.example.dev:443",
-            // ...then the direct WS attempt on both Telegram hostnames...
+            // ...затем прямая попытка WS на обоих именах хостов Telegram...
             "149.154.167.221:443",
             "149.154.167.221:443",
-            // ...and finally TCP. The Worker is not tried a second time.
+            // ...и, наконец, TCP. Второй раз Работника не судят.
             "149.154.167.51:443",
         ]
     );
@@ -735,13 +735,13 @@ async fn cf_priority_tries_the_cf_worker_before_the_direct_websocket() {
 
 #[tokio::test]
 async fn fronting_domain_is_applied_from_the_first_attempt() {
-    // #111: with --fronting-domain set, the first direct-WS ClientHello must
-    // already carry the fronted SNI — a reactive "front only after the real
-    // SNI times out" round-trip leaks telegram.org to a network that RSTs it
-    // on sight. Observable through the outbound proxy as the attempt count:
-    // the old reactive path dialed the DC IP with the real SNI and then once
-    // more fronted after the handshake stalled; fronted-first dials once, and
-    // the stalled connect also ends the hostname walk (#148).
+    // #111: при установленном --fronting-domain первый ClientHello с прямым WS должен
+    // уже носят фронтальный SNI — реактивный «фронт только после реального»
+    // Тайм-аут SNI» в обе стороны приводит к утечке данных из Telegram.org в сеть, которая его проверяет
+    // на виду. Наблюдается через исходящий прокси-сервер по количеству попыток:
+    // старый реактивный путь набрал IP-адрес DC с настоящим SNI, а затем один раз
+    // более решительный после того, как рукопожатие застопорилось; фронтальный набирает один раз, и
+    // остановленное соединение также завершает обход имени хоста (#148).
     const DC_IP: &str = "149.154.167.220";
     let (proxy_addr, proxy_task) = stalling_http_proxy_requests(DC_IP).await;
     let config = proxy_config(
@@ -756,8 +756,8 @@ async fn fronting_domain_is_applied_from_the_first_attempt() {
         ],
     );
 
-    // DC 3 so this test's WS_FAIL cooldown state cannot collide with the
-    // sibling tests in this binary that share the process-wide maps.
+    // DC 3, поэтому состояние перезарядки WS_FAIL этого теста не может конфликтовать с
+    // родственные тесты в этом двоичном файле, которые совместно используют карты всего процесса.
     run_proxy_once_for_dc(config, 3).await;
 
     let requests = await_proxy_requests(proxy_task).await;
@@ -773,15 +773,15 @@ async fn fronting_domain_is_applied_from_the_first_attempt() {
 
 #[tokio::test]
 async fn a_dc_ip_that_timed_out_is_skipped_on_the_next_connection() {
-    // A DPI-blocked DC IP costs a full connect timeout per attempt. Paying
-    // that on every connection is what leaves Telegram sitting in
-    // "Connecting..." — so once an address times out, later connections go
-    // straight to the tiers that can still reach Telegram.
+    // Заблокированный DPI IP-адрес DC требует полного тайм-аута соединения за попытку. Платит
+    // что при каждом подключении Telegram остается в покое
+    // «Соединение...» — когда время ожидания адреса истекает, последующие соединения прекращаются.
+    // прямо на уровни, которые еще могут достичь Telegram.
     //
-    // Here every tier is dead, which is the case that must not turn into a
-    // one-hour lockout: with nothing else left the address is re-probed, so a
-    // cooldown set by a passing glitch can still be cleared by a connection
-    // that works.
+    // Здесь каждый уровень мертв, и это тот случай, который не должен превращаться в
+    // блокировка на один час: если больше ничего не осталось, адрес проверяется повторно, поэтому
+    // время восстановления, установленное мимолетным сбоем, все еще может быть очищено соединением
+    // это работает.
     const DEAD_IP: &str = "149.154.175.101";
     let (proxy_addr, proxy_task) = stalling_http_proxy_requests(DEAD_IP).await;
     let make_config = || {
@@ -809,16 +809,16 @@ async fn a_dc_ip_that_timed_out_is_skipped_on_the_next_connection() {
     assert_eq!(
         connect_targets(&requests),
         [
-            // First connection probes the DC IP once — the second hostname
-            // shares the address, so its connect would stall the same way...
+            // Первое соединение один раз проверяет IP-адрес DC — второе имя хоста.
+            // разделяет адрес, поэтому его соединение будет зависать таким же образом...
             DEAD_IP,
-            // ...then falls back to the Worker and finally to TCP.
+            // ...затем возвращается к Worker и, наконец, к TCP.
             "worker-ipfail.example.dev:443",
             "149.154.175.100:443",
-            // The second one goes to the Worker first, skipping the address...
+            // Второй идет первым к Рабочему, минуя адрес...
             "worker-ipfail.example.dev:443",
-            // ...and only re-probes it because nothing else was left, on the
-            // short cooldown clock rather than the full connect timeout.
+            // ...и исследует его повторно только потому, что больше ничего не осталось на
+            // короткие часы восстановления, а не полный тайм-аут соединения.
             DEAD_IP,
             "149.154.175.100:443",
         ]
@@ -836,7 +836,7 @@ async fn a_client_with_the_wrong_secret_is_dropped_without_dialling_out() {
     let config = proxy_config(&format!("http://{proxy_addr}"), &[]);
 
     let (mut client, handler) = start_proxy_connection(config).await;
-    // A handshake generated with a different secret must not parse.
+    // Рукопожатие, созданное с другим секретом, не должно анализироваться.
     let wrong_secret = hex::decode("ffeeddccbbaa99887766554433221100").unwrap();
     let (handshake, _, _) =
         generate_client_handshake(&wrong_secret, 2, ProtoTag::PaddedIntermediate);
@@ -845,7 +845,7 @@ async fn a_client_with_the_wrong_secret_is_dropped_without_dialling_out() {
 
     await_proxy_handler(handler).await;
 
-    // The scanner is drained silently: nothing was dialled outbound.
+    // Сканер сливается молча: на исходящие ничего не набиралось.
     assert!(
         tokio::time::timeout(Duration::from_millis(200), proxy_task)
             .await
@@ -867,8 +867,8 @@ async fn inbound_faketls_handshake_is_accepted_and_routed() {
     let (client, handler) = start_proxy_connection(config).await;
     let (mut reader, mut writer) = tokio::io::split(client);
 
-    // Speak the client half of the FakeTLS camouflage: a signed ClientHello,
-    // then the real MTProto init inside an Application Data record.
+    // Озвучьте клиенту половину камуфляжа FakeTLS: подписанный ClientHello,
+    // затем настоящая инициализация MTProto внутри записи данных приложения.
     let mut client_hello = build_faketls_client_hello(domain);
     sign_faketls_client_hello(&mut client_hello, &secret);
     writer.write_all(&client_hello).await.unwrap();
@@ -883,13 +883,13 @@ async fn inbound_faketls_handshake_is_accepted_and_routed() {
 
     await_proxy_handler(handler).await;
 
-    // The camouflaged handshake was unwrapped and routed like any other.
+    // Замаскированное рукопожатие было развернуто и разложено, как и любое другое.
     let request = await_proxy_request(proxy_task).await;
     assert!(request.starts_with("CONNECT 149.154.167.51:443 HTTP/1.1"));
 }
 
-/// Drive a FakeTLS client through the handshake and hand back the two halves,
-/// ready for the data phase.
+/// Проведите клиент FakeTLS через рукопожатие и верните две половинки,
+/// готов к этапу данных.
 async fn faketls_client_handshake(
     client: tokio::net::TcpStream,
     domain: &str,
@@ -917,10 +917,10 @@ async fn faketls_client_handshake(
 
 #[tokio::test]
 async fn inbound_faketls_relays_a_maximum_size_application_data_record() {
-    // A client read is a whole TLS record, and `read_tls_appdata` signals a
-    // record that does not fit the buffer as `Ok(0)` — indistinguishable from
-    // EOF to the bridge. A full-size record (and one spanning two records)
-    // must therefore still be relayed rather than silently ending the session.
+    // Чтение клиента представляет собой целую запись TLS, а `read_tls_appdata` сигнализирует о
+    // запись, не помещающаяся в буфер, как `Ok(0)` — неотличима от
+    // EOF на мостик. Полноразмерная запись (и одна, охватывающая две записи)
+    // поэтому все равно необходимо ретранслировать, а не молча завершать сеанс.
     let domain = "example.com";
     let (upstream_addr, upstream_task) = common::counting_mtproto_acceptor().await;
     let (proxy_addr, proxy_task) = common::tunneling_http_proxy(upstream_addr).await;
@@ -938,7 +938,7 @@ async fn inbound_faketls_relays_a_maximum_size_application_data_record() {
     let (client, handler) = start_proxy_connection(config).await;
     let (reader, mut writer) = faketls_client_handshake(client, domain, &secret).await;
 
-    // One maximum-size record, then a payload that spans two records.
+    // Одна запись максимального размера, а затем полезная нагрузка, охватывающая две записи.
     let full_record = vec![0xa5u8; TLS_MAX_RECORD_PAYLOAD];
     let spanning = vec![0x5au8; TLS_MAX_RECORD_PAYLOAD + 1024];
     write_tls_appdata(&mut writer, &full_record).await.unwrap();
@@ -960,10 +960,10 @@ async fn inbound_faketls_relays_a_maximum_size_application_data_record() {
 
 #[tokio::test]
 async fn inbound_faketls_tolerates_a_slightly_oversized_record() {
-    // Regression guard: `read_tls_appdata` reports any record larger than the
-    // read buffer as `Ok(0)`, so a client that emits a record above the RFC
-    // maximum used to have its session end silently. The client-read buffer
-    // keeps the same tolerance the inbound handshake already accepts.
+    // Защита регрессии: `read_tls_appdata` сообщает о любой записи, превышающей
+    // буфер чтения как `Ok(0)`, поэтому клиент, который выдает запись выше RFC
+    // максимум используется для завершения сеанса автоматически. Буфер чтения клиента
+    // сохраняет тот же допуск, который уже принимает входящее рукопожатие.
     let domain = "example.com";
     let oversized_len = TLS_MAX_RECORD_PAYLOAD + 100;
 
@@ -983,8 +983,8 @@ async fn inbound_faketls_tolerates_a_slightly_oversized_record() {
     let (client, handler) = start_proxy_connection(config).await;
     let (reader, mut writer) = faketls_client_handshake(client, domain, &secret).await;
 
-    // Hand-rolled, because `write_tls_appdata` correctly chunks at the RFC
-    // maximum and would never emit an oversized record itself.
+    // Свернуто вручную, потому что `write_tls_appdata` правильно разделяет RFC
+    // максимум и никогда не будет создавать запись слишком большого размера.
     let mut record = vec![0x17, 0x03, 0x03];
     record.extend_from_slice(&(oversized_len as u16).to_be_bytes());
     record.extend(std::iter::repeat_n(0x33u8, oversized_len));
@@ -1021,11 +1021,42 @@ async fn inbound_faketls_rejects_a_client_hello_for_another_hostname() {
 
     await_proxy_handler(handler).await;
 
+    // По умолчанию маскирование отключено: исходящего соединения вообще нет.
     assert!(
         tokio::time::timeout(Duration::from_millis(200), proxy_task)
             .await
             .is_err(),
         "an SNI mismatch must not trigger an outbound connection"
+    );
+}
+
+#[tokio::test]
+async fn inbound_faketls_masks_a_client_hello_for_another_hostname() {
+    let (proxy_addr, proxy_task) = rejecting_http_proxy().await;
+    let config = proxy_config(
+        &format!("http://{proxy_addr}"),
+        &["--listen-faketls-domain", "example.com", "--faketls-mask"],
+    );
+    let secret = config.secret_bytes();
+
+    let (mut client, handler) = start_proxy_connection(config).await;
+
+    let mut client_hello = build_faketls_client_hello("not-the-configured.example");
+    sign_faketls_client_hello(&mut client_hello, &secret);
+    client.write_all(&client_hello).await.unwrap();
+    drop(client);
+
+    await_proxy_handler(handler).await;
+
+    // Единственное исходящее соединение — это настроенный сайт FakeTLS, поэтому
+    // пробер видит этот сайт, а не прокси, и никогда не достигает Telegram.
+    let request = tokio::time::timeout(Duration::from_secs(5), proxy_task)
+        .await
+        .expect("a mismatched hello is relayed to the FakeTLS site")
+        .unwrap();
+    assert!(
+        request.starts_with("CONNECT example.com:443 "),
+        "unexpected outbound request: {request}"
     );
 }
 

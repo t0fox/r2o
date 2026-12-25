@@ -1,8 +1,8 @@
-//! Configuration for tg-ws-proxy-rs.
+//! Конфигурация tg-ws-proxy-rs.
 //!
-//! Settings are read from CLI arguments.  Every flag also has a corresponding
-//! environment-variable fallback (e.g. `--port` → `TG_PORT`).
-//! That makes Docker / systemd deployments trivial without a config file.
+//! Настройки считываются из аргументов CLI. Каждый флаг также имеет соответствующую резервную
+//! переменную среды (например, `--port` → `TG_PORT`). Это делает развертывание Docker/systemd
+//! тривиальным без файла конфигурации.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -14,9 +14,9 @@ use clap::{Parser, ValueEnum};
 use crate::crypto;
 use crate::outbound::OutboundConnector;
 
-// ─── Telegram DC default IPs ─────────────────────────────────────────────────
-// These are the "fallback" addresses used when a DC is not listed in
-// `--dc-ip` or when WebSocket routing fails and we must fall back to TCP.
+// ─── IP-адреса Telegram DC по умолчанию ──────────────────────────────────────────── Это
+// «резервные» адреса, используемые, когда контроллер домена не указан в `--dc-ip` или когда
+// маршрутизация WebSocket не   удалась, и мы должны вернуться к TCP.
 const DEFAULT_DC_IPS: &[(u32, &str)] = &[
     (1, "149.154.175.50"),
     (2, "149.154.167.51"),
@@ -26,12 +26,12 @@ const DEFAULT_DC_IPS: &[(u32, &str)] = &[
     (203, "91.105.192.100"),
 ];
 
-// DC numbers that are remapped to another DC for WebSocket domain selection.
-// DC 203 (the "test" DC) is treated as DC 2 for websocket connections.
+// Номера контроллеров домена, которые переназначаются на другой контроллер домена для выбора домена
+// WebSocket. DC 203 («тестовый» DC) рассматривается как DC 2 для соединений через веб-сокет.
 const DC_OVERRIDES: &[(u32, u32)] = &[(203, 2)];
 
-// Implicit `--dc-ip` targets used when the user configured neither `--dc-ip`
-// nor any Cloudflare routing.
+// Неявные цели `--dc-ip`, используемые, когда пользователь не настроил ни `--dc-ip`, ни
+// маршрутизацию Cloudflare.
 const DEFAULT_DC_IP_TARGETS: &[(u32, &str)] = &[(2, "149.154.167.220"), (4, "149.154.167.220")];
 
 pub fn default_dc_ips() -> HashMap<u32, String> {
@@ -41,7 +41,7 @@ pub fn default_dc_ips() -> HashMap<u32, String> {
         .collect()
 }
 
-/// The built-in fallback IP for `dc`, without building the whole map.
+/// Встроенный запасной IP для `dc`, без построения всей карты.
 pub fn default_dc_ip(dc: u32) -> Option<&'static str> {
     DEFAULT_DC_IPS
         .iter()
@@ -52,11 +52,11 @@ pub fn default_dc_overrides() -> HashMap<u32, u32> {
     DC_OVERRIDES.iter().copied().collect()
 }
 
-/// The DC whose WebSocket hostname should be used for `dc`.
+/// Контроллер домена, имя хоста WebSocket которого следует использовать для `dc`.
 ///
-/// A direct lookup over the (single-entry) override table, so the per-connect
-/// path doesn't build and throw away a whole `HashMap` — see
-/// [`default_dc_overrides`] for the mapping itself.
+/// Прямой поиск по таблице переопределений (с одной записью), поэтому путь для каждого соединения
+/// не создает и не выбрасывает весь `HashMap` — см. [`default_dc_overrides`] для самого
+/// сопоставления.
 pub fn websocket_dc(dc: u32) -> u32 {
     DC_OVERRIDES
         .iter()
@@ -64,18 +64,18 @@ pub fn websocket_dc(dc: u32) -> u32 {
         .unwrap_or(dc)
 }
 
-// ─── Upstream MTProto proxy config ───────────────────────────────────────────
+// ─── Конфигурация восходящего прокси-сервера MTProto ──────────────────────────────────────────
 
-/// An upstream MTProto proxy to fall back to when the WebSocket path fails.
+/// Восходящий прокси-сервер MTProto, к которому можно вернуться в случае сбоя пути WebSocket.
 #[derive(Clone, Debug)]
 pub struct MtProtoProxy {
     pub host: String,
     pub port: u16,
-    /// Hex-encoded proxy secret as it appears in the `tg://proxy` link.
-    /// May be 32 hex chars (16 bytes, plain secret), or 34 hex chars (17 bytes)
-    /// with a 1-byte mode-indicator prefix: `dd` = padded intermediate,
-    /// `ee` = FakeTLS.  The prefix byte is stripped before key derivation —
-    /// only the trailing 16 bytes are used as the actual cryptographic key.
+    /// Секрет прокси-сервера в шестнадцатеричном формате, как он представлен в ссылке `tg://proxy`.
+    /// Может быть 32 шестнадцатеричных символа (16 байт, простой секрет) или 34 шестнадцатеричных
+    /// символа (17 байт) с 1-байтовым префиксом индикатора режима: `dd` = дополненный промежуточный
+    /// элемент, `ee` = FakeTLS. Байт префикса удаляется перед получением ключа — только конечные 16
+    /// байтов используются в качестве фактического криптографического ключа.
     pub secret: String,
     secret_key: Vec<u8>,
     faketls_hostname: Option<String>,
@@ -91,13 +91,11 @@ impl MtProtoProxy {
     }
 }
 
-/// Parse a `HOST:PORT:SECRET` triplet.
-/// Splitting from the right handles IPv4/domain hosts; the two right-most
-/// colons delimit port and secret.
-/// Note: IPv6 addresses in bracket notation (e.g. `[::1]:443:secret`) are
-/// not supported — use a hostname or IPv4 address instead.
+/// Разберите тройку `HOST:PORT:SECRET`. Разделение справа обрабатывает IPv4/хосты домена; два
+/// крайних правых двоеточия разделяют порт и секрет. Примечание. Адреса IPv6 в скобках (например,
+/// `[::1]:443:secret`) не поддерживаются — вместо этого используйте имя хоста или адрес IPv4.
 fn parse_mtproto_proxy(s: &str) -> Result<MtProtoProxy, String> {
-    // rsplitn(3, ':') yields at most 3 parts, right-to-left: [secret, port, host]
+    // rsplitn(3, ':') дает не более трех частей, справа налево: [секрет, порт, хост]
     let parts: Vec<&str> = s.rsplitn(3, ':').collect();
     if parts.len() != 3 {
         return Err(format!("expected HOST:PORT:SECRET, got {:?}", s));
@@ -126,21 +124,21 @@ fn parse_mtproto_proxy(s: &str) -> Result<MtProtoProxy, String> {
     })
 }
 
-// ─── Upstream tier pinning ────────────────────────────────────────────────────
+// ─── Закрепление восходящего яруса ──────────────────────────────────────────────────
 
-/// One rung of the fallback ladder, as nameable from the CLI.
+/// Одна ступень резервной лестницы, названная в честь CLI.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, ValueEnum)]
 pub enum UpstreamTier {
-    /// Direct WebSocket to the DC's `--dc-ip` target (pool, fresh connect;
-    /// fronted from the first attempt when `--fronting-domain` is set).
+    /// Направьте WebSocket к цели `--dc-ip` контроллера домена (пул, новое подключение; выполняется
+    /// с первой попытки, когда установлен `--fronting-domain`).
     Ws,
-    /// Cloudflare Worker TCP tunnel (`--cf-worker-domain`).
+    /// Туннель Cloudflare Worker TCP (`--cf-worker-domain`).
     Cfworker,
-    /// Cloudflare-proxied WebSocket (`--cf-domain` / `--default-domains`).
+    /// WebSocket с прокси-сервером Cloudflare (`--cf-domain` / `--default-domains`).
     Cfproxy,
-    /// Upstream MTProto proxy (`--mtproto-proxy`).
+    /// Восходящий прокси-сервер MTProto (`--mtproto-proxy`).
     Mtproto,
-    /// Raw TCP :443 to the DC.
+    /// Необработанный TCP: 443 в постоянный ток.
     Tcp,
 }
 
@@ -154,9 +152,9 @@ impl fmt::Display for UpstreamTier {
     }
 }
 
-// ─── CLI / env-var configuration ─────────────────────────────────────────────
+// ─── CLI / конфигурация env-var ───────────────────────────────────────────
 
-/// Parse a `DC:IP` pair such as `2:149.154.167.220`.
+/// Разберите пару `DC:IP`, например `2:149.154.167.220`.
 fn parse_dc_ip(s: &str) -> Result<(u32, String), String> {
     let (dc_s, ip_s) = s
         .split_once(':')
@@ -166,7 +164,7 @@ fn parse_dc_ip(s: &str) -> Result<(u32, String), String> {
         .parse()
         .map_err(|_| format!("invalid DC number {dc_s:?}"))?;
 
-    // Validate the IP address string.
+    // Проверьте строку IP-адреса.
     let _: std::net::IpAddr = ip_s
         .parse()
         .map_err(|_| format!("invalid IP address {ip_s:?}"))?;
@@ -188,26 +186,25 @@ pub(crate) const DEFAULT_TRANSPARENT_MARK: u32 = 0x01000000;
 pub struct Config {
     #[arg(skip)]
     pub router: Option<std::sync::Arc<dyn crate::router::RouterPolicy>>,
-    /// Port to listen on.
+    /// Порт для прослушивания.
     #[arg(long, default_value = "1443", env = "TG_PORT")]
     pub port: u16,
 
-    /// Host / IP address to bind.
-    /// When omitted, the proxy binds `0.0.0.0` if a LAN IP can be
-    /// auto-detected (so the address advertised in the proxy link is
-    /// actually reachable), otherwise it falls back to `127.0.0.1`.
+    /// Хост/IP-адрес для привязки. Если этот параметр опущен, прокси-сервер связывает `0.0.0.0`,
+    /// если IP-адрес LAN может быть определен автоматически (поэтому адрес, объявленный в
+    /// прокси-ссылке, действительно доступен), в противном случае он возвращается к `127.0.0.1`.
     #[arg(long, env = "TG_HOST")]
     pub host: Option<String>,
 
-    /// Intercept LAN connections to Telegram DCs with TPROXY (Linux only).
+    /// Перехватывайте соединения LAN с контроллерами домена Telegram с помощью TPROXY (только для Linux).
     #[arg(long, env = "TG_TRANSPARENT", conflicts_with_all = ["socks_enabled", "listen_faketls_domain", "check_listener"])]
     pub transparent: bool,
 
-    /// Add a Linux TPROXY listener alongside MTProto, using a distinct port.
+    /// Добавьте прослушиватель Linux TPROXY рядом с MTProto, используя отдельный порт.
     #[arg(long, env = "TG_TRANSPARENT_PORT", conflicts_with = "transparent", value_parser = clap::value_parser!(u16).range(1..))]
     pub transparent_port: Option<u16>,
 
-    /// LAN interfaces for --transparent. Repeat or supply a comma-separated list.
+    /// Интерфейсы LAN для --transparent. Повторите или укажите список, разделенный запятыми.
     #[arg(
         long,
         env = "TG_TRANSPARENT_INTERFACE",
@@ -216,93 +213,120 @@ pub struct Config {
     )]
     pub transparent_interface: Vec<String>,
 
-    /// Firewall mark for transparent interception. Use one unused bit in decimal or 0x-prefixed hex.
+    /// Метка межсетевого экрана для прозрачного перехвата. Используйте один неиспользуемый бит в
+    /// десятичном формате или шестнадцатеричном формате с префиксом 0x.
     #[arg(long, value_name = "MARK", env = "TG_TRANSPARENT_MARK",
         default_value_t = DEFAULT_TRANSPARENT_MARK, value_parser = parse_transparent_mark)]
     pub transparent_mark: u32,
 
-    /// Enable a separate, unauthenticated Telegram-only SOCKS5 listener.
+    /// Также перехватывайте точные метки входящих пакетов (например, mwan3 WAN). Повторите или
+    /// разделите запятыми.
+    #[arg(long, value_name = "MARK", env = "TG_TRANSPARENT_ALLOW_MARK",
+        value_delimiter = ',', value_parser = parse_firewall_mark)]
+    pub transparent_allow_mark: Vec<u32>,
+
+    /// Включите отдельный неаутентифицированный прослушиватель SOCKS5 только для Telegram.
     #[arg(long, env = "TG_SOCKS_ENABLED")]
     pub socks_enabled: bool,
 
-    /// SOCKS5 bind IP. Keep loopback when used by a router's local routing service.
+    /// SOCKS5 привязать IP. Сохраняйте петлю при использовании локальной службы маршрутизации
+    /// маршрутизатора.
     #[arg(long, default_value = "127.0.0.1", env = "TG_SOCKS_HOST")]
     pub socks_host: std::net::IpAddr,
 
-    /// SOCKS5 TCP port (separate from the MTProto listener).
+    /// SOCKS5 Порт TCP (отдельный от прослушивателя MTProto).
     #[arg(long, default_value = "1080", env = "TG_SOCKS_PORT")]
     pub socks_port: u16,
 
-    /// Additional SOCKS destination mappings, signed DC:IP (negative DC = media).
-    /// These identify client destinations, independently of upstream --dc-ip overrides.
+    /// Дополнительные сопоставления мест назначения SOCKS со знаком DC:IP (отрицательный DC =
+    /// носитель). Они идентифицируют адресаты клиентов независимо от переопределений восходящего
+    /// --dc-ip.
     #[arg(long, value_parser = crate::inbound::socks::parse_dc_mapping,
         value_delimiter = ',', allow_hyphen_values = true, env = "TG_SOCKS_DC")]
     pub socks_dc: Vec<crate::inbound::socks::DcMapping>,
 
-    /// MTProto proxy secret(s) (32 hex chars each).
-    /// Can be specified multiple times or as a comma-separated list.
-    /// A random secret is generated if not provided.
+    /// Секреты прокси-сервера MTProto (по 32 шестнадцатеричных символа каждый). Можно указать
+    /// несколько раз или в виде списка, разделенного запятыми. Если он не указан, генерируется
+    /// случайный секрет.
     #[arg(long = "secret", value_delimiter = ',', env = "TG_SECRET")]
     pub secrets: Vec<String>,
 
-    /// Accept inbound Telegram clients using `ee` FakeTLS camouflage with this
-    /// SNI hostname. The generated proxy link will use `secret=ee<key><hosthex>`.
+    /// Принимайте входящие клиенты Telegram, использующие камуфляж `ee` FakeTLS с этим именем хоста
+    /// SNI. Сгенерированная прокси-ссылка будет использовать `secret=ee<key><hosthex>`.
     #[arg(long = "listen-faketls-domain", env = "TG_LISTEN_FAKETLS_DOMAIN")]
     pub listen_faketls_domain: Option<String>,
 
-    /// Target IP for a DC, e.g. `--dc-ip 2:149.154.167.220`.
-    /// Repeating a DC selects its last target with an available local route.
-    /// Default: DC 2 and DC 4 → 149.154.167.220
+    /// Ретранслируйте FakeTLS ClientHello, который не прошел проверку (неправильный секретный код,
+    /// неверный SNI, подпись слишком далеко от наших часов, воспроизведен) на реальный сайт домена
+    /// FakeTLS на порту 443 вместо закрытия соединения, чтобы активный исследователь видел этот
+    /// сайт, а не прокси-сервер, который зависает.
+    ///
+    /// По умолчанию отключено: каждое ретранслируемое соединение требует дополнительного исходящего
+    /// сокета и двух буферов 16 KiB на весь срок его существования.
+    #[arg(long = "faketls-mask", env = "TG_FAKETLS_MASK")]
+    pub faketls_mask: bool,
+
+    /// Сколько принятых случайных сообщений клиента FakeTLS нужно помнить, чтобы обнаружить
+    /// повторные приветствия. Запись сохраняется в течение 241 с (вдвое больше временного окна
+    /// ±120 с плюс одна); когда кэш заполнен, самые старые записи удаляются раньше, и повторение
+    /// удаленного приветствия больше не перехватывается. Каждая запись занимает около 150 байт.
+    #[arg(
+        long = "faketls-replay-cache-size",
+        default_value = "4096",
+        env = "TG_FAKETLS_REPLAY_CACHE_SIZE"
+    )]
+    pub faketls_replay_cache_size: usize,
+
+    /// Целевой IP-адрес для DC, например. `--dc-ip 2:149.154.167.220`. Повторение DC выбирает его
+    /// последнюю цель с доступным локальным маршрутом. По умолчанию: DC 2 и DC 4 → 149.154.167.220.
     #[arg(long = "dc-ip", value_name = "DC:IP", value_parser = parse_dc_ip)]
     pub dc_ip: Vec<(u32, String)>,
 
-    /// Socket send/recv buffer size in KiB.
+    /// Размер буфера отправки/получения сокета в KiB.
     ///
-    /// Currently has no effect — accepted for backwards compatibility with
-    /// existing command lines and `TG_BUF_KB` deployments. The relay buffers
-    /// are a fixed size chosen to keep the per-connection footprint small on
-    /// low-memory devices.
+    /// На данный момент не имеет эффекта — принято для обратной совместимости с существующими
+    /// командными строками и развертываниями `TG_BUF_KB`. Буферы реле имеют фиксированный размер,
+    /// выбранный для того, чтобы уменьшить занимаемую площадь на каждое соединение на устройствах с
+    /// малым объемом памяти.
     #[arg(long = "buf-kb", default_value = "256", env = "TG_BUF_KB")]
     pub buf_kb: usize,
 
-    /// Number of pre-warmed WebSocket connections per DC.
+    /// Количество предварительно прогретых соединений WebSocket на DC.
     #[arg(long = "pool-size", default_value = "4", env = "TG_POOL_SIZE")]
     pub pool_size: usize,
 
-    /// Maximum number of concurrent client connections.
-    /// When omitted, a safe value is computed automatically from the process's
-    /// soft file-descriptor limit (ulimit -n):
-    ///   max_connections = (fd_limit - reserved_fds) / 2
-    /// where reserved_fds covers the pool, the listener socket, and runtime
-    /// overhead.  Set this explicitly only if you need to override the
-    /// auto-computed limit.
+    /// Максимальное количество одновременных клиентских подключений. Если этот параметр опущен,
+    /// безопасное значение вычисляется автоматически на основе ограничения мягкого файлового
+    /// дескриптора процесса (ulimit -n): max_connections = (fd_limit - reserved_fds) / 2, где
+    /// reserved_fds охватывает пул, сокет прослушивателя и накладные расходы времени выполнения.
+    /// Установите это явно, только если вам нужно переопределить автоматически вычисленное
+    /// ограничение.
     #[arg(long = "max-connections", env = "TG_MAX_CONNECTIONS")]
     pub max_connections: Option<usize>,
 
-    /// Enable verbose (DEBUG) logging.
+    /// Включите подробное ведение журнала (DEBUG).
     #[arg(short, long, env = "TG_VERBOSE")]
     pub verbose: bool,
 
-    /// Skip TLS certificate verification when connecting to Telegram.
-    /// Matches the Python reference implementation behaviour.
-    /// **Do not use on untrusted networks unless you understand the risks.**
+    /// Пропустить проверку сертификата TLS при подключении к Telegram. Соответствует поведению
+    /// эталонной реализации Python. **Не используйте в ненадежных сетях, если не понимаете риски.**
     #[arg(long = "danger-accept-invalid-certs", env = "TG_SKIP_TLS_VERIFY")]
     pub skip_tls_verify: bool,
 
-    /// Suppress all log output (useful on routers / embedded devices).
-    /// Overrides `--verbose` when both are set.
+    /// Подавить весь вывод журналов (полезно на маршрутизаторах/встроенных устройствах).
+    /// Переопределяет `--verbose`, если оба установлены.
     #[arg(short = 'q', long, env = "TG_QUIET")]
     pub quiet: bool,
 
-    /// Write log output to this file instead of stderr.
-    /// Log lines written to a file never contain ANSI color codes.
+    /// Запишите вывод журнала в этот файл вместо stderr. Строки журнала, записанные в файл, никогда
+    /// не содержат цветовых кодов ANSI.
     #[arg(long = "log-file", value_name = "PATH", env = "TG_LOG_FILE")]
     pub log_file: Option<String>,
 
-    /// Upstream MTProto proxy to try when the WebSocket path fails.
-    /// Format: `HOST:PORT:SECRET` (32 hex chars).  Can be specified multiple times.
-    /// Multiple proxies are tried in order until one succeeds.
-    /// Via env: comma-separated list, e.g. `host1:443:sec1,host2:8888:sec2`.
+    /// Восходящий прокси-сервер MTProto, который можно попробовать в случае сбоя пути WebSocket.
+    /// Формат: `HOST:PORT:SECRET` (32 шестнадцатеричных символа). Можно указать несколько раз.
+    /// Несколько прокси-серверов опробуются по порядку, пока один из них не увенчается успехом.
+    /// Через env: список, разделенный запятыми, например. `host1:443:sec1,host2:8888:sec2`.
     #[arg(
         long = "mtproto-proxy",
         value_name = "HOST:PORT:SECRET",
@@ -312,30 +336,31 @@ pub struct Config {
     )]
     pub mtproto_proxies: Vec<MtProtoProxy>,
 
-    /// IP address to advertise in the generated `tg://proxy` link.
-    /// Useful when the proxy listens on `0.0.0.0` or `127.0.0.1` but clients
-    /// need to connect via a specific LAN or public IP.
-    /// When omitted, the proxy attempts to auto-detect a non-loopback local IP;
-    /// if that fails it falls back to `--host`.
+    /// IP-адрес для рекламы в сгенерированной ссылке `tg://proxy`. Полезно, когда прокси-сервер
+    /// прослушивает `0.0.0.0` или `127.0.0.1`, но клиентам необходимо подключиться через
+    /// определенный LAN или общедоступный IP-адрес. Если этот параметр опущен, прокси-сервер
+    /// пытается автоматически обнаружить локальный IP-адрес без обратной связи; если это не
+    /// удается, он возвращается к `--host`.
     #[arg(long = "link-ip", env = "TG_LINK_IP")]
     pub link_ip: Option<String>,
 
-    /// Cloudflare-proxied domain(s) for alternative WebSocket routing.
+    /// Домен(ы) с прокси-сервером Cloudflare для альтернативной маршрутизации WebSocket.
     ///
-    /// When set, the proxy will attempt to connect to Telegram DCs through
-    /// Cloudflare's CDN using `kws{N}.{cf-domain}` subdomains.  This can
-    /// bypass ISP-level blocks on Telegram's IP ranges (common in Russia).
+    /// Если этот параметр установлен, прокси-сервер будет пытаться подключиться к контроллерам
+    /// домена Telegram через CDN Cloudflare, используя субдомены `kws{N}.{cf-domain}`. Это
+    /// позволяет обойти блокировки уровня ISP в диапазонах IP-адресов Telegram (распространено в
+    /// России).
     ///
-    /// Setup: add `kws1`–`kws5` A records in your Cloudflare DNS pointing to
-    /// the respective Telegram DC IPs, enable the orange-cloud proxy, and set
-    /// SSL/TLS mode to **Flexible**.  See docs/CfProxy.md for full instructions.
+    /// Настройка: добавьте записи `kws1`–`kws5` A в свой Cloudflare DNS, указывающие на
+    /// соответствующие IP-адреса Telegram DC, включите прокси-сервер оранжевого облака и установите
+    /// для режима SSL/TLS значение **Гибкий**. Подробные инструкции см. в документации CfProxy.md.
     ///
-    /// Multiple domains can be specified as a comma-separated list.  They are
-    /// tried in the order given (first domain has highest priority).
+    /// Несколько доменов можно указать в виде списка, разделенного запятыми. Они проверяются в
+    /// указанном порядке (первый домен имеет наивысший приоритет).
     ///
-    /// The CF proxy is tried as a fallback after direct WebSocket connections
-    /// fail. For DCs without `--dc-ip`, the Python fallback order is used:
-    /// Worker, regular CF proxy, upstream proxies, then direct TCP.
+    /// Прокси-сервер CF используется в качестве запасного варианта после сбоя прямого соединения
+    /// WebSocket. Для контроллеров домена без `--dc-ip` используется резервный порядок Python:
+    /// рабочий, обычный прокси-сервер CF, восходящие прокси, затем прямой TCP.
     #[arg(
         long = "cf-domain",
         value_name = "DOMAIN",
@@ -344,11 +369,11 @@ pub struct Config {
     )]
     pub cf_domains: Vec<String>,
 
-    /// Cloudflare Worker domain for the TCP-tunnel fallback.
+    /// Домен Cloudflare Worker для резервного туннеля TCP.
     ///
-    /// The Worker accepts WebSocket connections at `/apiws` and opens a raw
-    /// TCP connection to the Telegram DC IP passed in the query string. Unlike
-    /// `--cf-domain`, this does not require owning a Cloudflare DNS zone.
+    /// Worker принимает соединения WebSocket по адресу `/apiws` и открывает необработанное
+    /// соединение TCP с IP-адресом Telegram DC, переданным в строке запроса. В отличие от
+    /// `--cf-domain`, для этого не требуется владение зоной Cloudflare DNS.
     #[arg(
         long = "cf-worker-domain",
         alias = "cfproxy-worker-domain",
@@ -358,61 +383,69 @@ pub struct Config {
     )]
     pub cf_worker_domains: Vec<String>,
 
-    /// Legacy: try the Cloudflare tiers before direct WebSocket.
+    /// Наследие: попробуйте уровни Cloudflare, прежде чем использовать WebSocket.
     ///
-    /// Kept working — and hidden from the docs — only for already-deployed
-    /// configs (LuCI UCI `cf_priority`, `install.sh` systemd units with
-    /// `TG_CF_PRIORITY`, existing command lines). It is sugar for
-    /// `--pinned-upstream cfworker,cfproxy,ws,mtproto,tcp`; new configs
-    /// should use the pin directly.
+    /// Продолжал работать — и был скрыт от документации — только для уже развернутых конфигураций
+    /// (LuCI UCI `cf_priority`, `install.sh` системные модули с `TG_CF_PRIORITY`, существующие
+    /// командные строки). Это сахар для `--pinned-upstream cfworker,cfproxy,ws,mtproto,tcp`; новые
+    /// конфигурации должны использовать этот вывод напрямую.
     #[arg(long = "cf-priority", env = "TG_CF_PRIORITY", hide = true)]
     pub cf_priority: bool,
 
-    /// Evenly distribute connections across multiple Cloudflare proxy domains.
+    /// Равномерно распределяйте соединения между несколькими прокси-доменами Cloudflare.
     ///
-    /// When set and multiple `--cf-domain` values are given, each new
-    /// connection starts from a different CF domain in round-robin order
-    /// instead of always trying the first domain first.  The remaining domains
-    /// are still tried in order as fallbacks if the primary one fails.
+    /// Если задано несколько значений `--cf-domain`, каждое новое соединение начинается с другого
+    /// домена CF в циклическом порядке вместо того, чтобы всегда сначала пытаться использовать
+    /// первый домен. Остальные домены по-прежнему опробуются в качестве резервных в случае сбоя
+    /// основного.
     ///
-    /// Has no effect when only one CF domain is configured.
+    /// Не имеет эффекта, если настроен только один домен CF.
     #[arg(long = "cf-balance", env = "TG_CF_BALANCE")]
     pub cf_balance: bool,
 
-    /// Disable HTTP/2 media multiplexing through Cloudflare /api.
-    /// The Cloudflare proxy tier uses WebSocket for media instead.
+    /// Переоткрывать WSS-туннель Cloudflare Worker после стольких байт,
+    /// полученных на предыдущем соединении, на границе пакета MTProto. 0 — выключено.
+    #[arg(
+        long = "cf-worker-chunk-bytes",
+        env = "TG_CF_WORKER_CHUNK_BYTES",
+        default_value_t = 0
+    )]
+    pub cf_worker_chunk_bytes: usize,
+
+    /// Отключите мультиплексирование мультимедиа HTTP/2 через Cloudflare /api. Вместо этого уровень
+    /// прокси-сервера Cloudflare использует WebSocket для мультимедиа.
     #[arg(long = "no-h2", env = "TG_NO_H2")]
     pub no_h2: bool,
 
-    /// Upgrade Cloudflare proxy and Worker connections over plaintext
-    /// `ws://` (port 80) instead of `wss://` (port 443).
+    /// Обновите прокси-сервер Cloudflare и рабочие соединения через текстовый `ws://` (порт 80)
+    /// вместо `wss://` (порт 443).
     ///
-    /// Useful when a TLS-MITM middlebox breaks the WebSocket upgrade to
-    /// Cloudflare but plain HTTP passes. The cost: the obfuscated MTProto
-    /// stream is on the wire unencrypted — the 8-byte `auth_key_id` at the
-    /// front of every frame is readable and the obfuscation layer is
-    /// recoverable from captured bytes (#123), so each connection is
-    /// identifiable. Acceptable for media traffic; not for text.
+    /// Полезно, когда промежуточный блок TLS-MITM не   позволяет обновить WebSocket до Cloudflare,
+    /// но простой HTTP проходит. Цена: запутанный поток MTProto передается по сети в
+    /// незашифрованном виде — 8-байтовый `auth_key_id` в начале каждого кадра доступен для чтения,
+    /// а уровень обфускации можно восстановить из захваченных байтов (#123), поэтому каждое
+    /// соединение можно идентифицировать. Приемлемо для медиатрафика; не для текста.
     ///
-    /// Applies to the `cfproxy` and `cfworker` tiers only — the direct
-    /// WebSocket path to Telegram always uses TLS.
+    /// Применяется только к уровням `cfproxy` и `cfworker` — прямой путь WebSocket к Telegram
+    /// всегда использует TLS.
     #[arg(long = "cf-disable-tls", env = "TG_CF_DISABLE_TLS")]
     pub cf_disable_tls: bool,
 
-    /// Retry a timed-out Cloudflare proxy WebSocket over plaintext HTTP on port 80.
-    /// This exposes the HTTP hostname and MTProto connection metadata on that hop.
+    /// Повторите попытку использования прокси-сервера Cloudflare WebSocket с истекшим временем
+    /// ожидания через открытый текст HTTP на порту 80. Это предоставляет имя хоста HTTP и
+    /// метаданные соединения MTProto на этом прыжке.
     #[arg(long, env = "TG_CF_HTTP_FALLBACK", conflicts_with = "cf_disable_tls")]
     pub cf_http_fallback: bool,
 
-    /// Pin the upstream tier order for non-media connections.
+    /// Закрепите порядок восходящего уровня для подключений, не связанных с мультимедиа.
     ///
-    /// Comma-separated tier names tried in the order given: `ws` (direct
-    /// WebSocket; needs a `--dc-ip` target for the DC), `cfworker` (Cloudflare
-    /// Worker tunnel), `cfproxy` (Cloudflare proxy), `mtproto` (upstream
-    /// MTProto proxy), `tcp` (raw TCP :443).  Tiers left out are never tried
-    /// for this class, and a class whose every listed tier fails is dropped
-    /// rather than falling through to the default ladder.  Unset → the
-    /// default priority order (see docs/Fallbacks.md).
+    /// Имена уровней, разделенные запятыми, используются в указанном порядке: `ws` (прямой
+    /// WebSocket; требуется цель `--dc-ip` для контроллера домена), `cfworker` (туннель Cloudflare
+    /// Worker), `cfproxy` (прокси-сервер Cloudflare), `mtproto` (восходящий прокси-сервер MTProto),
+    /// `tcp` (необработанный TCP). :443). Пропущенные уровни никогда не опробуются для этого
+    /// класса, и класс, каждый из перечисленных уровней которого терпит неудачу, отбрасывается, а
+    /// не попадает в лестницу по умолчанию. Не установлено → порядок приоритетов по умолчанию (см.
+    /// документы/Fallbacks.md).
     #[arg(
         long = "pinned-upstream",
         value_name = "TIERS",
@@ -422,13 +455,12 @@ pub struct Config {
     )]
     pub pinned_upstreams: Vec<UpstreamTier>,
 
-    /// Pin the upstream tier order for media connections — the ones whose
-    /// MTProto handshake asks for a media DC (negative DC index), where
-    /// Telegram clients already put photo/video/file transfers.
+    /// Закрепите порядок восходящего уровня для медиа-соединений — тех, чье рукопожатие MTProto
+    /// запрашивает медиа-DC (отрицательный индекс DC), где клиенты Telegram уже размещают передачу
+    /// фото/видео/файлов.
     ///
-    /// Same tier names and semantics as `--pinned-upstream`; overrides it for
-    /// this class only. Without it, media connections inherit
-    /// `--pinned-upstream`.
+    /// Те же имена и семантика уровней, что и у `--pinned-upstream`; переопределяет его только для
+    /// этого класса. Без него медиа-соединения наследуют `--pinned-upstream`.
     #[arg(
         long = "pinned-media-upstream",
         value_name = "TIERS",
@@ -438,21 +470,19 @@ pub struct Config {
     )]
     pub pinned_media_upstreams: Vec<UpstreamTier>,
 
-    /// Preferred Cloudflare edge IP(s) for the CF proxy and CF Worker tiers
-    /// (IPv4 or IPv6).
+    /// Предпочтительные пограничные IP-адреса Cloudflare для прокси-серверов CF и рабочих уровней
+    /// CF (IPv4 или IPv6).
     ///
-    /// When set, those tiers dial the next of these addresses instead of
-    /// resolving the `kws{N}` / Worker record — skipping whatever edge
-    /// DNS/anycast would have assigned. TLS SNI and HTTP `Host` still use the
-    /// real record, so certificates and routing inside Cloudflare are
-    /// unchanged. Multiple IPs are round-robined across dials (inline connects
-    /// and pool refills alike); typically fed from a latency scan of
-    /// Cloudflare's ranges for networks where the assigned edge is slow or
-    /// blocked.
+    /// Если этот уровень установлен, эти уровни набирают следующий из этих адресов вместо
+    /// разрешения записи `kws{N}`/Worker, пропуская любой край, который мог бы назначить
+    /// DNS/anycast. TLS SNI и HTTP `Host` по-прежнему используют настоящую запись, поэтому
+    /// сертификаты и маршрутизация внутри Cloudflare не изменяются. Несколько IP-адресов
+    /// перебираются по циклам (внутренние соединения и пополнение пула одинаково); обычно подается
+    /// в результате сканирования задержек диапазонов Cloudflare для сетей, где назначенный край
+    /// работает медленно или заблокирован.
     ///
-    /// Applies to `--cf-domain`/`--default-domains` and `--cf-worker-domain`
-    /// connections only — never to direct-WS (`--dc-ip`), upstream MTProto
-    /// proxies, or the TCP fallback.
+    /// Применяется только к соединениям `--cf-domain`/`--default-domains` и `--cf-worker-domain`,
+    /// но никогда — к Direct-WS (`--dc-ip`), восходящим прокси-серверам MTProto или резервному TCP.
     #[arg(
         long = "cf-ip",
         value_name = "IP",
@@ -461,8 +491,8 @@ pub struct Config {
     )]
     pub cf_ips: Vec<std::net::IpAddr>,
 
-    // ── Timeout / cooldown knobs ─────────────────────────────────────────
-    /// WebSocket connection timeout in seconds (normal path).
+    // ── Ручки таймаута/перезарядки ────────────────────────────────────────
+    /// Тайм-аут соединения WebSocket в секундах (обычный путь).
     #[arg(
         long = "ws-connect-timeout",
         default_value = "10",
@@ -470,8 +500,8 @@ pub struct Config {
     )]
     pub ws_connect_timeout: u64,
 
-    /// WebSocket connection timeout in seconds when the DC is in failure
-    /// cooldown (fast-probe path, allows quick recovery after a network change).
+    /// Тайм-аут соединения WebSocket в секундах, когда DC находится в режиме восстановления после
+    /// сбоя (быстрый путь проверки, позволяет быстро восстановиться после изменения сети).
     #[arg(
         long = "ws-fail-probe-timeout",
         default_value = "2",
@@ -479,7 +509,7 @@ pub struct Config {
     )]
     pub ws_fail_probe_timeout: u64,
 
-    /// Seconds to back off from a DC's WebSocket after a connection failure.
+    /// Секунды на отступление от WebSocket контроллера домена после сбоя соединения.
     #[arg(
         long = "ws-fail-cooldown",
         default_value = "30",
@@ -487,8 +517,8 @@ pub struct Config {
     )]
     pub ws_fail_cooldown: u64,
 
-    /// Seconds to back off from a DC's WebSocket after all domains returned
-    /// a redirect (WS blacklisted by Telegram).
+    /// Секунды на то, чтобы отступить от WebSocket контроллера домена после того, как все домены
+    /// вернули перенаправление (WS внесен в черный список Telegram).
     #[arg(
         long = "ws-redirect-cooldown",
         default_value = "300",
@@ -496,24 +526,23 @@ pub struct Config {
     )]
     pub ws_redirect_cooldown: u64,
 
-    /// Seconds to skip the direct WebSocket path for a `--dc-ip` address whose
-    /// TCP connect timed out.
+    /// Секунды, чтобы пропустить прямой путь WebSocket для адреса `--dc-ip`, для которого истекло
+    /// время соединения TCP.
     ///
-    /// A timeout (rather than a refusal or a redirect) is what a DPI-blocked
-    /// address looks like, and that does not lift within a connection's
-    /// lifetime — so the address is stepped over for a long window and every
-    /// client goes straight to the Cloudflare/upstream-proxy tiers instead of
-    /// paying `--ws-connect-timeout` first.
+    /// Тайм-аут (а не отказ или перенаправление) — это то, как выглядит адрес, заблокированный DPI,
+    /// и он не снимается в течение срока действия соединения — поэтому адрес переносится на долгое
+    /// окно, и каждый клиент переходит прямо к уровням Cloudflare/upstream-proxy вместо того, чтобы
+    /// сначала платить `--ws-connect-timeout`.
     ///
-    /// Stepped over, not written off: a connection that finds every fallback
-    /// tier dead re-probes the address anyway, and the first direct connect
-    /// that succeeds clears the cooldown — so a window opened by a passing
-    /// glitch cannot strand anyone.  When the window ends, a background probe
-    /// re-tests the address before any client is sent back to it: an answer
-    /// clears the cooldown, another timeout starts a new window.  The skipping needs a fallback tier to be
-    /// configured; the record itself is always kept, since the pool reads it
-    /// to stop pre-connecting into the same hole.  Matches upstream
-    /// tg-ws-proxy's `IP_FAIL_COOLDOWN`.
+    /// Перешагивается, а не списывается: соединение, обнаруживающее, что все резервные уровни
+    /// отключены, все равно повторно проверяет адрес, а первое успешное прямое соединение очищает
+    /// время восстановления — поэтому окно, открытое мимолетным сбоем, не может никого застать
+    /// врасплох. Когда окно заканчивается, фоновый зонд повторно проверяет адрес, прежде чем к нему
+    /// будет отправлен обратно какой-либо клиент: ответ очищает время восстановления, следующий
+    /// тайм-аут запускает новое окно. Для пропуска необходимо настроить резервный уровень; сама
+    /// запись всегда сохраняется, так как пул ее читает, чтобы прекратить предварительное
+    /// подключение к той же дырке. Соответствует `IP_FAIL_COOLDOWN` восходящего сервера
+    /// tg-ws-proxy.
     #[arg(
         long = "ip-fail-cooldown",
         default_value = "3600",
@@ -521,7 +550,7 @@ pub struct Config {
     )]
     pub ip_fail_cooldown: u64,
 
-    /// Client MTProto handshake read timeout in seconds.
+    /// Тайм-аут чтения рукопожатия клиента MTProto в секундах.
     #[arg(
         long = "handshake-timeout",
         default_value = "10",
@@ -529,7 +558,7 @@ pub struct Config {
     )]
     pub handshake_timeout: u64,
 
-    /// Seconds without traffic in either direction before closing a client session (0 disables).
+    /// Секунды без трафика в любом направлении перед закрытием клиентского сеанса (0 — отключает).
     #[arg(
         long = "client-idle-timeout",
         default_value = "900",
@@ -537,7 +566,7 @@ pub struct Config {
     )]
     pub client_idle_timeout: u64,
 
-    /// TCP fallback connect timeout in seconds.
+    /// TCP тайм-аут резервного подключения в секундах.
     #[arg(
         long = "tcp-fallback-timeout",
         default_value = "10",
@@ -545,7 +574,7 @@ pub struct Config {
     )]
     pub tcp_fallback_timeout: u64,
 
-    /// Connect timeout in seconds for upstream MTProto proxies.
+    /// Таймаут подключения в секундах для вышестоящих прокси MTProto.
     #[arg(
         long = "upstream-connect-timeout",
         default_value = "5",
@@ -553,7 +582,7 @@ pub struct Config {
     )]
     pub upstream_connect_timeout: u64,
 
-    /// Seconds to back off from an upstream MTProto proxy after a failure.
+    /// Секунды на отключение от восходящего прокси-сервера MTProto после сбоя.
     #[arg(
         long = "upstream-fail-cooldown",
         default_value = "60",
@@ -561,7 +590,7 @@ pub struct Config {
     )]
     pub upstream_fail_cooldown: u64,
 
-    /// Connect timeout in seconds for the Cloudflare proxy path.
+    /// Таймаут подключения в секундах для пути к прокси-серверу Cloudflare.
     #[arg(
         long = "cf-connect-timeout",
         default_value = "10",
@@ -569,7 +598,7 @@ pub struct Config {
     )]
     pub cf_connect_timeout: u64,
 
-    /// Seconds to back off from the Cloudflare proxy path after a failure.
+    /// Несколько секунд, чтобы отказаться от пути к прокси-серверу Cloudflare после сбоя.
     #[arg(
         long = "cf-fail-cooldown",
         default_value = "60",
@@ -577,36 +606,35 @@ pub struct Config {
     )]
     pub cf_fail_cooldown: u64,
 
-    /// Domain to always present as the TLS SNI for direct WebSocket
-    /// connections to a DC IP. The real DC IP and `Host` are still used —
-    /// only the SNI is swapped for this unrelated, presumably-unblocked
-    /// domain, e.g. `sprinthost.ru` (the value upstream tg-ws-proxy uses).
+    /// Домен всегда будет представляться как TLS SNI для прямых подключений WebSocket к IP-адресу
+    /// DC. Настоящий IP-адрес DC и `Host` по-прежнему используются — только SNI заменяется на этот
+    /// несвязанный, предположительно разблокированный домен, например `sprinthost.ru` (значение,
+    /// которое использует восходящий tg-ws-proxy).
     ///
-    /// When set, fronting is unconditional: the very first ClientHello
-    /// already carries the fronted SNI. A reactive, "front only after the
-    /// direct SNI times out" switch leaks the real `telegram.org` SNI first,
-    /// which networks that RST it on sight never let through (#111).
+    /// Если установлено, фронтирование является безусловным: самый первый ClientHello уже содержит
+    /// фронтированный SNI. Реактивный переключатель «передний только после тайм-аута прямого SNI»
+    /// сначала пропускает настоящий `telegram.org` SNI, сети, которые RST он видит, никогда не
+    /// пропускают (# 111).
     ///
-    /// **Only takes effect when `--dc-ip` is configured for that DC** — by
-    /// design, matching upstream tg-ws-proxy exactly: fronting only ever
-    /// applies to a direct connection to Telegram's real DC IP, never to the
-    /// CF proxy/Worker/upstream-proxy paths. If you rely solely on
-    /// `--cf-domain`/`--default-domains` (no `--dc-ip`), this flag has no
-    /// effect.
+    /// **Вступает в силу только тогда, когда `--dc-ip` настроен для этого DC** — по замыслу, точное
+    /// соответствие восходящему tg-ws-proxy: фронтинг применяется только к прямому соединению с
+    /// реальным IP-адресом DC Telegram, но никогда к путям CF proxy/Worker/upstream-proxy. Если вы
+    /// полагаетесь исключительно на `--cf-domain`/`--default-domains` (без `--dc-ip`), этот флаг не
+    /// имеет никакого эффекта.
     ///
-    /// Disabled unless set. TLS certificate verification is unconditionally
-    /// skipped on fronted connections: the real Telegram certificate can
-    /// never match a fronted SNI, so hostname verification would always fail
-    /// — this is inherent to the technique, not a bug.
+    /// Отключено, если не установлено. Проверка сертификата TLS безоговорочно пропускается на
+    /// фронтальных соединениях: настоящий сертификат Telegram никогда не может совпадать с
+    /// фронтальным сертификатом SNI, поэтому проверка имени хоста всегда будет неудачной — это
+    /// присуще методу, а не ошибке.
     #[arg(long = "fronting-domain", env = "TG_FRONTING_DOMAIN")]
     pub fronting_domain: Option<String>,
 
-    /// Legacy: the sticky window that kept fronting active after a success.
+    /// Наследие: липкое окно, которое продолжало оставаться активным после успеха.
     ///
-    /// Fronting is now unconditional while `--fronting-domain` is set, so
-    /// there is no window to size. Kept parseable — and hidden — only for
-    /// already-deployed configs (LuCI UCI options, systemd units with
-    /// `TG_FRONTING_COOLDOWN`); the value is ignored.
+    /// Фронтирование теперь является безусловным, пока установлен `--fronting-domain`, поэтому нет
+    /// окна для изменения размера. Сохраняется доступным для анализа — и скрытым — только для уже
+    /// развернутых конфигураций (опции LuCI UCI, системные модули с `TG_FRONTING_COOLDOWN`);
+    /// значение игнорируется.
     #[arg(
         long = "fronting-cooldown",
         default_value = "1800",
@@ -615,12 +643,12 @@ pub struct Config {
     )]
     pub fronting_cooldown: u64,
 
-    /// Legacy: the cooldown after a failed fronting attempt.
+    /// Наследие: время восстановления после неудачной попытки фронтального удара.
     ///
-    /// Fronting is now unconditional while `--fronting-domain` is set, so a
-    /// failed fronted connect is just a failed direct-WS attempt like any
-    /// other. Kept parseable — and hidden — only for already-deployed
-    /// configs; the value is ignored.
+    /// Фронтирование теперь является безусловным, пока установлен `--fronting-domain`, поэтому
+    /// неудачное фронтальное соединение — это просто неудачная попытка прямого WS, как и любая
+    /// другая. Сохраняется доступным для анализа и скрытым только для уже развернутых конфигураций;
+    /// значение игнорируется.
     #[arg(
         long = "fronting-fail-cooldown",
         default_value = "60",
@@ -629,95 +657,103 @@ pub struct Config {
     )]
     pub fronting_fail_cooldown: u64,
 
-    /// Maximum age of a pooled WebSocket connection in seconds.
-    /// Connections older than this are discarded and re-established.
+    /// Максимальный возраст пулового соединения WebSocket в секундах. Соединения старше этого
+    /// времени отбрасываются и устанавливаются заново.
     #[arg(long = "pool-max-age", default_value = "55", env = "TG_POOL_MAX_AGE")]
     pub pool_max_age: u64,
 
-    /// Test configured Cloudflare proxy domains and upstream MTProto proxies
-    /// for suitability, then exit.
+    /// Обновляйте сегменты теплого пула по таймеру, сразу после того, как их соединения достигают
+    /// `--pool-max-age`, чтобы первый клиент после периода простоя все еще находил готовое
+    /// соединение.
     ///
-    /// For each CF domain, a WebSocket connection is attempted through
-    /// `kws2.{domain}` (DC 2, non-media); the result is printed as OK/FAIL
-    /// with the round-trip latency.
+    /// По умолчанию отключено, поскольку добавляется фоновый трафик: каждый теплый сегмент
+    /// `--pool-size` открывает новый WebSockets примерно один раз для каждого `--pool-max-age`,
+    /// даже если никто не использует прокси. Без него пул по-прежнему заполняется при запуске и
+    /// повторно заполняется после того, как клиент устанавливает соединение. Не имеет никакого
+    /// эффекта с `--pool-size 0`.
+    #[arg(long = "pool-auto-renew", env = "TG_POOL_AUTO_RENEW")]
+    pub pool_auto_renew: bool,
+
+    /// Проверьте настроенные прокси-домены Cloudflare и восходящие прокси-серверы MTProto на
+    /// пригодность, а затем выйдите.
     ///
-    /// For each MTProto proxy, a TCP connection is made and the MTProto
-    /// obfuscation handshake is sent.  FakeTLS (0xee) proxies are also asked
-    /// to complete their TLS handshake so the check verifies end-to-end
-    /// protocol negotiation.
+    /// Для каждого домена CF предпринимается попытка подключения WebSocket через `kws2.{domain}`
+    /// (DC 2, без носителя); результат печатается как OK/FAIL с задержкой туда и обратно.
     ///
-    /// Exits with status code 0 when all configured items pass, 1 otherwise.
+    /// Для каждого прокси-сервера MTProto устанавливается соединение TCP и отправляется
+    /// подтверждение обфускации MTProto. Прокси-серверам FakeTLS (0xee) также предлагается
+    /// завершить рукопожатие TLS, чтобы проверка подтвердила сквозное согласование протокола.
+    ///
+    /// Выход с кодом состояния 0, если все настроенные элементы пройдены, в противном случае — 1.
     #[arg(long = "check", env = "TG_CHECK")]
     pub check: bool,
 
-    /// Also probe this proxy's own listener, end-to-end.
+    /// Также проверьте собственный прослушиватель этого прокси, от начала до конца.
     ///
-    /// The process binds and serves as usual, then probes the socket it just
-    /// bound with a client-side obfuscated handshake and a real `req_pq_multi`,
-    /// and requires the reply to decrypt to Telegram's `resPQ`.  This is the
-    /// only probe that covers the whole chain — the inbound handshake, the
-    /// upstream tier the routing picks and the DC itself — and because the
-    /// probe talks to this process's own socket, the secret, address and
-    /// inbound mode match the running config by construction.
+    /// Процесс связывается и работает как обычно, затем проверяет сокет, который он только что
+    /// связал, с помощью запутанного рукопожатия на стороне клиента и настоящего `req_pq_multi`, и
+    /// требует расшифровки ответа в `resPQ` Telegram. Это единственный зонд, который охватывает всю
+    /// цепочку — входящее рукопожатие, восходящий уровень, выбор маршрутизации и сам контроллер
+    /// домена — и поскольку зонд обращается к собственному сокету этого процесса, секрет, адрес и
+    /// входящий режим по своей конструкции соответствуют работающей конфигурации.
     ///
-    /// Implies `--check`, and stops the process with the check's exit code.
-    /// What it covers is the listener and the routing, not the `tg://` link:
-    /// the probe reaches the bound socket over loopback, so a wrong `--link-ip`
-    /// or a blocked LAN port still passes.
+    /// Подразумевает `--check` и останавливает процесс с помощью кода завершения проверки. Он
+    /// охватывает прослушиватель и маршрутизацию, а не ссылку `tg://`: зонд достигает связанного
+    /// сокета через петлю, поэтому неправильный порт `--link-ip` или заблокированный порт LAN все
+    /// равно проходит.
     ///
-    /// A listener configured with `--listen-faketls-domain` is reported as
-    /// skipped rather than failed: its first byte is a TLS record, so the plain
-    /// probe cannot speak to it.  A run whose only probe was skipped exits
-    /// non-zero, because nothing was verified.
+    /// Прослушиватель, настроенный с помощью `--listen-faketls-domain`, сообщается как пропущенный,
+    /// а не неисправный: его первый байт представляет собой запись TLS, поэтому простой зонд не
+    /// может с ним связаться. Выполнение, единственная проверка которого была пропущена,
+    /// завершается ненулевым результатом, поскольку ничего не было проверено.
     #[arg(long = "check-listener", env = "TG_CHECK_LISTENER")]
     pub check_listener: bool,
 
-    /// Print every enabled listener's connection links and exit, binding
-    /// nothing: one `inbound<TAB>label<TAB>url` line each, for a UI such as
-    /// LuCI to offer them for copying.
+    /// Распечатайте ссылки подключения каждого включенного прослушивателя и выйдите, ничего не
+    /// привязывая: по одной строке `inbound<TAB>label<TAB>url` каждая, чтобы пользовательский
+    /// интерфейс, такой как LuCI, предлагал их для копирования.
     #[arg(long = "print-links", env = "TG_PRINT_LINKS")]
     pub print_links: bool,
 
-    /// Use the default Cloudflare-proxy domain list from the upstream repository.
+    /// Используйте список доменов прокси-сервера Cloudflare по умолчанию из вышестоящего
+    /// репозитория.
     ///
-    /// When set, the proxy fetches an obfuscated list of working CF proxy
-    /// domains from GitHub at startup, deobfuscates them, and uses them as
-    /// `--cf-domain` entries.  This lets users get started without having to
-    /// configure their own Cloudflare DNS zone.
+    /// Если этот параметр установлен, прокси-сервер при запуске извлекает запутанный список рабочих
+    /// прокси-доменов CF из GitHub, деобфускирует их и использует как записи `--cf-domain`. Это
+    /// позволяет пользователям начать работу без необходимости настраивать собственную зону
+    /// Облачная вспышка DNS.
     ///
-    /// The fetched domains are appended after any domains supplied with
-    /// `--cf-domain`.  If the fetch fails the proxy serves from a small
-    /// built-in list and re-fetches in the background for about an hour.
+    /// Извлеченные домены добавляются после любых доменов, поставляемых с `--cf-domain`. Если
+    /// выборка не удалась, прокси-сервер обслуживает небольшой встроенный список и выполняет
+    /// повторную выборку в фоновом режиме в течение часа.
     ///
-    /// Source:
-    ///   https://github.com/Flowseal/tg-ws-proxy/blob/main/.github/cfproxy-domains.txt
+    /// Источник: https://github.com/Flowseal/tg-ws-proxy/blob/main/.github/cfproxy-domains.txt
     #[arg(long = "default-domains", env = "TG_DEFAULT_DOMAINS")]
     pub default_domains: bool,
 
-    /// Outbound proxy used for all outgoing connections.
+    /// Исходящий прокси-сервер, используемый для всех исходящих соединений.
     ///
-    /// Supports `http://user:pass@host:port` CONNECT proxies and
-    /// `socks5://` / `socks5h://` proxies.  Standard proxy environment
-    /// variables are also honored when this option is omitted:
-    /// `HTTPS_PROXY`, `ALL_PROXY`, then `HTTP_PROXY` (including lowercase
-    /// variants).
+    /// Поддерживает прокси `http://user:pass@host:port` CONNECT и прокси `socks5://`/`socks5h://`.
+    /// Если этот параметр опущен, также учитываются стандартные переменные среды прокси:
+    /// `HTTPS_PROXY`, `ALL_PROXY`, затем `HTTP_PROXY` (включая варианты в нижнем регистре).
     #[arg(long = "outbound-proxy", value_name = "URL", env = "TG_OUTBOUND_PROXY")]
     pub outbound_proxy: Option<String>,
 
-    /// Disable automatic outbound proxy discovery from standard environment
-    /// variables. Also useful with `TG_OUTBOUND_PROXY=direct`.
+    /// Отключите автоматическое обнаружение исходящего прокси-сервера из стандартных переменных
+    /// среды. Также полезно с `TG_OUTBOUND_PROXY=direct`.
     #[arg(long = "no-outbound-proxy", env = "TG_NO_OUTBOUND_PROXY")]
     pub no_outbound_proxy: bool,
 
-    /// Comma-separated hosts that should bypass the outbound proxy.
+    /// Хосты, разделенные запятыми, которые должны обходить исходящий прокси-сервер.
     ///
-    /// Supports standard NO_PROXY host/domain entries, optional ports, CIDR,
-    /// bracketed IPv6 and `*`.  Bare domain entries may also match subdomains.
-    /// Standard `NO_PROXY` / `no_proxy` variables are honored when omitted.
+    /// Поддерживает стандартные записи хоста/домена NO_PROXY, дополнительные порты, CIDR, IPv6 в
+    /// квадратных скобках и `*`. Пустые записи домена также могут соответствовать субдоменам.
+    /// Стандартные переменные `NO_PROXY`/`no_proxy` учитываются, если они опущены.
     #[arg(long = "no-proxy", value_name = "LIST", env = "TG_NO_PROXY")]
     pub no_proxy: Option<String>,
 
-    /// Linux firewall mark for outbound TCP sockets, in decimal or 0x-prefixed hex.
+    /// Метка брандмауэра Linux для исходящих сокетов TCP в десятичном формате или шестнадцатеричном
+    /// формате с префиксом 0x.
     #[arg(long = "outbound-mark", value_name = "MARK", env = "TG_OUTBOUND_MARK", value_parser = parse_firewall_mark)]
     pub outbound_mark: Option<u32>,
 
@@ -728,12 +764,12 @@ pub struct Config {
     normalized_listen_faketls_domain: OnceLock<Option<String>>,
 }
 
-/// Split a shell-style argument line into tokens.
+/// Разделите строку аргумента в стиле оболочки на токены.
 ///
-/// Understands single and double quotes and backslash escapes outside single
-/// quotes.  Used by the Android embedder (and anything else that has a text
-/// field rather than a real argv) so the same flags the binary accepts can
-/// be typed as one string.
+/// Понимает одинарные и двойные кавычки, а также экранирование обратной косой черты вне одинарных
+/// кавычек. Используется разработчиком Android (и всем остальным, что имеет текстовое поле, а не
+/// реальный аргумент), поэтому те же флаги, которые принимает двоичный файл, можно ввести как одну
+/// строку.
 pub fn split_cli_args(line: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut cur = String::new();
@@ -812,7 +848,7 @@ impl Config {
             .or(self.transparent.then_some(self.port))
     }
 
-    /// Parse configuration from CLI arguments.
+    /// Разобрать конфигурацию по аргументам CLI.
     pub fn embedded_defaults() -> Self {
         use clap::{CommandFactory, FromArgMatches};
         let matches = Self::command()
@@ -825,11 +861,10 @@ impl Config {
         Self::parse().with_defaults()
     }
 
-    /// Parse a single command-line string the same way the binary parses argv.
+    /// Анализируйте одну строку командной строки так же, как двоичный анализирует argv.
     ///
-    /// A leading token that does not start with `-` is treated as the program
-    /// name (so `./tg-ws --port 9050` works).  Otherwise `tg-ws-proxy` is
-    /// prepended as argv0.
+    /// Ведущий токен, который не начинается с `-`, рассматривается как имя программы (поэтому
+    /// работает `./tg-ws --port 9050`). В противном случае `tg-ws-proxy` добавляется как argv0.
     pub fn try_from_cli_line(line: &str) -> Result<Self, String> {
         let tokens = split_cli_args(line.trim())?;
         let args = match tokens.first() {
@@ -845,30 +880,29 @@ impl Config {
             .map_err(|e| e.render().to_string())
     }
 
-    /// Fill in the values that can only be defaulted after parsing.
+    /// Заполните значения, которые можно использовать по умолчанию только после анализа.
     ///
-    /// Split out of [`Self::from_args`] so a `Config` built from an explicit
-    /// argument list — tests, or anything embedding the library — goes through
-    /// exactly the same normalization the binary does.
+    /// Выделение из [`Self::from_args`] таким образом, чтобы `Config`, построенный на основе явного
+    /// списка аргументов (тестов или чего-либо, встраивающего библиотеку), проходил точно такую
+    ///   же нормализацию, что и двоичный файл.
     pub fn with_defaults(mut self) -> Self {
-        // `--check-listener` promises "probe and exit", so it implies the check
-        // rather than being ignored when `--check` is absent — the flag is
-        // reachable from `config.conf` and container env, where a silent no-op
-        // is indistinguishable from a passing probe.
+        // `--check-listener` обещает «проверить и выйти», поэтому он подразумевает проверку, а не
+        // игнорирование, когда `--check` отсутствует — флаг доступен из `config.conf` и
+        // контейнерной среды, где молчание без операции неотличимо от проходящей проверки.
         if self.check_listener {
             self.check = true;
         }
 
-        // Normalize the Worker domains once, so the routing path can read them
-        // as a plain slice.  Entries that normalize to nothing (empty values,
-        // a bare scheme) are dropped rather than rejected — a stray comma in
-        // the list is not worth refusing to start over.
+        // Один раз нормализуйте рабочие домены, чтобы путь маршрутизации мог читать их как простой
+        // фрагмент. Записи, которые ни к чему не приводят (пустые значения, голая схема), скорее
+        // отбрасываются, чем отклоняются — случайная запятая в списке не стоит того, чтобы
+        // отказываться начинать заново.
         self.cf_worker_domains = std::mem::take(&mut self.cf_worker_domains)
             .iter()
             .filter_map(|domain| Self::normalize_cf_worker_domain(domain))
             .collect();
 
-        // Fill in a random secret if none was supplied.
+        // Введите случайный секрет, если он не был предоставлен.
         if self.secrets.is_empty() {
             let bytes: [u8; 16] = rand::random();
             self.secrets.push(hex::encode(bytes));
@@ -882,10 +916,10 @@ impl Config {
         self.normalized_secrets = OnceLock::from(normalized_secrets);
         self.normalized_listen_faketls_domain = OnceLock::from(normalized_listen_faketls_domain);
 
-        // If no --dc-ip was given, use the built-in defaults — unless a CF
-        // domain is configured or --default-domains was requested (in which
-        // case CF proxy becomes the primary path for all DCs without explicit
-        // IPs, and the default dc_ip list would be misleading).
+        // Если --dc-ip не   указан, используйте встроенные значения по умолчанию — если только не
+        // настроен домен CF или не был запрошен --default-domains (в этом случае прокси-сервер CF
+        // становится основным путем для всех контроллеров домена без явных IP-адресов, а список
+        // dc_ip по умолчанию будет вводить в заблуждение).
         if self.dc_ip.is_empty() && self.cf_domains.is_empty() && !self.default_domains {
             self.dc_ip = DEFAULT_DC_IP_TARGETS
                 .iter()
@@ -893,19 +927,19 @@ impl Config {
                 .collect();
         }
 
-        // Legacy --cf-priority, expanded here so the routing path only ever
-        // sees a pin.  Only the tiers actually configured make it into the
-        // expansion — the legacy flag was always a no-op for a missing tier,
-        // and pinning one would make startup refuse instead.  Each class keeps
-        // an explicit pin of its own; cf_priority never overrides one.
+        // Устаревший --cf-priority здесь расширен, поэтому путь маршрутизации всегда видит только
+        // вывод. В расширение попадают только действительно настроенные уровни — устаревший флаг
+        // всегда был неактивным для отсутствующего уровня, и его закрепление вместо этого приводило
+        // к отказу в запуске. Каждый класс имеет свой собственный явный PIN-код; cf_priority
+        // никогда не отменяет его.
         if self.cf_priority {
             let mut legacy = Vec::new();
             if !self.cf_worker_domains.is_empty() {
                 legacy.push(UpstreamTier::Cfworker);
             }
-            // --default-domains can still supply the list after its fetch, so
-            // the proxy tier is kept on that promise alone and skipped at
-            // runtime if the fetch comes back empty.
+            // --default-domains по-прежнему может предоставить список после его выборки, поэтому
+            // уровень прокси-сервера сохраняется только на этом обещании и пропускается во время
+            // выполнения, если выборка возвращается пустой.
             if !self.cf_domains.is_empty() || self.default_domains {
                 legacy.push(UpstreamTier::Cfproxy);
             }
@@ -926,12 +960,12 @@ impl Config {
         self
     }
 
-    /// Primary proxy secret (the first configured value).
+    /// Основной секрет прокси (первое настроенное значение).
     pub fn primary_secret(&self) -> &str {
         self.secrets.first().map(String::as_str).unwrap_or("")
     }
 
-    /// The proxy secret as raw bytes (decoded from hex).
+    /// Секрет прокси в виде необработанных байтов (декодированный из шестнадцатеричного кода).
     pub fn secret_bytes(&self) -> Vec<u8> {
         self.normalized_secrets()
             .first()
@@ -939,12 +973,12 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// All configured proxy secrets as raw bytes.
+    /// Все настроенные секреты прокси в виде необработанных байтов.
     pub fn secret_bytes_list(&self) -> Vec<Vec<u8>> {
         self.normalized_secrets().to_vec()
     }
 
-    /// All configured proxy secrets in the process-lifetime representation.
+    /// Все настроенные секреты прокси в представлении времени существования процесса.
     pub fn normalized_secrets(&self) -> &[Vec<u8>] {
         self.normalized_secrets
             .get_or_init(|| {
@@ -956,26 +990,26 @@ impl Config {
             .as_slice()
     }
 
-    /// Inbound FakeTLS domain, either from `--listen-faketls-domain` or from
-    /// an `ee<key><domainhex>` secret.
+    /// Входящий домен FakeTLS либо из `--listen-faketls-domain`, либо из секрета
+    /// `ee<key><domainhex>`.
     pub fn listen_faketls_domain(&self) -> Option<String> {
         self.normalized_listen_faketls_domain()
             .map(ToOwned::to_owned)
     }
 
-    /// Borrow the normalized inbound FakeTLS domain without allocating.
+    /// Заимствуйте нормализованный входящий домен FakeTLS без выделения.
     pub fn normalized_listen_faketls_domain(&self) -> Option<&str> {
         self.normalized_listen_faketls_domain
             .get_or_init(|| self.derive_listen_faketls_domain())
             .as_deref()
     }
 
-    /// Full secret value for the generated Telegram link.
+    /// Полное секретное значение для сгенерированной ссылки Telegram.
     pub fn link_secret(&self) -> String {
         self.link_secret_for(self.primary_secret())
     }
 
-    /// Full secret value for the generated Telegram link for any configured secret.
+    /// Полное значение секрета для сгенерированной ссылки Telegram для любого настроенного секрета.
     pub fn link_secret_for(&self, secret: &str) -> String {
         if let Some(domain) = self.listen_faketls_domain() {
             let key = decode_secret_key(secret);
@@ -999,18 +1033,18 @@ impl Config {
         std::str::from_utf8(hostname).ok().map(ToOwned::to_owned)
     }
 
-    /// Map of DC ID → target IP from `--dc-ip` flags.
+    /// Карта DC ID → целевой IP из флагов `--dc-ip`.
     pub fn dc_redirects(&self) -> HashMap<u32, String> {
         self.dc_ip.iter().cloned().collect()
     }
 
-    /// The user-pinned tier order for one traffic class, if any.
+    /// Закрепленный пользователем порядок уровней для одного класса трафика, если таковой имеется.
     ///
-    /// `None` means "use the default priority ladder". Media connections are
-    /// the ones whose handshake carries a negative DC index; everything else
-    /// counts as non-media. A media class without its own pin inherits the
-    /// non-media one — `--pinned-media-upstream` exists to override, not to
-    /// opt media out of an egress decision the operator already made.
+    /// `None` означает «использовать лестницу приоритетов по умолчанию». Медийные связи — это те,
+    /// чье рукопожатие имеет отрицательный индекс DC; все остальное считается немедийным.
+    /// Медиа-класс без собственного вывода наследует немедиа-класс — `--pinned-media-upstream`
+    /// существует для переопределения, а не для исключения носителя из выходного решения, которое
+    /// уже принял оператор.
     pub fn forced_upstreams(&self, is_media: bool) -> Option<&[UpstreamTier]> {
         if is_media && !self.pinned_media_upstreams.is_empty() {
             Some(&self.pinned_media_upstreams)
@@ -1031,15 +1065,15 @@ impl Config {
             && self.forced_upstreams(true).is_none()
     }
 
-    /// Refuse to start when a pinned tier has nothing configured behind it.
+    /// Отказаться от запуска, если на закрепленном уровне ничего не настроено.
     ///
-    /// A class pinned to an unconfigured tier would have every connection
-    /// dropped at runtime, which is indistinguishable from a broken proxy —
-    /// better to fail while the operator is still watching.  `ws` is exempt:
-    /// whether it is usable depends on the per-DC `--dc-ip` target, checked
-    /// per connection with a log line instead.  `cfproxy` is checked against
-    /// the domain list *after* `--default-domains` has been fetched, so this
-    /// belongs in the server startup path, not at parse time.
+    /// В классе, закрепленном на ненастроенном уровне, каждое соединение будет разорвано во время
+    /// выполнения, что неотличимо от сломанного прокси — лучше потерпеть неудачу, пока оператор все
+    /// еще наблюдает. `ws` не   подлежит исключению: возможность его использования зависит от цели
+    /// `--dc-ip` для каждого контроллера домена, которая вместо этого проверяется для каждого
+    /// соединения с помощью строки журнала. `cfproxy` проверяется по списку доменов *после*
+    /// извлечения `--default-domains`, поэтому он принадлежит пути запуска сервера, а не во время
+    /// анализа.
     pub fn validate_pinned_upstreams(&self) -> Result<(), String> {
         for (flag, tiers) in [
             ("--pinned-upstream", &self.pinned_upstreams),
@@ -1063,15 +1097,14 @@ impl Config {
         Ok(())
     }
 
-    /// The `--dc-ip` override for a single DC.
+    /// Переопределение `--dc-ip` для одного DC.
     ///
-    /// A scan of the (tiny) flag list rather than [`Self::dc_redirects`], so
-    /// the per-connection routing path doesn't build and drop a `HashMap` for
-    /// one lookup.
+    /// Сканирование (крошечного) списка флагов вместо [`Self::dc_redirects`], поэтому путь
+    /// маршрутизации для каждого соединения не создает и не удаляет `HashMap` за один поиск.
     ///
-    /// Scanned in reverse so a DC listed twice resolves to the last `--dc-ip`
-    /// given, matching what collecting into [`Self::dc_redirects`] does.
-    /// A remote Worker can use this address even without a local IPv6 route.
+    /// Сканируется в обратном порядке, поэтому DC, указанный дважды, разрешается до последнего
+    /// заданного `--dc-ip`, что соответствует тому, что делает сбор в [`Self::dc_redirects`].
+    /// Удаленный работник может использовать этот адрес даже без локального маршрута IPv6.
     pub fn dc_target_ip(&self, dc: u32) -> Option<&str> {
         self.dc_ip
             .iter()
@@ -1079,22 +1112,22 @@ impl Config {
             .find_map(|(id, ip)| (*id == dc).then_some(ip.as_str()))
     }
 
-    /// Cloudflare Worker domains, normalized for `Host` and TLS SNI use.
+    /// Домены Cloudflare Worker, нормализованные для использования `Host` и TLS SNI.
     ///
-    /// Normalization happens once in [`Self::with_defaults`] rather than here:
-    /// this is read on the routing path of every connection, and rebuilding the
-    /// list per call put an allocation per domain there.
+    /// Нормализация происходит один раз в [`Self::with_defaults`], а не здесь: она считывается на
+    /// пути маршрутизации каждого соединения, и перестроение списка для каждого вызова помещает
+    /// туда выделение для каждого домена.
     pub fn cf_worker_domains(&self) -> &[String] {
         &self.cf_worker_domains
     }
 
-    /// First normalized Cloudflare Worker domain.
-    /// Kept for compatibility with single-domain call sites.
+    /// Первый нормализованный домен Cloudflare Worker. Сохранено для совместимости с однодоменными
+    /// сайтами вызовов.
     pub fn cf_worker_domain(&self) -> Option<&str> {
         self.cf_worker_domains.first().map(String::as_str)
     }
 
-    /// Cloudflare Worker domain normalized for `Host` and TLS SNI use.
+    /// Домен Cloudflare Worker нормализован для использования `Host` и TLS SNI.
     fn normalize_cf_worker_domain(domain: &str) -> Option<String> {
         let domain = domain.trim();
         if domain.is_empty() {
@@ -1118,7 +1151,7 @@ impl Config {
         }
     }
 
-    /// Build the outbound connector from CLI/env settings.
+    /// Создайте исходящий соединитель из настроек CLI/env.
     pub fn outbound_connector(&self) -> Result<OutboundConnector, String> {
         OutboundConnector::from_config(
             self.outbound_proxy.as_deref(),
@@ -1128,14 +1161,14 @@ impl Config {
         .with_firewall_mark(self.outbound_mark)
     }
 
-    /// The address the TCP listener actually binds to.
+    /// Адрес, к которому фактически привязывается прослушиватель TCP.
     ///
-    /// Resolution order:
-    /// 1. `--host` if explicitly set — the user's choice is always respected.
-    /// 2. `0.0.0.0` (all interfaces) when no `--host` was given and a LAN IP
-    ///    can be auto-detected, so the address advertised by `link_host`
-    ///    below is actually reachable instead of only bindable on loopback.
-    /// 3. `127.0.0.1` as the final fallback (no LAN connectivity detected).
+    /// Порядок разрешения:
+    /// 1. `--host`, если задан явно — выбор пользователя всегда учитывается.
+    /// 2. `0.0.0.0` (все интерфейсы), когда `--host` не   указан и IP-адрес LAN
+    /// может быть обнаружен автоматически, поэтому адрес, объявленный `link_host` ниже,
+    /// действительно достижим, а не только привязывается по шлейфу.
+    /// 3. `127.0.0.1` как последний запасной вариант (соединение LAN не   обнаружено).
     pub fn bind_host(&self) -> String {
         if let Some(ref host) = self.host {
             return host.clone();
@@ -1148,14 +1181,14 @@ impl Config {
         }
     }
 
-    /// The hostname/IP to advertise in the generated `tg://proxy` link.
+    /// Имя хоста/IP-адрес для рекламы в сгенерированной ссылке `tg://proxy`.
     ///
-    /// Resolution order:
-    /// 1. `--link-ip` if explicitly set.
-    /// 2. Auto-detected first non-loopback IPv4 address when the bind
-    ///    address (see `bind_host`) is a wildcard (`0.0.0.0`) or loopback
-    ///    (`127.0.0.1` / `::1`).
-    /// 3. The bind address verbatim as the final fallback.
+    /// Порядок разрешения:
+    /// 1. `--link-ip`, если задано явно.
+    /// 2. Автоматически определяется первый IPv4-адрес без обратной связи при привязке
+    /// адрес (см. `bind_host`) является подстановочным знаком (`0.0.0.0`) или шлейфом
+    /// (`127.0.0.1`/`::1`).
+    /// 3. Дословный адрес привязки в качестве окончательного резервного варианта.
     pub fn link_host(&self) -> String {
         if let Some(ref ip) = self.link_ip {
             return ip.clone();
@@ -1163,9 +1196,9 @@ impl Config {
 
         let bind_host = self.bind_host();
 
-        // Auto-detect when the bind address is not directly reachable by
-        // remote clients (wildcard or loopback).
-        // The CLI accepts both bare and bracketed IPv6 listener addresses.
+        // Автоматическое обнаружение, когда адрес привязки недоступен напрямую удаленным клиентам
+        // (подстановочный знак или петля). CLI принимает как простые, так и заключенные в скобки
+        // адреса прослушивателя IPv6.
         if matches!(bind_host.as_str(), "::" | "[::]") {
             return detect_lan_ip().unwrap_or_else(|| "::1".to_string());
         }
@@ -1177,41 +1210,41 @@ impl Config {
         bind_host
     }
 
-    /// Socket buffer size in bytes.
+    /// Размер буфера сокета в байтах.
     #[allow(dead_code)]
     pub fn buf_bytes(&self) -> usize {
         self.buf_kb * 1024
     }
 }
 
-/// Decode a hex secret and strip its optional `dd`/`ee` mode prefix, leaving
-/// the raw key used for MTProto key derivation.
+/// Декодируйте шестнадцатеричный секрет и удалите его необязательный префикс режима `dd`/`ee`,
+/// оставив необработанный ключ, используемый для получения ключа MTProto.
 fn decode_secret_key(secret: &str) -> Vec<u8> {
     let raw = hex::decode(secret).expect("secret must be valid hex");
 
     crypto::secret_key(&raw).to_vec()
 }
 
-// ─── LAN IP auto-detection ────────────────────────────────────────────────────
+// ─── LAN Автоопределение IP ──────────────────────────────────────────────────
 
-/// Return the first non-loopback, non-link-local IPv4 address found on the
-/// system's network interfaces.  Used to generate a usable `tg://` proxy link
-/// when the proxy is bound to a wildcard or loopback address.
+/// Возвращает первый адрес IPv4 без обратной связи и без локального соединения, найденный на
+/// сетевых интерфейсах системы. Используется для создания полезной прокси-ссылки `tg://`, когда
+/// прокси привязан к подстановочному знаку или адресу обратной связи.
 ///
-/// Works by opening a UDP socket and "connecting" it to a public IP (no
-/// packet is actually sent); the OS routing table then fills in the local
-/// source address.
+/// Работает путем открытия сокета UDP и «подключения» его к общедоступному IP-адресу (пакеты
+/// фактически не отправляются); таблица маршрутизации ОС затем заполняет адрес локального
+/// источника.
 fn detect_lan_ip() -> Option<String> {
-    // 8.8.8.8:80 is Google's public DNS. No packet is actually sent — we just
-    // need any well-known routable address so the kernel can select the right
-    // source interface for us via the routing table.
+    // 8.8.8.8:80 — это общедоступный DNS Google. На самом деле никакой пакет не отправляется — нам
+    // просто нужен любой известный маршрутизируемый адрес, чтобы ядро   могло выбрать для нас
+    // правильный исходный интерфейс через таблицу маршрутизации.
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
 
     let local_addr = socket.local_addr().ok()?;
     let ip = local_addr.ip();
 
-    // Only return a usable unicast IPv4 address.
+    // Возвращайте только пригодный для использования одноадресный IPv4-адрес.
     if let std::net::IpAddr::V4(v4) = ip
         && !v4.is_loopback()
         && !v4.is_link_local()

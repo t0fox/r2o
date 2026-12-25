@@ -30,11 +30,11 @@ use crate::ws_client::{
     connect_cf_ws_for_dc_with_outbound_opts,
 };
 
-/// TL `gzip_packed#3072cfa1`.
+/// Конструктор TL `gzip_packed#3072cfa1`.
 const GZIP_PACKED_CONSTRUCTOR: u32 = 0x3072_cfa1;
 /// Верхний предел распакованного `help.getConfig`, как C `TG_CONFIG_MAX_UNPACKED`.
 const CONFIG_MAX_UNPACKED: usize = 1024 * 1024;
-/// C `TG_CONFIG_MAX_GZIP_DEPTH`.
+/// Глубина распаковки как в C `TG_CONFIG_MAX_GZIP_DEPTH`.
 const CONFIG_MAX_GZIP_DEPTH: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -204,6 +204,7 @@ async fn fetch_from_cf_dc(
             fail_cooldown: runtime.cf_fail_cooldown(),
             transport: runtime.cf_transport(),
             ca_bundle: runtime.ca_bundle(),
+            tls_split: runtime.tls_split(),
         },
     )
     .await;
@@ -239,6 +240,7 @@ async fn fetch_from_worker(
             fail_cooldown: runtime.cf_fail_cooldown(),
             transport: runtime.cf_transport(),
             ca_bundle: runtime.ca_bundle(),
+            tls_split: runtime.tls_split(),
         },
     )
     .await;
@@ -299,7 +301,7 @@ async fn bridge_ws_byte_stream(stream: DuplexStream, ws: TgWsStream, framed: boo
         upload_sink
             .lock()
             .await
-            .send(Message::Binary(init.to_vec()))
+            .send(Message::Binary(init.to_vec().into()))
             .await
             .map_err(|error| format!("не удалось передать bootstrap по WSS: {error}"))?;
 
@@ -321,7 +323,7 @@ async fn bridge_ws_byte_stream(stream: DuplexStream, ws: TgWsStream, framed: boo
                 upload_sink
                     .lock()
                     .await
-                    .send(Message::Binary(frame))
+                    .send(Message::Binary(frame.into()))
                     .await
                     .map_err(|error| format!("ошибка передачи в TCP-туннель Worker: {error}"))?;
                 continue;
@@ -334,26 +336,25 @@ async fn bridge_ws_byte_stream(stream: DuplexStream, ws: TgWsStream, framed: boo
                 break;
             }
             decrypt.apply_keystream(&mut buffer[..length]);
-            let packets = splitter.split_and_encrypt(&mut buffer[..length], &mut encrypt);
-            if let Some(error) = splitter.error() {
-                return Err(format!("некорректный пакет help.getConfig: {error}"));
-            }
-            for packet in packets {
+            for packet in splitter.packets(&mut buffer[..length], &mut encrypt) {
                 upload_sink
                     .lock()
                     .await
-                    .send(Message::Binary(packet))
+                    .send(Message::Binary(packet.into()))
                     .await
                     .map_err(|error| {
                         format!("не удалось передать пакет help.getConfig по WSS: {error}")
                     })?;
+            }
+            if let Some(error) = splitter.error() {
+                return Err(format!("некорректный пакет help.getConfig: {error}"));
             }
         }
         for packet in splitter.flush() {
             upload_sink
                 .lock()
                 .await
-                .send(Message::Binary(packet))
+                .send(Message::Binary(packet.into()))
                 .await
                 .map_err(|error| format!("не удалось передать остаток пакета по WSS: {error}"))?;
         }
@@ -797,7 +798,7 @@ fn inflate_config_gzip(object: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     if cursor.position() != compressed.len() as u64 {
-        return Err("gzip_packed: поток не消费 все входные байты".to_string());
+        return Err("gzip_packed: поток не потребил все входные байты".to_string());
     }
     if expanded.is_empty() {
         return Err("gzip_packed пуст".to_string());

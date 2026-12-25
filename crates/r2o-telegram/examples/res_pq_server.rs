@@ -4,8 +4,8 @@
 //! res_pq_server PORT_FILE MODE COUNT
 //! ```
 //!
-//! MODE: valid | wrong-nonce | non-plain | pq-too-long |
-//!       empty-fingerprints | trailing | bad-msg-id
+//! MODE: действительно | неправильный случай | непростая | pq-слишком длинный | пустые отпечатки
+//! пальцев | скользящий | плохой-сообщение-идентификатор
 
 use std::io::Write as _;
 

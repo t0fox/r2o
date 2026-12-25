@@ -286,6 +286,7 @@ async fn connect_edge(
         buffers,
         permit,
         window,
+        runtime.tls_split(),
         TLS_CONFIG.clone(),
     )
     .await
@@ -300,6 +301,7 @@ async fn open(
     buffers: Option<Arc<MemoryBudget>>,
     permit: SemaphorePermit<'static>,
     window: (usize, Option<BudgetReservation>),
+    tls_split: crate::tls_split::TlsSplitMode,
     tls_config: Arc<rustls::ClientConfig>,
 ) -> Result<(MediaClient, Duration), MediaError> {
     let peer = tcp.peer_addr().map_err(|e| MediaError::new("tcp", e))?;
@@ -307,10 +309,13 @@ async fn open(
     let sni = rustls_pki_types::ServerName::try_from(zone.to_owned())
         .map_err(|error| MediaError::new("tls", error))?;
     let connector = tokio_rustls::TlsConnector::from(tls_config);
-    let tls = tokio::time::timeout_at(deadline, connector.connect(sni, tcp))
-        .await
-        .map_err(|_| MediaError::new("tls", "тайм-аут TLS для /api"))?
-        .map_err(|error| MediaError::new("tls", error))?;
+    let tls = tokio::time::timeout_at(
+        deadline,
+        connector.connect(sni, crate::tls_split::SplitTcpStream::new(tcp, tls_split)),
+    )
+    .await
+    .map_err(|_| MediaError::new("tls", "тайм-аут TLS для /api"))?
+    .map_err(|error| MediaError::new("tls", error))?;
     if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(MediaError::new("http", "сервер не согласовал ALPN h2"));
     }

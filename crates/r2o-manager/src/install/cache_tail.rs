@@ -1,5 +1,5 @@
-//! Temporarily borrow space from the manager's own, already verified download.
-//! Only a suffix is removed. An interrupted update leaves a resumable prefix.
+//! Временно занять место у собственной, уже проверенной загрузки менеджера. Удаляется только
+//! суффикс. Прерванное обновление оставляет возобновляемый префикс.
 use super::{File, OpenOptions, Path, Read, Seek, SeekFrom, Write, fs, io};
 
 pub(super) struct CacheTail {
@@ -53,8 +53,8 @@ impl CacheTail {
         bytes.resize(size as usize, 0);
         file.seek(SeekFrom::Start(prefix))?;
         file.read_exact(&mut bytes)?;
-        // Do not truncate before the entire suffix is in RAM. The caller
-        // hashes the joined stream again before publication.
+        // Не обрезайте, пока весь суффикс не окажется в RAM. Перед публикацией вызывающая сторона
+        // снова хэширует объединенный поток.
         file.set_len(prefix)?;
         Ok(Some(Self {
             file,

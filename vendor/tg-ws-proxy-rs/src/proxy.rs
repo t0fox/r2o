@@ -1,25 +1,24 @@
-//! Core proxy logic: routing, re-encryption bridge, TCP fallback.
+//! Основная логика прокси: маршрутизация, мост повторного шифрования, резервный вариант TCP.
 //!
-//! Flow for each inbound client connection:
+//! Поток для каждого входящего клиентского соединения:
 //!
 //! ```text
-//!  Telegram client
-//!       │  MTProto (port 1443) or SOCKS5
+//!  Клиент Telegram
+//!       │  MTProto (порт 1443) или SOCKS5
 //!       ▼
-//!  [inbound::serve]   ← the listener's handshake yields a Session:
-//!       │                DC, framing, client obfuscation
+//!  [inbound::serve]   ← рукопожатие слушателя даёт Session:
+//!       │                DC, кадрирование, обфускация клиента
 //!       ▼
-//!  [select_upstream]  ← the fallback ladder: pooled/direct WebSocket,
-//!       │                Cloudflare Worker, Cloudflare proxy (H2/WS), upstream
-//!       │                MTProto proxy, and finally raw TCP
+//!  [select_upstream]  ← резервная лестница: пул/прямой WebSocket,
+//!       │                Cloudflare Worker, Cloudflare proxy (H2/WS), вышестоящий
+//!       │                MTProto-прокси и, наконец, прямой TCP
 //!       ▼
-//!  [bridge_ws / bridge_relay / bridge_tcp]  ← bidirectional re-encryption
+//!  [bridge_ws / bridge_relay / cf_h2::bridge]  ← двунаправленное повторное шифрование
 //! ```
 //!
-//! Routing and bridging are deliberately separated: [`select_upstream`] owns
-//! the whole fallback ladder and hands back a connected upstream, so the
-//! client's own reader/writer halves only ever have to be moved into a single
-//! bridge call.
+//! Маршрутизация и мост намеренно разделены: [`select_upstream`] владеет всей резервной лестницей и
+//! возвращает подключенный восходящий поток, поэтому собственные половины чтения/записи клиента
+//! всегда должны быть перемещены только в один вызов моста.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -31,11 +30,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cipher::StreamCipher;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use tungstenite::Message;
 
@@ -44,15 +42,16 @@ use crate::crypto::{
     AesCtr256, ProtoTag, build_raw_ciphers, generate_client_handshake, generate_relay_init,
 };
 use crate::faketls::{
-    TLS_MAX_RECORD_PAYLOAD, TLS_READ_HEADROOM, build_faketls_client_hello,
-    drain_faketls_server_hello, read_tls_appdata, sign_faketls_client_hello, write_tls_appdata,
-    write_tls_client_init,
+    build_faketls_client_hello, drain_faketls_server_hello, read_tls_appdata,
+    sign_faketls_client_hello, write_tls_appdata, write_tls_client_init,
 };
 use crate::inbound::mtproto::MtProto;
-use crate::inbound::{self, CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter, Session};
+use crate::inbound::{
+    self, CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter, INITIAL_READ_BUF_SIZE, Session,
+};
 use crate::outbound::OutboundConnector;
 use crate::pool::{CfTarget, CfTier, WsPool};
-use crate::router::BridgeEnd;
+use crate::router::{BridgeEnd, RouteRequest, RouterUpstream, WorkerPort, WsObserver};
 use crate::runtime::{AbortOnDrop, Runtime};
 use crate::splitter::MsgSplitter;
 use crate::ws_client::{
@@ -63,22 +62,10 @@ use crate::ws_client::{
 type TcpReader = OwnedReadHalf;
 type TcpWriter = OwnedWriteHalf;
 
-/// Relay buffer size for reads from the *remote* side.
-///
-/// Deliberately small: it is allocated (and zeroed) per connection, so on the
-/// routers and embedded boxes this proxy targets it dominates the
-/// per-connection footprint.  16 KiB matches the cap the FakeTLS bridge has
-/// always run at — a full TLS record — and costs only extra `read` syscalls,
-/// since the per-byte work (AES-CTR, framing) is unchanged.
-///
-/// How many of these a connection holds depends on its path.  The default
-/// WebSocket bridge holds none: `bridge_ws` reads downloads as owned frames
-/// off the socket and only buffers the client direction.  `bridge_tcp` and the
-/// plain relay hold one per direction.  So 200 concurrent connections went
-/// from 12.5 MiB to 3.1 MiB on the WebSocket path, and from 25 MiB to 6.2 MiB
-/// on the TCP fallback.
+/// Максимальное чтение загрузки простого TCP. Загрузка и загрузка FakeTLS обеспечивают такой же
+/// дополнительный запас записи, как и входящее рукопожатие.
 const RELAY_BUF_SIZE: usize = 16 * 1024;
-/// A client direction's transport obfuscation; `None` for a plain transport.
+/// Транспортная обфускация клиентского направления; `None` для простой транспортировки.
 struct ClientCipher(Option<AesCtr256>);
 
 impl ClientCipher {
@@ -96,45 +83,50 @@ struct BridgeCiphers {
     tg_dec: AesCtr256,
 }
 
-// ─── Failure cooldowns ───────────────────────────────────────────────────────
+// ─── Кулдауны при неудачах ─────────────────────────────────────────────────────
 
-/// Per-DC cooldown for the direct WebSocket path, keyed by `(dc, is_media)`.
-/// Also carries the longer "all domains redirected" cooldown.
+/// Время восстановления каждого DC для прямого пути WebSocket, определяемого `(dc, is_media)`.
+/// Также имеет более длительное время восстановления «все домены перенаправлены».
 static WS_FAIL: CooldownMap<(u32, bool)> = CooldownMap::new();
-/// Per-target-IP cooldown, keyed by the `--dc-ip` address that timed out.
+/// Время восстановления для каждого IP-адреса, определяемое адресом `--dc-ip`, время ожидания
+/// которого истекло.
 ///
-/// Coarser than `WS_FAIL` on purpose.  `WS_FAIL` says "this DC's WebSocket is
-/// unhappy, probe it with a short timeout"; this one says "TCP to this address
-/// does not complete at all", which is what a DPI-blocked IP looks like and
-/// does not change for hours.  Every DC sharing that address then skips the
-/// direct path outright instead of each paying a connect timeout.
+/// Нарочно грубее, чем `WS_FAIL`. `WS_FAIL` говорит: «WebSocket этого контроллера домена недоволен,
+/// проверьте его с помощью короткого тайм-аута»; этот говорит: «TCP по этому адресу вообще не
+/// завершается», так выглядит IP-адрес, заблокированный DPI, и не меняется в течение нескольких
+/// часов. Каждый контроллер домена, использующий этот адрес, затем полностью пропускает прямой путь
+/// вместо того, чтобы платить тайм-аут подключения.
 static IP_FAIL: CooldownMap<String> = CooldownMap::new();
-/// Per-upstream cooldown for MTProto proxies, keyed by `host:port`.
+/// Время восстановления для прокси-серверов MTProto для каждого восходящего потока, ключевое
+/// значение которого составляет `host:port`.
 static UPSTREAM_FAIL: CooldownMap<String> = CooldownMap::new();
-/// Per-Worker cooldown for the Cloudflare Worker path.
+/// Время восстановления каждого рабочего для пути Cloudflare Worker.
 static CF_WORKER_FAIL: CooldownMap<String> = CooldownMap::new();
+
+pub(crate) fn direct_refill_allowed(target_ip: &str) -> bool {
+    !IP_FAIL.active(target_ip)
+}
 
 fn upstream_key(host: &str, port: u16) -> String {
     format!("{}:{}", host, port)
 }
 
-// ─── Cooled-address probe ────────────────────────────────────────────────────
+// ─── Зонд с охлаждаемым адресом ──────────────────────────────────────────────────
 
-/// `--dc-ip` addresses with an [`IpProbe`] waiting on them.
+/// Адреса `--dc-ip`, на которых ожидает [`IpProbe`].
 static IP_PROBES: StdMutex<BTreeSet<String>> = StdMutex::new(BTreeSet::new());
 
-/// Decides, off the client path, when a cooled `--dc-ip` address comes back.
+/// Решает, вне пути клиента, когда вернется охлажденный адрес `--dc-ip`.
 ///
-/// Without it the cooldown simply ran out, and the next client to arrive
-/// dialled the address on the full connect timeout.  On a box whose address
-/// stays dark, that was one client an hour, on the dot, sitting through ten
-/// seconds of silence that Telegram's own proxy check does not wait for
-/// (#148).  So the entry is held for as long as a probe needs, and only the
-/// probe ends it: an answer clears it, another timeout re-arms it.
+/// Без него время восстановления просто заканчивалось, и следующий пришедший клиент набирал адрес
+/// по полному таймауту соединения. На ящике, адрес которого остается темным, это был один клиент в
+/// час, ровно десять секунд молчания, которого не ждет собственная проверка прокси Telegram (#
+/// 148). Таким образом, вход удерживается столько, сколько нужно зонду, и только зонд его
+/// завершает: ответ очищает его, другой тайм-аут снова активирует его.
 ///
-/// A client's own direct connect still clears it as before — the "every
-/// fallback failed" re-probe and the no-fallback path both dial regardless —
-/// and a probe that finds its entry gone simply stops.
+/// Собственное прямое соединение клиента по-прежнему очищает его, как и раньше — повторная проверка
+/// «каждый неудачный возврат» и путь без резервного возврата оба набираются независимо — и зонд,
+/// который обнаруживает, что его запись пропала, просто останавливается.
 struct IpProbe {
     runtime: Arc<Runtime>,
     ip: String,
@@ -145,9 +137,10 @@ struct IpProbe {
     cooldown: Duration,
 }
 
-/// Releases an address from [`IP_PROBES`] however its probe ends, including
-/// the runtime dropping the task on shutdown — an embedder that restarts the
-/// proxy in the same process would otherwise never probe that address again.
+/// Освобождает адрес из [`IP_PROBES`], однако его проверка завершается, в том числе среда
+/// выполнения удаляет задачу при завершении работы — в противном случае специалист по внедрению,
+/// который перезапускает прокси-сервер в том же процессе, никогда больше не будет проверять этот
+/// адрес.
 struct IpProbeGuard(String);
 
 impl Drop for IpProbeGuard {
@@ -157,16 +150,16 @@ impl Drop for IpProbeGuard {
 }
 
 impl IpProbe {
-    /// How long past the cooldown the entry is held: enough for one probe to
-    /// finish, so a client arriving mid-probe still steps over the address.
+    /// Как долго по истечении времени восстановления сохраняется запись: достаточно для завершения
+    /// одной проверки, поэтому клиент, прибывающий в середине проверки, все равно перешагивает
+    /// адрес.
     fn grace(&self) -> Duration {
         self.connect_timeout * 2
     }
 
-    /// Start or extend the cooldown, and make sure a probe waits at its end.
+    /// Запустите или продлите время восстановления и убедитесь, что зонд ждет его окончания.
     fn arm(self) {
-        // `--ip-fail-cooldown 0` turns the skipping off; there is no window
-        // for a probe to close.
+        // `--ip-fail-cooldown 0` отключает пропуск; нет окна для закрытия зонда.
         if self.cooldown.is_zero() {
             return;
         }
@@ -204,8 +197,8 @@ impl IpProbe {
                 ),
             )
             .await;
-            // Same verdict `direct_ws` reaches: only a connect that ran out
-            // the clock says the address is still dark.
+            // Тот же вердикт приходит `direct_ws`: только соединение, у которого истекло время,
+            // говорит, что адрес все еще темный.
             let still_dark = attempt.map_or(true, |a| a.ws.is_none() && a.connect_timed_out);
 
             if !IP_FAIL.active(&self.ip) {
@@ -232,11 +225,11 @@ impl IpProbe {
     }
 }
 
-// ─── Cloudflare domain balancing ─────────────────────────────────────────────
+// ─── Балансировка домена Cloudflare ───────────────────────────────────────────
 
-/// Round-robin counter for CF domain balancing (`--cf-balance`).
+/// Круговой счетчик балансировки доменов CF (`--cf-balance`).
 static CF_BALANCE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-/// Round-robin counter for CF Worker domain balancing (`--cf-balance`).
+/// Круговой счетчик для балансировки домена CF Worker (`--cf-balance`).
 static CF_WORKER_BALANCE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn balance_offset(domains: &[String], enabled: bool, counter: &AtomicUsize) -> usize {
@@ -252,10 +245,10 @@ fn domain_order(domains: &[String], first: usize) -> impl Iterator<Item = &str> 
     (0..domains.len()).map(move |offset| domains[(first + offset) % domains.len()].as_str())
 }
 
-// ─── Client handler ──────────────────────────────────────────────────────────
+// ─── Обработчик клиента ──────────────────────────────────────────────────────────
 
-/// Connect timeouts and failure cooldowns for one connection, resolved from
-/// the CLI/env configuration.
+/// Таймауты подключения и время восстановления сбоев для одного соединения, решенные в конфигурации
+/// CLI/env.
 struct Timeouts {
     ws_connect: Duration,
     ws_fail_probe: Duration,
@@ -286,12 +279,12 @@ impl Timeouts {
     }
 }
 
-/// Handle one MTProto-listener client end-to-end.
+/// Комплексная обработка одного клиента-прослушивателя MTProto.
 ///
-/// `config` is shared rather than owned: it is read-only for the whole life of
-/// the process, and cloning it per connection meant copying every secret and
-/// domain list — with `--default-domains` that is a few dozen `String`s on the
-/// accept path.
+/// `config` является общим, а не принадлежащим ему: он доступен только для чтения в течение всей
+/// жизни процесса, и клонирование его для каждого соединения означало копирование каждого
+/// секретного списка и списка доменов — в случае с `--default-domains` это несколько десятков
+/// `String` на пути приема.
 pub async fn handle_client(
     stream: TcpStream,
     peer: SocketAddr,
@@ -302,8 +295,8 @@ pub async fn handle_client(
     handle_client_with_runtime(stream, peer, config, pool, runtime).await;
 }
 
-/// Same as [`handle_client`], but uses the supplied runtime context for shared
-/// outbound routing and DC metadata.
+/// То же, что и [`handle_client`], но использует предоставленный контекст времени выполнения для
+/// общей исходящей маршрутизации и метаданных DC.
 pub async fn handle_client_with_runtime(
     stream: TcpStream,
     peer: SocketAddr,
@@ -314,7 +307,7 @@ pub async fn handle_client_with_runtime(
     inbound::serve(&MtProto, stream, peer, config, pool, runtime).await;
 }
 
-/// Route and bridge a client whose inbound handshake is done.
+/// Маршрутизация и соединение клиента, входящее рукопожатие которого выполнено.
 pub(crate) fn serve_session(
     label: SocketAddr,
     mut session: Session,
@@ -322,12 +315,11 @@ pub(crate) fn serve_session(
     pool: Arc<WsPool>,
     runtime: Arc<Runtime>,
 ) -> impl Future<Output = ()> + Send {
-    // The routing ladder contains every TLS/WS fallback handshake, while only
-    // one bridge branch survives for the session. Box the short-lived ladder,
-    // then box only the bridge actually selected; otherwise Rust's async state
-    // machine reserves space for their combined widest variants forever. Not
-    // an `async fn`: its arguments, the session's ciphers among them, would
-    // stay in the session's state machine after moving into the ladder.
+    // Лестница маршрутизации содержит каждое резервное подтверждение связи TLS/WS, в то время как в
+    // течение сеанса сохраняется только одна ветвь моста. Упакуйте недолговечную лестницу, а затем
+    // упакуйте только фактически выбранный мост; в противном случае асинхронный конечный автомат
+    // Rust навсегда резервирует место для их самых широких вариантов. Не `async fn`: его аргументы,
+    // в том числе шифры сеанса, останутся в конечном автомате сеанса после перехода в лестницу.
     let idle_timeout = Duration::from_secs(config.client_idle_timeout);
     let activity = (!idle_timeout.is_zero()).then(|| session.track_activity());
     let ladder = Box::pin(select_bridge(label, session, config, pool, runtime));
@@ -383,6 +375,7 @@ async fn select_bridge(
             ) {
                 return None;
             }
+            let observer = intercepted.tcp_observer.take();
             session
                 .reader
                 .replay(std::mem::take(&mut intercepted.header), 0);
@@ -393,7 +386,7 @@ async fn select_bridge(
                 session.writer,
                 runtime,
                 timeout,
-                intercepted.tcp_observer.take(),
+                observer,
             )));
         };
         if config.forced_upstreams(transport.dc_idx < 0).is_none()
@@ -437,17 +430,15 @@ async fn select_bridge(
         }
     }
 
-    let transport = session.transport.take()?;
+    let transport = session.transport.as_ref()?;
     let dc_id = u32::from(transport.dc_idx.unsigned_abs());
     let is_media = transport.dc_idx < 0;
     #[cfg(target_os = "linux")]
     let worker_port = intercepted
         .as_ref()
-        .map_or(crate::router::WorkerPort::Standard, |session| {
-            session.worker_port
-        });
+        .map_or(WorkerPort::Standard, |session| session.worker_port);
     #[cfg(not(target_os = "linux"))]
-    let worker_port = crate::router::WorkerPort::Standard;
+    let worker_port = WorkerPort::Standard;
     let managed_target = if let Some(router) = &config.router {
         #[cfg(target_os = "linux")]
         let intercepted_target = intercepted.as_ref().map(|session| session.destination);
@@ -460,6 +451,14 @@ async fn select_bridge(
     } else {
         None
     };
+    let router_request = managed_target.map(|(destination, intercepted_request)| RouteRequest {
+        peer: label,
+        destination,
+        dc: dc_id,
+        media: is_media,
+        intercepted: intercepted_request,
+        worker_port,
+    });
     debug!(
         "[{}] handshake ok: DC{}{} proto={:?}",
         label,
@@ -490,7 +489,7 @@ async fn select_bridge(
         .max(route.timeouts.cf_connect)
         .max(route.timeouts.upstream_connect);
     #[cfg(target_os = "linux")]
-    let header = intercepted.map(|session| session.header);
+    let header = intercepted.as_ref().map(|session| session.header.clone());
     #[cfg(target_os = "linux")]
     let buffered = header
         .as_ref()
@@ -498,18 +497,8 @@ async fn select_bridge(
     #[cfg(not(target_os = "linux"))]
     let buffered = false;
     let dial = async {
-        use crate::router::{RouteRequest, RouterUpstream};
-        if let (Some(router), Some((destination, intercepted))) = (&config.router, managed_target) {
-            let selected = router
-                .select_upstream(RouteRequest {
-                    peer: label,
-                    destination,
-                    dc: dc_id,
-                    media: is_media,
-                    intercepted,
-                    worker_port,
-                })
-                .await?;
+        if let (Some(router), Some(request)) = (&config.router, router_request) {
+            let selected = router.select_upstream(request).await?;
             return Some(match selected {
                 RouterUpstream::Ws {
                     stream,
@@ -526,7 +515,7 @@ async fn select_bridge(
                 },
                 RouterUpstream::Media(bridge) => Upstream::RouterMedia(bridge),
                 RouterUpstream::Tcp { observer } => Upstream::RouterTcp {
-                    destination,
+                    destination: request.destination,
                     observer,
                 },
             });
@@ -548,14 +537,17 @@ async fn select_bridge(
                 ws,
                 framing: WsFraming::Tunnel,
                 observer,
-            } if header_len == 64 => {
+            } if header_len == 64 && config.cf_worker_chunk_bytes == 0 => {
                 let relay_init = bytes[..64].try_into().expect("checked transport header");
                 if bytes.len() > header_len {
                     session.reader.replay(bytes, header_len);
                 }
                 observer.start(
                     transport.proto,
-                    transport.obfuscation.map(|(_, reply)| reply),
+                    transport
+                        .obfuscation
+                        .as_ref()
+                        .map(|(_, reply)| reply.clone()),
                 );
                 return Some(Box::pin(bridge_ws(
                     session.reader,
@@ -611,46 +603,194 @@ async fn select_bridge(
         upstream
     };
 
-    // Whatever the inbound, the Telegram side is keyed the same way; built
-    // after the ladder so these ciphers are not held across it.
-    let relay_init = generate_relay_init(transport.proto, transport.dc_idx);
-    let (tg_enc, tg_dec) = build_raw_ciphers(&relay_init);
-    let (clt_dec, clt_enc) = match transport.obfuscation {
+    // Стираем future'ы выбора маршрута и переносим в сессию только выбранный
+    // релей. У H2 нет обфусцированного upstream-транспорта, а MTProxy уже
+    // передал свои шифры во время рукопожатия.
+    let reader = session.reader;
+    let writer = session.writer;
+    let proto = transport.proto;
+    let dc_idx = transport.dc_idx;
+    let (mut clt_dec, mut clt_enc) = match session.transport.take()?.obfuscation {
         Some((dec, enc)) => (Some(dec), Some(enc)),
         None => (None, None),
     };
-    Some(bridge_selected(
-        session.reader,
-        session.writer,
-        upstream,
-        BridgeDispatch {
+    let (conn, kind, observer): (
+        UpstreamConnection,
+        &'static str,
+        Option<Arc<dyn crate::router::TcpObserver>>,
+    ) = match upstream {
+        Upstream::RouterWs {
+            ws,
+            framing,
+            observer,
+        } => {
+            if framing == WsFraming::Tunnel
+                && config.cf_worker_chunk_bytes > 0
+                && let (Some(router), Some(request)) = (config.router.clone(), router_request)
+                && clt_dec.is_some()
+                && clt_enc.is_some()
+            {
+                let (Some(clt_dec), Some(clt_enc)) = (clt_dec.take(), clt_enc.take()) else {
+                    unreachable!("checked client ciphers above");
+                };
+                return Some(Box::pin(bridge_reconnecting_tunnel(
+                    ReconnectingTunnelParams {
+                        label,
+                        reader,
+                        writer,
+                        router,
+                        request,
+                        clt_dec,
+                        clt_enc,
+                        proto,
+                        dc: dc_id,
+                        dc_idx,
+                        is_media,
+                        chunk_bytes: config.cf_worker_chunk_bytes,
+                        ws,
+                        observer,
+                    },
+                )));
+            }
+            let relay_init = generate_relay_init(proto, dc_idx);
+            let (tg_enc, tg_dec) = build_raw_ciphers(&relay_init);
+            return Some(Box::pin(bridge_ws(
+                reader,
+                writer,
+                WsBridgeParams {
+                    label,
+                    ws,
+                    framing,
+                    relay_init,
+                    ciphers: Some(BridgeCiphers {
+                        clt_dec: ClientCipher(clt_dec),
+                        clt_enc: ClientCipher(clt_enc),
+                        tg_enc,
+                        tg_dec,
+                    }),
+                    proto,
+                    dc: dc_id,
+                    is_media,
+                    observer: Some(observer),
+                },
+            )));
+        }
+        Upstream::RouterMedia(bridge) => {
+            return Some(
+                if let (Some(decrypt), Some(encrypt), Some(reader), Some(writer)) = (
+                    clt_dec,
+                    clt_enc,
+                    reader.into_proxy_reader(),
+                    writer.into_proxy_writer(),
+                ) {
+                    bridge.relay(crate::router::MediaClient {
+                        reader: Box::new(reader),
+                        writer: Box::new(writer),
+                        decrypt,
+                        encrypt,
+                        proto,
+                    })
+                } else {
+                    Box::pin(async {})
+                },
+            );
+        }
+        Upstream::H2(lane) => {
+            let bridge = crate::cf_h2::bridge(reader, writer, lane, proto, clt_dec, clt_enc);
+            return Some(Box::pin(bridge.map(move |result| {
+                info!(
+                    "[{}] DC{} media HTTP/2 session closed: {}",
+                    label,
+                    dc_id,
+                    result.err().as_deref().unwrap_or("finished")
+                );
+            })));
+        }
+        Upstream::Ws { ws, framing } => {
+            let relay_init = generate_relay_init(proto, dc_idx);
+            let (tg_enc, tg_dec) = build_raw_ciphers(&relay_init);
+            return Some(Box::pin(bridge_ws(
+                reader,
+                writer,
+                WsBridgeParams {
+                    label,
+                    ws,
+                    framing,
+                    relay_init,
+                    ciphers: Some(BridgeCiphers {
+                        clt_dec: ClientCipher(clt_dec),
+                        clt_enc: ClientCipher(clt_enc),
+                        tg_enc,
+                        tg_dec,
+                    }),
+                    proto,
+                    dc: dc_id,
+                    is_media,
+                    observer: None,
+                },
+            )));
+        }
+        Upstream::Mtproto(conn) => {
+            let kind = if conn.faketls {
+                "upstream FakeTLS"
+            } else {
+                "upstream"
+            };
+            (conn, kind, None)
+        }
+        Upstream::Tcp(dst) => {
+            let conn = connect_tcp_fallback(&reader, &dst, &route).await?;
+            (conn, "TCP", None)
+        }
+        Upstream::RouterTcp {
+            destination,
+            observer,
+        } => {
+            let Some(conn) =
+                connect_tcp_fallback(&reader, &destination.ip().to_string(), &route).await
+            else {
+                observer.failed(false);
+                return None;
+            };
+            observer.connected();
+            (conn, "TCP", Some(observer))
+        }
+        #[cfg(target_os = "linux")]
+        Upstream::TransparentTcp(_) => {
+            unreachable!("transparent TCP relays the original transport")
+        }
+    };
+    Some(Box::pin(bridge_relay(
+        reader,
+        writer,
+        RelayParams {
             label,
-            relay_init,
+            rem_reader: conn.reader,
+            rem_writer: conn.writer,
             ciphers: BridgeCiphers {
                 clt_dec: ClientCipher(clt_dec),
                 clt_enc: ClientCipher(clt_enc),
-                tg_enc,
-                tg_dec,
+                tg_enc: conn.enc,
+                tg_dec: conn.dec,
             },
-            proto: transport.proto,
+            faketls: conn.faketls,
+            kind,
             dc: dc_id,
             is_media,
-            tcp_connect_timeout: route.timeouts.tcp_fallback,
-            runtime: Arc::clone(&runtime),
+            observer,
         },
-    ))
+    )))
 }
 
-/// The upstream a connection was routed to, ready to be bridged.
-// Every other layer (the pool, `WsConnectResult`, the bridges) moves
-// `TgWsStream` unboxed; boxing it only here would add a heap allocation to the
-// connect path for one move per connection.
+/// Выбранный для соединения upstream, готовый к мосту.
+// Остальные слои (пул, `WsConnectResult`, мосты) передают `TgWsStream` без
+// обёртки; бокс только здесь добавил бы лишнюю аллокацию на пути подключения.
 #[allow(clippy::large_enum_variant)]
 enum Upstream {
     RouterWs {
         ws: TgWsStream,
         framing: WsFraming,
-        observer: Arc<dyn crate::router::WsObserver>,
+        observer: Arc<dyn WsObserver>,
     },
     RouterMedia(Box<dyn crate::router::MediaBridge>),
     RouterTcp {
@@ -658,219 +798,43 @@ enum Upstream {
         observer: Arc<dyn crate::router::TcpObserver>,
     },
     H2(Arc<crate::cf_h2::Lane>),
-    /// A WebSocket to Telegram — direct, via the Cloudflare proxy, or through
-    /// a Cloudflare Worker tunnel.  See [`WsFraming`] for why the two are not
-    /// interchangeable once bridged.
+    /// WebSocket в Telegram — напрямую, через прокси-сервер Cloudflare или через рабочий туннель
+    /// Cloudflare. См. [`WsFraming`] о том, почему они не являются взаимозаменяемыми после
+    /// соединения мостом.
     Ws {
         ws: TgWsStream,
         framing: WsFraming,
     },
-    /// An upstream MTProto proxy, plain or FakeTLS-wrapped.
+    /// Восходящий прокси-сервер MTProto, простой или завернутый в FakeTLS.
     Mtproto(UpstreamConnection),
-    /// Last resort: a direct TCP connection to this Telegram DC IP.
+    /// В крайнем случае: прямое соединение TCP с этим IP-адресом Telegram DC.
     Tcp(String),
     #[cfg(target_os = "linux")]
     TransparentTcp(SocketAddr),
 }
 
-struct BridgeDispatch {
-    label: SocketAddr,
-    relay_init: [u8; 64],
-    ciphers: BridgeCiphers,
-    proto: ProtoTag,
-    dc: u32,
-    is_media: bool,
-    tcp_connect_timeout: Duration,
-    runtime: Arc<Runtime>,
-}
-
-/// Erase the unselected bridge variants before the session-long await.
+/// Как поток байтов клиента должен быть разрезан на сообщения WebSocket.
 ///
-/// Returning one boxed trait object matters here: an `async` `match` reserves
-/// enough state for its widest branch even though a connection uses exactly
-/// one of them. This synchronous dispatch moves only the selected bridge into
-/// its allocation, then drops the `Upstream` enum immediately.
-fn bridge_selected(
-    reader: ClientReader,
-    writer: ClientWriter,
-    upstream: Upstream,
-    params: BridgeDispatch,
-) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    let BridgeDispatch {
-        label,
-        relay_init,
-        ciphers,
-        proto,
-        dc,
-        is_media,
-        tcp_connect_timeout,
-        runtime,
-    } = params;
-
-    match upstream {
-        Upstream::RouterWs {
-            ws,
-            framing,
-            observer,
-        } => Box::pin(bridge_ws(
-            reader,
-            writer,
-            WsBridgeParams {
-                label,
-                ws,
-                framing,
-                relay_init,
-                ciphers: Some(ciphers),
-                proto,
-                dc,
-                is_media,
-                observer: Some(observer),
-            },
-        )),
-        Upstream::RouterMedia(bridge) => {
-            if let (Some(decrypt), Some(encrypt), Some(reader), Some(writer)) = (
-                ciphers.clt_dec.0,
-                ciphers.clt_enc.0,
-                reader.into_proxy_reader(),
-                writer.into_proxy_writer(),
-            ) {
-                bridge.relay(crate::router::MediaClient {
-                    reader: Box::new(reader),
-                    writer: Box::new(writer),
-                    decrypt,
-                    encrypt,
-                    proto,
-                })
-            } else {
-                Box::pin(async {})
-            }
-        }
-        Upstream::RouterTcp {
-            destination,
-            observer,
-        } => Box::pin(async move {
-            let dst = destination.ip().to_string();
-            bridge_tcp(
-                reader,
-                writer,
-                TcpBridgeParams {
-                    label,
-                    dst: &dst,
-                    relay_init: &relay_init,
-                    ciphers,
-                    dc,
-                    is_media,
-                    connect_timeout: tcp_connect_timeout,
-                    runtime,
-                    observer: Some(observer),
-                },
-            )
-            .await;
-        }),
-        Upstream::H2(lane) => Box::pin(async move {
-            let result = crate::cf_h2::bridge(
-                reader,
-                writer,
-                lane,
-                proto,
-                ciphers.clt_dec.0,
-                ciphers.clt_enc.0,
-            )
-            .await;
-            info!(
-                "[{}] DC{} media HTTP/2 session closed: {}",
-                label,
-                dc,
-                result.err().as_deref().unwrap_or("finished")
-            );
-        }),
-        Upstream::Ws { ws, framing } => Box::pin(bridge_ws(
-            reader,
-            writer,
-            WsBridgeParams {
-                label,
-                ws,
-                framing,
-                relay_init,
-                ciphers: Some(ciphers),
-                proto,
-                dc,
-                is_media,
-                observer: None,
-            },
-        )),
-        Upstream::Mtproto(conn) => {
-            let BridgeCiphers {
-                clt_dec, clt_enc, ..
-            } = ciphers;
-
-            Box::pin(bridge_relay(
-                reader,
-                writer,
-                RelayParams {
-                    label,
-                    rem_reader: conn.reader,
-                    rem_writer: conn.writer,
-                    ciphers: BridgeCiphers {
-                        clt_dec,
-                        clt_enc,
-                        tg_enc: conn.enc,
-                        tg_dec: conn.dec,
-                    },
-                    faketls: conn.faketls,
-                    dc,
-                    is_media,
-                },
-            ))
-        }
-        Upstream::Tcp(dst) => Box::pin(async move {
-            bridge_tcp(
-                reader,
-                writer,
-                TcpBridgeParams {
-                    label,
-                    dst: &dst,
-                    relay_init: &relay_init,
-                    ciphers,
-                    dc,
-                    is_media,
-                    connect_timeout: tcp_connect_timeout,
-                    runtime,
-                    observer: None,
-                },
-            )
-            .await;
-        }),
-        #[cfg(target_os = "linux")]
-        Upstream::TransparentTcp(_) => {
-            unreachable!("transparent TCP relays the original transport")
-        }
-    }
-}
-
-/// How the client's byte stream has to be cut into WebSocket messages.
+/// Два восходящих типа хотят противоположных вещей, и ошибки проявляются только под нагрузкой:
 ///
-/// The two upstream kinds want opposite things, and getting it wrong only
-/// shows up under load:
-///
-/// * Telegram's own `/apiws` endpoint (direct or fronted by the Cloudflare
-///   proxy) treats every WebSocket message as exactly one MTProto packet, so
-///   the stream must go through [`MsgSplitter`].
-/// * A Cloudflare Worker is a raw TCP tunnel — it writes each message's
-///   payload straight into the socket, so boundaries carry no meaning there.
-///   Packet-aligning for it is not just pointless but harmful: Cloudflare
-///   caps a WebSocket message at 1 MiB, and a media upload produces MTProto
-///   packets well past that, which killed the connection mid-transfer
-///   (Flowseal/tg-ws-proxy#1161, fixed upstream in v1.9.1).
+/// * Собственная конечная точка Telegram `/apiws` (напрямую или под управлением Cloudflare).
+/// proxy) обрабатывает каждое сообщение WebSocket как один пакет MTProto, поэтому поток должен
+/// пройти через [`MsgSplitter`].
+/// * Cloudflare Worker — это необработанный туннель TCP — он записывает имя каждого сообщения.
+/// полезная нагрузка прямо в сокет, поэтому границы здесь не имеют значения. Выравнивание пакетов
+/// для него не просто бессмысленно, но и вредно: Cloudflare ограничивает сообщение WebSocket
+/// значением 1 MiB, а при загрузке мультимедиа создаются пакеты MTProto намного дальше этого, что
+/// приводит к разрыву соединения в середине передачи (Flowseal/tg-ws-proxy#1161, исправлено в
+/// восходящем направлении в v1.9.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WsFraming {
-    /// One WebSocket message per MTProto packet.
+    /// Одно сообщение WebSocket на пакет MTProto.
     Packets,
-    /// Opaque byte stream, chunked at whatever size reads off the client.
+    /// Непрозрачный поток байтов, разбитый на фрагменты любого размера, считываемого клиентом.
     Tunnel,
 }
 
-/// Everything the fallback ladder needs to route one client connection.
+/// Все, что нужно резервной лестнице для маршрутизации одного клиентского соединения.
 struct Route<'a> {
     label: SocketAddr,
     config: &'a Config,
@@ -879,7 +843,8 @@ struct Route<'a> {
     timeouts: Timeouts,
     dc: u32,
     is_media: bool,
-    /// Cached [`media_tag`] for this DC, used in every log line.
+    /// Кэшированный [`media_tag`] для этого контроллера домена, используемый в каждой строке
+    /// журнала.
     media: &'static str,
     dc_idx: i16,
     proto: ProtoTag,
@@ -887,26 +852,27 @@ struct Route<'a> {
     intercepted_tcp: Option<(SocketAddr, bool)>,
 }
 
-/// Walk the fallback ladder and return the upstream to bridge, or `None` when
-/// the connection cannot be routed at all.
+/// Пройдите по резервной лестнице и верните восходящий поток в мост или `None`, когда соединение
+/// вообще не может быть маршрутизировано.
 ///
-/// `target_ip` is the DC's `--dc-ip` override, if the user configured one.
-/// Without it the direct WebSocket path is skipped entirely and the Python
-/// reference's order is used (Worker, CF proxy, upstream proxies, then TCP).
+/// `target_ip` — это переопределение `--dc-ip` контроллера домена, если оно настроено
+/// пользователем. Без него прямой путь WebSocket полностью пропускается и используется порядок
+/// ссылок Python (Worker, CF proxy, восходящие прокси, затем TCP).
 async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<Upstream> {
-    // ── Pinned per-class ladder (--pinned-upstream / --pinned-media-upstream)
-    // Replaces the default priority order wholesale, including --cf-priority:
-    // the user asked for exactly these tiers in exactly this order.
+    // ── Закрепленная лестница для каждого класса (--pinned-upstream / --pinned-media-upstream)
+    // Заменяет оптовый порядок приоритетов по умолчанию, включая --cf-priority: пользователь
+    // запросил именно эти уровни именно в этом порядке.
     if let Some(tiers) = route.config.forced_upstreams(route.is_media) {
         return route.pinned_ladder(tiers, target_ip).await;
     }
 
     let Some(target_ip) = target_ip else {
-        // Every log line already carries the DC, so the reason only has to say
-        // what is missing.
+        // Каждая строка журнала уже содержит DC, поэтому причина должна указывать только на то,
+        // чего не хватает.
         let reason = "no reachable --dc-ip target";
         let fallback = route.runtime.fallback_ip(route.dc);
-        // A Worker can reach a custom DC even when this host has no IPv6 route.
+        // Worker может подключиться к пользовательскому DC, даже если у этого хоста нет маршрута
+        // IPv6.
         let Some(dst) = fallback.or_else(|| route.config.dc_target_ip(route.dc)) else {
             warn!(
                 "[{}] DC{}{} {} — no fallback IP available",
@@ -921,13 +887,13 @@ async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<U
             .or_else(|| fallback.and_then(|ip| route.tcp_fallback(ip, reason)));
     };
 
-    // ── An IP that just timed out is stepped over ────────────────────────
-    // A DPI-blocked DC IP does not come back within one connection's
-    // lifetime, so re-probing it per connection only adds the connect
-    // timeout to every single client — the delay that makes Telegram sit in
-    // "Connecting..." forever.  Only worth skipping when there is somewhere
-    // else to go; without a fallback the doomed attempt is still the only
-    // path we have.
+    // ── IP-адрес, у которого только что истекло время ожидания, перешагивается
+    // ──────────────────────── IP-адрес постоянного тока, заблокированный DPI, не возвращается в
+    // течение срока службы одного соединения, поэтому повторное тестирование его для каждого
+    // соединения только добавляет тайм-аут соединения для каждого отдельного клиента - задержка,
+    // из-за которой Telegram постоянно находится в состоянии «Соединение...». Пропускать стоит
+    // только тогда, когда есть куда пойти; без отступления обреченная попытка по-прежнему остается
+    // единственным доступным нам путем.
     let ip_cooling = IP_FAIL.active(target_ip) && route.has_fallback();
     if ip_cooling {
         let reason = "IP in cooldown";
@@ -936,11 +902,10 @@ async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<U
             route.label, route.dc, route.media, reason, target_ip
         );
 
-        // Stepped over, not written off: if every fallback is also gone the
-        // address gets its chance back rather than leaving the client on the
-        // raw-TCP path for the rest of the cooldown.  That is what makes the
-        // cooldown self-healing — a direct connect is the only thing that
-        // clears it, so something has to keep asking.
+        // Перешагивается, а не списывается: если все резервные варианты также исчезли, адрес
+        // получает шанс вернуться, а не оставлять клиента на пути raw-TCP до конца восстановления.
+        // Именно это делает время восстановления самовосстанавливающимся: единственное, что его
+        // очищает, — это прямое соединение, поэтому приходится что-то спрашивать.
         if let Some(upstream) = route.fallback_chain(target_ip, reason).await {
             return Some(upstream);
         }
@@ -951,17 +916,18 @@ async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<U
         );
     }
 
-    // ── Pool first, then a fresh WebSocket connect ───────────────────────
+    // ── Сначала пул, затем новое соединение WebSocket ───────────────────────
     if let Some(upstream) = route.direct_ws_tier(target_ip).await {
         return Some(upstream);
     }
 
-    // WS failed (and is now in cooldown) — walk the rest of the ladder.
+    // WS провалился (и сейчас находится в режиме восстановления) — пройдите оставшуюся часть
+    // лестницы.
     let reason = "WS failed";
     if ip_cooling {
-        // The re-probe above was the last thing left to try: every other tier
-        // already failed on the way in, and nothing since then can have
-        // revived them.
+        // Повторное исследование, описанное выше, было последним, что осталось сделать: все
+        // остальные уровни уже потерпели неудачу на пути, и с тех пор ничто не могло их
+        // восстановить.
         return route.tcp_last_resort(target_ip, reason);
     }
 
@@ -972,8 +938,8 @@ async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<U
 }
 
 impl Route<'_> {
-    /// The direct-WebSocket rung shared by both ladders: pool first, then a
-    /// fresh connect (fronted from the first attempt when configured).
+    /// Цепочка прямого WebSocket является общей для обеих цепочек: сначала пул, затем новое
+    /// соединение (при настройке начинается с первой попытки).
     async fn direct_ws_tier(&self, target_ip: &str) -> Option<Upstream> {
         let pooled = self
             .pool
@@ -982,7 +948,7 @@ impl Route<'_> {
                 self.is_media,
                 target_ip,
                 self.config.skip_tls_verify,
-                !IP_FAIL.active(target_ip),
+                direct_refill_allowed(target_ip),
             )
             .await;
         if let Some(ws) = pooled {
@@ -1002,41 +968,40 @@ impl Route<'_> {
         })
     }
 
-    /// Walk the user-pinned tier order (`--pinned-upstream` /
-    /// `--pinned-media-upstream`) instead of the default ladder.
+    /// Пройдите установленный пользователем порядок уровней (`--pinned-upstream` /
+    /// `--pinned-media-upstream`) вместо лестницы по умолчанию.
     ///
-    /// Each tier runs with the same pool, cooldown and fronting behavior it
-    /// has in the default ladder; the first tier that produces a connection
-    /// wins.  A tier that is not configured — or not reachable, like `ws` for
-    /// a DC without a `--dc-ip` target — is skipped with a debug line: a pin
-    /// plus `--dc-ip` for only some DCs is an ordinary setup, and a warning
-    /// per connection would only repeat what the banner's `Target DC IPs`
-    /// already says (#160).  When every listed tier
-    /// fails, the connection is dropped: pinning is opt-in, so tiers the user
-    /// left out are not quietly re-added as fallbacks.
+    /// Каждый уровень работает с тем же пулом, временем восстановления и поведением фронта, что и в
+    /// лестнице по умолчанию; побеждает первый уровень, создавший соединение. Уровень, который не
+    /// настроен (или недоступен, например, `ws` для контроллера домена без цели `--dc-ip`),
+    /// пропускается с помощью строки отладки: вывод плюс `--dc-ip` только для некоторых
+    /// контроллеров домена является обычной настройкой, и предупреждение для каждого соединения
+    /// будет только повторять то, что уже говорит `Target DC IPs` на баннере (#160). При сбое
+    /// каждого из перечисленных уровней соединение разрывается: закрепление является добровольным,
+    /// поэтому уровни, которые пользователь пропустил, не добавляются повторно в качестве
+    /// резервных.
     ///
-    /// A cooled `--dc-ip` address follows the default ladder's two-step rule
-    /// here as well: the `ws` rung steps over it while a later rung can still
-    /// connect, and comes back for it once every rung has failed — see the
-    /// ip-cooling block of `select_upstream`, which the default ladder uses.
+    /// Охлаждаемый адрес `--dc-ip` здесь также подчиняется двухступенчатому правилу лестницы по
+    /// умолчанию: ступень `ws` проходит через нее, пока более поздняя ступень все еще может
+    /// подключиться, и возвращается к нему, как только каждая ступень выходит из строя — см. блок
+    /// ip-охлаждения `select_upstream`, который использует цепочка по умолчанию.
     ///
-    /// The one departure from the default cooldown behavior is on the last
-    /// tier that can still connect: the Worker and upstream-MTProto rungs
-    /// dial through their cooldown there instead of skipping.  In the default
-    /// ladder a cooldown only buys a faster step to the next rung, and the
-    /// terminal TCP rung always attempts; a pin has no next rung, so
-    /// respecting the skip would turn one transient failure into a
-    /// cooldown-length outage with nothing left to clear it.
+    /// Единственное отклонение от поведения времени восстановления по умолчанию находится на
+    /// последнем уровне, который все еще может подключаться: ступени Worker и upstream-MTProto
+    /// набирают время восстановления там, а не пропускают. В лестнице по умолчанию перезарядка дает
+    /// только более быстрый переход к следующей ступени, а конечная ступень TCP всегда пытается; у
+    /// булавки нет следующей ступени, поэтому соблюдение пропуска превратит один временный сбой в
+    /// отключение на время восстановления, и для его устранения не останется ничего.
     async fn pinned_ladder(
         &self,
         tiers: &[UpstreamTier],
         target_ip: Option<&str>,
     ) -> Option<Upstream> {
-        // A pinned ladder *replaces* the default one, so it has to carry the
-        // same two rules about a cooled `--dc-ip` address that `select_upstream`
-        // applies: step over it (otherwise every cold-pool client waits out
-        // `--ws-connect-timeout`, twice — once per `kws` record), and come back
-        // for it when every other pinned rung has failed.
+        // Закрепленная лестница *заменяет* лестницу по умолчанию, поэтому она должна выполнять те
+        // же два правила в отношении охлаждаемого адреса `--dc-ip`, что и `select_upstream`:
+        // переступить через нее (в противном случае каждый клиент холодного пула будет ждать
+        // `--ws-connect-timeout` дважды — один раз для каждой записи `kws`) и вернуться к нему,
+        // когда любая другая закрепленная цепочка выйдет из строя.
         let mut cooled_ws = None;
         for (index, tier) in tiers.iter().enumerate() {
             let last_resort = !self.tier_attemptable_after(tiers, index + 1, target_ip);
@@ -1049,9 +1014,9 @@ impl Route<'_> {
                         );
                         continue;
                     };
-                    // Only worth skipping while a later rung can still connect;
-                    // as the last rung this address is the client's only way
-                    // out, and the doomed attempt beats dropping the client.
+                    // Пропускать стоит только тогда, когда более поздняя ступень еще может
+                    // подключиться; поскольку последняя ступенька, этот адрес является единственным
+                    // выходом для клиента, и обреченная на провал попытка лучше удаления клиента.
                     if !last_resort && IP_FAIL.active(target_ip) {
                         let reason = "IP in cooldown";
                         info!(
@@ -1107,11 +1072,11 @@ impl Route<'_> {
             }
         }
 
-        // Stepped over, not written off: a direct connect is the only thing
-        // that clears the cooldown, so something has to keep asking.  Every
-        // pinned rung has now failed, which makes this the last chance — the
-        // raw TCP rung the default ladder would leave the client on is not
-        // reached from here, a pin dials exactly what it lists.
+        // Перешагнул, а не списал: прямое соединение — единственное, что сбрасывает кулдаун,
+        // поэтому приходится что-то спрашивать. Каждая закрепленная ступенька теперь дала сбой, что
+        // делает это последним шансом — необработанная ступень TCP, на которой лестница по
+        // умолчанию оставляет клиента, отсюда не достигается, пин-код набирает именно то, что он
+        // перечисляет.
         if let Some(target_ip) = cooled_ws {
             info!(
                 "[{}] DC{}{} every pinned fallback failed → re-probing {}",
@@ -1129,12 +1094,12 @@ impl Route<'_> {
         None
     }
 
-    /// Whether any pinned tier after `from` can produce a connection at all.
+    /// Может ли какой-либо закрепленный уровень после `from` вообще создать соединение.
     ///
-    /// Mirrors the rungs' own skip conditions: `ws` needs a `--dc-ip` target,
-    /// the Cloudflare and upstream rungs need their configuration, `tcp`
-    /// needs any destination. This is what tells the cooldown-gated rungs
-    /// whether they are the ladder's last resort.
+    /// Отражает собственные условия пропуска цепочек: `ws` требуется цель `--dc-ip`, Cloudflare и
+    /// восходящие цепочки нуждаются в своей конфигурации, `tcp` нужен любой пункт назначения. Это
+    /// то, что сообщает ступенькам с ограничением времени восстановления, являются ли они последним
+    /// средством лестницы.
     fn tier_attemptable_after(
         &self,
         tiers: &[UpstreamTier],
@@ -1150,11 +1115,11 @@ impl Route<'_> {
         })
     }
 
-    /// The Cloudflare Worker → Cloudflare proxy → upstream MTProto ladder,
-    /// shared by both entry points into the fallback chain.
+    /// Cloudflare Worker → Cloudflare proxy → восходящая лестница MTProto, общая для обеих точек
+    /// входа в резервную цепочку.
     ///
-    /// `dst` is the Telegram DC IP the Worker should open its TCP tunnel to.
-    /// Returns `None` when every configured tier failed or was skipped.
+    /// `dst` — это IP-адрес Telegram DC, к которому Worker должен открыть свой туннель TCP.
+    /// Возвращает `None`, когда каждый настроенный уровень завершился сбоем или был пропущен.
     async fn fallback_chain(&self, dst: &str, reason: &str) -> Option<Upstream> {
         if let Some(upstream) = self.cf_tiers(dst, reason).await {
             return Some(upstream);
@@ -1165,13 +1130,13 @@ impl Route<'_> {
             .map(Upstream::Mtproto)
     }
 
-    /// Both Cloudflare tiers in upstream's order: Worker tunnel first, then
-    /// the Cloudflare proxy.
+    /// Оба уровня Cloudflare расположены в порядке восходящего потока: сначала рабочий туннель,
+    /// затем прокси-сервер Cloudflare.
     ///
-    /// Kept as one step so `--cf-priority` and the post-failure fallback walk
-    /// the identical ladder — a Worker-only setup used to sit out
-    /// `--cf-priority` entirely and pay the full direct-WS timeout on every
-    /// connection before reaching its only working path.
+    /// Сохраняется как один шаг, поэтому `--cf-priority` и резервный вариант после сбоя идут по
+    /// одной и той же лестнице — установка только для рабочих, используемая для полного пропуска
+    /// `--cf-priority` и выплаты полного тайм-аута прямого WS для каждого соединения, прежде чем
+    /// достичь единственного рабочего пути.
     async fn cf_tiers(&self, dst: &str, reason: &str) -> Option<Upstream> {
         if let Some(ws) = self.cf_worker(dst, reason, false).await {
             return Some(Upstream::Ws {
@@ -1183,28 +1148,28 @@ impl Route<'_> {
         self.cf_proxy_tier(reason).await
     }
 
-    /// Describe the connection the pool should re-open, off the one that just
-    /// worked.
+    /// Опишите соединение, которое пул должен открыть повторно, отключив то, которое только что
+    /// работало.
     ///
-    /// Only one domain is carried over, not the whole candidate list: the
-    /// spare is opened through a known-good route rather than re-walking the
-    /// ladder in the background, and a domain that stops working simply stops
-    /// refilling — the inline path still tries every candidate.
+    /// Переносится только один домен, а не весь список кандидатов: запасной открывается по заведомо
+    /// исправному маршруту, а не повторно проходит лестницу в фоновом режиме, а домен, который
+    /// перестает работать, просто перестает пополняться — встроенный путь по-прежнему проверяет
+    /// каждого кандидата.
     ///
-    /// Which one depends on `--cf-balance`.  Off, it is the domain that just
-    /// answered, so the pool inherits the same preference order the inline
-    /// path has.  On, pinning the pool to one domain would quietly undo the
-    /// balancing — roughly every other connection is a pool hit — so the spare
-    /// is opened through the next domain in the rotation instead.
+    /// Какой из них зависит от `--cf-balance`. Выключено, это домен, который только что ответил,
+    /// поэтому пул наследует тот же порядок предпочтений, что и встроенный путь. Привязка пула к
+    /// одному домену незаметно отменяет балансировку (примерно каждое второе соединение является
+    /// попаданием в пул), поэтому вместо этого резервный домен открывается через следующий домен в
+    /// ротации.
     ///
-    /// `domain` is what the pool dials as-is: the Worker's own hostname, or
-    /// for the proxy tier the expanded `kws{N}` record.  The rotation holds
-    /// bare `--cf-domain` zones, so a proxy-tier pick from it has to be
-    /// expanded the same way the inline walk does — dialled bare, it hit the
-    /// zone apex, which has no record, and every balanced spare failed (#161).
+    /// `domain` — это то, что пул набирает как есть: собственное имя хоста Worker или для уровня
+    /// прокси — расширенная запись `kws{N}`. Ротация содержит пустые зоны `--cf-domain`, поэтому
+    /// выбор прокси-уровня из нее должен быть расширен так же, как это происходит при встроенном
+    /// обходе: набран пустой, он попадает в вершину зоны, в которой нет записей, и каждый
+    /// сбалансированный запасной элемент выходит из строя (# 161).
     ///
-    /// `dst` is only meaningful for [`CfTier::Worker`] — the DC IP its tunnel
-    /// opens onto.
+    /// `dst` имеет смысл только для [`CfTier::Worker`] — IP-адреса DC, на который открывается его
+    /// туннель.
     fn cf_target(
         &self,
         tier: CfTier,
@@ -1236,28 +1201,27 @@ impl Route<'_> {
         }
     }
 
-    /// Whether anything other than the direct WebSocket path is configured.
+    /// Настроено ли что-либо кроме прямого пути WebSocket.
     fn has_fallback(&self) -> bool {
         !self.config.cf_worker_domains().is_empty()
             || !self.config.cf_domains.is_empty()
             || !self.config.mtproto_proxies.is_empty()
     }
 
-    /// Try every configured Cloudflare Worker tunnel in `--cf-balance` order.
-    /// `force` dials through the per-domain failure cooldown — the pinned
-    /// ladder's last resort, where a skip would drop the connection rather
-    /// than reach a next rung.  The default ladder always passes `false`.
+    /// Попробуйте каждый настроенный туннель Cloudflare Worker в порядке `--cf-balance`. `force`
+    /// включает время восстановления сбоя для каждого домена — последнее средство закрепленной
+    /// лестницы, при котором пропуск приведет к разрыву соединения, а не к достижению следующей
+    /// ступени. Лестница по умолчанию всегда проходит `false`.
     async fn cf_worker(&self, dst: &str, reason: &str, force: bool) -> Option<TgWsStream> {
         let worker_domains = self.config.cf_worker_domains();
         if worker_domains.is_empty() {
             return None;
         }
 
-        // `--dc-ip` says which address *this host* should dial; the Worker
-        // dials from Cloudflare's network, where that choice carries no
-        // weight and a stale override would just send the tunnel somewhere
-        // dead. Upstream tg-ws-proxy likewise always tunnels to the built-in
-        // DC address.
+        // `--dc-ip` сообщает, какой адрес *этот хост* должен набрать; Рабочий звонит из сети
+        // Cloudflare, где этот выбор не имеет никакого значения, а устаревшее переопределение
+        // просто отправит туннель куда-то неработающим. Восходящий tg-ws-proxy также всегда
+        // туннелирует на встроенный адрес DC.
         let dst = self.runtime.fallback_ip(self.dc).unwrap_or(dst);
 
         if let Some((ws, domain)) = self
@@ -1317,11 +1281,10 @@ impl Route<'_> {
                         "[{}] DC{}{} {} → CF Worker connected ({})",
                         self.label, self.dc, self.media, reason, worker_domain
                     );
-                    // This Worker answers, so it is worth holding a spare
-                    // tunnel open for the client's next connection — Telegram
-                    // opens a new one per media transfer, and each pays the
-                    // handshake to Cloudflare *and* Cloudflare's own connect
-                    // to the DC.
+                    // Этот работник отвечает, поэтому стоит оставить запасной туннель открытым для
+                    // следующего подключения клиента — Telegram открывает новый для каждой передачи
+                    // мультимедиа, и каждый отправляет рукопожатие Cloudflare *и* собственному
+                    // соединению Cloudflare с DC.
                     self.pool.cf_prefetch(self.cf_target(
                         CfTier::Worker,
                         dst,
@@ -1406,15 +1369,14 @@ impl Route<'_> {
             })
     }
 
-    /// Try the configured Cloudflare proxy domains in `--cf-balance` order.
+    /// Попробуйте настроенные прокси-домены Cloudflare в порядке `--cf-balance`.
     ///
-    /// Deliberately has no per-DC cooldown, matching upstream's
-    /// `_cfproxy_fallback`, which retries every configured domain on every
-    /// single connection with no failure memory at all.  A per-DC cooldown
-    /// (removed) meant one flaky domain among many (e.g. with
-    /// `--cf-balance`/`--default-domains`) blocked *all* of them for the whole
-    /// cooldown window, forcing every connection in that window down into the
-    /// fronting/TCP fallback instead.
+    /// Намеренно не имеет времени восстановления для каждого контроллера домена, что соответствует
+    /// восходящему `_cfproxy_fallback`, который повторяет попытки каждого настроенного домена при
+    /// каждом отдельном соединении без памяти сбоев вообще. Время восстановления каждого
+    /// контроллера домена (удалено) означало, что один нестабильный домен среди многих (например, с
+    /// `--cf-balance`/`--default-domains`) блокировал *все* из них на весь период восстановления,
+    /// вместо этого переводя каждое соединение в этом окне в запасной вариант фронтального/TCP.
     async fn cf_proxy(
         &self,
         reason: &str,
@@ -1492,9 +1454,10 @@ impl Route<'_> {
         ws
     }
 
-    /// Try each configured upstream MTProto proxy in order.
+    /// Попробуйте каждый настроенный вышестоящий прокси-сервер MTProto по порядку.
     ///
-    /// A pinned last resort retries cooling proxies once every ready proxy has failed.
+    /// Закрепленное последнее средство повторяет попытку охлаждения прокси-серверов после сбоя
+    /// каждого готового прокси-сервера.
     async fn upstream_proxies(&self, reason: &str, force: bool) -> Option<UpstreamConnection> {
         let mut cooling = Vec::new();
         for upstream in &self.config.mtproto_proxies {
@@ -1556,20 +1519,18 @@ impl Route<'_> {
         conn
     }
 
-    /// Open a fresh direct WebSocket to `target_ip`, always fronted when
-    /// `--fronting-domain` is set, and applying the per-DC cooldown on
-    /// failure.
+    /// Откройте новый прямой WebSocket к `target_ip`, который всегда открыт, когда установлен
+    /// `--fronting-domain`, и применяет время восстановления для каждого DC в случае сбоя.
     async fn direct_ws(&self, target_ip: &str) -> Option<TgWsStream> {
-        // `--fronting-domain` means the very first ClientHello carries the
-        // fronted SNI. A reactive "front only after the direct SNI times out"
-        // switch sends the real `telegram.org` SNI first, which networks that
-        // RST it on sight never let through (#111) — so there is nothing left
-        // to decide here: front when configured, otherwise don't.
+        // `--fronting-domain` означает, что самый первый ClientHello имеет переднюю часть SNI.
+        // Реактивный переключатель «фронт только после тайм-аута прямого SNI» сначала отправляет
+        // настоящий `telegram.org` SNI, какие сети, которые RST он видит, никогда не пропускают
+        // (#111) — так что здесь нечего решать: фронт при настройке, в противном случае — нет.
         let fronting = self.runtime.fronting_domain();
 
-        // A DC inside its own cooldown is probed on a much shorter clock, so
-        // a timeout there says far less about the address than a full-budget
-        // one does — see `cool_down_ip`.
+        // DC внутри своего собственного времени восстановления проверяется на гораздо более
+        // коротких тактовых частотах, поэтому тайм-аут говорит гораздо меньше об адресе, чем полный
+        // бюджет — см. `cool_down_ip`.
         let probing = WS_FAIL.active(&(self.dc, self.is_media));
         let attempt = self.connect_ws(target_ip, fronting).await;
 
@@ -1592,10 +1553,10 @@ impl Route<'_> {
 
         self.cool_down_ws(attempt.all_redirects);
 
-        // Only a TCP connect that ran out the clock says the address itself is
-        // unreachable.  A redirect, a refusal, or a handshake that stalled all
-        // came from a host that is very much there, and taking it out of the
-        // rotation for an hour on that basis would be wrong.
+        // Только соединение TCP, у которого истекло время, говорит, что сам адрес недоступен.
+        // Перенаправление, отказ или остановившееся рукопожатие — все это исходило от хоста,
+        // которого очень много, и исключать его из ротации на час на этом основании было бы
+        // неправильно.
         if attempt.connect_timed_out && !probing {
             self.cool_down_ip(target_ip);
         }
@@ -1604,8 +1565,8 @@ impl Route<'_> {
     }
 
     async fn connect_ws(&self, target_ip: &str, sni_override: Option<&str>) -> WsAttempt {
-        // A DC still inside its failure cooldown is probed with a much shorter
-        // timeout so a doomed attempt does not delay the fallback chain.
+        // DC, все еще находящийся в состоянии восстановления отказа, проверяется с гораздо более
+        // коротким тайм-аутом, поэтому обреченная попытка не задерживает цепочку отката.
         let timeout = if WS_FAIL.active(&(self.dc, self.is_media)) {
             self.timeouts.ws_fail_probe
         } else {
@@ -1624,11 +1585,11 @@ impl Route<'_> {
         .await
     }
 
-    /// Back off from this DC's WebSocket path after a failed attempt.
+    /// Откажитесь от пути WebSocket этого контроллера домена после неудачной попытки.
     ///
-    /// A cooldown rather than a permanent blacklist, so the proxy recovers
-    /// automatically if WS becomes available again (e.g. after a network
-    /// change or a Telegram-side redirect policy change).
+    /// Время восстановления, а не постоянный черный список, поэтому прокси восстанавливается
+    /// автоматически, если WS снова становится доступным (например, после изменения сети или
+    /// изменения политики перенаправления на стороне Telegram).
     fn cool_down_ws(&self, all_redirects: bool) {
         let cooldown = if all_redirects {
             self.timeouts.ws_redirect_cooldown
@@ -1656,14 +1617,13 @@ impl Route<'_> {
         }
     }
 
-    /// Back off from a target IP whose TCP connect timed out, leaving an
-    /// [`IpProbe`] to decide when it comes back.
+    /// Отойдите от целевого IP-адреса, время ожидания соединения TCP которого истекло, оставив
+    /// [`IpProbe`] решать, когда оно вернется.
     ///
-    /// Recorded even with no fallback tier configured, where nothing will skip
-    /// the address: the pool reads the same cooldown to stop pre-connecting
-    /// into a hole, which is worth doing either way.  [`select_upstream`] is
-    /// where the skipping decision — the part that does need a fallback — is
-    /// made.
+    /// Записывается даже без настроенного резервного уровня, где ничто не будет пропускать адрес:
+    /// пул считывает тот же кулдаун, чтобы прекратить предварительное подключение к дыре, что стоит
+    /// сделать в любом случае. [`select_upstream`] — это место, где принимается решение о пропуске
+    /// — та часть, которая действительно требует отката.
     fn cool_down_ip(&self, target_ip: &str) {
         IpProbe {
             runtime: Arc::clone(self.runtime),
@@ -1685,12 +1645,12 @@ impl Route<'_> {
         );
     }
 
-    /// Raw TCP to the DC, once every tunnelled tier is out.
+    /// Необработанный TCP к DC, как только каждый туннелированный уровень отключен.
     ///
-    /// Prefers the built-in DC address over the `--dc-ip` override: this is
-    /// only reached after that override failed, and on the paths that get here
-    /// it failed by timing out — the one signal that says the address itself
-    /// is unreachable.
+    /// Предпочитает встроенный адрес DC вместо переопределения `--dc-ip`: он достигается только
+    /// после того, как это переопределение не удалось, а на путях, которые добираются сюда, это
+    /// произошло из-за тайм-аута - единственного сигнала, который говорит, что сам адрес
+    /// недоступен.
     fn tcp_last_resort(&self, target_ip: &str, reason: &str) -> Option<Upstream> {
         let dst = self.runtime.fallback_ip(self.dc).unwrap_or(target_ip);
 
@@ -1718,29 +1678,36 @@ impl Route<'_> {
     }
 }
 
-// ─── WebSocket bridge ────────────────────────────────────────────────────────
+// ─── WebSocket мост ──────────────────────────────────────────────────────
 
-/// Run a bidirectional re-encrypted bridge between the client (TCP) and
-/// Telegram (WebSocket).
+/// Двунаправленный мост с повторным шифрованием между клиентом (TCP) и
+/// Телеграмма (WebSocket).
 ///
 /// ```text
-/// client  →  clt_dec  →  split + tg_enc  →  WebSocket frames  →  Telegram
-/// Telegram  →  WS frame  →  tg_dec  →  plaintext  →  clt_enc  →  client TCP
+/// клиент    →  clt_dec  →  split + tg_enc  →  кадры WebSocket  →  Telegram
+/// Telegram  →  WS-кадр  →  tg_dec  →  открытый текст  →  clt_enc  →  TCP клиента
 /// ```
 struct WsBridgeParams {
     label: SocketAddr,
     ws: TgWsStream,
     framing: WsFraming,
     relay_init: [u8; 64],
-    // A REDIRECT Worker tunnel carries the original obfuscated stream.
+    // Туннель REDIRECT Worker передаёт исходный обфусцированный поток.
     ciphers: Option<BridgeCiphers>,
     proto: ProtoTag,
     dc: u32,
     is_media: bool,
-    observer: Option<Arc<dyn crate::router::WsObserver>>,
+    observer: Option<Arc<dyn WsObserver>>,
 }
 
-async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeParams) {
+// Задачу выгрузки запускаем до сборки future загрузки, чтобы он не резервировал
+// место под шифры выгрузки и неразделённый WebSocket. Guard отмены должен
+// владеть задачей ещё до первого опроса моста.
+fn bridge_ws(
+    reader: ClientReader,
+    writer: ClientWriter,
+    params: WsBridgeParams,
+) -> impl Future<Output = ()> {
     let WsBridgeParams {
         label,
         ws,
@@ -1757,38 +1724,41 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
     {
         observer.start(proto, None);
     }
+
     let (mut upload_ciphers, mut download_ciphers) = match ciphers {
         Some(c) => (Some((c.clt_dec, c.tg_enc)), Some((c.tg_dec, c.clt_enc))),
         None => (None, None),
     };
     let mut splitter = (framing == WsFraming::Packets).then(|| MsgSplitter::new(proto));
+
+    // Разделяем WebSocket на приёмник (отправка) и источник (чтение).
     let (mut ws_sink, mut ws_source) = ws.split();
+
     let start = Instant::now();
     let bytes_up = Arc::new(StdMutex::new(0));
-    let mut bytes_down = 0;
 
-    let upload = tokio::spawn({
-        let observer = observer.clone();
+    let upload = AbortOnDrop(tokio::spawn({
         let mut bytes = UploadCounter::new(Arc::clone(&bytes_up));
+        let observer = observer.clone();
         async move {
-            if let Err(e) = ws_sink.send(Message::Binary(relay_init.to_vec())).await {
+            // Держим все операции отправки в этом направлении, чтобы выгрузку и
+            // загрузку можно было опрашивать независимо в `join_bridge`.
+            if let Err(e) = ws_sink
+                .send(Message::Binary(relay_init.to_vec().into()))
+                .await
+            {
                 if let (Some(observer), tungstenite::Error::Io(error)) = (&observer, &e) {
                     observer.socket_error(error);
                 }
                 warn!(%label, %e, "failed to send relay init");
                 return BridgeEnd::UpstreamSendError;
             }
+
             let mut reader = reader;
-            let mut buf = vec![
-                0u8;
-                if observer.is_some() {
-                    4096
-                } else {
-                    CLIENT_READ_BUF_SIZE
-                }
-            ];
+            let mut buf = reader.relay_buffer();
+
             loop {
-                let n = match reader.read(&mut buf).await {
+                let n = match reader.read_relay(&mut buf).await {
                     Ok(0) => break,
                     Err(error) => {
                         if let Some(observer) = &observer {
@@ -1799,43 +1769,87 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                     Ok(n) => n,
                 };
                 let chunk = &mut buf[..n];
-                let packets = match (&mut upload_ciphers, &mut splitter) {
+
+                match (&mut upload_ciphers, &mut splitter) {
+                    // Режем на пакеты MTProto и отправляем отдельными кадрами WS.
                     (Some((client, upstream)), Some(splitter)) => {
                         client.apply_keystream(chunk);
-                        Some(splitter.split_and_encrypt(chunk, upstream))
+                        for packet in splitter.packets(chunk, upstream) {
+                            let sent = packet.len();
+                            if let Some(observer) = &observer {
+                                observer.upload(sent);
+                            }
+                            if let Err(error) = ws_sink.send(Message::Binary(packet.into())).await {
+                                if let (Some(observer), tungstenite::Error::Io(error)) =
+                                    (&observer, &error)
+                                {
+                                    observer.socket_error(error);
+                                }
+                                return BridgeEnd::UpstreamSendError;
+                            }
+                            if let Some(observer) = &observer {
+                                observer.sent(sent);
+                            }
+                            bytes.add(sent);
+                        }
                     }
+                    // Туннель: пересылаем прочитанное одним кадром. Чтение клиента
+                    // ограничено `CLIENT_READ_BUF_SIZE`, это намного меньше лимита
+                    // Cloudflare в 1 МиБ, поэтому нарезка не нужна — как и
+                    // промежуточный `Vec` из частей.
                     (Some((client, upstream)), None) => {
                         client.apply_keystream(chunk);
                         upstream.apply_keystream(chunk);
-                        None
-                    }
-                    (None, _) => None,
-                };
-                let single = packets.is_none().then(|| chunk.to_vec());
-                for packet in packets.into_iter().flatten().chain(single) {
-                    let sent = packet.len();
-                    if let Some(observer) = &observer {
-                        observer.upload(sent);
-                    }
-                    if let Err(error) = ws_sink.send(Message::Binary(packet)).await {
-                        if let (Some(observer), tungstenite::Error::Io(error)) = (&observer, &error)
-                        {
-                            observer.socket_error(error);
+                        let sent = n;
+                        if let Some(observer) = &observer {
+                            observer.upload(sent);
                         }
-                        return BridgeEnd::UpstreamSendError;
+                        if let Err(error) =
+                            ws_sink.send(Message::Binary(chunk.to_vec().into())).await
+                        {
+                            if let (Some(observer), tungstenite::Error::Io(error)) =
+                                (&observer, &error)
+                            {
+                                observer.socket_error(error);
+                            }
+                            return BridgeEnd::UpstreamSendError;
+                        }
+                        if let Some(observer) = &observer {
+                            observer.sent(sent);
+                        }
+                        bytes.add(sent);
                     }
-                    if let Some(observer) = &observer {
-                        observer.sent(sent);
+                    (None, _) => {
+                        let sent = n;
+                        if let Some(observer) = &observer {
+                            observer.upload(sent);
+                        }
+                        if let Err(error) =
+                            ws_sink.send(Message::Binary(chunk.to_vec().into())).await
+                        {
+                            if let (Some(observer), tungstenite::Error::Io(error)) =
+                                (&observer, &error)
+                            {
+                                observer.socket_error(error);
+                            }
+                            return BridgeEnd::UpstreamSendError;
+                        }
+                        if let Some(observer) = &observer {
+                            observer.sent(sent);
+                        }
+                        bytes.add(sent);
                     }
-                    bytes.add(sent);
                 }
+
                 if n == buf.len() && n < CLIENT_READ_BUF_SIZE {
                     buf.resize(CLIENT_READ_BUF_SIZE, 0);
                 }
             }
+
+            // Сбрасываем недособранный последний пакет.
             for packet in splitter.iter_mut().flat_map(MsgSplitter::flush) {
                 let sent = packet.len();
-                if let Err(error) = ws_sink.send(Message::Binary(packet)).await {
+                if let Err(error) = ws_sink.send(Message::Binary(packet.into())).await {
                     if let (Some(observer), tungstenite::Error::Io(error)) = (&observer, &error) {
                         observer.socket_error(error);
                     }
@@ -1846,124 +1860,710 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                 }
                 bytes.add(sent);
             }
+
+            // Закрываем WS-приёмник, чтобы Telegram знал о завершении, а
+            // направление загрузки (ws_source) получило кадр Close и завершилось,
+            // не ожидая бесконечно.
             let _ = ws_sink.close().await;
             BridgeEnd::ClientClosed
         }
-    });
+    }));
 
-    let download = async {
+    async move {
+        let mut bytes_down = 0u64;
         let mut writer = writer;
-        let stalled = async {
-            match &observer {
+        let stalled_observer = observer.clone();
+        let stalled = async move {
+            match stalled_observer {
                 Some(observer) => observer.wait_for_stall().await,
                 None => std::future::pending().await,
             }
         };
         tokio::pin!(stalled);
-        loop {
-            // While the client is backpressuring a write we cannot read the DC.
-            let message = tokio::select! {
-                message = ws_source.next() => message,
-                _ = &mut stalled => return BridgeEnd::Stalled,
-            };
-            let mut data = match message {
-                Some(Ok(Message::Binary(b))) => b,
-                Some(Ok(Message::Text(t))) => t.into_bytes(),
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                Some(Ok(Message::Close(frame))) => {
-                    use tungstenite::protocol::frame::coding::CloseCode;
-                    if let (Some(observer), Some(frame)) = (&observer, &frame) {
-                        observer.close_code(frame.code.into());
+        let download = async {
+            loop {
+                // Используем половину-источник разделённого WS-потока.
+                let message = tokio::select! {
+                    message = ws_source.next() => message,
+                    _ = &mut stalled => return BridgeEnd::Stalled,
+                };
+                let mut data = match message {
+                    Some(Ok(Message::Binary(b))) => b.to_vec(),
+                    Some(Ok(Message::Text(t))) => t.as_str().as_bytes().to_vec(),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Close(frame))) => {
+                        use tungstenite::protocol::frame::coding::CloseCode;
+                        if let (Some(observer), Some(frame)) = (&observer, &frame) {
+                            observer.close_code(frame.code.into());
+                        }
+                        return if frame
+                            .is_none_or(|f| matches!(f.code, CloseCode::Normal | CloseCode::Away))
+                        {
+                            BridgeEnd::UpstreamClosed
+                        } else {
+                            BridgeEnd::UpstreamReadError
+                        };
                     }
-                    return if frame
-                        .is_none_or(|f| matches!(f.code, CloseCode::Normal | CloseCode::Away))
-                    {
-                        BridgeEnd::UpstreamClosed
-                    } else {
-                        BridgeEnd::UpstreamReadError
-                    };
+                    Some(Err(tungstenite::Error::Io(error))) => {
+                        if let Some(observer) = &observer {
+                            observer.socket_error(&error);
+                        }
+                        return BridgeEnd::UpstreamReadError;
+                    }
+                    None
+                    | Some(Err(tungstenite::Error::Protocol(
+                        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                    ))) => return BridgeEnd::UpstreamEof,
+                    _ => return BridgeEnd::UpstreamReadError,
+                };
+
+                // Расшифровываем от Telegram, затем шифруем для клиента.
+                if let Some((upstream, _)) = &mut download_ciphers {
+                    upstream.apply_keystream(&mut data);
                 }
-                Some(Err(tungstenite::Error::Io(error))) => {
+                if let Some(observer) = &observer {
+                    observer.download(&data);
+                }
+                if let Some((_, client)) = &mut download_ciphers {
+                    client.apply_keystream(&mut data);
+                }
+
+                let write = writer.write_all(&data);
+                tokio::pin!(write);
+                let result = match futures_util::poll!(&mut write) {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => {
+                        let result = write.await;
+                        if result.is_ok()
+                            && let Some(observer) = &observer
+                        {
+                            observer.client_write_resumed();
+                        }
+                        result
+                    }
+                };
+                if let Err(error) = result {
                     if let Some(observer) = &observer {
                         observer.socket_error(&error);
                     }
-                    return BridgeEnd::UpstreamReadError;
+                    return BridgeEnd::ClientWriteError;
                 }
-                None
-                | Some(Err(tungstenite::Error::Protocol(
-                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-                ))) => return BridgeEnd::UpstreamEof,
-                _ => return BridgeEnd::UpstreamReadError,
-            };
-            if let Some((upstream, _)) = &mut download_ciphers {
-                upstream.apply_keystream(&mut data);
+
+                bytes_down += data.len() as u64;
             }
-            if let Some(observer) = &observer {
-                observer.download(&data);
+        };
+
+        let reason = join_bridge(upload, download).await;
+        if let Some(observer) = observer {
+            observer.finished(reason);
+        }
+        let bytes_up = *bytes_up.lock().unwrap();
+
+        log_session_closed(
+            label, dc, is_media, "WS", reason, bytes_up, bytes_down, start,
+        );
+    }
+}
+
+// ─── Переоткрываемый туннель Cloudflare Worker ───────────────────────────────
+
+/// Границы транспортных пакетов MTProto в расшифрованном потоке.
+///
+/// Для Worker-туннеля нельзя разрезать соединение посреди пакета: новый
+/// WSS-сеанс должен начинаться с целого пакета. Трекер запоминает длину
+/// текущего пакета по первым байтам заголовка, не копируя полезные данные.
+#[derive(Clone, Debug)]
+struct TunnelPacketTracker {
+    proto: ProtoTag,
+    header: [u8; 4],
+    header_len: usize,
+    packet_remaining: usize,
+    disabled: bool,
+}
+
+impl TunnelPacketTracker {
+    fn new(proto: ProtoTag) -> Self {
+        Self {
+            proto,
+            header: [0; 4],
+            header_len: 0,
+            packet_remaining: 0,
+            disabled: false,
+        }
+    }
+
+    /// Можно ли вообще искать границы пакетов (нулевой пакет выключает разбор).
+    fn can_reconnect(&self) -> bool {
+        !self.disabled
+    }
+
+    /// Поток находится ровно на границе пакета MTProto.
+    fn at_boundary(&self) -> bool {
+        !self.disabled && self.header_len == 0 && self.packet_remaining == 0
+    }
+
+    fn required_header_len(&self) -> usize {
+        match self.proto {
+            ProtoTag::Abridged
+                if self.header_len == 0 || !matches!(self.header[0], 0x7f | 0xff) =>
+            {
+                1
             }
-            if let Some((_, client)) = &mut download_ciphers {
-                client.apply_keystream(&mut data);
-            }
-            let write = writer.write_all(&data);
-            tokio::pin!(write);
-            let result = match futures_util::poll!(&mut write) {
-                std::task::Poll::Ready(result) => result,
-                std::task::Poll::Pending => {
-                    let result = write.await;
-                    if result.is_ok()
-                        && let Some(observer) = &observer
-                    {
-                        observer.client_write_resumed();
-                    }
-                    result
+            ProtoTag::Abridged | ProtoTag::Intermediate | ProtoTag::PaddedIntermediate => 4,
+        }
+    }
+
+    fn parsed_packet_len(&self) -> Option<usize> {
+        match self.proto {
+            ProtoTag::Abridged => {
+                let extended = matches!(self.header[0], 0x7f | 0xff);
+                let header_len = if extended { 4 } else { 1 };
+                if self.header_len < header_len {
+                    return None;
                 }
+                let words = if extended {
+                    u32::from_le_bytes([self.header[1], self.header[2], self.header[3], 0]) as usize
+                } else {
+                    (self.header[0] & 0x7f) as usize
+                };
+                let payload_len = words.checked_mul(4)?;
+                if payload_len == 0 {
+                    Some(0)
+                } else {
+                    Some(payload_len.checked_add(header_len).unwrap_or(0))
+                }
+            }
+            ProtoTag::Intermediate | ProtoTag::PaddedIntermediate => {
+                if self.header_len < 4 {
+                    return None;
+                }
+                let payload_len = (u32::from_le_bytes(self.header) & 0x7fff_ffff) as usize;
+                if payload_len == 0 {
+                    Some(0)
+                } else {
+                    Some(payload_len.checked_add(4).unwrap_or(0))
+                }
+            }
+        }
+    }
+
+    /// Пройти весь фрагмент и вернуть смещение после последнего целого пакета.
+    fn scan_all(&mut self, data: &[u8]) -> (usize, usize) {
+        if self.disabled {
+            return (0, 0);
+        }
+        let mut i = 0usize;
+        let mut last = 0usize;
+        let mut completed = 0usize;
+        while i < data.len() {
+            if self.packet_remaining > 0 {
+                let take = self.packet_remaining.min(data.len() - i);
+                self.packet_remaining -= take;
+                i += take;
+                if self.packet_remaining == 0 {
+                    completed += 1;
+                    last = i;
+                }
+                continue;
+            }
+            let required = self.required_header_len();
+            let take = (required - self.header_len).min(data.len() - i);
+            self.header[self.header_len..self.header_len + take]
+                .copy_from_slice(&data[i..i + take]);
+            self.header_len += take;
+            i += take;
+            if self.header_len < required {
+                break;
+            }
+            let Some(total) = self.parsed_packet_len() else {
+                break;
             };
-            if let Err(error) = result {
-                if let Some(observer) = &observer {
+            self.header_len = 0;
+            if total == 0 {
+                completed += 1;
+                last = i;
+                self.disabled = true;
+                break;
+            }
+            let payload = total.saturating_sub(required);
+            if payload == 0 {
+                completed += 1;
+                last = i;
+            } else {
+                self.packet_remaining = payload;
+            }
+        }
+        (last, completed)
+    }
+
+    /// Найти первую границу пакета не раньше `min_offset` внутри фрагмента.
+    ///
+    /// Если границы нет, трекер поглощает весь фрагмент и возвращает `None`.
+    fn scan_to_boundary(&mut self, data: &[u8], min_offset: usize) -> Option<usize> {
+        if self.disabled || data.is_empty() {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < data.len() {
+            if self.packet_remaining > 0 {
+                let take = self.packet_remaining.min(data.len() - i);
+                self.packet_remaining -= take;
+                i += take;
+                if self.packet_remaining == 0 && i >= min_offset {
+                    return Some(i);
+                }
+                continue;
+            }
+            let required = self.required_header_len();
+            let take = (required - self.header_len).min(data.len() - i);
+            self.header[self.header_len..self.header_len + take]
+                .copy_from_slice(&data[i..i + take]);
+            self.header_len += take;
+            i += take;
+            if self.header_len < required {
+                break;
+            }
+            let Some(total) = self.parsed_packet_len() else {
+                break;
+            };
+            self.header_len = 0;
+            if total == 0 {
+                self.disabled = true;
+                return (i >= min_offset).then_some(i);
+            }
+            let payload = total.saturating_sub(required);
+            if payload == 0 {
+                if i >= min_offset {
+                    return Some(i);
+                }
+            } else {
+                self.packet_remaining = payload;
+            }
+        }
+        None
+    }
+}
+
+struct TunnelUploadState {
+    reader: ClientReader,
+    clt_dec: AesCtr256,
+    tracker: TunnelPacketTracker,
+    /// Расшифрованные байты после точки разрыва, ещё не отправленные в Telegram.
+    pending_plain: Vec<u8>,
+}
+
+struct TunnelDownloadState {
+    writer: ClientWriter,
+    clt_enc: AesCtr256,
+    tracker: TunnelPacketTracker,
+    /// Расшифрованные байты Telegram после точки разрыва для клиента.
+    pending_plain: Vec<u8>,
+}
+
+enum TunnelUploadOutcome {
+    Reconnect(TunnelUploadState),
+    Done(BridgeEnd),
+}
+
+enum TunnelDownloadOutcome {
+    Reconnect(TunnelDownloadState),
+    Done(BridgeEnd),
+}
+
+struct ReconnectingTunnelParams {
+    label: SocketAddr,
+    reader: ClientReader,
+    writer: ClientWriter,
+    router: Arc<dyn crate::router::RouterPolicy>,
+    request: RouteRequest,
+    clt_dec: AesCtr256,
+    clt_enc: AesCtr256,
+    proto: ProtoTag,
+    dc: u32,
+    dc_idx: i16,
+    is_media: bool,
+    chunk_bytes: usize,
+    ws: TgWsStream,
+    observer: Arc<dyn WsObserver>,
+}
+
+async fn tunnel_send(
+    ws_sink: &mut futures_util::stream::SplitSink<TgWsStream, Message>,
+    tg_enc: &mut AesCtr256,
+    chunk: &mut [u8],
+    observer: &Arc<dyn WsObserver>,
+    bytes_up: &Arc<StdMutex<u64>>,
+) -> Result<(), BridgeEnd> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    tg_enc.apply_keystream(chunk);
+    let sent = chunk.len();
+    observer.upload(sent);
+    if let Err(error) = ws_sink.send(Message::Binary(chunk.to_vec().into())).await {
+        if let tungstenite::Error::Io(error) = &error {
+            observer.socket_error(error);
+        }
+        return Err(BridgeEnd::UpstreamSendError);
+    }
+    observer.sent(sent);
+    *bytes_up.lock().unwrap() += sent as u64;
+    Ok(())
+}
+
+async fn run_tunnel_upload(
+    mut upload: TunnelUploadState,
+    relay_init: [u8; 64],
+    mut tg_enc: AesCtr256,
+    mut ws_sink: futures_util::stream::SplitSink<TgWsStream, Message>,
+    observer: Arc<dyn WsObserver>,
+    mut reconnect_rx: tokio::sync::watch::Receiver<bool>,
+    bytes_up: Arc<StdMutex<u64>>,
+) -> TunnelUploadOutcome {
+    if let Err(error) = ws_sink
+        .send(Message::Binary(relay_init.to_vec().into()))
+        .await
+    {
+        if let tungstenite::Error::Io(error) = &error {
+            observer.socket_error(error);
+        }
+        warn!("не удалось отправить relay init для Worker-туннеля: {error}");
+        return TunnelUploadOutcome::Done(BridgeEnd::UpstreamSendError);
+    }
+    if !upload.pending_plain.is_empty() {
+        let mut chunk = std::mem::take(&mut upload.pending_plain);
+        if let Err(reason) =
+            tunnel_send(&mut ws_sink, &mut tg_enc, &mut chunk, &observer, &bytes_up).await
+        {
+            return TunnelUploadOutcome::Done(reason);
+        }
+    }
+    let mut buf = upload.reader.relay_buffer();
+    loop {
+        let requested = *reconnect_rx.borrow();
+        if requested && upload.tracker.at_boundary() {
+            return TunnelUploadOutcome::Reconnect(upload);
+        }
+        let n = if requested {
+            match upload.reader.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = ws_sink.close().await;
+                    return TunnelUploadOutcome::Done(BridgeEnd::ClientClosed);
+                }
+                Ok(n) => n,
+                Err(error) => {
                     observer.socket_error(&error);
+                    return TunnelUploadOutcome::Done(BridgeEnd::ClientReadError);
                 }
-                return BridgeEnd::ClientWriteError;
             }
-            bytes_down += data.len() as u64;
+        } else {
+            tokio::select! {
+                result = upload.reader.read(&mut buf) => match result {
+                    Ok(n) => n,
+                    Err(error) => {
+                        observer.socket_error(&error);
+                        return TunnelUploadOutcome::Done(BridgeEnd::ClientReadError);
+                    }
+                },
+                changed = reconnect_rx.changed() => {
+                    if changed.is_ok() {
+                        continue;
+                    }
+                    return TunnelUploadOutcome::Done(BridgeEnd::ClientClosed);
+                }
+            }
+        };
+        if n == 0 {
+            let _ = ws_sink.close().await;
+            return TunnelUploadOutcome::Done(BridgeEnd::ClientClosed);
+        }
+        let chunk = &mut buf[..n];
+        upload.clt_dec.apply_keystream(chunk);
+        let requested_now = requested || *reconnect_rx.borrow();
+        if requested_now && upload.tracker.can_reconnect() {
+            if let Some(end) = upload.tracker.scan_to_boundary(chunk, 0) {
+                if let Err(reason) = tunnel_send(
+                    &mut ws_sink,
+                    &mut tg_enc,
+                    &mut chunk[..end],
+                    &observer,
+                    &bytes_up,
+                )
+                .await
+                {
+                    return TunnelUploadOutcome::Done(reason);
+                }
+                if end < n {
+                    upload.tracker.scan_all(&chunk[end..]);
+                    upload.pending_plain = chunk[end..].to_vec();
+                }
+                return TunnelUploadOutcome::Reconnect(upload);
+            }
+            // Границы в этом фрагменте нет: он уже учтён трекером как
+            // продолжение текущего пакета, отправляем его целиком.
+            if let Err(reason) =
+                tunnel_send(&mut ws_sink, &mut tg_enc, chunk, &observer, &bytes_up).await
+            {
+                return TunnelUploadOutcome::Done(reason);
+            }
+            continue;
+        }
+        upload.tracker.scan_all(chunk);
+        if let Err(reason) =
+            tunnel_send(&mut ws_sink, &mut tg_enc, chunk, &observer, &bytes_up).await
+        {
+            return TunnelUploadOutcome::Done(reason);
+        }
+    }
+}
+
+async fn run_tunnel_download(
+    mut download: TunnelDownloadState,
+    mut tg_dec: AesCtr256,
+    mut ws_source: futures_util::stream::SplitStream<TgWsStream>,
+    chunk_bytes: usize,
+    reconnect_tx: tokio::sync::watch::Sender<bool>,
+    observer: Arc<dyn WsObserver>,
+    bytes_down: Arc<StdMutex<u64>>,
+) -> TunnelDownloadOutcome {
+    if !download.pending_plain.is_empty() {
+        let mut chunk = std::mem::take(&mut download.pending_plain);
+        observer.download(&chunk);
+        download.clt_enc.apply_keystream(&mut chunk);
+        if let Err(error) = download.writer.write_all(&chunk).await {
+            observer.socket_error(&error);
+            return TunnelDownloadOutcome::Done(BridgeEnd::ClientWriteError);
+        }
+        *bytes_down.lock().unwrap() += chunk.len() as u64;
+    }
+    let stalled_observer = Arc::clone(&observer);
+    let stalled = async move { stalled_observer.wait_for_stall().await };
+    tokio::pin!(stalled);
+    let mut bytes_since_connect = 0usize;
+    loop {
+        let message = tokio::select! {
+            message = ws_source.next() => message,
+            _ = &mut stalled => return TunnelDownloadOutcome::Done(BridgeEnd::Stalled),
+        };
+        let mut data = match message {
+            Some(Ok(Message::Binary(b))) => b.to_vec(),
+            Some(Ok(Message::Text(t))) => t.as_str().as_bytes().to_vec(),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(frame))) => {
+                use tungstenite::protocol::frame::coding::CloseCode;
+                if let Some(frame) = &frame {
+                    observer.close_code(frame.code.into());
+                }
+                return TunnelDownloadOutcome::Done(
+                    if frame.is_none_or(|f| matches!(f.code, CloseCode::Normal | CloseCode::Away)) {
+                        BridgeEnd::UpstreamClosed
+                    } else {
+                        BridgeEnd::UpstreamReadError
+                    },
+                );
+            }
+            Some(Err(tungstenite::Error::Io(error))) => {
+                observer.socket_error(&error);
+                return TunnelDownloadOutcome::Done(BridgeEnd::UpstreamReadError);
+            }
+            None
+            | Some(Err(tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ))) => return TunnelDownloadOutcome::Done(BridgeEnd::UpstreamEof),
+            _ => return TunnelDownloadOutcome::Done(BridgeEnd::UpstreamReadError),
+        };
+        if data.is_empty() {
+            continue;
+        }
+        tg_dec.apply_keystream(&mut data);
+        if chunk_bytes > 0 && download.tracker.can_reconnect() {
+            let needed = chunk_bytes.saturating_sub(bytes_since_connect);
+            if let Some(end) = download.tracker.scan_to_boundary(&data, needed) {
+                observer.download(&data[..end]);
+                let mut part = data[..end].to_vec();
+                download.clt_enc.apply_keystream(&mut part);
+                if let Err(error) = download.writer.write_all(&part).await {
+                    observer.socket_error(&error);
+                    return TunnelDownloadOutcome::Done(BridgeEnd::ClientWriteError);
+                }
+                *bytes_down.lock().unwrap() += part.len() as u64;
+                if end < data.len() {
+                    download.tracker.scan_all(&data[end..]);
+                    download.pending_plain = data[end..].to_vec();
+                }
+                reconnect_tx.send_replace(true);
+                return TunnelDownloadOutcome::Reconnect(download);
+            }
+            bytes_since_connect = bytes_since_connect.saturating_add(data.len());
+        }
+        observer.download(&data);
+        download.clt_enc.apply_keystream(&mut data);
+        if let Err(error) = download.writer.write_all(&data).await {
+            observer.socket_error(&error);
+            return TunnelDownloadOutcome::Done(BridgeEnd::ClientWriteError);
+        }
+        *bytes_down.lock().unwrap() += data.len() as u64;
+    }
+}
+
+async fn bridge_reconnecting_tunnel(params: ReconnectingTunnelParams) {
+    let ReconnectingTunnelParams {
+        label,
+        reader,
+        writer,
+        router,
+        request,
+        clt_dec,
+        clt_enc,
+        proto,
+        dc,
+        dc_idx,
+        is_media,
+        chunk_bytes,
+        ws,
+        observer,
+    } = params;
+    let start = Instant::now();
+    let bytes_up = Arc::new(StdMutex::new(0));
+    let bytes_down = Arc::new(StdMutex::new(0));
+    let mut upload = Some(TunnelUploadState {
+        reader,
+        clt_dec,
+        tracker: TunnelPacketTracker::new(proto),
+        pending_plain: Vec::new(),
+    });
+    let mut download = Some(TunnelDownloadState {
+        writer,
+        clt_enc,
+        tracker: TunnelPacketTracker::new(proto),
+        pending_plain: Vec::new(),
+    });
+    let mut current_ws = ws;
+    let mut reconnects = 0usize;
+    let reason = loop {
+        observer.start(proto, None);
+        let relay_init = generate_relay_init(proto, dc_idx);
+        let (tg_enc, tg_dec) = build_raw_ciphers(&relay_init);
+        let (reconnect_tx, reconnect_rx) = tokio::sync::watch::channel(false);
+        let (ws_sink, ws_source) = current_ws.split();
+        let upload_state = upload.take().expect("состояние выгрузки перед сегментом");
+        let download_state = download.take().expect("состояние загрузки перед сегментом");
+        let mut upload_task = AbortOnDrop(tokio::spawn(run_tunnel_upload(
+            upload_state,
+            relay_init,
+            tg_enc,
+            ws_sink,
+            Arc::clone(&observer),
+            reconnect_rx,
+            Arc::clone(&bytes_up),
+        )));
+        let mut download_task = AbortOnDrop(tokio::spawn(run_tunnel_download(
+            download_state,
+            tg_dec,
+            ws_source,
+            chunk_bytes,
+            reconnect_tx,
+            Arc::clone(&observer),
+            Arc::clone(&bytes_down),
+        )));
+        enum First {
+            Upload(Result<TunnelUploadOutcome, tokio::task::JoinError>),
+            Download(Result<TunnelDownloadOutcome, tokio::task::JoinError>),
+        }
+        let first = tokio::select! {
+            result = &mut upload_task.0 => First::Upload(result),
+            result = &mut download_task.0 => First::Download(result),
+        };
+        match first {
+            First::Upload(Ok(TunnelUploadOutcome::Done(reason))) => {
+                download_task.0.abort();
+                let _ = (&mut download_task.0).await;
+                break reason;
+            }
+            First::Download(Ok(TunnelDownloadOutcome::Done(reason))) => {
+                upload_task.0.abort();
+                let _ = (&mut upload_task.0).await;
+                break reason;
+            }
+            First::Upload(Err(_)) => {
+                download_task.0.abort();
+                let _ = (&mut download_task.0).await;
+                break BridgeEnd::TaskFailed;
+            }
+            First::Download(Err(_)) => {
+                upload_task.0.abort();
+                let _ = (&mut upload_task.0).await;
+                break BridgeEnd::TaskFailed;
+            }
+            First::Upload(Ok(TunnelUploadOutcome::Reconnect(up_state))) => {
+                match (&mut download_task.0).await {
+                    Ok(TunnelDownloadOutcome::Reconnect(down_state)) => {
+                        upload = Some(up_state);
+                        download = Some(down_state);
+                    }
+                    Ok(TunnelDownloadOutcome::Done(reason)) => break reason,
+                    Err(_) => break BridgeEnd::TaskFailed,
+                }
+            }
+            First::Download(Ok(TunnelDownloadOutcome::Reconnect(down_state))) => {
+                match (&mut upload_task.0).await {
+                    Ok(TunnelUploadOutcome::Reconnect(up_state)) => {
+                        upload = Some(up_state);
+                        download = Some(down_state);
+                    }
+                    Ok(TunnelUploadOutcome::Done(reason)) => break reason,
+                    Err(_) => break BridgeEnd::TaskFailed,
+                }
+            }
+        }
+        match router.reconnect_ws(request).await {
+            Some(next_ws) => {
+                current_ws = next_ws;
+                reconnects += 1;
+            }
+            None => break BridgeEnd::ReconnectUnavailable,
         }
     };
-    let reason = join_bridge(upload, download).await;
-    if let Some(observer) = observer {
-        observer.finished(reason);
-    }
+    observer.finished(reason);
+    let bytes_up = *bytes_up.lock().unwrap();
+    let bytes_down = *bytes_down.lock().unwrap();
     log_session_closed(
         label,
         dc,
         is_media,
-        "WS",
+        if reconnects == 0 {
+            "WS Worker"
+        } else {
+            "WS Worker (переоткрытие)"
+        },
         reason,
-        *bytes_up.lock().unwrap(),
+        bytes_up,
         bytes_down,
         start,
     );
 }
 
-// ─── Upstream MTProto proxy connection ───────────────────────────────────────
+// ─── Восходящее прокси-соединение MTProto ───────────────────────────────────────
 
-/// A connected upstream MTProto proxy, ready to be bridged.
+/// Подключенный восходящий прокси-сервер MTProto, готовый к подключению.
 pub(crate) struct UpstreamConnection {
     pub(crate) reader: TcpReader,
     pub(crate) writer: TcpWriter,
-    /// Encrypts data we send to the upstream proxy.
+    /// Шифрует данные, которые мы отправляем на вышестоящий прокси.
     pub(crate) enc: AesCtr256,
-    /// Decrypts data we receive from the upstream proxy.
+    /// Расшифровывает данные, которые мы получаем от вышестоящего прокси.
     pub(crate) dec: AesCtr256,
-    /// Whether the session is wrapped in TLS Application Data records
-    /// (`0xee` FakeTLS secrets) rather than sent as raw obfuscated TCP.
+    /// Обертывается ли сеанс в записи данных приложения TLS (секреты `0xee` FakeTLS), а не
+    /// отправляется как необработанный запутанный TCP.
     pub(crate) faketls: bool,
 }
 
-/// Connect to an upstream MTProto proxy and perform the client handshake.
+/// Подключитесь к вышестоящему прокси-серверу MTProto и выполните подтверждение связи клиента.
 ///
-/// - `0xdd` or plain 16-byte secrets: standard obfuscated TCP.
-/// - `0xee` secrets (≥17 bytes): FakeTLS — sends a TLS ClientHello with HMAC
-///   authentication, drains the server's fake handshake, then sends the 64-byte
-///   MTProto init inside a TLS Application Data record.
+/// - `0xdd` или простые 16-байтовые секреты: стандартный запутанный TCP.
+/// - Секреты `0xee` (≥17 байт): FakeTLS — отправляет TLS ClientHello с HMAC.
+/// аутентификация, удаляет фальшивое рукопожатие сервера, а затем отправляет 64-байтовую
+/// инициализацию MTProto внутри записи данных приложения TLS.
 pub(crate) async fn connect_mtproto_upstream(
     proxy: &MtProtoProxy,
     dc_idx: i16,
@@ -1989,7 +2589,7 @@ pub(crate) async fn connect_mtproto_upstream(
     let (mut reader, mut writer) = stream.into_split();
 
     let Some(hostname) = proxy.faketls_hostname() else {
-        // ── Plain MTProto path ────────────────────────────────────────────
+        // ── Путь MTProto Plain ───────────────────────────────────────────
         if let Err(e) = writer.write_all(&handshake).await {
             warn!("[upstream] {}:{} send handshake error: {}", host, port, e);
             return None;
@@ -2004,8 +2604,8 @@ pub(crate) async fn connect_mtproto_upstream(
         });
     };
 
-    // ── FakeTLS path ──────────────────────────────────────────────────────
-    // Build the ClientHello with HMAC authentication.
+    // ── Путь FakeTLS ────────────────────────────────────────────────── Создайте ClientHello с
+    // аутентификацией HMAC.
     let mut client_hello = build_faketls_client_hello(hostname);
     sign_faketls_client_hello(&mut client_hello, key_bytes);
 
@@ -2017,7 +2617,7 @@ pub(crate) async fn connect_mtproto_upstream(
         return None;
     }
 
-    // Drain the server's fake TLS handshake response.
+    // Слейте фальшивый ответ на рукопожатие TLS сервера.
     if !matches!(
         tokio::time::timeout(timeout, drain_faketls_server_hello(&mut reader)).await,
         Ok(true)
@@ -2046,38 +2646,37 @@ pub(crate) async fn connect_mtproto_upstream(
     })
 }
 
-// ─── Upstream MTProto relay bridge ───────────────────────────────────────────
+// ─── Реле потока байтов.
 
-/// Bidirectional bridge between the client (TCP) and an upstream MTProto proxy
-/// (TCP).  The upstream proxy handles the onward Telegram connection.
-///
-/// With `faketls` set, traffic to and from the upstream is additionally
-/// wrapped in TLS Application Data records (`\x17\x03\x03` + 2-byte
-/// big-endian length + payload).  The AES-CTR re-encryption operates on the
-/// payload inside those records, exactly as in the plain case.
-///
-/// `ciphers.tg_enc` / `ciphers.tg_dec` must already be set to the upstream
-/// session ciphers returned by [`connect_mtproto_upstream`].  No relay init is
-/// sent here — the client handshake was the only setup packet.
+/// Потоковый TCP и MTProxy после своих init-пакетов используют один и тот же
+/// байтовый релей. Только upstream-секрет 0xee добавляет записи TLS.
 struct RelayParams {
     label: SocketAddr,
     rem_reader: TcpReader,
     rem_writer: TcpWriter,
     ciphers: BridgeCiphers,
     faketls: bool,
+    kind: &'static str,
     dc: u32,
     is_media: bool,
+    observer: Option<Arc<dyn crate::router::TcpObserver>>,
 }
 
-async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayParams) {
+fn bridge_relay(
+    reader: ClientReader,
+    writer: ClientWriter,
+    params: RelayParams,
+) -> impl Future<Output = ()> {
     let RelayParams {
         label,
         rem_reader,
         rem_writer,
         ciphers,
         faketls,
+        kind,
         dc,
         is_media,
+        observer,
     } = params;
 
     let BridgeCiphers {
@@ -2089,23 +2688,28 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
 
     let start = Instant::now();
     let bytes_up = Arc::new(StdMutex::new(0));
-    let mut bytes_down = 0;
 
-    // ── Upload: client → upstream ────────────────────────────────────────
-    let upload = tokio::spawn({
+    // ── Выгрузка: клиент → upstream ──────────────────────────────────────
+    let upload = AbortOnDrop(tokio::spawn({
         let mut bytes = UploadCounter::new(Arc::clone(&bytes_up));
+        let observer = observer.clone();
 
         async move {
             let mut reader = reader;
             let mut rem_writer = rem_writer;
-            // Sized for the client side; `write_tls_appdata` re-chunks to the TLS
-            // record limit on its way out, so a larger read is safe.
-            let mut buf = vec![0u8; CLIENT_READ_BUF_SIZE];
+            // Размер рассчитан на сторону клиента; `write_tls_appdata` сам
+            // режет данные под лимит записи TLS, поэтому больший read безопасен.
+            let mut buf = reader.relay_buffer();
 
             loop {
-                let n = match reader.read(&mut buf).await {
+                let n = match reader.read_relay(&mut buf).await {
                     Ok(0) => return BridgeEnd::ClientClosed,
-                    Err(_) => return BridgeEnd::ClientReadError,
+                    Err(error) => {
+                        if let Some(observer) = &observer {
+                            observer.socket_error(&error);
+                        }
+                        return BridgeEnd::ClientReadError;
+                    }
                     Ok(n) => n,
                 };
                 let chunk = &mut buf[..n];
@@ -2117,240 +2721,140 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
                 } else {
                     rem_writer.write_all(chunk).await
                 };
-                if written.is_err() {
+                if let Err(error) = written {
+                    if let Some(observer) = &observer {
+                        observer.socket_error(&error);
+                    }
                     return BridgeEnd::UpstreamSendError;
+                }
+                if let Some(observer) = &observer {
+                    observer.upload(n);
                 }
 
                 bytes.add(n);
             }
         }
-    });
+    }));
 
-    // ── Download: upstream → client ──────────────────────────────────────
-    let download = async {
-        let mut rem_reader = rem_reader;
-        let mut writer = writer;
-        // In FakeTLS mode this must fit a whole record: `read_tls_appdata`
-        // reports one that does not as `Ok(0)`, which the loop below cannot
-        // tell from a clean EOF.
-        let mut buf = vec![
-            0u8;
-            if faketls {
-                TLS_MAX_RECORD_PAYLOAD + TLS_READ_HEADROOM
-            } else {
-                RELAY_BUF_SIZE
-            }
-        ];
-
-        loop {
-            let read = if faketls {
-                read_tls_appdata(&mut rem_reader, &mut buf).await
-            } else {
-                rem_reader.read(&mut buf).await
-            };
-            let n = match read {
-                Ok(0) => return BridgeEnd::UpstreamClosed,
-                Err(_) => return BridgeEnd::UpstreamReadError,
-                Ok(n) => n,
-            };
-
-            let chunk = &mut buf[..n];
-            tg_dec.apply_keystream(chunk);
-            clt_enc.apply_keystream(chunk);
-
-            if writer.write_all(chunk).await.is_err() {
-                return BridgeEnd::ClientWriteError;
-            }
-
-            bytes_down += n as u64;
-        }
-    };
-
-    let closed_by = join_bridge(upload, download).await;
-    let bytes_up = *bytes_up.lock().unwrap();
-
-    let kind = if faketls {
-        "upstream FakeTLS"
-    } else {
-        "upstream"
-    };
-    log_session_closed(
-        label, dc, is_media, kind, closed_by, bytes_up, bytes_down, start,
-    );
-}
-
-// ─── TCP fallback bridge ─────────────────────────────────────────────────────
-
-/// Connect directly to `dst:443` and bridge the re-encrypted streams.
-///
-/// Logs a session-close line on return (matching the `bridge_ws` format).
-struct TcpBridgeParams<'a> {
-    label: SocketAddr,
-    dst: &'a str,
-    relay_init: &'a [u8; 64],
-    ciphers: BridgeCiphers,
-    dc: u32,
-    is_media: bool,
-    connect_timeout: Duration,
-    runtime: Arc<Runtime>,
-    observer: Option<Arc<dyn crate::router::TcpObserver>>,
-}
-
-async fn bridge_tcp(
-    mut reader: ClientReader,
-    mut writer: ClientWriter,
-    params: TcpBridgeParams<'_>,
-) {
-    let TcpBridgeParams {
-        label,
-        dst,
-        relay_init,
-        ciphers,
-        dc,
-        is_media,
-        connect_timeout,
-        runtime,
-        observer,
-    } = params;
-
-    let remote = tokio::select! {
-        result = runtime.outbound().connect(dst, 443, connect_timeout) => match result {
-            Ok(stream) => stream,
-            Err(e) => {
-                if let Some(observer) = &observer {
-                    observer.failed(e.timed_out);
+    // ── Загрузка: upstream → клиент ──────────────────────────────────────
+    async move {
+        let mut bytes_down = 0u64;
+        let download = async {
+            let mut rem_reader = rem_reader;
+            let mut writer = writer;
+            // В режиме FakeTLS буфер обязан вмещать целую запись:
+            // `read_tls_appdata` иначе вернёт `Ok(0)`, что неотличимо от EOF.
+            let mut buf = vec![
+                0u8;
+                if faketls {
+                    CLIENT_READ_BUF_SIZE
+                } else {
+                    INITIAL_READ_BUF_SIZE
                 }
-                warn!("[{}] TCP fallback connect failed: {}", label, e);
-                return;
-            }
-        },
-        _ = reader.wait_for_disconnect(connect_timeout, false) => return,
-    };
-
-    let _ = remote.set_nodelay(true);
-    let (mut rem_reader, mut rem_writer) = remote.into_split();
-
-    // Send relay init to the remote Telegram server.
-    if let Err(e) = rem_writer.write_all(relay_init).await {
-        if let Some(observer) = &observer {
-            observer.socket_error(&e);
-            observer.failed(false);
-        }
-        warn!("[{}] TCP fallback: send relay init failed: {}", label, e);
-        return;
-    }
-    if let Some(observer) = &observer {
-        observer.connected();
-    }
-
-    let BridgeCiphers {
-        mut clt_dec,
-        mut clt_enc,
-        mut tg_enc,
-        mut tg_dec,
-    } = ciphers;
-
-    let start = Instant::now();
-    let bytes_up = Arc::new(StdMutex::new(0));
-    let mut bytes_down = 0;
-
-    let upload = tokio::spawn({
-        let mut bytes = UploadCounter::new(Arc::clone(&bytes_up));
-        let observer = observer.clone();
-
-        async move {
-            let mut buf = vec![0u8; CLIENT_READ_BUF_SIZE];
+            ];
 
             loop {
-                let n = match reader.read(&mut buf).await {
-                    Ok(0) => return BridgeEnd::ClientClosed,
+                let read = if faketls {
+                    read_tls_appdata(&mut rem_reader, &mut buf).await
+                } else {
+                    rem_reader.read(&mut buf).await
+                };
+                let n = match read {
+                    Ok(0) => return BridgeEnd::UpstreamClosed,
                     Err(error) => {
                         if let Some(observer) = &observer {
                             observer.socket_error(&error);
                         }
-                        return BridgeEnd::ClientReadError;
+                        return BridgeEnd::UpstreamReadError;
                     }
                     Ok(n) => n,
                 };
+
+                if n == buf.len() && n < RELAY_BUF_SIZE {
+                    buf.resize(RELAY_BUF_SIZE, 0);
+                }
                 let chunk = &mut buf[..n];
+                tg_dec.apply_keystream(chunk);
+                clt_enc.apply_keystream(chunk);
 
-                clt_dec.apply_keystream(chunk);
-                tg_enc.apply_keystream(chunk);
-
-                if let Err(error) = rem_writer.write_all(chunk).await {
+                if let Err(error) = writer.write_all(chunk).await {
                     if let Some(observer) = &observer {
                         observer.socket_error(&error);
                     }
-                    return BridgeEnd::UpstreamSendError;
+                    return BridgeEnd::ClientWriteError;
                 }
-
-                bytes.add(n);
                 if let Some(observer) = &observer {
-                    observer.upload(n);
+                    observer.download(n);
                 }
+
+                bytes_down += n as u64;
             }
+        };
+
+        let reason = join_bridge(upload, download).await;
+        if let Some(observer) = observer {
+            observer.finished(reason);
         }
-    });
+        let bytes_up = *bytes_up.lock().unwrap();
 
-    let download = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+        log_session_closed(
+            label, dc, is_media, kind, reason, bytes_up, bytes_down, start,
+        );
+    }
+}
 
-        loop {
-            let n = match rem_reader.read(&mut buf).await {
-                Ok(0) => return BridgeEnd::UpstreamClosed,
-                Err(error) => {
-                    if let Some(observer) = &observer {
-                        observer.socket_error(&error);
-                    }
-                    return BridgeEnd::UpstreamReadError;
-                }
-                Ok(n) => n,
-            };
-            let chunk = &mut buf[..n];
+// ─── TCP резервный мост ──────────────────────────────────────────────────
 
-            tg_dec.apply_keystream(chunk);
-            clt_enc.apply_keystream(chunk);
-
-            if let Err(error) = writer.write_all(chunk).await {
-                if let Some(observer) = &observer {
-                    observer.socket_error(&error);
-                }
-                return BridgeEnd::ClientWriteError;
+async fn connect_tcp_fallback(
+    reader: &ClientReader,
+    dst: &str,
+    route: &Route<'_>,
+) -> Option<UpstreamConnection> {
+    let label = route.label;
+    let connect_timeout = route.timeouts.tcp_fallback;
+    let remote = tokio::select! {
+        result = route.runtime.outbound().connect(dst, 443, connect_timeout) => match result {
+            Ok(stream) => stream,
+            Err(e) => {
+                warn!("[{}] TCP fallback connect failed: {}", label, e);
+                return None;
             }
-
-            bytes_down += n as u64;
-            if let Some(observer) = &observer {
-                observer.download(n);
-            }
-        }
+        },
+        _ = reader.wait_for_disconnect(connect_timeout, false) => return None,
     };
 
-    let closed_by = join_bridge(upload, download).await;
-    if let Some(observer) = &observer {
-        observer.finished(closed_by);
-    }
-    let bytes_up = *bytes_up.lock().unwrap();
+    let _ = remote.set_nodelay(true);
+    let (rem_reader, mut rem_writer) = remote.into_split();
 
-    log_session_closed(
-        label, dc, is_media, "TCP", closed_by, bytes_up, bytes_down, start,
-    );
+    let relay_init = generate_relay_init(route.proto, route.dc_idx);
+    if let Err(e) = rem_writer.write_all(&relay_init).await {
+        warn!("[{}] TCP fallback: send relay init failed: {}", label, e);
+        return None;
+    }
+
+    let (enc, dec) = build_raw_ciphers(&relay_init);
+    Some(UpstreamConnection {
+        reader: rem_reader,
+        writer: rem_writer,
+        enc,
+        dec,
+        faketls: false,
+    })
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Wait for whichever bridge direction finishes first, then drop the other.
+/// Дождаться первого завершившегося направления моста и сразу отменить второе.
 ///
-/// Download is polled by the existing client task; only upload needs a spawned
-/// task. When either side closes, the other future is cancelled immediately.
-/// Joining both directions instead left zombie connections behind that
-/// exhausted the file-descriptor limit.
-///
-async fn join_bridge<D>(upload: JoinHandle<BridgeEnd>, download: D) -> BridgeEnd
+/// Загрузку опрашивает существующая задача клиента, отдельная задача нужна
+/// только выгрузке. При закрытии любой стороны вторая отменяется немедленно:
+/// ожидание обеих оставляло «зомби»-соединения и исчерпывало лимит дескрипторов.
+async fn join_bridge<D>(mut upload: AbortOnDrop<BridgeEnd>, download: D) -> BridgeEnd
 where
     D: Future<Output = BridgeEnd>,
 {
-    let mut upload = AbortOnDrop(upload);
     tokio::pin!(download);
+
     tokio::select! {
         result = &mut upload.0 => result.unwrap_or(BridgeEnd::TaskFailed),
         reason = &mut download => {

@@ -53,7 +53,7 @@ fn varint_read(input: &[u8]) -> Option<(u64, usize)> {
     Some((value, width))
 }
 
-/// QPACK/HPACK prefix integer (RFC 7541 §5.1).
+/// Целое число префикса QPACK/HPACK (RFC 7541 §5.1).
 fn prefix_max(prefix_bits: u8) -> u8 {
     if prefix_bits >= 8 {
         0xff

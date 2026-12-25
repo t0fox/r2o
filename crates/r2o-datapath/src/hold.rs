@@ -27,14 +27,15 @@ pub const HTTP_FLOW_CAPACITY: usize = 128;
 pub enum HoldOutcome {
     Pass,
     Waiting,
-    /// The saved packet is now owned by raw-send; immediately DROP its NFQUEUE id.
+    /// Сохраненный пакет теперь принадлежит raw-send; сразу DROP его идентификатор NFQUEUE.
     OwnedWaiting,
     Drop,
     Ready {
         ids: Vec<u32>,
         packet: Vec<u8>,
     },
-    /// The held originals were already removed from NFQUEUE and may be replayed via raw-send.
+    /// Удерживаемые оригиналы уже удалены из NFQUEUE и могут быть воспроизведены посредством сырой
+    /// отправки.
     OwnedReady {
         ids: Vec<u32>,
         packet: Vec<u8>,
@@ -94,7 +95,8 @@ pub struct HoldOptions {
     pub allow_http: bool,
     pub observe_tls: bool,
     pub observe_http: bool,
-    /// Own eligible held non-HTTP originals through the raw socket, matching D2O.
+    /// Владейте подходящими оригиналами, отличными от HTTP, через необработанный сокет,
+    /// соответствующий D2O.
     pub own_packets: bool,
 }
 
@@ -332,7 +334,8 @@ impl HoldTable {
         self.http80
     }
 
-    /// Take held originals that must be replayed through the raw socket on release.
+    /// Возьмите удержанные оригиналы, которые необходимо будет воспроизвести через необработанный
+    /// сокет при выпуске.
     pub fn r2o_take_owned_releases(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.owned_releases)
     }
@@ -622,7 +625,7 @@ impl HoldTable {
                 && tcp.acknowledgment == self.syns[anchor_index].sequence.wrapping_add(1)
             {
                 self.syns[anchor_index].server_sequence = Some(tcp.sequence);
-                // SYN-ACK carries an unscaled window, even when both peers offered WS.
+                // SYN-ACK несет немасштабированное окно, даже если оба узла предлагают WS.
                 self.syns[anchor_index].syn_ack_window = Some(tcp.window);
                 self.syns[anchor_index].rtt =
                     now.checked_duration_since(self.syns[anchor_index].syn_seen);
@@ -860,8 +863,8 @@ impl HoldTable {
             };
         }
 
-        // The sender needs an ACK before it can finish this record. Keep the
-        // passive parser running without holding the prefix in the queue.
+        // Отправителю необходим ACK, прежде чем он сможет завершить эту запись. Продолжайте работу
+        // пассивного анализатора, не удерживая префикс в очереди.
         if offset == 0
             && allow_tls
             && incomplete_tls_head(payload)
@@ -1105,7 +1108,7 @@ impl HoldTable {
                 !anchor.controller_probe,
             ),
         };
-        // A split header can reveal the record length only after joining.
+        // Разделенный заголовок может раскрыть длину записи только после объединения.
         if matches!(capture, CaptureResult::Incomplete)
             && let Some(window) = anchor.syn_ack_window
             && let Some((_, Some(size))) =

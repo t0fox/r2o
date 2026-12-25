@@ -1275,7 +1275,10 @@ mod tests {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let (ws, response) = tokio_tungstenite::client_async(
             "ws://worker.example/apiws?dst=149.154.167.51",
-            MaybeTlsStream::Plain(tcp),
+            MaybeTlsStream::Plain(crate::tls_split::SplitTcpStream::new(
+                tcp,
+                crate::tls_split::TlsSplitMode::Off,
+            )),
         )
         .await
         .unwrap();

@@ -1,5 +1,5 @@
-//! Scheduler-local ordering hints. The caller still enforces the current
-//! product policy, address ranges, certificate and live HTTP verification.
+//! Локальные для планировщика подсказки порядка. Вызывающий всё равно проверяет
+//! политику продукта, диапазоны адресов, сертификат и живую HTTP-проверку.
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};

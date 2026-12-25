@@ -386,8 +386,8 @@ pub struct R2oQuicHttp3Result {
     pub error: Option<String>,
 }
 
-// A peer TLS alert is carried in the QUIC CRYPTO_ERROR range. Local
-// certificate verification failures and timeouts are different outcomes.
+// Оповещение однорангового узла TLS передается в диапазоне QUIC CRYPTO_ERROR. Сбои проверки
+// локального сертификата и тайм-ауты — это разные результаты.
 fn peer_rejected_client(error: &quinn::ConnectionError) -> bool {
     matches!(error, quinn::ConnectionError::ConnectionClosed(close)
         if matches!(u64::from(close.error_code), 0x12a..=0x12e | 0x130 | 0x131 | 0x174))
@@ -1569,8 +1569,8 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             let mut state = result.lock().unwrap();
             state.error = Some("истёк срок настройки HTTP/3".into());
             state.record_auth(connection.close_reason().as_ref());
-            // D2O counts the first GET attempt after QUIC connects even when
-            // H3 setup cannot obtain its control stream; keep Quinn's stream limit.
+            // D2O засчитывает первую попытку GET после подключения QUIC, даже если установка H3 не
+            // может получить свой поток управления; сохраняйте лимит потока Куинна.
             if connection.close_reason().is_none() {
                 state.requests = 1;
             }
@@ -1610,7 +1610,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     let mut failed_repeat_app_bytes = 0_u64;
     let mut last_progress_at = tokio::time::Instant::now();
     let mut last_app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
-    // A one-shot default-budget check is reserved for the short-control probe.
+    // Однократная проверка бюджета по умолчанию зарезервирована для проверки дефицита средств.
     let mut budget_driver = R2oQuicBudgetDriver::r2o_new(budget_packets);
     let mut stall = R2oQuicHttp3Stall::r2o_initialize(
         connection.rtt(),
@@ -2200,7 +2200,7 @@ mod tests {
 
     #[test]
     fn quic_transport_parameters_match_c_tp_build() {
-        // C `tp_build` (`core/quicconn.c:380-403`).
+        // С `tp_build` (`core/quicconn.c:380-403`).
         assert_eq!(R2O_QUIC_TP_IDLE_MS, 30_000);
         assert_eq!(R2O_QUIC_TP_MAX_UDP_PAYLOAD, 1452);
         assert_eq!(R2O_QUIC_TP_INITIAL_MAX_DATA, 1024 * 1024);

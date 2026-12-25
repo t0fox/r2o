@@ -88,7 +88,7 @@ pub struct R2oConntrackGate {
     capacity: usize,
     idle_timeout: Duration,
     last_cleanup: Instant,
-    /// C `g_nat_ok/miss/none/retried` (`session.c:648-656`).
+    /// С `g_nat_ok/miss/none/retried` (`session.c:648-656`).
     nat_ok: u64,
     nat_miss: u64,
     nat_none: u64,
@@ -142,7 +142,7 @@ impl R2oConntrackGate {
         }
     }
 
-    /// (ok, miss, none, retried).
+    /// (ок, промах, нет, повторная попытка).
     pub fn nat_stats(&self) -> (u64, u64, u64, u64) {
         (self.nat_ok, self.nat_miss, self.nat_none, self.nat_retried)
     }
@@ -220,8 +220,8 @@ impl R2oConntrackGate {
             return;
         }
         if self.entries.len() >= self.capacity {
-            // Reclaim all stale entries in one pass before evicting a live
-            // entry. Remember the oldest live entry during that same pass.
+            // Восстановите все устаревшие записи за один проход, прежде чем удалять активную
+            // запись. Вспомните самую старую живую запись во время того же прохода.
             let mut oldest = None;
             self.entries.retain(|key, cached| {
                 if cached.expired(now, self.idle_timeout) {
@@ -489,7 +489,7 @@ fn rewrite_fragment(packet: &mut [u8], mapping: R2oConntrackNatSource) -> Option
     let (source_range, udp_offset, first) = if family == 4 {
         let header_len = usize::from(packet[0] & 0x0f).checked_mul(4)?;
         // C `handle_udp` строит IPv4-фрагменты только при ihl == 20:
-        // «copying/fragmenting IPv4 options needs its own measured path».
+        // «копирование/фрагментация опций IPv4 требует своего собственного измеренного пути».
         // Переписывать адрес в таком фрагменте, не пересчитав опции, нельзя.
         if header_len != 20 || packet.len() < header_len + 8 || packet[9] != 17 {
             return None;

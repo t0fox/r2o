@@ -298,8 +298,8 @@ fn datapath_status(
     let rows = [4, 6].map(|family| {
         let source = format!("datapath-health.{family}.json");
         let (file_age, mut state, reason) = runtime_health(&health.join(&source));
-        // A report may be exported before the next datapath heartbeat after
-        // clearing diagnostics. Never return video rows from the old session.
+        // Отчет можно экспортировать до следующего контрольного сигнала пути данных после очистки
+        // диагностики. Никогда не возвращайте строки видео из старого сеанса.
         if let Some(evidence) = state
             .get_mut("flow_evidence")
             .and_then(Value::as_object_mut)

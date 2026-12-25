@@ -1802,7 +1802,7 @@ fn r2o_служебная_команда_панели_остаётся_асин�
     config.control_enabled = true;
     let raw = b"POST /api/control/stop HTTP/1.1\r\nHost: router.local\r\nOrigin: http://router.local\r\nContent-Length: 0\r\n\r\n";
     assert_eq!(handle_request(&config, raw).status, 202);
-    // The service starts on a background thread; allow a loaded CI worker to schedule it.
+    // Служба запускается в фоновом потоке; разрешить загруженному работнику CI запланировать это.
     let started_deadline = Instant::now() + Duration::from_secs(30);
     while !r2o_started_marker.exists() {
         let (_, _, current) = request(
@@ -2284,7 +2284,7 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
     );
     let login = "/api/panel/login";
     let body = json!({"password":key}).to_string();
-    // A restart reloads the mode, but never restores a session.
+    // Перезапуск перезагружает режим, но никогда не восстанавливает сеанс.
     let config = make_config();
     assert_eq!(get(&config, host, "/", &cloudflare).status, 200);
     for name in ["router.local", "192.0.2.1:8090", "[2001:db8::1]:8090", host] {
@@ -2294,7 +2294,7 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
         get(&config, "router.local", "/api/status", &cloudflare).status,
         401
     );
-    // Forwarding headers are not credentials. The key is still required.
+    // Заголовки пересылки не являются учетными данными. Ключ по-прежнему требуется.
     for proxy in [
         "X-Forwarded-Proto: http\r\n",
         "X-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\n",
@@ -2390,7 +2390,7 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
             .status,
             403
         );
-        // Keenetic-only routes are absent on this platform, just like LAN.
+        // Маршруты только для Keenetic на этой платформе отсутствуют, как и LAN.
         assert_eq!(
             get(&config, host, route, &headers).status,
             if route == path { 200 } else { 404 }
@@ -2585,7 +2585,7 @@ fn remote_change_login_keeps_proxy_access_until_explicit_disable() {
     let password = json!({"password":fresh["key"]}).to_string();
     let remote = cookie(proxy("POST /api/panel/login", "", &password));
     assert_eq!(proxy("GET /api/status", &remote, "").status, 200);
-    // A restart forgets sessions but reads the latest key from disk.
+    // При перезапуске сеансы забываются, но последний ключ считывается с диска.
     let restarted = panel();
     let admin = cookie(proxy_post(&restarted, "/api/panel/login", &password));
     let raw = format!(

@@ -1,12 +1,11 @@
-//! A Telegram-only SOCKS5 entrance to the existing MTProto/WSS bridge.
+//! Вход SOCKS5 только для Telegram в существующий мост MTProto/WSS.
 //!
-//! SOCKS carries the destination separately from MTProto. Unlike MTProxy,
-//! ordinary clients do not hash their obfuscation key with a proxy secret;
-//! un-obfuscated transports do not carry a DC at all. Resolve the destination
-//! using an explicit DC map — or, for a Telegram address the map has not
-//! caught up with, the DC an obfuscated header names — then normalize either
-//! transport for the shared upstream ladder. Never silently send an unknown
-//! destination over raw TCP.
+//! SOCKS переносит пункт назначения отдельно от MTProto. В отличие от MTProxy, обычные клиенты не
+//! хешируют свой ключ обфускации с секретом прокси; необфусцированные транспорты вообще не
+//! переносят DC. Определите пункт назначения, используя явную карту DC — или, для адреса Telegram,
+//! который карта не догнала, DC и запутанные имена заголовков — затем нормализуйте любой транспорт
+//! для общей восходящей лестницы. Никогда не отправляйте молча в неизвестное место назначения через
+//! необработанный TCP.
 
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
@@ -37,25 +36,25 @@ pub fn parse_dc_mapping(value: &str) -> Result<DcMapping, String> {
         return Err("DC must be 1..5 or 203; use a negative value for media".into());
     }
     let ip: IpAddr = ip.parse().map_err(|_| "expected an IPv4 or IPv6 address")?;
-    // Matched against canonical request addresses, like the built-in map.
+    // Сопоставляется с каноническими адресами запросов, такими как встроенная карта.
     Ok(DcMapping {
         dc,
         ip: ip.to_canonical(),
     })
 }
 
-/// A signed DC index naming a production DC: 1..5 or 203, negative for media.
+/// Подписанный индекс ДК, обозначающий производственный ДК: 1..5 или 203, отрицательный для СМИ.
 fn is_production_dc(dc: i16) -> bool {
     matches!(dc.unsigned_abs(), 1..=5 | 203)
 }
 
-// Reference for common IPv4 DC/media endpoints:
-// https://github.com/AlexMelanFromRingo/tg-proxy/blob/main/src/ip_map.rs
-// IPv6 entries are the production addresses built into both official clients
-// (tdesktop mtproto_dc_options.cpp, Android tgnet ConnectionsManager.cpp);
-// media IPv6 addresses only arrive via help.getConfig, so they are not here.
-// Exact destination addresses, not whole Telegram subnets: a subnet may host
-// multiple DCs. Unknown/new/CDN endpoints need an explicit --socks-dc mapping.
+// Ссылка на общие конечные точки DC/медиа IPv4:
+// https://github.com/AlexMelanFromRingo/tg-proxy/blob/main/src/ip_map.rs Записи IPv6 — это рабочие
+// адреса, встроенные в оба официальных клиента (tdesktop mtproto_dc_options.cpp, Android tgnet
+// ConnectionsManager.cpp); медиа-адреса IPv6 поступают только через help.getConfig, поэтому их
+// здесь нет. Точные адреса назначения, а не целые подсети Telegram: в подсети может размещаться
+// несколько контроллеров домена. Неизвестные/новые/CDN конечные точки требуют явного сопоставления
+// --socks-dc.
 pub const DC_IPS: &[(i16, IpAddr)] = &[
     (1, v4(149, 154, 175, 50)),
     (1, v4(149, 154, 175, 51)),
@@ -122,10 +121,10 @@ const fn v6(a: u16, b: u16, c: u16) -> IpAddr {
     IpAddr::V6(Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0))
 }
 
-/// Telegram's published address ranges, https://core.telegram.org/resources/cidr.txt.
-/// The exact map above lags behind the addresses `help.getConfig` hands out;
-/// a destination missing from it but inside these is still Telegram, and is
-/// routed by the DC its transport header names.
+/// Опубликованные диапазоны адресов Telegram, https://core.telegram.org/resources/cidr.txt. Точная
+/// карта выше отстает от адресов, которые раздает `help.getConfig`; в нем отсутствует пункт
+/// назначения, но внутри него все еще находится Telegram, и он маршрутизируется контроллером домена
+/// по именам транспортных заголовков.
 pub(crate) const TELEGRAM_RANGES: &[(IpAddr, u8)] = &[
     (v4(91, 108, 56, 0), 22),
     (v4(91, 108, 4, 0), 22),
@@ -177,9 +176,10 @@ enum ReportKind {
     MissingDc,
 }
 
-/// Telegram retries a refused DC every few seconds, so reports are bounded
-/// and deduplicated by address and outcome. A successful header lookup must
-/// not suppress a later warning when another client cannot name the DC.
+/// Telegram повторяет попытку отказанного контроллера домена каждые несколько секунд, поэтому
+/// отчеты ограничиваются и дедуплицируются по адресу и результату. Успешный поиск заголовка не
+/// должен подавлять более позднее предупреждение, когда другой клиент не может назвать контроллер
+/// домена.
 static REPORTED_UNKNOWN: Mutex<VecDeque<(IpAddr, ReportKind)>> = Mutex::new(VecDeque::new());
 const REPORTED_UNKNOWN_CAP: usize = 64;
 
@@ -205,9 +205,9 @@ async fn reply(stream: &mut TcpStream, code: u8) -> io::Result<()> {
     stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
-/// Answer the SOCKS request, returning the destination and the DC the map
-/// knows it as. An unmapped Telegram address is accepted with `None`: its DC
-/// can only come from the transport header that follows.
+/// Ответьте на запрос SOCKS, вернув пункт назначения и DC, который известен карте. Несопоставленный
+/// адрес Telegram принимается с помощью `None`: его DC может исходить только из следующего
+/// транспортного заголовка.
 async fn negotiate(stream: &mut TcpStream, config: &Config) -> io::Result<(IpAddr, Option<i16>)> {
     let mut greeting = [0; 2];
     stream.read_exact(&mut greeting).await?;
@@ -222,9 +222,9 @@ async fn negotiate(stream: &mut TcpStream, config: &Config) -> io::Result<(IpAdd
         return Err(invalid("SOCKS5 no-auth method required"));
     }
     stream.write_all(&[5, 0]).await?;
-    // Read the whole request before any reply: closing with request bytes
-    // still unread makes the kernel send RST instead of FIN, and a client —
-    // Windows notably — then discards the reply it was about to read.
+    // Прочитайте весь запрос перед ответом: закрытие с еще непрочитанными байтами запроса
+    // заставляет ядро   отправлять RST вместо FIN, а клиент — особенно Windows — затем отбрасывает
+    // ответ, который он собирался прочитать.
     let mut request = [0; 4];
     stream.read_exact(&mut request).await?;
     let host: Option<IpAddr> = match request[3] {
@@ -242,20 +242,20 @@ async fn negotiate(stream: &mut TcpStream, config: &Config) -> io::Result<(IpAdd
             let len = usize::from(stream.read_u8().await?);
             let mut bytes = [0; 255];
             stream.read_exact(&mut bytes[..len]).await?;
-            // Accept an IP encoded as DOMAIN, but do not resolve arbitrary
-            // hostnames or mistake FakeIP for a Telegram DC destination.
+            // Примите IP-адрес в кодировке DOMAIN, но не разрешайте произвольные имена хостов и не
+            // принимайте FakeIP за пункт назначения Telegram DC.
             std::str::from_utf8(&bytes[..len])
                 .ok()
                 .and_then(|s| s.parse().ok())
         }
         _ => {
-            // Its length is unknown, so this one cannot be read to the end.
+            // Его длина неизвестна, поэтому прочитать его до конца невозможно.
             reply(stream, 8).await?;
             return Err(invalid("unsupported SOCKS address type"));
         }
     };
-    // Only for logs: the bridge reaches the DC over its own routes, so the
-    // port a client asked for never decides where anything connects.
+    // Только для журналов: мост достигает DC по своим собственным маршрутам, поэтому порт, который
+    // запросил клиент, никогда не решает, куда что-то подключается.
     let port = stream.read_u16().await?;
     if request[0] != 5 || request[2] != 0 {
         reply(stream, 1).await?;
@@ -269,7 +269,7 @@ async fn negotiate(stream: &mut TcpStream, config: &Config) -> io::Result<(IpAdd
         reply(stream, 4).await?;
         return Err(invalid("SOCKS destination must be a mapped Telegram IP"));
     };
-    // An IPv4 destination may arrive IPv4-mapped from a dual-stack socket.
+    // Пункт назначения IPv4 может прибыть с отображением IPv4 из сокета с двойным стеком.
     let ip = host.to_canonical();
     let dc = destination_dc(ip, config);
     if dc.is_none() && !is_telegram(ip) {
@@ -288,18 +288,18 @@ async fn negotiate(stream: &mut TcpStream, config: &Config) -> io::Result<(IpAdd
         reply(stream, 2).await?;
         return Err(invalid("not a Telegram destination"));
     }
-    // Telegram sends its transport header only after SOCKS CONNECT succeeds.
-    // The WSS route is selected once that header reveals the framing protocol.
+    // Telegram отправляет свой транспортный заголовок только после успешного завершения SOCKS
+    // CONNECT. Маршрут WSS выбирается, как только этот заголовок раскрывает протокол кадрирования.
     reply(stream, 0).await?;
     Ok((ip, dc))
 }
 
-/// The MTProto transport header that follows CONNECT.
+/// Транспортный заголовок MTProto, следующий за CONNECT.
 pub(super) struct Transport {
     pub(super) proto: ProtoTag,
-    /// The client's obfuscation as `(decrypt, encrypt)`, if it is obfuscated.
+    /// Обфускация клиента как `(decrypt, encrypt)`, если она запутана.
     pub(super) obfuscation: Option<(AesCtr256, AesCtr256)>,
-    /// The production DC an obfuscated header names, if it names one.
+    /// Производственный DC имеет запутанные имена заголовков, если он их называет.
     pub(super) named_dc: Option<i16>,
 }
 
@@ -369,8 +369,8 @@ pub(super) async fn read_transport(
     }
     if allow_opaque {
         header.read_to(stream, 8).await?;
-        // Full starts with sequence number zero. Obfuscated2 forbids
-        // that byte pattern in the same position of its header.
+        // Полное начинается с нулевого порядкового номера. Obfuscated2 запрещает использование
+        // этого байтового шаблона в той же позиции заголовка.
         if header.bytes[4..8] == [0; 4] {
             return Err(invalid("plain MTProto Full"));
         }
@@ -384,9 +384,9 @@ pub(super) async fn read_transport(
     let proto = ProtoTag::from_bytes(&decrypted[56..60]).ok_or_else(|| {
         invalid("unsupported MTProto transport (HTTP, Full and FakeTLS are not supported)")
     })?;
-    // Telegram Desktop writes the signed DC here even without a proxy, but
-    // nothing checks it, and Android fills it randomly without a secret: the
-    // mapped destination stays authoritative, this is only a fallback.
+    // Telegram Desktop записывает сюда подписанный DC даже без прокси, но его никто не проверяет, а
+    // Android заполняет его случайным образом без секрета: сопоставленный пункт назначения остается
+    // авторитетным, это всего лишь запасной вариант.
     let named_dc = i16::from_le_bytes([decrypted[60], decrypted[61]]);
     Ok(Transport {
         proto,
@@ -395,7 +395,7 @@ pub(super) async fn read_transport(
     })
 }
 
-/// `DC4` or `DC4 media`, as the logs name a signed DC.
+/// `DC4` или `DC4 media`, так как в журналах называется подписанный контроллер домена.
 fn dc_label(dc: i16) -> String {
     format!(
         "DC{}{}",
@@ -409,7 +409,7 @@ fn rejected(peer: SocketAddr, error: io::Error) -> Reject {
     Reject::Close
 }
 
-/// The SOCKS5 listener (`--socks-enabled`).
+/// Слушатель SOCKS5 (`--socks-enabled`).
 pub(crate) struct Socks5;
 
 impl Inbound for Socks5 {
@@ -420,6 +420,7 @@ impl Inbound for Socks5 {
         mut stream: TcpStream,
         peer: SocketAddr,
         config: &Config,
+        _runtime: &crate::runtime::Runtime,
     ) -> Result<Session, Reject> {
         let (ip, mapped) = negotiate(&mut stream, config)
             .await
@@ -467,9 +468,9 @@ impl Inbound for Socks5 {
         ))
     }
 
-    /// A `socks5://` URL for a routing service on this machine, and — unless
-    /// bound to loopback, which no other device can reach — a `tg://socks`
-    /// link for Telegram apps on the network.
+    /// `socks5://` URL для службы маршрутизации на этом компьютере и — если не привязана к шлейфу,
+    /// к которому не может подключиться ни одно другое устройство — ссылка `tg://socks` для
+    /// приложений Telegram в сети.
     fn links(&self, addr: SocketAddr, config: &Config) -> Vec<Link> {
         let local = if addr.ip().is_unspecified() {
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), addr.port())
@@ -497,7 +498,7 @@ impl Inbound for Socks5 {
     }
 }
 
-/// Serve one SOCKS5 client end-to-end: the SOCKS counterpart of
+/// Комплексное обслуживание одного клиента SOCKS5: аналог SOCKS
 /// [`crate::proxy::handle_client_with_runtime`].
 pub async fn handle_client(
     stream: TcpStream,

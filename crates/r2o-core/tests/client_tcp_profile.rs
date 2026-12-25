@@ -1,4 +1,4 @@
-//! C/Rust differential: `client_tcp_profile` (core/sched.c:2413-2431).
+//! Дифференциал C/Rust: `client_tcp_profile` (core/sched.c:2413-2431).
 
 use r2o_core::packet::{client_tcp_profile, tcp_timestamp_metadata};
 

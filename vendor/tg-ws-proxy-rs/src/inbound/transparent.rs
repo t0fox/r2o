@@ -1,6 +1,6 @@
-//! TPROXY leaves the destination on the accepted socket intact. A TCP relay
-//! must send the original transport header, whereas an MTProto tunnel has
-//! already consumed it. Save the header even when classification fails.
+//! TPROXY оставляет пункт назначения в принятом сокете нетронутым. Реле TCP
+//! должен отправить исходный транспортный заголовок, тогда как туннель MTProto уже использовал его.
+//! Сохраняйте заголовок, даже если классификация не удалась.
 
 use std::io;
 use std::net::SocketAddr;
@@ -40,6 +40,7 @@ impl Inbound for Transparent {
         mut stream: TcpStream,
         peer: SocketAddr,
         config: &Config,
+        _runtime: &crate::runtime::Runtime,
     ) -> Result<Session, Reject> {
         let destination = stream.local_addr().map_err(|_| Reject::Close)?;
         let ip = destination.ip();

@@ -1,5 +1,5 @@
-//! Wire identities for observations of opaque client traffic. Samples contain a
-//! digest of one packet, never its application bytes.
+//! Идентификаторы проводов для наблюдения за непрозрачным клиентским трафиком. Образцы содержат
+//! дайджест одного пакета, а не байты его приложения.
 use crate::control::{Frame, KEY_LEN, encode_frame, valid_flow_key};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -151,7 +151,8 @@ pub struct Sample {
     pub measurement: u64,
     pub seq: u32,
     pub profile: Profile,
-    /// Position only. No prefix, protocol label, or application data leaves the datapath.
+    /// Только позиция. Ни один префикс, метка протокола или данные приложения не покидают путь
+    /// данных.
     pub cut: u16,
 }
 

@@ -805,14 +805,14 @@ impl ProxyEnvGuard {
             .collect();
 
         for name in names {
-            // SAFETY: protected by ENV_LOCK so these tests do not concurrently
-            // mutate process environment.
+            // SAFETY: защищен ENV_LOCK, поэтому эти тесты не выполняются одновременно.
+            // изменить среду процесса.
             unsafe { std::env::remove_var(name) };
         }
         for (name, value) in vars {
             if let Some(value) = value {
-                // SAFETY: protected by ENV_LOCK so these tests do not concurrently
-                // mutate process environment.
+                // SAFETY: защищен ENV_LOCK, поэтому эти тесты не выполняются одновременно.
+                // изменить среду процесса.
                 unsafe { std::env::set_var(name, value) };
             }
         }
@@ -826,13 +826,13 @@ impl Drop for ProxyEnvGuard {
         for (name, value) in self.saved.drain(..) {
             match value {
                 Some(value) => {
-                    // SAFETY: protected by ENV_LOCK so these tests do not
-                    // concurrently mutate process environment.
+                    // SAFETY: защищен ENV_LOCK, поэтому эти тесты не
+                    // одновременно изменять среду процесса.
                     unsafe { std::env::set_var(name, value) };
                 }
                 None => {
-                    // SAFETY: protected by ENV_LOCK so these tests do not
-                    // concurrently mutate process environment.
+                    // SAFETY: защищен ENV_LOCK, поэтому эти тесты не
+                    // одновременно изменять среду процесса.
                     unsafe { std::env::remove_var(name) };
                 }
             }

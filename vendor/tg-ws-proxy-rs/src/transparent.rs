@@ -1,5 +1,5 @@
-//! Linux keeps the original destination on a TPROXY socket. The TCP shortcut
-//! is learned for that address and port, which can differ even within a DC.
+//! Linux сохраняет исходное место назначения в сокете TPROXY. Ярлык TCP запоминается для этого
+//! адреса и порта, которые могут различаться даже внутри контроллера домена.
 
 use std::net::IpAddr;
 

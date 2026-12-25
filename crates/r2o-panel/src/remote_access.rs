@@ -98,7 +98,7 @@ impl Access {
 #[cfg(unix)]
 fn trusted_state(path: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no arguments or preconditions.
+    // SAFETY: geteuid не имеет аргументов или предварительных условий.
     let uid = unsafe { libc::geteuid() };
     path.parent()
         .and_then(|dir| dir.symlink_metadata().ok())
@@ -118,7 +118,7 @@ fn read_record(path: &std::path::Path, panel: bool) -> io::Result<Option<Value>>
     #[cfg(unix)]
     let tighten = {
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no arguments or preconditions.
+        // SAFETY: geteuid не имеет аргументов или предварительных условий.
         let uid = unsafe { libc::geteuid() };
         if metadata.uid() != uid || metadata.nlink() != 1 {
             return Err(io::Error::other(
@@ -127,8 +127,8 @@ fn read_record(path: &std::path::Path, panel: bool) -> io::Result<Option<Value>>
         }
         let mode = metadata.mode() & 0o7777;
         let extra = mode & 0o077 != 0;
-        // Transfers often add read bits. Never trust contents another user
-        // could have written, or change permissions through a link.
+        // При передаче часто добавляются биты чтения. Никогда не доверяйте содержимому, которое мог
+        // написать другой пользователь, и не меняйте разрешения по ссылке.
         if extra && !(panel && matches!(mode, 0o640 | 0o644) && trusted_state(path)) {
             return Err(io::Error::other(
                 "небезопасные права файла доступа или каталога state",
@@ -153,7 +153,7 @@ fn read_record(path: &std::path::Path, panel: bool) -> io::Result<Option<Value>>
         {
             return Err(io::Error::other("неверный список IP и подсетей VPN"));
         }
-        // fchmod the validated descriptor, never a replacement at this path.
+        // fchmod — проверенный дескриптор, никогда не заменяющий его по этому пути.
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         if file.metadata()?.mode() & 0o777 != 0o600 {
             return Err(io::Error::other("не удалось установить права 600"));
@@ -162,8 +162,8 @@ fn read_record(path: &std::path::Path, panel: bool) -> io::Result<Option<Value>>
     Ok((!value.is_null()).then_some(value))
 }
 
-// Accept only unambiguous fields from the panel's own status format. In
-// particular, a redacted keyed response can never grant anonymous access.
+// Принимайте только однозначные поля из собственного формата статуса панели. В частности,
+// отредактированный ответ с ключом никогда не сможет предоставить анонимный доступ.
 fn normalize_access(value: &mut Value) -> io::Result<()> {
     let invalid = || io::Error::other("проверьте режим, сети и ключ в panel-access.json");
     let fields = value.as_object_mut().ok_or_else(invalid)?;
@@ -286,7 +286,8 @@ pub(super) fn route(
                 })
             })
         {
-            // The closed panel must not need cookies, assets or a privileged endpoint.
+            // Закрытой панели не должны требоваться файлы cookie, ресурсы или привилегированная
+            // конечная точка.
             return private(Response::new(
                 403,
                 "text/html; charset=utf-8",
@@ -300,8 +301,8 @@ pub(super) fn route(
     if proxied { private(response) } else { response }
 }
 
-// A monitor has a separate allowlist: several other GET endpoints expose
-// configuration, per-client activity or downloadable reports.
+// У монитора есть отдельный список разрешений: несколько других конечных точек GET предоставляют
+// конфигурацию, активность каждого клиента или загружаемые отчеты.
 fn monitor(config: &Config, request: &Request<'_>) -> Response {
     if request.method != "GET" || !request.unique_header("Host").is_some_and(valid_authority) {
         return denied();
@@ -325,7 +326,7 @@ fn restrict(
         return Some(error(400, "Дублированный Host"));
     }
     let local_proxy = endpoints.is_some_and(|(peer, local)| peer.is_loopback() || peer == local);
-    // A reverse proxy on the router can strip all forwarding headers.
+    // Обратный прокси-сервер на маршрутизаторе может удалить все заголовки пересылки.
     let router_proxy = local_proxy && (config.keenetic || config.openwrt);
     let dns_host = host
         .and_then(|host| host.split(':').next())
@@ -358,7 +359,7 @@ fn restrict(
                     .header("X-R2O-Origin")
                     .is_some_and(|origin| origin.starts_with("https://")));
     if !any && (proxied || router_proxy || config.keenetic && dns_host.is_some()) {
-        // The manager's loopback readiness check needs no update data.
+        // Проверка готовности шлейфа менеджера не требует обновления данных.
         if router_proxy && !proxied && request.method == "GET" && request.path == "/api/update" {
             return Some(private(json_response(200, &json!({}))));
         }
@@ -370,9 +371,9 @@ fn restrict(
         } else {
             None
         };
-        // The old password can only be used for its configured HTTPS name.
-        // Accept a forwarded name only from the router's own proxy when it
-        // rewrites Host to the actual panel listener.
+        // Старый пароль можно использовать только для настроенного имени HTTPS. Принимайте
+        // перенаправленное имя только от собственного прокси-сервера маршрутизатора, когда он
+        // перезаписывает Хост на фактический прослушиватель панели.
         let authority = if local_proxy && panel_host && request.header("X-Forwarded-Host").is_some()
         {
             request.unique_header("X-Forwarded-Host")
@@ -403,18 +404,18 @@ fn restrict(
         }
     }
 
-    // Only the explicit any-network mode extends full panel rights beyond
-    // LAN. Its login and origin checks below also cover the settings APIs.
+    // Только явный режим любой сети расширяет права полной панели за пределы LAN. Проверки входа и
+    // происхождения, приведенные ниже, также охватывают API настроек.
     if setup && (!config.control_enabled || !any && !panel_host) {
         return Some(denied());
     }
-    // Forwarding headers never determine which peer gets a VPN session.
+    // Заголовки пересылки никогда не определяют, какой узел получит сеанс VPN.
     let peer = endpoints.map(|(ip, _)| ip);
     if !any
         && !local_proxy
         && let Some((ip, local)) = endpoints
     {
-        // An SSTP address can share the LAN prefix. The list takes precedence.
+        // Адрес SSTP может иметь префикс LAN. Список имеет приоритет.
         if let Some(value) = vpn_access(access.as_ref(), ip) {
             if setup || !panel_host || !private_ip(local) {
                 return Some(denied());
@@ -430,11 +431,11 @@ fn restrict(
             });
         }
     }
-    // A proxy can be a LAN peer even with no forwarding headers. Apply
-    // the selected login policy to every connection, including LAN.
+    // Прокси-сервер может быть партнером LAN даже без заголовков пересылки. Примените выбранную
+    // политику входа к каждому соединению, включая LAN.
     if let Some(value) = full_access {
-        // Forwarding headers describe individual hops, not the browser's
-        // scheme. Their presence, contents and order never grant access.
+        // Заголовки пересылки описывают отдельные переходы, а не схему браузера. Их наличие,
+        // содержание и порядок никогда не предоставляют доступа.
         if !host.is_some_and(valid_authority) {
             return Some(denied());
         }
@@ -468,7 +469,8 @@ fn check_access(
     value: &Value,
     peer: Option<IpAddr>,
 ) -> Option<Response> {
-    // Missing or damaged key material must never enable anonymous access.
+    // Отсутствующий или поврежденный ключевой материал ни в коем случае не должен обеспечивать
+    // анонимный доступ.
     match value.get("without_key") {
         Some(Value::Bool(true)) if value.as_object().is_some_and(|v| v.len() == 2) => {
             check_origin(request)
@@ -530,7 +532,7 @@ fn require_login(
     })
 }
 
-// Only after checking the configured VPN list and ruling out a LAN client.
+// Только после проверки настроенного списка VPN и исключения клиента LAN.
 fn private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
@@ -548,14 +550,14 @@ fn bits(ip: IpAddr) -> u128 {
     }
 }
 
-// Compare with the subnet of the address actually serving this connection.
-// Point-to-point links are never a trusted LAN. Ignore unrelated interfaces.
+// Сравните с подсетью адреса, фактически обслуживающего это соединение. Ссылки типа «точка-точка»
+// никогда не являются надежными LAN. Игнорируйте несвязанные интерфейсы.
 #[cfg(target_os = "linux")]
 fn lan_mask(local: IpAddr, peer: IpAddr) -> Option<u128> {
     use std::net::{Ipv4Addr, Ipv6Addr};
     let mut list = std::ptr::null_mut();
-    // SAFETY: getifaddrs owns the linked list until freeifaddrs. Both pointers
-    // are checked and the address family selects the matching sockaddr type.
+    // SAFETY: getifaddrs владеет связанным списком до тех пор, пока freeifaddrs. Оба указателя
+    // проверяются, и семейство адресов выбирает соответствующий тип sockaddr.
     unsafe {
         if libc::getifaddrs(&mut list) != 0 {
             return None;
@@ -577,8 +579,8 @@ fn lan_mask(local: IpAddr, peer: IpAddr) -> Option<u128> {
                 _ => None,
             };
             if ifa.ifa_flags & libc::IFF_POINTOPOINT as u32 != 0 {
-                // Some SSTP pools share the LAN prefix. The kernel knows
-                // which remote address belongs to a point-to-point link.
+                // Некоторые пулы SSTP имеют префикс LAN. Ядро знает, какой удаленный адрес
+                // принадлежит каналу «точка-точка».
                 if !ifa.ifa_ifu.is_null() && read(ifa.ifa_ifu) == Some(peer) {
                     result = None;
                     break;
@@ -613,7 +615,7 @@ fn same_lan(config: &Config, ip: IpAddr, local: IpAddr) -> bool {
     {
         return true;
     }
-    // A VPN client never gains local management rights, even without a key.
+    // Клиент VPN никогда не получает прав локального управления, даже без ключа.
     if lan_mask(local, ip).is_some_and(|mask| (bits(local) ^ bits(ip)) & mask == 0) {
         sessions.lan = Some((local, ip, now + Duration::from_secs(5)));
         return true;
@@ -778,7 +780,7 @@ fn settings(
         return error(400, "Некорректные настройки доступа");
     };
     let mut sessions = config.remote_sessions.lock().expect("сеансы панели");
-    // The policy used to authenticate this request must still be current.
+    // Политика, используемая для аутентификации этого запроса, должна быть актуальной.
     let Ok(current) = panel_record(config) else {
         return denied();
     };
@@ -826,8 +828,8 @@ fn settings(
             (true, false)
         }
         None if input.len() == 2 => (false, false),
-        // Replace full access with a validated VPN list in one write.
-        // Disabling it first would lock the remote administrator out.
+        // Замените полный доступ проверенным списком VPN за одну запись. Если его сначала
+        // отключить, удаленный администратор будет заблокирован.
         None if request.any_network
             && !change_login
             && input.len() == 3
@@ -932,7 +934,8 @@ pub(crate) enum AccessChange {
     Off,
 }
 
-// Local CLI only. Never use an unsafe file as the source for recovery.
+// Только локальный CLI. Никогда не используйте небезопасный файл в качестве источника для
+// восстановления.
 pub(crate) fn change_access(config: &Config, change: AccessChange) -> io::Result<Option<String>> {
     let path = access_path(config);
     #[cfg(unix)]
@@ -949,7 +952,8 @@ pub(crate) fn change_access(config: &Config, change: AccessChange) -> io::Result
         _ => {}
     }
     if matches!(change, AccessChange::Off) {
-        // Only undo the red switch. Never clear a VPN list or a damaged policy.
+        // Отмените только красный переключатель. Никогда не очищайте список VPN или поврежденную
+        // политику.
         if panel_record(config)?.is_some_and(|v| v["any_network"] == true) {
             disable_access(config)?;
         }
@@ -1044,8 +1048,8 @@ fn login(
     if sessions.active.len() == MAX_SESSIONS {
         sessions.active.remove(0);
     }
-    // A proxy can rewrite Host and omit the external scheme. The browser
-    // sends its own origin on login, even if subsequent GETs contain neither.
+    // Прокси может переписать Host и исключить внешнюю схему. Браузер отправляет свой собственный
+    // источник при входе в систему, даже если последующие GET не содержат ни того, ни другого.
     let secure = if request.any_network
         && let Some(origin) = request
             .unique_header("X-R2O-Origin")

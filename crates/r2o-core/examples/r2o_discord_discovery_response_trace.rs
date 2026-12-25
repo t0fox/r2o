@@ -1,4 +1,4 @@
-//! C/Rust differential: Discord IP Discovery response.
+//! Дифференциал C/Rust: ответ Discord IP Discovery.
 
 use r2o_core::stun::is_discord_ip_discovery_response;
 

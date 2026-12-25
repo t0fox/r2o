@@ -173,8 +173,8 @@ pub fn cdn_node_cluster(host: &str) -> Option<&str> {
     .then_some(cluster)
 }
 
-/// Only the automatic country list may be relaxed for a named video node.
-/// The user policy applies to every IP (including each new DNS answer).
+/// Для именованного видеоузла можно ослабить только автоматический список стран. Политика
+/// пользователя применяется к каждому IP-адресу (включая каждый новый ответ DNS).
 pub(crate) fn probe_excluded(name: &str, ip: IpAddr) -> bool {
     if cdn_node_cluster(name).is_some() {
         explicitly_excluded_host(name) || explicitly_excluded(ip)
@@ -392,8 +392,8 @@ fn fixed_split_program(text: &str) -> Option<Vec<u8>> {
             _ => return None,
         }
     }
-    // Reuse the compiler's parsing, validation and encoding. A failed
-    // compile or a program with other actions only deduplicates by text.
+    // Повторно используйте анализ, проверку и кодирование компилятора. Неудачная компиляция или
+    // программа с другими действиями выполняет дедупликацию только по тексту.
     has_split
         .then(|| crate::plan_text::compile_text(text).ok())
         .flatten()
@@ -426,7 +426,7 @@ pub fn own_first_result_action(
 const OWN_PLAN_BATCH: usize = 8;
 const OWN_PLAN_SEEN_CAP: usize = 256;
 
-/// Select one batch for callers that do not continue on the same snapshot.
+/// Выберите один пакет для вызывающих абонентов, которые не продолжают использовать тот же снимок.
 pub fn own_first_plans(
     catalog: &Catalog,
     target: &DiscoveryTarget,
@@ -499,7 +499,7 @@ fn collect_own_plans(
     let target_transport = if quic { 17 } else { 6 };
     let target_profile = target.tcp_profile();
     let address_target = std::cell::OnceCell::new();
-    // Rank only already eligible plans. Never bind a different name from this hint.
+    // Оценивайте только уже подходящие планы. Никогда не привязывайте другое имя из этой подсказки.
     let cluster = (!quic && !ech_replay)
         .then(|| cdn_node_cluster(&target.host))
         .flatten();
@@ -553,8 +553,8 @@ fn collect_own_plans(
             {
                 continue;
             }
-            // Bound plan and exact TLS shape retain priority. Within a shape, check
-            // the same video cluster before popular plans from unrelated services.
+            // Привязанный план и точная форма TLS сохраняют приоритет. В форме проверьте тот же
+            // видеокластер перед популярными планами от несвязанных сервисов.
             let outside_cluster =
                 cluster.is_some_and(|label| cdn_node_cluster(&binding.target) != Some(label));
             let tier = 2 * u8::from(binding_shape != want) + u8::from(outside_cluster);
@@ -611,8 +611,8 @@ pub struct OwnFirstPlan<'a> {
     pub key: u64,
 }
 
-/// Two 32-bit indexes, leaving zero available as an empty slot. Counts in
-/// a catalog bounded by the on-disk size limit fit in either index.
+/// Два 32-битных индекса, оставляя ноль в качестве пустого слота. Количество в каталоге,
+/// ограниченном ограничением размера на диске, соответствует любому индексу.
 #[derive(Clone, Copy)]
 struct OwnPlanIndex(NonZeroU64);
 
@@ -630,14 +630,14 @@ impl OwnPlanIndex {
     }
 }
 
-/// Selection for one search on an immutable snapshot. Each offered batch is
-/// consumed in full, including when its network trials stop early.
+/// Выбор для одного поиска в неизменяемом снимке. Каждая предлагаемая партия потребляется
+/// полностью, в том числе в случае досрочного прекращения ее сетевых испытаний.
 #[derive(Default)]
 pub struct OwnFirstBatches<'a> {
     ready: VecDeque<OwnFirstPlan<'a>>,
     pending: Option<PendingOwnPlans<'a>>,
     pub first_reordered: bool,
-    /// Latest compatible same-shape video confirmation in this snapshot.
+    /// Последнее совместимое видео той же формы на этом снимке.
     pub cluster_confirmed: i64,
 }
 
@@ -652,8 +652,8 @@ struct PendingOwnPlans<'a> {
 }
 
 impl<'a> OwnFirstBatches<'a> {
-    // Bound the state held across network trials. An oversized selection
-    // resolves the remaining batches to references without truncating the rank.
+    // Связанное состояние проходит через сетевые испытания. При выборе слишком большого размера
+    // оставшиеся пакеты преобразуются в ссылки без усечения ранга.
     const DEFERRED_BYTES: usize = 128 * 1024;
 
     pub fn new(
@@ -696,7 +696,7 @@ impl<'a> OwnFirstBatches<'a> {
         )
     }
 
-    /// The cursor changes order only. A timeout is not evidence against a plan.
+    /// Курсор меняет только порядок. Тайм-аут не является свидетельством против плана.
     pub fn with_resume(
         catalog: &'a Catalog,
         target: &DiscoveryTarget,
@@ -719,8 +719,8 @@ impl<'a> OwnFirstBatches<'a> {
         )
     }
 
-    /// Resume after the last attempted key. A newer confirmation in the same
-    /// video cluster can overtake a cursor among less suitable candidates.
+    /// Возобновить после последней попытки ключа. Более новое подтверждение в том же видеокластере
+    /// может обогнать курсор среди менее подходящих кандидатов.
     pub fn with_video_resume(
         catalog: &'a Catalog,
         target: &DiscoveryTarget,
@@ -772,15 +772,15 @@ impl<'a> OwnFirstBatches<'a> {
         let first_reordered =
             base_first.is_some_and(|first| ranked[0].index.get(catalog).1.text != first);
         if let Some((key, previous)) = resume_after {
-            // Keep an exact binding first even after a stalled transfer. A changed
-            // catalog without the cursor simply gets the normal ordering.
+            // Сохраняйте точную привязку даже после остановки передачи. Измененный каталог без
+            // курсора просто получает обычный порядок.
             let fixed = ranked.partition_point(|entry| entry.lead);
             let rest = &mut ranked[fixed..];
             if let Some(index) = rest.iter().position(|entry| {
                 crate::r2o_fallback::tried_key(&entry.index.get(catalog).1.text) == key
             }) {
-                // Only fresh cluster plans jump the queue. Repeating the
-                // same snapshot must still advance past already tried peers.
+                // Только свежие планы кластеров не встают в очередь. Повторение одного и того же
+                // снимка все равно должно проходить мимо уже опробованных одноранговых узлов.
                 let mut fresh = 0;
                 if rest[index].tier != 0 && cluster_confirmed > previous {
                     let peers = rest.partition_point(|entry| entry.tier == 0);
@@ -875,10 +875,10 @@ impl<'a> PendingOwnPlans<'a> {
     }
 
     fn index_aliases(&mut self) -> HashMap<u64, Vec<usize>> {
-        // tried_key normalizes the header (and can collide). At each batch
-        // boundary the old selector seeded all remaining plans with those keys,
-        // including aliases below as-yet unoffered plans. Singletons can match
-        // the first batch, but cannot match a different plan in the tail.
+        // tried_key нормализует заголовок (и может конфликтовать). На каждой границе пакета старый
+        // селектор заполнил все оставшиеся планы этими ключами, включая псевдонимы ниже еще не
+        // предложенных планов. Синглтоны могут соответствовать первому пакету, но не могут
+        // соответствовать другому плану в хвосте.
         let mut positions = HashMap::with_capacity(self.ranked.len());
         let mut aliases: HashMap<u64, Vec<usize>> = HashMap::new();
         for (index, &entry) in self.ranked.iter().enumerate() {
@@ -2377,7 +2377,7 @@ pub fn add_measured_binding_with_fingerprint_in_box_without_group(
     )
 }
 
-/// C `D2K_INPUT_CLIENT/PROFILE/TRANSFER` (`core/include/d2k_catalog.h:250-256`):
+/// С `D2K_INPUT_CLIENT/PROFILE/TRANSFER` (`core/include/d2k_catalog.h:250-256`):
 /// полнота входа, которой добыта привязка.
 pub const R2O_INPUT_CLIENT: u8 = 1;
 pub const R2O_INPUT_PROFILE: u8 = 2;
@@ -3105,8 +3105,8 @@ pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
     Ok(canonical)
 }
 
-// Emit complete lines and their newline separators. Both the persisted
-// program and its history key must use the same normalization.
+// Выдавать полные строки и их разделители новой строки. И сохраняемая программа, и ее ключ истории
+// должны использовать одну и ту же нормализацию.
 fn visit_canonical_plan(text: &str, mut write: impl FnMut(&str)) -> Result<(), &'static str> {
     let mut found = false;
     for (index, line) in text.lines().enumerate() {
@@ -3208,7 +3208,7 @@ fn canonical_plan_ident(canonical: &str) -> [u8; 16] {
     wire
 }
 
-/// Prepare the existing trial text and wire identifier from one canonical program.
+/// Подготовьте существующий пробный текст и идентификатор провода из одной канонической программы.
 pub fn identified_trial_plan(text: &str) -> Result<(String, [u8; 16]), String> {
     let canonical = canonical_plan_text(text)?;
     let ident = canonical_plan_ident(&canonical);
@@ -4001,8 +4001,8 @@ mod tests {
                 ]
             );
 
-            // One non-bound attempt fits per search. Every other eligible
-            // candidate must get a turn, even across a batch boundary.
+            // Для каждого поиска подходит одна несвязанная попытка. Каждый другой подходящий
+            // кандидат должен получить право голоса, даже если он пересекает границу партии.
             let mut cursor = Some((after, batches.cluster_confirmed));
             let mut visited = std::collections::HashSet::new();
             for _ in 1..ids.len() {
@@ -4018,8 +4018,8 @@ mod tests {
         }
     }
 
-    // Repeated calls to the original one-batch selector are the oracle. Tried
-    // can grow only from the current batch, which is already recorded as seen.
+    // Повторные вызовы исходного однопакетного селектора — это оракул. Пробовал, может расти только
+    // из текущей партии, которая уже записана как виденная.
     fn compare_own_batches(
         catalog: &Catalog,
         target: &DiscoveryTarget,
@@ -4071,8 +4071,8 @@ mod tests {
             assert_eq!(seen, reference_seen);
             for (actual, expected) in actual.iter().zip(&expected) {
                 if stop_after == Some(attempts) {
-                    // An early success or cancellation leaves the suffix of
-                    // an offered batch in seen, without adding it to tried.
+                    // В случае раннего успеха или отмены суффикс предлагаемой партии остается
+                    // видимым, но не добавляется к опробованному.
                     assert!(attempts < offered.len());
                     assert_eq!(tried, reference_tried);
                     return offered;
@@ -4169,7 +4169,7 @@ mod tests {
             compare_own_batches(&catalog, &target, false, None, &[], &short_history, None).len(),
             2
         );
-        // Exercise the eager path above the retained rank budget.
+        // Продвигайте стремительный путь, превышающий бюджет сохраненного ранга.
         let overflow = super::OwnFirstBatches::DEFERRED_BYTES
             / std::mem::size_of::<Option<super::OwnPlanIndex>>();
         for index in 0..overflow {

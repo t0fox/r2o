@@ -833,7 +833,7 @@ impl std::fmt::Debug for R2oIp6FragSender {
 }
 
 impl R2oIp6FragSender {
-    /// C `d2k_ip6frag_prepare` + `d2k_ip6frag_send`.
+    /// С `d2k_ip6frag_prepare` + `d2k_ip6frag_send`.
     fn r2o_send(&mut self, packet: &[u8], mark: u32) -> io::Result<()> {
         self.r2o_prepare(packet, mark)?;
         let Some(fd) = self.fd.as_ref() else {
@@ -1138,7 +1138,7 @@ fn r2o_f6_route(src: &[u8; 16], dst: &[u8; 16], mark: u32) -> io::Result<(u32, [
     Err(io::Error::from_raw_os_error(libc::ENETUNREACH))
 }
 
-/// RTM_GETNEIGH dump + NDA_DST/NDA_LLADDR.
+/// Дамп RTM_GETNEIGH + NDA_DST/NDA_LLADDR.
 fn r2o_f6_neighbor(ifindex: u32, gateway: &[u8; 16]) -> io::Result<[u8; 6]> {
     let fd = r2o_open_route_netlink()?;
     let mut request = r2o_netlink_request(

@@ -238,7 +238,7 @@ async fn tls_verification_rejects_self_signed_certificates() {
         .into_client_request()
         .unwrap();
 
-    let result = tls_handshake_and_upgrade(tcp, request).await;
+    let result = tls_handshake_and_upgrade(tcp, request, TlsSplitMode::Off).await;
     assert!(
         result.is_err(),
         "expected certificate verification to reject the self-signed cert"
@@ -301,6 +301,7 @@ async fn диагностическое_подключение_измеряет_
         address.port(),
         Duration::from_secs(2),
         &crate::outbound::OutboundConnector::direct(),
+        TlsSplitMode::Off,
         client_config,
     )
     .await
@@ -325,9 +326,30 @@ fn tls_client_configs_are_built_once_and_shared() {
 }
 
 #[test]
+fn tls_cipher_order_starts_like_a_browser() {
+    install_rustls_provider();
+    let config = verifying_rustls_config();
+    let suites: Vec<_> = config
+        .crypto_provider()
+        .cipher_suites
+        .iter()
+        .map(|suite| suite.suite())
+        .collect();
+    assert_eq!(
+        &suites[..3],
+        &[
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ]
+    );
+}
+
+#[test]
 fn websocket_buffers_are_bounded_for_many_connections() {
     let config = ws_config();
 
+    assert_eq!(config.read_buffer_size, 8 * 1024);
     assert_eq!(config.write_buffer_size, 16 * 1024);
     assert_eq!(config.max_write_buffer_size, 4 * 1024 * 1024 + 16 * 1024);
     assert_eq!(config.max_frame_size, Some(4 * 1024 * 1024));
@@ -621,10 +643,15 @@ async fn cf_proxy_splits_tls_sni_from_http_host() {
 
     let tcp = TcpStream::connect(address).await.unwrap();
     let request = websocket_request("kws2.pool.example", "/apiws", true, true).unwrap();
-    let (_ws, response) =
-        tls_handshake_and_upgrade_with_name_and_config(tcp, request, "pool.example", client_config)
-            .await
-            .unwrap();
+    let (_ws, response) = tls_handshake_and_upgrade_with_name_and_config(
+        tcp,
+        request,
+        "pool.example",
+        client_config,
+        TlsSplitMode::Off,
+    )
+    .await
+    .unwrap();
     assert_eq!(response.status().as_u16(), 101);
 
     let (sni, host) = receiver.await.unwrap();
@@ -716,7 +743,8 @@ async fn auto_сохраняет_ws_когда_tls_отклоняет_sni() {
     let tls = async {
         let tcp = TcpStream::connect(tls_addr).await.unwrap();
         let request = websocket_request(host, &path, false, true).unwrap();
-        let result = tls_handshake_and_upgrade_with_name(tcp, request, host).await;
+        let result =
+            tls_handshake_and_upgrade_with_name(tcp, request, host, TlsSplitMode::Off).await;
         assert!(matches!(result, Err(WsUpgradeError::Tls)));
         tls_seen.send(()).unwrap();
         WsConnectResult::Failed("TLS SNI отклонён".into())
@@ -864,6 +892,7 @@ async fn cf_proxy_media_preserves_503_when_the_other_host_is_cooling() {
         transport: CfTransportMode::Plain,
         fail_cooldown: duration,
         ca_bundle: None,
+        tls_split: TlsSplitMode::Off,
     };
     let outbound = OutboundConnector::direct();
     let dial = connect_cf_domain_with_outbound_opts(
@@ -910,6 +939,7 @@ async fn slow_media_host_leaves_time_for_alias_and_only_mtproto_changes_priority
         // Изолировать приоритет от паузы после тайм-аута первого хоста.
         fail_cooldown: Duration::ZERO,
         ca_bundle: None,
+        tls_split: TlsSplitMode::Off,
     };
     let outbound = OutboundConnector::direct();
     let dial = || {

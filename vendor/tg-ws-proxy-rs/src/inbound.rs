@@ -1,15 +1,15 @@
-//! The inbound layer: every listener protocol reduces a client to a
-//! [`Session`], and everything after that is shared.
+//! Входящий уровень: каждый протокол прослушивателя превращает клиента в
+//! [`Session`], и все, что после этого, является общим.
 //!
-//! An inbound owns only its handshake — MTProto's secret check and FakeTLS
-//! camouflage, SOCKS5's destination lookup — up to the point where the DC,
-//! the transport framing and the client's obfuscation, if any, are known.
-//! [`serve`] bounds every handshake with the same timeout; `proxy` then
-//! builds the relay init and Telegram-side ciphers once and runs the routing
-//! ladder and bridges, none of which know which listener a client came in on.
+//! Входящему сигналу принадлежит только свое рукопожатие — секретная проверка MTProto и камуфляж
+//! FakeTLS, поиск пункта назначения SOCKS5 — до момента, когда становятся известны DC, транспортный
+//! кадр и обфускация клиента, если таковая имеется. [`serve`] ограничивает каждое рукопожатие одним
+//! и тем же тайм-аутом; Затем `proxy` единожды создает инициализацию реле и шифры на стороне
+//! Telegram и запускает лестницу маршрутизации и мосты, ни один из которых не знает, к какому
+//! прослушивателю пришел клиент.
 //!
-//! A new listener protocol is an [`Inbound`] impl, plus a [`Listener`] bound
-//! for it in `server`.
+//! Новый протокол слушателя — это реализация [`Inbound`] плюс привязанный к нему [`Listener`] в
+//! `server`.
 
 pub(crate) mod mtproto;
 #[cfg(target_os = "linux")]
@@ -45,8 +45,8 @@ use crate::pool::WsPool;
 use crate::proxy;
 use crate::runtime::Runtime;
 
-/// A client whose inbound handshake is done, in the only terms the routing
-/// and bridging core needs.
+/// Клиент, чье входящее рукопожатие выполнено, в единственных терминах, необходимых для ядра
+/// маршрутизации и моста.
 pub(crate) struct Session {
     pub(crate) reader: ClientReader,
     pub(crate) writer: ClientWriter,
@@ -56,11 +56,10 @@ pub(crate) struct Session {
 }
 
 pub(crate) struct MtprotoTransport {
-    /// Signed DC index: negative for a media DC.
+    /// Знаковый индекс DC: отрицательный для медиа-DC.
     pub(crate) dc_idx: i16,
     pub(crate) proto: ProtoTag,
-    /// The client's transport obfuscation as `(decrypt, encrypt)`, or `None`
-    /// for a plain transport.
+    /// Транспортная обфускация клиента как `(decrypt, encrypt)` или `None` для простого транспорта.
     pub(crate) obfuscation: Option<(AesCtr256, AesCtr256)>,
 }
 
@@ -100,6 +99,11 @@ impl Session {
 pub(crate) struct ClientActivity(Arc<Mutex<Instant>>);
 
 impl ClientActivity {
+    /// Часы, которые запускаются сейчас, для соединения, отличного от [`Session`].
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
     pub(crate) fn record(&self) {
         *self.0.lock().unwrap() = Instant::now();
     }
@@ -110,55 +114,64 @@ impl ClientActivity {
             if elapsed >= timeout {
                 return;
             }
-            // Leave the timer armed until the previous deadline; active sessions
-            // only have to recheck once per idle interval.
+            // Оставьте таймер на охране до предыдущего срока; активные сеансы необходимо
+            // перепроверять только один раз за интервал простоя.
             tokio::time::sleep(timeout - elapsed).await;
         }
     }
 }
 
-/// A way for a client to reach a listener, as offered to the user to copy.
+/// Способ, с помощью которого клиент может связаться с прослушивателем, предложенный пользователю
+/// для копирования.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Link {
-    /// The [`Inbound::NAME`] of the listener it reaches.
+    /// [`Inbound::NAME`] слушателя, которого он достигает.
     pub(crate) inbound: &'static str,
-    /// What the link is for, e.g. a Telegram app or a router service.
+    /// Для чего нужна ссылка, например. приложение Telegram или служба маршрутизатора.
     pub(crate) label: &'static str,
     pub(crate) url: String,
 }
 
-/// How a failed handshake ends the connection.
+/// Как неудачное рукопожатие разрывает соединение.
 pub(crate) enum Reject {
-    /// Close it now.
+    /// Закройте его сейчас.
     Close,
-    /// Drain until EOF or the ordinary client idle deadline so a rejected
-    /// handshake does not cause an immediate FIN.
-    /// The writer is held too: dropping a write half sends FIN, the very
-    /// signal draining withholds.
+    /// Слейте до EOF или до истечения срока простоя обычного клиента, чтобы отклоненное рукопожатие
+    /// не вызывало немедленного FIN. Писатель тоже удерживается: при сбросе половины записи
+    /// отправляется FIN, сам слив сигнала удерживается.
     Drain(ClientReader, ClientWriter),
+    /// FakeTLS привет, который не наш: ретранслируем соединение, начиная с `sent`, на реальный сайт
+    /// по адресу `domain`, как там ответил бы обычный веб-сервер. Выполняется за пределами
+    /// тайм-аута рукопожатия.
+    Mask {
+        reader: OwnedReadHalf,
+        writer: OwnedWriteHalf,
+        sent: Vec<u8>,
+        domain: String,
+    },
 }
 
-/// One listener protocol.
+/// Один протокол слушателя.
 pub(crate) trait Inbound: Send + Sync + 'static {
-    /// Names the protocol in logs.
+    /// Называет протокол в журналах.
     const NAME: &'static str;
 
-    /// Run this protocol's handshake on an accepted client. [`serve`] bounds
-    /// it with the handshake timeout; a rejection is logged here, where the
-    /// reason is known.
+    /// Запустите подтверждение этого протокола на принятом клиенте. [`serve`] ограничивает его
+    /// тайм-аутом рукопожатия; Здесь регистрируется отказ, причина которого известна.
     fn handshake(
         &self,
         stream: TcpStream,
         peer: SocketAddr,
         config: &Config,
+        runtime: &Runtime,
     ) -> impl Future<Output = Result<Session, Reject>> + Send;
 
-    /// The links a user copies into a client to reach this listener at
-    /// `addr`.
+    /// Ссылки, которые пользователь копирует в клиент, чтобы связаться с этим прослушивателем по
+    /// адресу `addr`.
     fn links(&self, addr: SocketAddr, config: &Config) -> Vec<Link>;
 }
 
-/// Serve one accepted client of `inbound` for the rest of its life.
+/// Обслуживать одного принятого клиента `inbound` до конца его жизни.
 pub(crate) async fn serve<I: Inbound>(
     inbound: &I,
     stream: TcpStream,
@@ -190,26 +203,50 @@ pub(crate) async fn serve<I: Inbound>(
     }
     let timeout = Duration::from_secs(config.handshake_timeout);
     let idle_timeout = Duration::from_secs(config.client_idle_timeout);
-    // No arm awaits: the handshake's result, ciphers included, stays a
-    // temporary of this statement instead of part of the session's state.
-    let rest = match tokio::time::timeout(timeout, inbound.handshake(stream, peer, &config)).await {
-        Ok(Ok(session)) => Either::Left(proxy::serve_session(peer, session, config, pool, runtime)),
-        Ok(Err(Reject::Drain(reader, writer))) => Either::Right(async move {
-            let _writer = writer;
-            reader.drain(idle_timeout).await;
-        }),
-        Ok(Err(Reject::Close)) => return,
-        Err(_) => {
-            debug!("[{}] {} handshake timeout", peer, I::NAME);
-            return;
-        }
-    };
+    // Никакая рука не ждет: результат рукопожатия, включая шифры, остается временным для этого
+    // оператора, а не частью состояния сеанса.
+    let rest =
+        match tokio::time::timeout(timeout, inbound.handshake(stream, peer, &config, &runtime))
+            .await
+        {
+            Ok(Ok(session)) => {
+                Either::Left(proxy::serve_session(peer, session, config, pool, runtime))
+            }
+            Ok(Err(Reject::Drain(reader, writer))) => Either::Right(Either::Left(async move {
+                let _writer = writer;
+                reader.drain(idle_timeout).await;
+            })),
+            // Держите дополнительное реле маскировки вне состояния каждого обычного сеанса.
+            Ok(Err(Reject::Mask {
+                reader,
+                writer,
+                sent,
+                domain,
+            })) => Either::Right(Either::Right(Box::pin(async move {
+                let outbound = runtime.outbound();
+                crate::faketls::faketls_mask(
+                    outbound,
+                    &domain,
+                    443,
+                    &sent,
+                    reader,
+                    writer,
+                    idle_timeout,
+                )
+                .await;
+            }))),
+            Ok(Err(Reject::Close)) => return,
+            Err(_) => {
+                debug!("[{}] {} handshake timeout", peer, I::NAME);
+                return;
+            }
+        };
     rest.await;
 }
 
-// ─── Listeners ───────────────────────────────────────────────────────────────
+// ─── Слушатели ───────────────────────────────────────────────────────────────
 
-/// A listener the configuration enables, not bound yet.
+/// Прослушиватель, который включен в конфигурации, еще не привязан.
 pub(crate) struct Planned {
     pub(crate) addr: SocketAddr,
     inbound: Arc<dyn Spawn>,
@@ -249,11 +286,11 @@ impl Planned {
     }
 }
 
-/// Every listener `config` enables, MTProto first, at its configured address.
-/// The one place a listener protocol is registered: the server binds these
-/// and `--print-links` describes them. `Err` carries the unparsable address.
+/// Каждый прослушиватель `config` включает сначала MTProto по своему настроенному адресу.
+/// Единственное место, где регистрируется протокол прослушивателя: сервер связывает их, и
+/// `--print-links` описывает их. `Err` содержит неразбираемый адрес.
 pub(crate) fn planned(config: &Config) -> Result<Vec<Planned>, String> {
-    #[allow(unused_mut)] // Linux appends TPROXY sockets.
+    #[allow(unused_mut)] // Linux добавляет сокеты TPROXY.
     let mut listeners = if config.transparent {
         Vec::new()
     } else {
@@ -307,7 +344,7 @@ fn explicit_listeners(config: &Config) -> Result<Vec<Planned>, String> {
     Ok(all)
 }
 
-/// A bound listener and the protocol it speaks.
+/// Связанный слушатель и протокол, по которому он говорит.
 pub(crate) struct Listener {
     socket: TcpListener,
     planned: Planned,
@@ -318,18 +355,18 @@ impl Listener {
         self.planned.inbound.name()
     }
 
-    /// The bound address: the configured one with any port 0 resolved.
+    /// Привязанный адрес: настроенный адрес с любым разрешенным портом 0.
     pub(crate) fn addr(&self) -> SocketAddr {
         self.socket.local_addr().unwrap_or(self.planned.addr)
     }
 
-    /// This listener's links, on the address it is actually bound to.
+    /// Ссылки этого слушателя на адрес, к которому он фактически привязан.
     pub(crate) fn links(&self, config: &Config) -> Vec<Link> {
         self.planned.inbound.links(self.addr(), config)
     }
 
-    /// Serve an accepted client on its own task, which holds `permit` for
-    /// the life of the connection.
+    /// Обслуживать принятого клиента для выполнения его собственной задачи, которая удерживает
+    /// `permit` на протяжении всего срока действия соединения.
     pub(crate) fn spawn(
         &self,
         stream: TcpStream,
@@ -343,9 +380,9 @@ impl Listener {
     }
 }
 
-/// The object-safe side of [`Inbound`], whose `handshake` future has no name
-/// to put behind `dyn`. Spawning inside the generic impl also keeps each
-/// protocol's connection future inline in its task instead of boxed.
+/// Объектно-безопасная сторона [`Inbound`], чье будущее `handshake` не   имеет имени, которое можно
+/// было бы назвать `dyn`. Порождение внутри общей реализации также сохраняет будущее соединение
+/// каждого протокола встроенным в его задачу, а не коробочным.
 trait Spawn: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -387,7 +424,7 @@ impl<I: Inbound> Spawn for I {
     }
 }
 
-/// Accepts from whichever of a non-empty set of listeners is ready.
+/// Принимает от любого из непустого набора слушателей, который готов.
 pub(crate) struct Listeners {
     all: Vec<Listener>,
     next: usize,
@@ -399,9 +436,9 @@ impl Listeners {
         Self { all, next: 0 }
     }
 
-    /// Wait for a client on any listener; cancel-safe, like
-    /// [`TcpListener::accept`]. Each call starts polling one listener further
-    /// on, so a busy listener cannot starve the others.
+    /// Ждать клиента на любом слушателе; с защитой от отмены, например [`TcpListener::accept`].
+    /// Каждый вызов далее начинает опрос одного слушателя, поэтому занятый слушатель не может
+    /// морить голодом остальных.
     pub(crate) async fn accept(&mut self) -> (&Listener, io::Result<(TcpStream, SocketAddr)>) {
         let start = self.next;
         self.next = (start + 1) % self.all.len();
@@ -419,27 +456,28 @@ impl Listeners {
     }
 }
 
-// ─── Client stream ───────────────────────────────────────────────────────────
+// ─── Клиентский поток ─────────────────────────────────────────────────────────
 
-/// Buffer size for reads from the *client*.
-///
-/// With `--listen-faketls-domain` a client read is a whole TLS record, and
-/// `read_tls_appdata` reports a record that does not fit as `Ok(0)` — which
-/// every bridge loop reads as EOF and silently ends the session. Sizing this
-/// to the same tolerance the inbound handshake already accepts keeps a client
-/// that emits a slightly oversized record working, for 256 bytes per
-/// connection.
+/// Обычный TCP может начинаться с малого и расти при первом полном чтении. Запись FakeTLS должна
+/// помещаться при первом чтении, даже если в противном случае клиент простаивает.
+pub(crate) const INITIAL_READ_BUF_SIZE: usize = 1024;
+
+/// При использовании `--listen-faketls-domain` клиентское чтение представляет собой целую запись
+/// TLS, а `read_tls_appdata` сообщает о записи, которая не соответствует `Ok(0)` — которую каждый
+/// цикл моста считывает как EOF и молча завершает сеанс. Если задать для этого значения тот же
+/// допуск, который уже принимает входящее рукопожатие, клиент, который выдает запись немного
+/// большего размера, будет работать, по 256 байт на соединение.
 pub(crate) const CLIENT_READ_BUF_SIZE: usize = TLS_MAX_RECORD_PAYLOAD + TLS_READ_HEADROOM;
 
-/// The client's side of a session, with any listener camouflage removed.
+/// Клиентская часть сеанса, с удаленным камуфляжем прослушивателя.
 pub(crate) struct ClientReader {
     tcp: TrackedIo<OwnedReadHalf>,
     pending: Option<PendingData>,
     faketls: bool,
 }
 
-/// Handshake bytes that arrived in the same FakeTLS record as the MTProto
-/// init, returned by the first reads of the session.
+/// Байты подтверждения, поступившие в ту же запись FakeTLS, что и инициализация MTProto,
+/// возвращенные при первых чтениях сеанса.
 #[derive(Default)]
 pub(crate) struct PendingData {
     data: Vec<u8>,
@@ -492,9 +530,9 @@ impl ClientReader {
         self.pending = Some(PendingData::from_record(data, offset));
     }
 
-    /// Cancel a pending route when the MTProto client leaves. Peek so the
-    /// first transport frame stays intact for the bridge. With data already
-    /// queued, readability stays set, so check the FIN flag on a timer.
+    /// Отмените ожидающий маршрут, когда клиент MTProto уйдет. Взгляните так, чтобы первая
+    /// транспортная рама моста осталась нетронутой. Поскольку данные уже помещены в очередь,
+    /// читаемость остается заданной, поэтому проверьте флаг FIN на таймере.
     pub(crate) async fn wait_for_disconnect(&self, flush_grace: Duration, buffered: bool) {
         let socket = self.tcp.inner.as_ref();
         match socket.peek(&mut [0]).await {
@@ -518,8 +556,8 @@ impl ClientReader {
                 }
             },
         }
-        // A sender may half-close immediately after its last frame. Give an
-        // in-progress dial time to carry those bytes to a healthy upstream.
+        // Отправитель может наполовину закрыться сразу после своего последнего кадра. Дайте время
+        // продолжающемуся набору номера, чтобы передать эти байты в исправный восходящий поток.
         tokio::time::sleep(flush_grace).await;
     }
 
@@ -532,6 +570,25 @@ impl ClientReader {
         } else {
             self.tcp.read(buf).await
         }
+    }
+
+    pub(crate) fn relay_buffer(&self) -> Vec<u8> {
+        vec![
+            0;
+            if self.faketls {
+                CLIENT_READ_BUF_SIZE
+            } else {
+                INITIAL_READ_BUF_SIZE
+            }
+        ]
+    }
+
+    pub(crate) async fn read_relay(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        let n = self.read(buf).await?;
+        if n == buf.len() && n < CLIENT_READ_BUF_SIZE {
+            buf.resize(CLIENT_READ_BUF_SIZE, 0);
+        }
+        Ok(n)
     }
 
     async fn drain(mut self, idle_timeout: Duration) {
@@ -584,8 +641,8 @@ impl ClientWriter {
     }
 }
 
-// A single FakeTLS record or WebSocket message can take multiple socket reads
-// or writes. Each successful partial transfer extends the idle deadline.
+// Одна запись FakeTLS или сообщение WebSocket может выполнять несколько операций чтения или записи
+// через сокет. Каждая успешная частичная передача продлевает срок простоя.
 struct TrackedIo<T> {
     inner: T,
     activity: Option<ClientActivity>,

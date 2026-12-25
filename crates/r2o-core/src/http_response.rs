@@ -645,7 +645,7 @@ fn parse_decimal(bytes: &[u8]) -> Option<u64> {
     })
 }
 
-/// C `d2k_hr_extensions` (`datapath/include/d2k_http_response.h:43-70`):
+/// С `d2k_hr_extensions` (`datapath/include/d2k_http_response.h:43-70`):
 /// `*(OWS ";" OWS token [OWS "=" OWS (token | quoted-string)])`.
 fn valid_hr_extensions(bytes: &[u8]) -> bool {
     let mut index = 0;
@@ -943,7 +943,7 @@ mod header_tests {
 
     #[test]
     fn verify_header_capacity_accepts_large_headers() {
-        // C `read_status_rd`: `D2K_VERIFY_HEADER_LIMIT + 1` = 65537.
+        // С `read_status_rd`: `D2K_VERIFY_HEADER_LIMIT + 1` = 65537.
         let mut parser = super::HttpResponseParser::with_header_capacity(false, 65_536);
         let mut response = Vec::new();
         response.extend_from_slice(b"HTTP/1.1 200 OK\r\nX-YouTube-Response: ");

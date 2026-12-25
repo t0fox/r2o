@@ -1,12 +1,12 @@
-//! Shared fixtures for the integration tests.
+//! Общие приспособления для интеграционных тестов.
 //!
-//! Most subsystems are exercised by pointing them at a local fake HTTP
-//! CONNECT proxy and asserting on the `CONNECT` line it received — that
-//! proves the code path both reached the outbound connector and asked for the
-//! right target, without needing real network access.
+//! Большинство подсистем проверяются путем указания им локального поддельного HTTP.
+//! CONNECT proxy и утверждая по полученной линии `CONNECT` — что
+//! доказывает, что путь кода достиг исходящего соединителя и запросил
+//! правильную цель, без необходимости реального доступа к сети.
 //!
-//! Each test binary only uses a subset of these helpers, so unused ones are
-//! expected in any given crate.
+//! Каждый тестовый двоичный файл использует только подмножество этих помощников, поэтому неиспользуемые
+//! ожидается в любом конкретном ящике.
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
@@ -23,30 +23,30 @@ use tg_ws_proxy_rs::pool::WsPool;
 use tg_ws_proxy_rs::proxy::handle_client_with_runtime;
 use tg_ws_proxy_rs::runtime::Runtime;
 
-/// How long a helper task may take before the test is considered hung.
+/// Сколько времени может пройти вспомогательная задача, прежде чем тест будет считаться зависшим.
 pub const TASK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long [`rejecting_http_proxy_requests`] keeps listening after the last
-/// connection before deciding the fallback chain is finished.
+/// Как долго [`rejecting_http_proxy_requests`] продолжает слушать после последнего
+/// соединение до принятия решения о завершении резервной цепочки.
 const QUIET_PERIOD: Duration = Duration::from_millis(300);
 
-/// Same idea for [`stalling_http_proxy_requests`], but it has to outlast the
-/// connect timeout every stalled attempt burns before the next one arrives.
+/// Та же идея для [`stalling_http_proxy_requests`], но он должен пережить
+/// тайм-аут соединения, каждая остановленная попытка сгорает до прихода следующей.
 const STALL_QUIET_PERIOD: Duration = Duration::from_millis(1500);
 
-/// Install the process-wide rustls crypto provider.
+/// Установите поставщика шифрования Rusls для всего процесса.
 ///
-/// Required by any test that performs a TLS handshake; safe to call from
-/// several tests in the same binary.
+/// Требуется для любого теста, выполняющего подтверждение связи TLS; безопасно звонить из
+/// несколько тестов в одном двоичном файле.
 pub fn install_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// A fake HTTP proxy that answers one `CONNECT` with `407` and reports the
-/// request line it saw.
+/// Поддельный прокси-сервер HTTP, который отвечает на один `CONNECT` с помощью `407` и сообщает
+/// строку запроса он увидел.
 ///
-/// Deliberately serves exactly one connection and never resolves without it,
-/// so a test can also use it to prove that *nothing* was dialled out.
+/// Намеренно обслуживает ровно одно соединение и никогда не разрешается без него,
+/// поэтому тест также может использовать его, чтобы доказать, что *ничего* не было дозвонено.
 pub async fn rejecting_http_proxy() -> (SocketAddr, JoinHandle<String>) {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
@@ -61,8 +61,8 @@ pub async fn rejecting_http_proxy() -> (SocketAddr, JoinHandle<String>) {
     (proxy_addr, proxy_task)
 }
 
-/// Accept one HTTP CONNECT tunnel, capture the first tunneled HTTP request,
-/// then reject the WebSocket upgrade.
+/// Принять один туннель HTTP CONNECT, захватить первый туннелированный запрос HTTP,
+/// затем отклоните обновление WebSocket.
 pub async fn capturing_http_tunnel() -> (SocketAddr, JoinHandle<(String, String)>) {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
@@ -82,21 +82,21 @@ pub async fn capturing_http_tunnel() -> (SocketAddr, JoinHandle<(String, String)
     (proxy_addr, proxy_task)
 }
 
-/// Same as [`rejecting_http_proxy`], but reports *every* `CONNECT` a fallback
-/// chain made, so a test can assert on the full shape of the chain.
+/// То же, что и [`rejecting_http_proxy`], но *каждый* `CONNECT` сообщает о запасном варианте.
+/// цепь изготовлена, поэтому тест может подтвердить полную форму цепи.
 ///
-/// Keeps listening until the chain has been quiet for [`QUIET_PERIOD`] rather
-/// than stopping at an expected count — otherwise the returned length would be
-/// fixed by this fixture and `assert_eq!(requests.len(), n)` could never fail.
-/// A chain that makes one attempt too many is then just as visible as one that
-/// makes one too few.
+/// Продолжает слушать до тех пор, пока в цепочке не наступит тишина для [`QUIET_PERIOD`].
+/// чем останавливаться на ожидаемом счетчике — в противном случае возвращаемая длина будет равна
+/// исправлено этим приспособлением, и `assert_eq!(requests.len(), n)` никогда не выйдет из строя.
+/// Цепочка, в которой одна попытка делается слишком часто, тогда так же заметна, как и та, которая
+/// делает одного слишком мало.
 pub async fn rejecting_http_proxy_requests() -> (SocketAddr, JoinHandle<Vec<String>>) {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
     let proxy_task = tokio::spawn(async move {
         let mut requests = Vec::new();
-        // Allow the usual generous budget for the first attempt, then only the
-        // quiet period between subsequent ones.
+        // Выделите обычный щедрый бюджет на первую попытку, а затем только на
+        // период затишья между последующими.
         let mut budget = TASK_TIMEOUT;
 
         while let Ok(Ok((mut inbound, _))) = tokio::time::timeout(budget, proxy.accept()).await {
@@ -111,14 +111,14 @@ pub async fn rejecting_http_proxy_requests() -> (SocketAddr, JoinHandle<Vec<Stri
     (proxy_addr, proxy_task)
 }
 
-/// Like [`rejecting_http_proxy_requests`], but leaves every `CONNECT` whose
-/// target contains `stall_target` hanging with no answer at all, so the caller
-/// hits its connect *timeout* instead of a refusal.
+/// Подобно [`rejecting_http_proxy_requests`], но оставляет каждый `CONNECT`, чей
+/// target содержит `stall_target`, висящий без ответа, поэтому вызывающий
+/// вместо отказа происходит соединение *таймаут*.
 ///
-/// The distinction matters to the routing code: a refusal says the address
-/// answered, a timeout says it is unreachable — only the latter is treated as
-/// a blocked IP.  Everything else is rejected immediately so the rest of the
-/// fallback chain still runs at full speed.
+/// Это различие имеет значение для кода маршрутизации: в случае отказа указывается адрес.
+/// ответил, тайм-аут говорит, что он недоступен — только последний рассматривается как
+/// заблокированный IP. Все остальное немедленно отклоняется, поэтому остальная часть
+/// Резервная цепочка по-прежнему работает на полной скорости.
 pub async fn stalling_http_proxy_requests(
     stall_target: &'static str,
 ) -> (SocketAddr, JoinHandle<Vec<String>>) {
@@ -126,8 +126,8 @@ pub async fn stalling_http_proxy_requests(
     let proxy_addr = proxy.local_addr().unwrap();
     let proxy_task = tokio::spawn(async move {
         let mut requests = Vec::new();
-        // Held open (not dropped) for the whole run: closing a stalled socket
-        // would surface as a connection error rather than a timeout.
+        // Удерживается открытым (не опускается) на протяжении всего выполнения: закрытие зависшего сокета
+        // будет отображаться как ошибка соединения, а не как тайм-аут.
         let mut stalled = Vec::new();
         let mut budget = TASK_TIMEOUT;
 
@@ -139,8 +139,8 @@ pub async fn stalling_http_proxy_requests(
                 reject(&mut inbound).await;
             }
             requests.push(request);
-            // Long enough to outlast the connect timeout a stalled attempt
-            // waits out before the next one starts.
+            // Достаточно долго, чтобы пережить тайм-аут соединения и застопорившуюся попытку
+            // ждет до начала следующего.
             budget = STALL_QUIET_PERIOD;
         }
 
@@ -157,8 +157,8 @@ async fn reject(inbound: &mut TcpStream) {
         .unwrap();
 }
 
-/// A fake HTTP proxy that accepts one `CONNECT` and then splices the
-/// connection through to `target`.
+/// Поддельный прокси-сервер HTTP, который принимает один `CONNECT`, а затем объединяет
+/// подключение через `target`.
 pub async fn tunneling_http_proxy(target: SocketAddr) -> (SocketAddr, JoinHandle<String>) {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
@@ -170,9 +170,9 @@ pub async fn tunneling_http_proxy(target: SocketAddr) -> (SocketAddr, JoinHandle
         let outbound = TcpStream::connect(target).await.unwrap();
         let (mut ri, mut wi) = inbound.split();
         let (mut ro, mut wo) = tokio::io::split(outbound);
-        // Shut the write half down once its source hits EOF, so the close
-        // propagates end to end. `tokio::io::copy` alone only flushes, which
-        // would leave a peer that reads until EOF waiting forever.
+        // Завершайте половину записи, как только её источник достигнет EOF, чтобы закрытие
+        // распространялось до конца. Один `tokio::io::copy` только сбрасывает буфер и
+        // оставил бы пира, читающего до EOF, ждать вечно.
         let _ = tokio::join!(
             async {
                 let _ = tokio::io::copy(&mut ri, &mut wo).await;
@@ -190,14 +190,14 @@ pub async fn tunneling_http_proxy(target: SocketAddr) -> (SocketAddr, JoinHandle
     (proxy_addr, proxy_task)
 }
 
-/// Read a client handshake and answer the `req_pq_multi` that follows with a
-/// `resPQ` frame — what a working upstream MTProto proxy does, and what the
-/// `--check` probe now requires of one.
+/// Прочтите рукопожатие клиента и ответьте на последующий `req_pq_multi` с помощью
+/// Фрейм `resPQ` — что делает работающий восходящий прокси-сервер MTProto и что
+/// Для зонда `--check` теперь требуется один.
 ///
-/// The ciphers are built here rather than taken from the crate's client side on
-/// purpose: the fixture parses the handshake and builds `clt_dec`/`clt_enc` the
-/// way the real server does, so a swapped cipher or a wrong constructor offset
-/// fails here rather than only on a real network.
+/// Шифры создаются здесь, а не берутся со стороны клиента крейта.
+/// Цель: прибор анализирует рукопожатие и строит `clt_dec`/`clt_enc`
+/// как это делает настоящий сервер, то есть замененный шифр или неправильное смещение конструктора
+/// здесь происходит сбой, а не только в реальной сети.
 pub async fn answer_res_pq(stream: &mut TcpStream, secret: &[u8]) {
     let mut init = [0u8; tg_ws_proxy_rs::crypto::HANDSHAKE_LEN];
     stream.read_exact(&mut init).await.unwrap();
@@ -207,9 +207,9 @@ pub async fn answer_res_pq(stream: &mut TcpStream, secret: &[u8]) {
     let mut ciphers =
         tg_ws_proxy_rs::crypto::build_connection_ciphers(&info.prekey_and_iv, secret, &relay_init);
 
-    // The whole 44-byte request: leaving its tail unread would reset the
-    // connection when the fixture closes and discard the reply still sitting in
-    // the probe's receive buffer.
+    // Весь 44-байтовый запрос: если оставить его хвост непрочитанным, это приведет к сбросу
+    // соединение, когда прибор закрывается, и отбрасывать ответ, все еще находящийся в
+    // буфер приема зонда.
     let mut request = [0u8; 44];
     stream.read_exact(&mut request).await.unwrap();
     tg_ws_proxy_rs::crypto::apply_keystream(&mut ciphers.clt_dec, &mut request);
@@ -225,17 +225,17 @@ pub async fn answer_res_pq(stream: &mut TcpStream, secret: &[u8]) {
     );
 
     let mut reply = [0u8; 28];
-    // A real frame carries its length: 4 bytes of prefix, then the 24-byte
-    // packet this fixture sends.
+    // Реальный кадр имеет свою длину: 4 байта префикса, затем 24 байта.
+    // пакет, который отправляет это устройство.
     reply[..4].copy_from_slice(&24u32.to_le_bytes());
     reply[24..28].copy_from_slice(&0x0516_2463u32.to_le_bytes());
     tg_ws_proxy_rs::crypto::apply_keystream(&mut ciphers.clt_enc, &mut reply);
     stream.write_all(&reply).await.unwrap();
 }
 
-/// A server that accepts one connection, reads a 64-byte MTProto obfuscation
-/// handshake and answers with a `resPQ` — the minimum an upstream MTProto proxy
-/// must do for a `--check` probe to pass.
+/// Сервер, принимающий одно соединение, читает 64-байтовую обфускацию MTProto.
+/// рукопожатие и ответ с помощью `resPQ` — минимум восходящего прокси MTProto
+/// необходимо сделать, чтобы датчик `--check` прошел.
 pub async fn mtproto_acceptor(secret: Vec<u8>) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -247,9 +247,9 @@ pub async fn mtproto_acceptor(secret: Vec<u8>) -> (SocketAddr, JoinHandle<()>) {
     (addr, task)
 }
 
-/// A server that accepts the handshake and then stays silent, as an upstream
-/// whose own route to a data centre is dead does.  A probe that only sends
-/// cannot tell it from a working one.
+/// Сервер, который принимает рукопожатие, а затем хранит молчание, как восходящий
+/// чей собственный маршрут к дата-центру не работает, делает это. Зонд, который отправляет только
+/// отличить его от рабочего невозможно.
 pub async fn silent_mtproto_acceptor() -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -258,8 +258,8 @@ pub async fn silent_mtproto_acceptor() -> (SocketAddr, JoinHandle<()>) {
         let mut handshake = [0u8; 64];
         stream.read_exact(&mut handshake).await.unwrap();
 
-        // Hold the connection open without answering, and drain whatever the
-        // probe sends until it gives up and closes.
+        // Держите соединение открытым, не отвечая, и слейте все, что
+        // зонд отправляет до тех пор, пока не сдастся и не закроется.
         let mut buf = vec![0u8; 1024];
         while let Ok(n) = stream.read(&mut buf).await {
             if n == 0 {
@@ -271,8 +271,8 @@ pub async fn silent_mtproto_acceptor() -> (SocketAddr, JoinHandle<()>) {
     (addr, task)
 }
 
-/// Like [`mtproto_acceptor`], but keeps reading after the handshake and
-/// reports how many payload bytes the proxy relayed before the client went
+/// Как [`mtproto_acceptor`], но продолжает читать после рукопожатия и
+/// сообщает, сколько байтов полезной нагрузки ретранслировал прокси-сервер до того, как клиент ушел
 /// away.
 pub async fn counting_mtproto_acceptor() -> (SocketAddr, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -331,15 +331,15 @@ pub async fn await_task<T>(task: JoinHandle<T>) -> T {
         .expect("test helper task panicked")
 }
 
-/// Drive one full client connection through the proxy: connect, send a valid
-/// MTProto handshake for DC 2 and stay connected until its fallback chain ends.
+/// Проведите одно полное клиентское соединение через прокси: подключитесь, отправьте действительный
+/// Подтвердите соединение MTProto для DC 2 и оставайтесь на связи до тех пор, пока не закончится его резервная цепочка.
 pub async fn run_proxy_once(config: Config) {
     run_proxy_once_for_dc(config, 2).await;
 }
 
-/// Same as [`run_proxy_once`], but lets the caller pick the DC so tests that
-/// touch DC-keyed global cooldown state (e.g. the fronting fail-cooldown)
-/// don't collide with other tests sharing the same test binary process.
+/// То же, что и [`run_proxy_once`], но позволяет вызывающему абоненту выбрать DC, чтобы проверить, что
+/// коснитесь состояния глобального времени восстановления с помощью кнопки DC (например, переднего времени восстановления при сбое)
+/// не сталкивайтесь с другими тестами, использующими один и тот же тестовый двоичный процесс.
 pub async fn run_proxy_once_for_dc(config: Config, dc: i16) {
     let secret = config.secret_bytes();
     let (mut client, handler) = start_proxy_connection(config).await;
@@ -349,19 +349,19 @@ pub async fn run_proxy_once_for_dc(config: Config, dc: i16) {
     await_proxy_handler(handler).await;
 }
 
-/// Wire up a loopback client socket to a spawned `handle_client_with_runtime`
-/// task built from `config`, leaving the client end to the caller.
+/// Подключите клиентский сокет обратной связи к порожденному `handle_client_with_runtime`.
+/// задача, построенная на основе `config`, оставляя клиентскую сторону вызывающей стороне.
 ///
-/// Tests that need to speak something other than a plain MTProto handshake
-/// (e.g. the inbound FakeTLS camouflage) drive the client side themselves.
+/// Тесты, которые должны говорить что-то кроме простого рукопожатия MTProto.
+/// (например, входящий камуфляж FakeTLS) сами управляют клиентской стороной.
 pub async fn start_proxy_connection(config: Config) -> (TcpStream, JoinHandle<()>) {
     let (client, handler) = proxy_connection(config, handle_client_with_runtime).await;
     (client, tokio::spawn(handler))
 }
 
-/// The same wiring for any listener's entry point, e.g.
+/// Одна и та же проводка для любой точки входа слушателя, например.
 /// `inbound::socks::handle_client`, returning the handler unspawned so a test
-/// can also measure it.
+/// также можно измерить.
 pub async fn proxy_connection<F, H>(config: Config, entry: F) -> (TcpStream, H)
 where
     F: FnOnce(TcpStream, SocketAddr, Arc<Config>, Arc<WsPool>, Arc<Runtime>) -> H,
@@ -391,7 +391,7 @@ where
     (client.unwrap(), handler)
 }
 
-/// Wait for a proxy connection handler to run its fallback chain to the end.
+/// Подождите, пока обработчик прокси-соединения выполнит свою резервную цепочку до конца.
 pub async fn await_proxy_handler(handler: JoinHandle<()>) {
     tokio::time::timeout(Duration::from_secs(5), handler)
         .await
@@ -399,9 +399,9 @@ pub async fn await_proxy_handler(handler: JoinHandle<()>) {
         .expect("proxy handler panicked");
 }
 
-/// A TLS/H2 origin reached through a fake CONNECT proxy. Captures the dial
-/// target, TLS SNI and each HTTP request; echoes POST bodies. Keeping accept
-/// counts visible lets routing tests prove multiplexing across native clients.
+/// Источник TLS/H2 достигается через поддельный прокси-сервер CONNECT. Захватывает циферблат
+/// цель, TLS SNI и каждый запрос HTTP; перекликается с телами POST. Продолжаем принимать
+/// Видимое количество позволяет тестам маршрутизации доказать мультиплексирование между собственными клиентами.
 pub async fn h2_echo_proxy() -> (
     SocketAddr,
     tokio::sync::mpsc::UnboundedReceiver<String>,

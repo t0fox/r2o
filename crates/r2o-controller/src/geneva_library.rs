@@ -1,7 +1,7 @@
 //! Библиотека стратегий Geneva.
 //!
 //! Источник: geneva_c `src/library_data.h`, сгенерированный из Geneva
-//! `library.py` (BSD-3-Clause, Copyright (c) 2020, University of Maryland
+//! `library.py` (BSD-3-пункт, Copyright (c) 2020, Университет Мэриленда
 //! College Park). Строки стратегий перенесены без изменения; назначение —
 //! корпус для проверки парсера и отбора кандидатов.
 

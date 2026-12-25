@@ -153,7 +153,7 @@ fn run() -> Result<i32, String> {
         );
     }
     if let Some(r2o_wait) = r2o_snapshot.filter(|wait| !wait.is_zero()) {
-        // C passes the captured shape length straight through as QUIC pad_to.
+        // C передает захваченную длину фигуры прямо как QUIC pad_to.
         wire_len = Some(r2o_fetch_snapshot_wire_len(
             &name,
             &r2o_control_path,

@@ -1,4 +1,4 @@
-//! CL12: Rust ClientHello/TLS1.2/1.3/ECH parser trace.
+//! CL12: трассировка парсера Rust ClientHello/TLS1.2/1.3/ECH.
 //!
 //! ```text
 //! tg_cl12_tls_trace DIR CASES

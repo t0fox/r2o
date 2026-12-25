@@ -21,7 +21,7 @@ fn build_tls_config() -> rustls::ClientConfig {
 }
 
 /// TLS-конфиг DoH: при заданном `ca_bundle` доверять только ему, как C
-/// `tg_tls_client_context` (`SSL_CTX_load_verify_locations`). `http2`
+/// `tg_tls_client_context` (`SSL_CTX_load_verify_locations`). Флаг `http2`
 /// включает ALPN `h2`; иначе ALPN не предлагается, как C h1-путь.
 pub(crate) fn build_doh_tls_config(
     ca_bundle: Option<&std::path::Path>,
@@ -136,7 +136,7 @@ pub(crate) async fn https_post_with_tls_config_timeout(
     .await
 }
 
-/// C `tg_route_dns_https2_request`: HTTP/2 POST `application/dns-message`.
+/// Аналог C `tg_route_dns_https2_request`: HTTP/2 POST `application/dns-message`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn https_post_h2_with_tls_config(
     connect_ip: &str,

@@ -18,7 +18,7 @@ const CACHE_SCHEMA_VERSION: u32 = 1;
 /// C `D2K-CF-DOMAINS 1` и `TG_CF_CACHE_FILE_MAX`.
 const CACHE_HEADER: &str = "D2K-CF-DOMAINS 1\n";
 const CACHE_MAX_BYTES: usize = 64 * 254 + 128;
-/// C `TG_CF_REMOTE_MAX`.
+/// Предел как в C `TG_CF_REMOTE_MAX`.
 const REMOTE_MAX: usize = 32;
 const RATE_LIMIT_CAPACITY: usize = 256;
 const RATE_LIMIT_HISTORY: Duration = Duration::from_secs(86400);

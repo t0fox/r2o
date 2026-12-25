@@ -84,9 +84,9 @@ pub(crate) struct Memory {
 }
 
 impl Memory {
-    // After the download TLS buffers are gone. Keep 16 MiB for services,
-    // decompression and metadata, and never reserve more than a third of
-    // current MemAvailable or 12 MiB even on larger devices.
+    // После загрузки буферы TLS пропали. Сохраняйте 16 MiB для служб, распаковки и метаданных и
+    // никогда не резервируйте более трети текущего MemAvailable или 12 MiB даже на более крупных
+    // устройствах.
     pub(crate) fn extraction_budget(self) -> u64 {
         self.available
             .saturating_sub(16 * MIB)
@@ -118,8 +118,8 @@ fn parse_memory(text: &str) -> Option<Memory> {
             .checked_mul(1024)
     };
     let total = bytes("MemTotal:")?;
-    // Older Keenetic kernels may not export MemAvailable. Only count free
-    // pages there, without assuming that caches are reclaimable.
+    // Старые ядра Keenetic не могут экспортировать MemAvailable. Считайте там только свободные
+    // страницы, не предполагая, что кэши подлежат восстановлению.
     let available = bytes("MemAvailable:")
         .or_else(|| bytes("MemFree:"))?
         .min(total);

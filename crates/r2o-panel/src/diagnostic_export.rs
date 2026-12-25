@@ -77,8 +77,8 @@ fn request(dir: &Path, id: u64) -> io::Result<()> {
     result
 }
 
-// The controller publishes by rename. Only parse a large ring again when
-// the file has actually changed, never on every 60 ms poll.
+// Контроллер публикует путем переименования. Повторно анализируйте большое кольцо только тогда,
+// когда файл действительно изменился, а не при каждом опросе каждые 60 мс.
 fn revision(path: &Path) -> Option<(u64, u64, SystemTime)> {
     let meta = fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
     #[cfg(unix)]
@@ -321,8 +321,8 @@ pub(super) fn collect(dir: &Path, download: bool, paused: bool) -> Option<Value>
                 });
             }
         } else if identity == Some(true) {
-            // The live panel only needs the video ring. Do not copy all of the
-            // detailed system report into every history response.
+            // Для прямой трансляции требуется только видеокольцо. Не копируйте весь подробный отчет
+            // системы в каждый ответ истории.
             if let Some(families) = data["datapath"].as_array_mut() {
                 let rows: Vec<_> = families
                     .iter_mut()

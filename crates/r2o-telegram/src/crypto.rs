@@ -23,7 +23,7 @@ pub type AesCtr256 = Ctr128BE<Aes256>;
 
 // ─── Константы MTProto ────────────────────────────────────────────────────────
 pub const HANDSHAKE_LEN: usize = 64;
-pub const SKIP_LEN: usize = 8; // random prefix bytes before the prekey
+pub const SKIP_LEN: usize = 8; // случайные байты префикса перед предварительным ключом
 const PREKEY_LEN: usize = 32;
 const IV_LEN: usize = 16;
 pub const PROTO_TAG_POS: usize = 56;
@@ -76,7 +76,7 @@ pub struct HandshakeInfo {
 }
 
 /// Префиксы, которые Telegram/HTTP/TLS уже заняли: такой поток не может быть
-/// obfuscated2. C `reserved_handshake_prefix`.
+/// obfuscated2. Соответствует C `reserved_handshake_prefix`.
 pub(crate) fn reserved_handshake_prefix(packet: &[u8; HANDSHAKE_LEN]) -> bool {
     if packet[0] == 0xef || packet[4..8] == [0, 0, 0, 0] {
         return true;

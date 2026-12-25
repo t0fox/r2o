@@ -1,4 +1,4 @@
-//! M5: Rust trace volume RX — partial/pair/repeat/evidence.
+//! M5: Объем следов ржавчины RX — частично/пара/повторение/свидетельство.
 
 use r2o_controller::r2o_volume::{
     R2oVolumeObservation, R2oVolumeProbeStage, R2oVolumeRxDomain, R2oVolumeRxEncoding,

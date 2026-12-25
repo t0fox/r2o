@@ -1,4 +1,4 @@
-//! C/Rust differential: `d2k_wire_build` legacy wire_profile=0.
+//! Дифференциал C/Rust: `d2k_wire_build` устаревший wire_profile=0.
 
 use r2o_core::plan::{
     Emission, EmitKind, POISON_BADSUM, POISON_IPID_ZERO, POISON_TCPTS_BACK, WIRE_TCP_TEMPLATE,

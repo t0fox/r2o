@@ -11,7 +11,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
-/// Build a `rustls` `ClientConfig` using the bundled WebPKI root store.
+/// Создайте `rustls` `ClientConfig`, используя встроенное корневое хранилище WebPKI.
 fn build_tls_config() -> rustls::ClientConfig {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -20,7 +20,7 @@ fn build_tls_config() -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
-/// Perform an HTTPS GET and return the response body as a `String`.
+/// Выполните HTTPS GET и верните тело ответа как `String`.
 pub(super) async fn https_get(
     host: &str,
     path: &str,

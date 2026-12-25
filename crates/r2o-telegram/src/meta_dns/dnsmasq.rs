@@ -1,4 +1,4 @@
-//! Publish host records through the directory mounted by OpenWrt's dnsmasq service.
+//! Публикация записей хостов через каталог, смонтированный для службы dnsmasq OpenWrt.
 
 use super::{PinPair, atomic_write_with_mode, dnsmasq_section, is_managed_host, read_manifest};
 use serde::{Deserialize, Serialize};
@@ -55,9 +55,9 @@ impl Runtime for SystemRuntime {
     }
 
     fn signal(&mut self, instance: &Instance) -> Result<(), String> {
-        // Recheck the PID immediately before asking procd to signal by name.
-        // A replacement process reads the current file at startup and receives
-        // its own acknowledgment on the next pass.
+        // Перепроверяем PID непосредственно перед просьбой к procd послать сигнал по имени.
+        // Заменивший процесс читает текущий файл при старте и получает
+        // собственное подтверждение на следующем проходе.
         let current = self.snapshot()?;
         if !current.eligible.contains(instance) {
             return Err("экземпляр dnsmasq изменился до применения Meta DNS".into());
@@ -97,7 +97,7 @@ fn read_notification(path: &Path) -> Result<Option<Notification>, String> {
     let Some(body) = read_regular(path, STATE_LIMIT)? else {
         return Ok(None);
     };
-    // Older releases used an empty marker with no per-instance state.
+    // Старые выпуски использовали пустой маркер без состояния по экземплярам.
     if body.is_empty() {
         return Ok(Some(Notification::default()));
     }
@@ -247,7 +247,7 @@ impl DnsmasqHosts {
         let body = self.contents()?.unwrap_or_else(|| format!("{HEADER}\n"));
         let current = generation(&body);
         if state.generation != current {
-            // Covers an old empty marker and a crash before the hosts rename.
+            // Покрывает старый пустой маркер и падение до переименования hosts.
             state = self.prepare_notification(&body, body.lines().count() <= 1)?;
         }
         if now < state.retry_at && state.retry_at - now <= RETRY_MAX {
@@ -301,7 +301,7 @@ impl DnsmasqHosts {
         let instances = match runtime.snapshot() {
             Ok(instances) => instances,
             Err(error) if pairs.is_empty() => {
-                // Remove the persisted overrides even during a procd outage.
+                // Удаляем сохранённые переопределения даже при недоступности procd.
                 let mut state = self.prepare_notification(&body, true)?;
                 write_hosts(&self.path, body.as_bytes())?;
                 return self.defer(&mut state, now, error);
@@ -401,9 +401,9 @@ impl DnsmasqHosts {
         deadline: Instant,
     ) -> Result<(), String> {
         if state.untracked_previous {
-            // An old installation has no consumer ledger. A currently
-            // unsupported instance may still hold records it read earlier,
-            // even when another instance can consume the new file normally.
+            // У старой установки нет журнала потребителей. Сейчас
+            // неподдерживаемый экземпляр может ещё держать прочитанные ранее записи,
+            // даже если другой экземпляр нормально читает новый файл.
             for instance in &instances.running {
                 if !state.previous.iter().any(|old| old.same_process(instance)) {
                     state.previous.push(instance.clone());
@@ -420,8 +420,8 @@ impl DnsmasqHosts {
         state
             .acknowledged
             .retain(|old| instances.eligible.contains(old));
-        // Even a crash immediately after a signal cannot start a tight retry
-        // loop if its acknowledgment has not reached disk yet.
+        // Даже падение сразу после сигнала не должно запускать частый цикл
+        // повторов, если подтверждение ещё не записано на диск.
         state.retry_at = now.saturating_add(RETRY_INITIAL);
         self.store_notification(&state)?;
         let mut error = None;
@@ -429,8 +429,8 @@ impl DnsmasqHosts {
             if state.acknowledged.contains(instance) {
                 continue;
             }
-            // Each IPC is bounded separately; also stop starting new work
-            // after this pass's budget, even when many instances are alive.
+            // Каждый IPC ограничен отдельно; также прекращаем начинать новую работу
+            // после исчерпания бюджета прохода, даже если живо много экземпляров.
             if Instant::now() >= deadline {
                 error = Some("достигнут бюджет применения Meta DNS".into());
                 break;
@@ -438,7 +438,7 @@ impl DnsmasqHosts {
             match runtime.signal(instance) {
                 Ok(()) => {
                     state.acknowledged.push(instance.clone());
-                    // Persist each success before another instance can fail.
+                    // Сохраняем каждый успех до возможного отказа следующего экземпляра.
                     self.store_notification(&state)?;
                 }
                 Err(failure) => error = Some(failure),
@@ -473,8 +473,8 @@ impl DnsmasqHosts {
 }
 
 fn write_hosts(path: &Path, body: &[u8]) -> Result<(), String> {
-    // A kill during a write can leave at most one hidden staging file. dnsmasq
-    // ignores dotfiles when scanning addn-hosts directories.
+    // Убийство процесса во время записи оставляет максимум один скрытый временный файл. dnsmasq
+    // игнорирует dot-файлы при сканировании каталогов addn-hosts.
     let temporary = path.with_file_name(".r2o-meta.pending");
     let _ = fs::remove_file(&temporary);
     use std::io::Write;
@@ -588,8 +588,8 @@ pub(super) fn retire_legacy(manifest: &Path) -> Result<BTreeSet<String>, String>
     }
     let (next, removed) = verified_sections(&body, &pairs);
     if !removed.is_empty() {
-        // The package's original bytes and staged user changes stay independent.
-        // Apply only to the standard root-owned package, alongside libuci's lock.
+        // Исходные байты пакета и подготовленные изменения пользователя независимы.
+        // Применяем только к штатному пакету root, под блокировкой libuci.
         let has_delta = match fs::metadata(DHCP_DELTA) {
             Ok(metadata) => metadata.len() > 0,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -625,8 +625,8 @@ pub(super) fn retire_legacy(manifest: &Path) -> Result<BTreeSet<String>, String>
     }
     drop(config);
 
-    // SIGHUP cannot remove host-record directives already parsed at startup.
-    // Keep the journal until the platform has naturally replaced those records.
+    // SIGHUP не удаляет директивы host-record, уже разобранные при старте.
+    // Держим журнал, пока платформа сама не заменит эти записи.
     let mut active = removed;
     let instances = SystemRuntime.snapshot()?;
     active.extend(active_legacy_hosts(
@@ -741,8 +741,8 @@ fn inspect_instances(
             config: config.into(),
         };
         result.running.push(current.clone());
-        // For ujail, verify the directory mount. Mounting a single file pins its
-        // inode, so dnsmasq would miss a subsequent atomic rename.
+        // Для ujail проверяем монтирование каталога. Монтирование файла закрепляет его
+        // inode, и dnsmasq пропустит последующее атомарное переименование.
         if instance.get("jail").is_some()
             && instance
                 .get("mount")
@@ -775,7 +775,7 @@ fn bounded_output(
     struct Reap(std::process::Child);
     impl Drop for Reap {
         fn drop(&mut self) {
-            // Only the helper process belongs to us, never the DNS service.
+            // Нам принадлежит только вспомогательный процесс, но не служба DNS.
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
@@ -950,7 +950,7 @@ mod tests {
         assert_eq!(saved.acknowledged, [instance("lan", 123)]);
         assert_eq!(saved.retry_at, 1060);
 
-        // Reconstruct the adapter to model a killed/restarted scheduler.
+        // Пересоздаём адаптер, моделируя убитый/перезапущенный планировщик.
         let hosts = DnsmasqHosts {
             path: hosts.path.clone(),
         };
@@ -1050,8 +1050,8 @@ mod tests {
             .publish_with(&pairs("157.240.1.1"), 1000, &mut runtime)
             .unwrap();
         assert_eq!(runtime.signals, [instance("lan", 123)]);
-        // The same live process is no longer inspectable; its memory can still
-        // contain the old records even though the managed file is now empty.
+        // Тот же живой процесс больше не наблюдаем, но его память всё ещё может
+        // содержать старые записи, хотя управляемый файл уже пуст.
         runtime.eligible.clear();
         assert!(
             hosts
@@ -1259,7 +1259,7 @@ mod tests {
         assert_eq!(verified_sections(&input, &pairs), (input, BTreeSet::new()));
     }
 
-    // Execute the ignored test inside a disposable, running OpenWrt guest.
+    // Запускает игнорируемый тест в одноразовом работающем госте OpenWrt.
     #[test]
     #[ignore = "requires an isolated OpenWrt guest with real procd and dnsmasq"]
     fn openwrt_procd_hosts_soak() {
@@ -1292,7 +1292,7 @@ mod tests {
                     .lines()
                     .any(|line| line.split_whitespace().last() == Some(expected))
         };
-        // A hidden incomplete file models SIGKILL before atomic rename.
+        // Скрытый неполный файл моделирует SIGKILL до атомарного переименования.
         fs::write(hosts.test_staging_path(), "192.0.2.5 www.instagram.com\n").unwrap();
         for index in 0..1000 {
             if index % 20 == 0 {
@@ -1328,7 +1328,7 @@ mod tests {
         assert_eq!(initial, dnsmasq());
         assert_eq!(config, fs::read("/etc/config/dhcp").unwrap());
         fs::remove_file(hosts.test_staging_path()).unwrap();
-        // A writer can exit after rename and before signaling procd.
+        // Писатель может завершиться после переименования, но до сигнала procd.
         hosts.pending_notification().unwrap();
         write_hosts(
             &hosts.path,

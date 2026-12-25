@@ -1,5 +1,5 @@
-//! Loopback-only protocol tests: the fake upstream verifies the actual WSS
-//! payload, not just SOCKS CONNECT, so a raw-TCP fallback cannot hide a failure.
+//! Тесты протокола только с обратной связью: фальшивый восходящий поток проверяет фактический WSS
+//! полезная нагрузка, а не только SOCKS CONNECT, поэтому резервный вариант необработанного TCP не ​​может скрыть сбой.
 mod common;
 
 use std::net::{IpAddr, SocketAddr};
@@ -40,7 +40,7 @@ fn client_handler_future_stays_compact() {
         std::mem::size_of::<F>()
     }
 
-    // Every SOCKS client holds this state for its whole session.
+    // Каждый клиент SOCKS сохраняет это состояние на протяжении всего сеанса.
     let future_size = handler_size(socks::handle_client);
     assert!(
         future_size <= 4 * 1024,
@@ -58,7 +58,7 @@ async fn read<const N: usize>(client: &mut TcpStream) -> [u8; N] {
 }
 
 async fn greet(client: &mut TcpStream) {
-    // Fragment the greeting across writes and include an unsupported method.
+    // Фрагментируйте приветствие при записи и включите неподдерживаемый метод.
     client.write_all(&[5]).await.unwrap();
     client.write_all(&[2, 2, 0]).await.unwrap();
     assert_eq!(read::<2>(client).await, [5, 0]);
@@ -94,11 +94,11 @@ async fn accepts_mapped_ips_and_rejects_auth_udp_bind_unknown_and_domains() {
         ("149.154.167.51", 443, 3, 7),
         ("127.0.0.1", 443, 1, 2),
         ("198.18.0.20", 443, 1, 2),
-        // Built into the official clients, so no --socks-dc is needed.
+        // Встроен в официальные клиенты, поэтому --socks-dc не ​​нужен.
         ("2001:67c:4e8:f002::a", 443, 1, 0),
-        // From a dual-stack socket: still the IPv4 DC2 address.
+        // Из сокета с двойным стеком: по-прежнему адрес IPv4 DC2.
         ("::ffff:149.154.167.51", 443, 1, 0),
-        // The port never decides where the bridge connects.
+        // Порт никогда не решает, куда соединяется мост.
         ("149.154.167.51", 8443, 1, 0),
     ] {
         let (mut client, task) = start(config()).await;
@@ -122,9 +122,9 @@ async fn accepts_mapped_ips_and_rejects_auth_udp_bind_unknown_and_domains() {
     task.await.unwrap();
 }
 
-/// After an error reply the listener must close with FIN: closing with
-/// request bytes still unread sends RST, and a Windows client then drops the
-/// reply it had not read yet.
+/// После ответа об ошибке прослушиватель должен закрыться с помощью FIN: закрытие с помощью
+/// байты запроса, которые еще не прочитаны, отправляют RST, а клиент Windows затем удаляет
+/// ответ еще не читал.
 async fn assert_closed_cleanly(client: &mut TcpStream) {
     let mut byte = [0; 1];
     let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut byte))
@@ -157,7 +157,7 @@ async fn bounds_handshake_time_and_rejects_unsupported_transport() {
         .unwrap();
 }
 
-#[allow(clippy::result_large_err)] // tungstenite fixes the handshake callback error type.
+#[allow(clippy::result_large_err)] // tungstenite фиксирует тип ошибки колбэка рукопожатия.
 async fn fake_ws(
     dc: i16,
     proto: ProtoTag,
@@ -189,7 +189,7 @@ async fn fake_ws(
         )
         .await
         .unwrap();
-        let init = ws.next().await.unwrap().unwrap().into_data();
+        let init = ws.next().await.unwrap().unwrap().into_data().to_vec();
         assert_eq!(init.len(), 64);
         let mut dec = make_cipher(&init[8..40], &init[40..56]);
         let mut plain = init.clone();
@@ -203,7 +203,7 @@ async fn fake_ws(
         let mut received = Vec::new();
         let mut frames = Vec::new();
         while received.len() < expected.len() {
-            let mut data = ws.next().await.unwrap().unwrap().into_data();
+            let mut data = ws.next().await.unwrap().unwrap().into_data().to_vec();
             apply_keystream(&mut dec, &mut data);
             received.extend_from_slice(&data);
             frames.push(data);
@@ -214,8 +214,8 @@ async fn fake_ws(
         }
         let mut response = expected;
         apply_keystream(&mut enc, &mut response);
-        ws.send(Message::Binary(response)).await.unwrap();
-        // Keep the stream alive until the client receives the response.
+        ws.send(Message::Binary(response.into())).await.unwrap();
+        // Поддерживайте поток до тех пор, пока клиент не получит ответ.
         while let Some(Ok(message)) = ws.next().await {
             if message.is_close() {
                 break;
@@ -225,17 +225,17 @@ async fn fake_ws(
     (addr, task)
 }
 
-/// Where a round trip connects, and what the bridge must make of it.
+/// Куда соединяется путешествие туда и обратно и что из этого должен сделать мост.
 struct Target {
     ip: &'static str,
     mapping: Option<&'static str>,
-    /// The DC an obfuscated client names in its header.
+    /// DC, который запутанный клиент называет в своем заголовке.
     header_dc: i16,
-    /// The DC the upstream must see.
+    /// DC, который должен видеть восходящий поток.
     dc: i16,
 }
 
-/// A mapped address whose header names another DC: the map must win.
+/// Сопоставленный адрес, заголовок которого называет другой DC: карта должна победить.
 const MAPPED: Target = Target {
     ip: "149.154.167.51",
     mapping: None,
@@ -316,7 +316,7 @@ async fn roundtrip(proto: ProtoTag, obfuscated: bool, target: Target, packet_fra
         proto.as_bytes().to_vec()
     };
     bytes.extend(payload);
-    // Header fragmentation followed by coalesced header tail + two packets.
+    // Фрагментация заголовка с последующим объединением хвоста заголовка + двух пакетов.
     client.write_all(&bytes[..1]).await.unwrap();
     client.write_all(&bytes[1..]).await.unwrap();
     let mut response = vec![0; expected.len()];
@@ -357,8 +357,8 @@ async fn plain_and_obfuscated_transports_roundtrip_through_both_ws_framings() {
 
 #[tokio::test]
 async fn an_unmapped_telegram_address_is_routed_by_the_dc_its_header_names() {
-    // Inside Telegram's 149.154.160.0/20 but in no map: Telegram Desktop
-    // still names the DC, here DC4 media, in its obfuscated header.
+    // Внутри Telegram 149.154.160.0/20, но нет карты: Telegram Desktop
+    // по-прежнему называет DC, здесь DC4 media, в запутанном заголовке.
     let target = Target {
         ip: "149.154.164.7",
         mapping: None,
@@ -370,16 +370,16 @@ async fn an_unmapped_telegram_address_is_routed_by_the_dc_its_header_names() {
 
 #[tokio::test]
 async fn an_unmapped_telegram_address_without_a_named_dc_is_closed() {
-    // CONNECT succeeds — the DC can only come from the header — but a plain
-    // transport names none, so the connection is closed rather than guessed.
+    // CONNECT преуспевает — DC может прийти только из заголовка — но простой
+    // Имена транспорта отсутствуют, поэтому соединение скорее закрывается, чем угадывается.
     let (mut client, task) = start(config()).await;
     greet(&mut client).await;
     let ip = "149.154.164.7".parse().unwrap();
     assert_eq!(request(&mut client, ip, 443, 1).await, 0);
     client.write_all(&[0xef, 1, 0, 0, 0, 0]).await.unwrap();
-    // Closed rather than left to the handshake timeout. By RST here, since
-    // the frame after the tag goes unread; unlike a SOCKS error, there is no
-    // reply left for the client to read first.
+    // Закрыт, а не оставлен до истечения времени ожидания рукопожатия. Автор RST здесь, так как
+    // кадр после тега остается непрочитанным; в отличие от ошибки SOCKS, здесь нет
+    // ответ оставлен для того, чтобы клиент мог прочитать его первым.
     let mut byte = [0; 1];
     let read = tokio::time::timeout(Duration::from_millis(500), client.read(&mut byte))
         .await
@@ -418,7 +418,7 @@ async fn a_header_routed_address_still_warns_when_another_client_cannot_name_its
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || LogWriter(Arc::clone(&writer_logs)))
         .finish();
-    // Other tests register tracing callsites concurrently with these tasks.
+    // Другие тесты регистрируют вызовы трассировки одновременно с этими задачами.
     tracing::subscriber::set_global_default(subscriber).unwrap();
 
     let cfg = Config::try_parse_from([
@@ -466,7 +466,7 @@ async fn a_header_routed_address_still_warns_when_another_client_cannot_name_its
         let (mut client, task) = start(cfg.clone()).await;
         greet(&mut client).await;
         assert_eq!(request(&mut client, ip, 443, 1).await, 0);
-        // Android's secretless transport leaves the DC bytes random.
+        // Секретный транспорт Android оставляет байты DC случайными.
         client
             .write_all(&generate_relay_init(ProtoTag::Abridged, 42))
             .await

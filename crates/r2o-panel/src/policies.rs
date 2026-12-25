@@ -41,7 +41,7 @@ pub(super) fn handle(config: &Config, req: &Request<'_>, stream: Option<&TcpStre
         "POST" => return json_error(403, "Изменять настройки можно только с этой панели"),
         _ => return text_response(405, "method not allowed\n"),
     };
-    // Only the platform adapter knows which IDs belong to this router.
+    // Только адаптер платформы знает, какие идентификаторы принадлежат этому маршрутизатору.
     let Ok(result) = list.output() else {
         return json_error(503, "Адаптер Keenetic недоступен");
     };

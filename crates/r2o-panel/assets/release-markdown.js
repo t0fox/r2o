@@ -23,8 +23,8 @@
       if (context.entities.has(entity)) return context.entities.get(entity);
       var decoded = entity;
       if (context.entityParser) {
-        // Only one strictly matched reference reaches the inert parser. It
-        // contains no '<', '>', quotes, attributes, or arbitrary source markup.
+        // Только одна строго совпадающая ссылка достигает инертного синтаксического анализатора. Он
+        // не содержит символов «<», «>», кавычек, атрибутов или произвольной разметки источника.
         var parsed = context.entityParser.parseFromString("<span>" + entity + "</span>", "text/html");
         decoded = parsed.body.textContent;
       }
@@ -47,8 +47,8 @@
 
   function safeUrl(value, context, image) {
     var href = entities(value, context);
-    // Relative paths would target the router, including its control API.
-    // Reject controls before URL normalisation can silently remove them.
+    // Относительные пути будут нацелены на маршрутизатор, включая его элемент управления API.
+    // Отклонять элементы управления до того, как нормализация URL сможет их незаметно удалить.
     if (/[\u0000-\u0020\u007f]/.test(href) ||
         !(image ? /^https?:\/\//i : /^(?:https?:\/\/|mailto:)/i).test(href)) return null;
     try {
@@ -75,8 +75,8 @@
         for (var child of children) stack.push({ tokens: child, depth: frame.depth + 1 });
       }
     }
-    // The surrounding Updates screen owns h1/h2. Keep the note's hierarchy
-    // while placing its first heading no higher than h3.
+    // Окружающему экрану обновлений принадлежат h1/h2. Сохраняйте иерархию заметки, размещая ее
+    // первый заголовок не выше h3.
     return Math.max(0, 3 - first);
   }
 
@@ -219,7 +219,7 @@
           }
           break;
         default:
-          // A newer parser token must not silently drop part of the release.
+          // Новый токен парсера не должен молча удалять часть релиза.
           throw new Error("Unsupported Markdown token");
       }
     }

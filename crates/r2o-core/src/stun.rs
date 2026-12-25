@@ -260,7 +260,7 @@ mod tests {
         assert!(!super::is_discord_stream_media_port(50_000));
     }
 
-    /// C/Rust differential `d2k_stun_request` + `d2k_t13_random`
+    /// Дифференциал C/Rust `d2k_stun_request` + `d2k_t13_random`
     /// (`scripts/r2o-stun-request-differential.sh`).
     #[test]
     fn stun_request_matches_c() {

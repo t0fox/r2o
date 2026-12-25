@@ -18,11 +18,11 @@ const MAX_COUNTER_KEYS: usize = 96;
 const MAX_TTFB_SAMPLES: usize = 128;
 const MAX_ACTIVE_ROUTE_SESSIONS: usize = 64;
 const MAX_ROUTE_EVENTS: usize = 6;
-/// C `TG_ROUTE_HEALTH_COOLDOWN_MS`.
+/// Соответствует C `TG_ROUTE_HEALTH_COOLDOWN_MS`.
 const R2O_ROUTE_COOLDOWN_MS: u32 = 30_000;
-/// C `TG_CLIENT_LATENCY_SAMPLE_COUNT`.
+/// Соответствует C `TG_CLIENT_LATENCY_SAMPLE_COUNT`.
 const CLIENT_LATENCY_SAMPLES: usize = 128;
-/// C `TG_EPOLL_MAX_ROUTE_COOLDOWNS`.
+/// Соответствует C `TG_EPOLL_MAX_ROUTE_COOLDOWNS`.
 const MAX_ROUTE_COOLDOWNS: usize = 256;
 
 static GLOBAL: LazyLock<Arc<RuntimeStats>> = LazyLock::new(|| Arc::new(RuntimeStats::new()));
@@ -216,8 +216,8 @@ pub struct ActiveRouteEvent {
     pub failure_stage: u32,
 }
 
-// Only numeric Telegram destinations, pool indices and fixed result codes.
-// Never retain client addresses, hostnames, MTProto bytes or free-form errors.
+// Только числовые адреса Telegram, индексы пула и фиксированные коды результата.
+// Не храним адреса клиентов, имена хостов, байты MTProto и произвольный текст ошибок.
 #[derive(Serialize)]
 struct DialAttempt {
     transport: &'static str,
@@ -488,7 +488,7 @@ impl RuntimeStats {
         self.active_connections.load(Ordering::Acquire)
     }
 
-    // The remote overview needs no session details, history or latency samples.
+    // Удалённому обзору не нужны детали сессий, история и выборки задержки.
     #[cfg(any(unix, test))]
     fn monitor_status(&self) -> &'static str {
         if !self.listener_ready() {
@@ -507,7 +507,7 @@ impl RuntimeStats {
                 "connecting"
             };
         }
-        // As in the full overview, a later success supersedes a route error.
+        // Как и в полном обзоре, более поздний успех заменяет ошибку маршрута.
         if self.last_failure_stage.load(Ordering::Acquire) != 0
             && self.last_failure_ms.load(Ordering::Acquire)
                 >= self.last_success_ms.load(Ordering::Acquire)
@@ -777,7 +777,7 @@ impl RuntimeStats {
         self.cf_fetched_at.store(fetched_at, Ordering::Release);
     }
 
-    // Separate request keeps history off the frequently polled stats path.
+    // Отдельный запрос убирает историю с часто опрашиваемого пути статистики.
     pub(crate) fn history_json(&self) -> serde_json::Result<Vec<u8>> {
         let history = self.history.lock().expect("история Telegram занята");
         serde_json::to_vec(&*history)
@@ -1394,8 +1394,8 @@ impl ConnectionTelemetry {
     }
 }
 
-// One entry per candidate, independent of aggregate route counters. Parallel
-// attempts can finish out of order or be cancelled when another wins.
+// По записи на кандидата независимо от суммарных счётчиков маршрута. Параллельные
+// попытки могут завершиться не по порядку или быть отменены при победе другой.
 pub(crate) struct DialGuard<'a> {
     telemetry: &'a ConnectionTelemetry,
     index: u32,
@@ -2119,7 +2119,7 @@ mod tests {
         assert_eq!(stats.monitor_status(), "connected");
         drop(guard);
         assert_eq!(stats.monitor_status(), "unavailable");
-        // A past success never makes an idle proxy look connected.
+        // Прошлый успех не должен выдавать простаивающий прокси за подключённый.
         stats
             .last_success_ms
             .store(u64::MAX, std::sync::atomic::Ordering::Release);

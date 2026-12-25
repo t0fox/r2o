@@ -351,9 +351,9 @@ fn rebuild(state: &mut DomainState) {
     if state.disabled {
         return;
     }
-    // `groups`, `frozen` and `observations` are disjoint fields: rebuild can
-    // borrow the observations in place instead of cloning up to 256 records
-    // on every catalog save.
+    // `groups`, `frozen` и `observations` — непересекающиеся поля: при перестроении можно
+    // заимствовать наблюдения на месте вместо клонирования до 256 записей при каждом сохранении
+    // каталога.
     let observations = &state.observations;
     let groups = &mut state.groups;
     let frozen = &mut state.frozen;

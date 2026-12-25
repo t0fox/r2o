@@ -38,7 +38,7 @@ pub fn r2o_qp_addr_parse(text: &str) -> Option<(u8, [u8; 16])> {
     }
 }
 
-/// Match d2o `d2k_ip4_private` / `d2k_ip6_private` for QUIC targets.
+/// Сопоставьте d2o `d2k_ip4_private` / `d2k_ip6_private` для целей QUIC.
 /// C `replay_now_ms`: монотонные миллисекунды процесса для QUIC-replay.
 pub fn replay_now_ms() -> i64 {
     use std::sync::OnceLock;
@@ -83,11 +83,11 @@ pub fn r2o_quic_address_is_local(address: SocketAddr) -> bool {
     }
 }
 
-/// Build the same-family, deduplicated address pool used by d2o `build_pool`.
+/// Создайте пул дедуплицированных адресов того же семейства, который используется d2o `build_pool`.
 ///
-/// C `classify_run` (`quicprobe.c`, current main `7a5fab9`): for DoQ port 853
-/// the resolver being measured may be the system's only upstream, so the pool
-/// is exactly the intercepted IP and `d2k_quic_build_pool` is not called.
+/// C `classify_run` (`quicprobe.c`, текущий основной `7a5fab9`): для порта DoQ 853 измеряемый
+/// преобразователь может быть единственным восходящим каналом системы, поэтому пул представляет
+/// собой именно перехваченный IP-адрес, и `d2k_quic_build_pool` не   вызывается.
 pub fn r2o_quic_address_pool_for_port(
     primary: SocketAddr,
     resolved: impl IntoIterator<Item = SocketAddr>,
@@ -133,7 +133,7 @@ pub fn r2o_quic_address_pool(
     r2o_quic_address_pool_for_port(primary, resolved, primary.port())
 }
 
-/// Select the address for one question using d2o `qp_pinned_or_next` rules.
+/// Выберите адрес для одного вопроса, используя правила d2o `qp_pinned_or_next`.
 pub fn r2o_quic_next_question_address(
     primary: SocketAddr,
     pool: &[SocketAddr],
@@ -148,7 +148,7 @@ pub fn r2o_quic_next_question_address(
     Some(address)
 }
 
-/// `classify_run` treats any completed silent control as residual blocking.
+/// `classify_run` рассматривает любое завершенное бесшумное управление как остаточную блокировку.
 pub fn r2o_quic_residual_detected(pass: usize, err: usize) -> Option<bool> {
     (err == 0).then_some(pass == 0)
 }
@@ -272,7 +272,7 @@ pub fn r2o_quic_neutral_control_snapshots() -> Option<Vec<Vec<u8>>> {
     Some(snapshots)
 }
 
-/// Build the donor's padded GREASE-version packet and its response key CID.
+/// Создайте дополненный пакет версии GREASE донора и его ключ ответа CID.
 fn r2o_quic_build_vn_probe() -> Option<(Vec<u8>, Vec<u8>)> {
     const GREASE_VERSION: u32 = 0x1a2a_3a4a;
     const PACKET_LEN: usize = 1200;
@@ -501,7 +501,7 @@ pub enum R2oQuicDirectDataAction {
     HandshakeStall,
 }
 
-/// Follow d2o `classify_run`'s two-fresh-connection direct HTTP/3 gate.
+/// Следуйте прямым воротам HTTP/3 с двумя свежими соединениями d2o `classify_run`.
 pub fn r2o_quic_direct_data_action(
     first: R2oQuicDataVerdict,
     repeated: Option<R2oQuicDataVerdict>,
@@ -527,7 +527,7 @@ pub fn r2o_quic_direct_data_action(
     }
 }
 
-/// Follow the direct-Initial branches in d2o `classify_run`.
+/// Следуйте веткам Direct-Initial в d2o `classify_run`.
 pub fn r2o_quic_direct_action(pass: usize, err: usize, repeats: usize) -> R2oQuicDirectAction {
     if err != 0 {
         R2oQuicDirectAction::Stop
@@ -779,7 +779,7 @@ pub fn r2o_quic_split_plan_text() -> String {
         .to_string()
 }
 
-/// Production `quic_plan_text`: minexec 1/7/9/10, payload/poison/udplen/
+/// Производство `quic_plan_text`: minexec 1/7/9/10, полезная нагрузка/яд/удплен/
 /// order/pace так же, как C `core/udpplan.c`.
 pub fn r2o_quic_plan_text_from_state(state: &R2oQuicPlanState<'_>) -> Result<String, String> {
     let plan_id = r2o_quic_plan_id(state);
@@ -890,16 +890,16 @@ pub struct R2oQuicArm<'a> {
     pub ttl: i32,
     pub copies: i32,
     pub udplen: u32,
-    /// C `frag_survives == D2K_PROP_YES`.
+    /// С `frag_survives == D2K_PROP_YES`.
     pub frag_survives: bool,
 }
 
 /// C `d2k_quic_props` в части, нужной `d2k_quic_compose_plan`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct R2oQuicPlanProps {
-    /// C `junk_ahead == D2K_PROP_YES`.
+    /// С `junk_ahead == D2K_PROP_YES`.
     pub junk_ahead: bool,
-    /// C `longer == D2K_PROP_YES`.
+    /// С `longer == D2K_PROP_YES`.
     pub longer: bool,
 }
 
@@ -1785,7 +1785,7 @@ pub async fn r2o_quic_ask_donor_parallel(
     result
 }
 
-/// Probe path liveness with the donor's GREASE Version Negotiation question.
+/// Проверьте работоспособность пути с помощью вопроса согласования версии GREASE донора.
 pub async fn r2o_quic_ask_donor_version_negotiation(
     endpoint: SocketAddr,
     mark: Option<u32>,
@@ -1884,7 +1884,7 @@ mod tests {
         // Регрессия: начальное `marked = mark.is_none_or(|m| m == 0)`
         // давало false при mark=Some(46), и `false & true` после успешного
         // SO_MARK навсегда скрывал метку. QUIC-воркер останавливался до
-        // HTTP/3 data-stage.
+        // HTTP/3 — этап данных.
         assert!(r2o_quic_raw_ask_initial().marked);
         assert_eq!(
             r2o_quic_raw_ask_initial().marked,

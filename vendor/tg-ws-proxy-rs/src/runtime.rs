@@ -1,22 +1,24 @@
-//! Shared per-process runtime state.
+//! Общее состояние выполнения для каждого сервера.
 //!
-//! Holds what every connection needs: the outbound connector, shared HTTP/2
-//! media lanes, and the always-on domain-fronting SNI. The WebSocket pool and
-//! foreground clients share the same view of the local routes to DC targets.
+//! Содержит то, что необходимо каждому соединению: исходящий соединитель, общие медиаканалы HTTP/2
+//! и постоянно включенный доменный интерфейс SNI. Пул WebSocket и клиенты переднего плана имеют
+//! одинаковое представление о локальных маршрутах к целям DC.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, UdpSocket};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 
 use crate::config::{Config, default_dc_ip, websocket_dc};
+use crate::faketls::ReplayCache;
 use crate::outbound::OutboundConnector;
 
 const IPV6_ROUTE_TTL: Duration = Duration::from_secs(60);
 
-/// A task that must end when its owner is cancelled, even when the runtime stays alive.
+/// Задача, которая должна завершиться при отмене ее владельца, даже если среда выполнения остается
+/// активной.
 pub(crate) struct AbortOnDrop<T>(pub(crate) JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -28,21 +30,21 @@ impl<T> Drop for AbortOnDrop<T> {
 pub struct Runtime {
     pub(crate) h2: crate::cf_h2::Pool,
     outbound: OutboundConnector,
+    faketls_replays: OnceLock<Mutex<ReplayCache>>,
     ipv6_routes: Mutex<HashMap<Ipv6Addr, (Instant, bool)>>,
-    /// Preferred Cloudflare edges from `--cf-ip`. Empty means DNS picks the
-    /// anycast edge as usual.
+    /// Предпочтительные края Cloudflare от `--cf-ip`. Пусто означает, что DNS как обычно выбирает
+    /// преимущество Anycast.
     cf_ips: Vec<IpAddr>,
     cf_fail_cooldown: Duration,
     pub(crate) cf_http_fallback: bool,
     pub(crate) worker_quotas: crate::ws_client::CooldownMap<String>,
     #[cfg(target_os = "linux")]
     pub(crate) transparent: Option<crate::transparent::Health>,
-    /// Domain-fronting SNI, when enabled via `--fronting-domain`. `None` means
-    /// fronting is disabled entirely; `Some` means every direct-WebSocket
-    /// connect presents it as the SNI — unconditionally, with no trigger
-    /// conditions and no cooldown windows (see #111: a reactive switch sends
-    /// the real `telegram.org` SNI first, which networks that RST it on sight
-    /// never let through).
+    /// Выход на домен SNI, если он включен через `--fronting-domain`. `None` означает, что
+    /// фронтализация полностью отключена; `Some` означает, что каждое прямое соединение с WebSocket
+    /// представляет его как SNI — без каких-либо условий, без условий срабатывания и без окон
+    /// восстановления (см. № 111: реактивный переключатель сначала отправляет настоящий
+    /// `telegram.org` SNI, который сети, которые RST он видит, никогда не пропускают).
     fronting_domain: Option<String>,
 }
 
@@ -51,6 +53,7 @@ impl Runtime {
         Self {
             h2: crate::cf_h2::Pool::default(),
             outbound,
+            faketls_replays: OnceLock::new(),
             ipv6_routes: Mutex::default(),
             cf_ips: Vec::new(),
             cf_fail_cooldown: Duration::from_secs(60),
@@ -62,7 +65,7 @@ impl Runtime {
         }
     }
 
-    /// Configure preferred Cloudflare edges (`--cf-ip`).
+    /// Настройте предпочтительные ребра Cloudflare (`--cf-ip`).
     pub fn with_cf_ips(mut self, ips: Vec<IpAddr>) -> Self {
         self.cf_ips = ips;
         self
@@ -78,7 +81,7 @@ impl Runtime {
         self
     }
 
-    /// Configure domain fronting. `domain: None` keeps it disabled.
+    /// Настройте фронтинг домена. `domain: None` оставляет его отключенным.
     pub fn with_fronting(mut self, domain: Option<String>) -> Self {
         self.fronting_domain = domain;
         self
@@ -86,6 +89,13 @@ impl Runtime {
 
     pub fn outbound(&self) -> &OutboundConnector {
         &self.outbound
+    }
+
+    // Перезапущенный прокси-сервер в устройстве для внедрения может иметь другую емкость. При
+    // обновлении списка доменов на одном сервере должна сохраняться история повторов.
+    pub(crate) fn faketls_replays(&self, capacity: usize) -> &Mutex<ReplayCache> {
+        self.faketls_replays
+            .get_or_init(|| Mutex::new(ReplayCache::with_capacity(capacity)))
     }
 
     pub(crate) fn direct_dc_target<'a>(&self, config: &'a Config, dc: u32) -> Option<&'a str> {
@@ -109,7 +119,7 @@ impl Runtime {
         let Ok(ip) = host.parse::<Ipv6Addr>() else {
             return true;
         };
-        // A proxy or a marked TCP socket can have a different route to the DC.
+        // Прокси-сервер или помеченный сокет TCP могут иметь другой маршрут к контроллеру домена.
         if self.outbound.firewall_mark().is_some() || !self.outbound.connects_directly(host, 443) {
             return true;
         }
@@ -119,7 +129,7 @@ impl Runtime {
         {
             return *routed;
         }
-        // UDP connect asks the kernel to choose a route without sending a packet.
+        // UDP Connect просит ядро   выбрать маршрут без отправки пакета.
         let routed = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
             .and_then(|socket| socket.connect((ip, 443)))
             .is_ok();
@@ -146,7 +156,7 @@ impl Runtime {
         default_dc_ip(dc)
     }
 
-    /// The configured fronting SNI, if fronting is enabled.
+    /// Настроенный фронтинг SNI, если фронтинг включен.
     pub fn fronting_domain(&self) -> Option<&str> {
         self.fronting_domain.as_deref()
     }

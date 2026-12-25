@@ -31,8 +31,8 @@ async fn an_empty_pool_misses_and_lets_the_caller_connect_directly() {
 
 #[tokio::test]
 async fn pool_refill_dials_through_the_outbound_connector() {
-    // A miss schedules a background refill; with an unreachable upstream it
-    // must give up rather than spin, and it must honour the outbound proxy.
+    // При промахе запланировано фоновое пополнение; с недостижимым восходящим потоком
+    // должен сдаться, а не вращаться, и он должен соблюдать исходящий прокси.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let outbound =
         OutboundConnector::from_config(Some(&format!("http://{proxy_addr}")), None, false).unwrap();
@@ -52,12 +52,112 @@ async fn pool_refill_dials_through_the_outbound_connector() {
 }
 
 #[tokio::test]
+async fn a_hit_during_a_direct_refill_is_also_replaced() {
+    hit_during_refill(true, "203.0.113.10").await;
+}
+
+#[tokio::test]
+async fn a_follow_up_refill_uses_the_latest_route_to_the_dc() {
+    hit_during_refill(true, "203.0.113.11").await;
+}
+
+#[tokio::test]
+async fn a_cooldown_during_a_direct_refill_vetoes_the_next_dial() {
+    hit_during_refill(false, "203.0.113.10").await;
+}
+
+#[allow(clippy::result_large_err)] // колбэк рукопожатия сервера tungstenite
+async fn hit_during_refill(allow_refill: bool, next_target: &str) {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    common::install_rustls_provider();
+    let cert = rcgen::generate_simple_self_signed(vec!["kws2.web.telegram.org".into()]).unwrap();
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.serialize_der().unwrap().into()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der()).into(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upgrade = async |mut socket: TcpStream, target: &str| {
+        let request = common::read_http_connect_request(&mut socket).await;
+        assert!(
+            request.starts_with(&format!("CONNECT {target}:443 ")),
+            "{request}"
+        );
+        socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        let tls = acceptor.accept(socket).await.unwrap();
+        tokio_tungstenite::accept_hdr_async(
+            tls,
+            |_: &tungstenite::handshake::server::Request,
+             mut response: tungstenite::handshake::server::Response| {
+                response
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let config = Config::try_parse_from([
+        "test",
+        "--dc-ip",
+        "2:203.0.113.10",
+        "--pinned-media-upstream",
+        "tcp",
+        "--danger-accept-invalid-certs",
+    ])
+    .unwrap();
+    let outbound =
+        OutboundConnector::from_config(Some(&format!("http://{addr}")), None, false).unwrap();
+    let pool = pool_with_outbound(2, outbound);
+    let initial_target = "203.0.113.10";
+    let take = |refill| pool.get(2, false, initial_target, true, refill);
+    tokio::time::timeout(common::TASK_TIMEOUT, async {
+        let ((), _warm) = tokio::join!(pool.warmup(&config), async {
+            [
+                upgrade(listener.accept().await.unwrap().0, initial_target).await,
+                upgrade(listener.accept().await.unwrap().0, initial_target).await,
+            ]
+        });
+        let _first = take(true).await.unwrap();
+        // Пополнение насчитало один свободный слот и заблокировано на CONNECT.
+        let (dial, _) = listener.accept().await.unwrap();
+        let _second = pool
+            .get(2, false, next_target, true, allow_refill)
+            .await
+            .unwrap();
+        let _replacement = upgrade(dial, initial_target).await;
+        if allow_refill {
+            let _extra = upgrade(listener.accept().await.unwrap().0, next_target).await;
+        } else {
+            // Задача пополнения удерживает единственную другую Дугу до ее выхода.
+            while Arc::strong_count(&pool) > 1 {
+                tokio::select! {
+                    _ = listener.accept() => panic!("refilled during cooldown"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+            assert!(take(false).await.is_some());
+            assert!(take(false).await.is_none());
+        }
+    })
+    .await
+    .expect("refill did not complete");
+}
+
+#[tokio::test]
 async fn warmup_gives_up_on_unreachable_dcs_instead_of_hanging() {
-    // `connect_batch` abandons a bucket after the first completed failure and
-    // cancels the other in-flight work. The bounded parallel fill can start
-    // two attempts per bucket; each tries both Telegram hostnames, so one DC
-    // costs at most 2 buckets × 2 attempts × 2 records = 8 CONNECTs rather
-    // than `--pool-size` unbounded attempts.
+    // `connect_batch` покидает корзину после первого завершенного сбоя и
+    // отменяет другие работы в полете. Ограниченная параллельная заливка может начаться
+    // две попытки на ведро; каждый пробует оба имени хоста Telegram, поэтому один DC
+    // стоит максимум 2 корзины × 2 попытки × 2 записи = 8 ПОДКЛЮЧЕНИЙ, а не
+    // чем `--pool-size` неограниченное количество попыток.
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let config = Config::try_parse_from([
         "tg-ws-proxy",
@@ -88,7 +188,7 @@ async fn warmup_gives_up_on_unreachable_dcs_instead_of_hanging() {
         "warmup dialled something other than the configured DC IP: {requests:?}"
     );
 
-    // Nothing was pooled, so a subsequent get still misses.
+    // Ничего не было объединено, поэтому последующее получение по-прежнему не выполняется.
     assert!(
         pool.get(2, false, "203.0.113.10", false, true)
             .await
@@ -96,7 +196,7 @@ async fn warmup_gives_up_on_unreachable_dcs_instead_of_hanging() {
     );
 }
 
-// ─── Cloudflare tiers ────────────────────────────────────────────────────────
+// ─── Уровни сияния облаков ──────────────────────────────────────────────────────
 
 fn worker_target(domain: &str) -> CfTarget {
     CfTarget {
@@ -113,7 +213,7 @@ fn worker_target(domain: &str) -> CfTarget {
 
 #[tokio::test]
 async fn a_cf_tier_that_was_never_primed_misses_without_dialling() {
-    // The routing path asks the pool before it knows which domain it will
+    // Путь маршрутизации запрашивает пул, прежде чем он узнает, какой домен он будет использовать.
     // use, so a miss has to be free — no connect, nothing to build.
     let (proxy_addr, proxy_task) = rejecting_http_proxy().await;
     let outbound =
@@ -156,9 +256,9 @@ async fn cf_prefetch_reopens_the_worker_through_the_outbound_connector() {
 
 #[tokio::test]
 async fn cf_prefetch_does_nothing_when_pooling_is_disabled() {
-    // --pool-size 0 turns pooling off for the Cloudflare tiers too, rather
-    // than quietly keeping one connection per DC open on someone else's
-    // Worker quota.
+    // --pool-size 0 также отключает объединение для уровней Cloudflare.
+    // чем спокойно держать открытым одно соединение на каждый DC на чужом
+    // Рабочая квота.
     let (proxy_addr, proxy_task) = rejecting_http_proxy().await;
     let outbound =
         OutboundConnector::from_config(Some(&format!("http://{proxy_addr}")), None, false).unwrap();

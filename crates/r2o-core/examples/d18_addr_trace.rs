@@ -1,4 +1,4 @@
-//! D18: Rust trace addr helpers.
+//! D18: Помощники адреса трассировки ржавчины.
 
 use r2o_core::addr::Address;
 
