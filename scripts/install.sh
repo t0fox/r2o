@@ -47,6 +47,18 @@ DISK_TMP=
 BUNDLE=
 ARCHIVE=
 BOOTSTRAP_APK=
+APK_CACHE_PREEXISTED=0
+[ ! -e /tmp/cache/apk ] || APK_CACHE_PREEXISTED=1
+APK_CACHE_DIR_PREEXISTED=0
+[ ! -d /tmp/cache ] || APK_CACHE_DIR_PREEXISTED=1
+APK_LOG_PREEXISTED=0
+[ ! -e /tmp/log/apk.log ] || APK_LOG_PREEXISTED=1
+APK_SSL_CONFIG_PREEXISTED=0
+if [ -e /tmp/etc/ssl/engines.cnf ] || [ -e /tmp/etc/ssl/providers.cnf ]; then
+    APK_SSL_CONFIG_PREEXISTED=1
+fi
+APK_SSL_DIR_PREEXISTED=0
+[ ! -d /tmp/etc/ssl ] || APK_SSL_DIR_PREEXISTED=1
 
 say() { echo "r2o: $*"; }
 die() { echo "r2o: $*" >&2; exit 1; }
@@ -54,9 +66,31 @@ die() { echo "r2o: $*" >&2; exit 1; }
 cleanup() {
     [ -z "$TMP" ] || rm -rf "$TMP" 2>/dev/null || true
     [ -z "$DISK_TMP" ] || rm -rf "$DISK_TMP" 2>/dev/null || true
+    bootstrap_removed=1
     if [ -n "$BOOTSTRAP_APK" ]; then
-        "$APK" del "$BOOTSTRAP_APK" >/dev/null ||
+        if ! "$APK" del "$BOOTSTRAP_APK" >/dev/null; then
+            bootstrap_removed=0
             say "не удалось удалить временные зависимости $BOOTSTRAP_APK"
+        fi
+    fi
+    if [ -n "${APK:-}" ] && [ "$bootstrap_removed" = 1 ]; then
+        # apk хранит индексы, журнал и созданные openssl конфиги в /tmp.
+        # Убираем их, если до запуска установщика этих файлов не было.
+        if [ "$APK_CACHE_PREEXISTED" = 0 ]; then
+            rm -rf /tmp/cache/apk 2>/dev/null || true
+        fi
+        if [ "$APK_CACHE_DIR_PREEXISTED" = 0 ]; then
+            rmdir /tmp/cache 2>/dev/null || true
+        fi
+        if [ "$APK_LOG_PREEXISTED" = 0 ]; then
+            rm -f /tmp/log/apk.log 2>/dev/null || true
+        fi
+        if [ "$APK_SSL_CONFIG_PREEXISTED" = 0 ]; then
+            rm -f /tmp/etc/ssl/engines.cnf /tmp/etc/ssl/providers.cnf 2>/dev/null || true
+        fi
+        if [ "$APK_SSL_DIR_PREEXISTED" = 0 ]; then
+            rmdir /tmp/etc/ssl 2>/dev/null || true
+        fi
     fi
 }
 
