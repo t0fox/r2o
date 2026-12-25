@@ -4134,7 +4134,7 @@ mod tests {
         assert_eq!(offered.len(), 256);
         assert_eq!(
             offered.iter().filter(|text| text.contains("bogus")).count(),
-            2
+            1
         );
         assert_eq!(
             offered

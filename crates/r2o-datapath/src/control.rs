@@ -8881,7 +8881,7 @@ mod tests {
         use std::fmt::Write as _;
 
         const TLS_PLAN: &[u8] = &[
-            b'D', b'2', b'K', b'P', 0, 1, 0, 1, 0, 0, 0, 2, 0x00, 0x02, 0x00, 0x02, 6, 1, 0x01,
+            b'R', b'2', b'O', b'P', 0, 1, 0, 1, 0, 0, 0, 2, 0x00, 0x02, 0x00, 0x02, 6, 1, 0x01,
             0x00, 0x00, 0x04, 0x00, 0x05, 0x00, 0x00,
         ];
         let host = b"RuTracker.org";
