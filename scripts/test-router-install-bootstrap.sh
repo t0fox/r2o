@@ -1040,6 +1040,16 @@ grep -Fq 'R2O_TEST_SPLIT_FAILURE_BEFORE_ROLLBACK' "$CASE/out" ||
 grep -q 'kmod-nft-queue' "$CASE/packages.log" || fail 'failed install removed or skipped its system NFQUEUE dependency'
 grep -q 'kmod-nfnetlink-queue' "$CASE/packages.log" || fail 'failed install removed or skipped its NFQUEUE core package'
 
+new_case failed-first-install-created-dirs
+rm -rf "$CASE/opt"
+ready_kernel
+if R2O_TEST_FAIL_DURING_INSTALL=1 run_install > "$CASE/out" 2>&1; then
+    fail 'incomplete first install in new directories was accepted'
+fi
+[ ! -e "$CASE/opt" ] ||
+    fail 'incomplete first install left created init directories behind'
+[ ! -e "$CASE/etc/init.d/r2o" ] || fail 'incomplete first install left OpenWrt service behind'
+
 new_case failed-service-start-after-activation
 if R2O_TEST_START_FAIL=1 run_install > "$CASE/out" 2>&1; then
     fail 'a failed service start was accepted'

@@ -192,20 +192,27 @@ fi
 # Миграция нужна и после оборванной установки, когда служба ещё не запускается.
 R2O_DIR=$ROOT R2O_CONFIG=${R2O_CONFIG:-$ROOT/config} "$LEGACY_RT_REMOVAL"
 
-# Создаём с безопасным umask даже при нетипичных настройках оболочки.
-(umask 022; mkdir -p "$ROOT" "$INIT_DIR")
-integration_directory "$ROOT" || { echo "небезопасный каталог установки: $ROOT" >&2; exit 2; }
-integration_prepare_directory "$INIT_DIR" || {
-    echo "небезопасный каталог интеграции: $INIT_DIR" >&2
-    exit 2
-}
-INTEGRATION_CREATED=0
-if ! integration_exists "$ROOT/.integration"; then
-    (umask 077; mkdir "$ROOT/.integration")
-    INTEGRATION_CREATED=1
+# Запоминаем созданные установщиком каталоги: при сбое их нужно убрать,
+# а после успешной установки список понадобится uninstall.sh.
+ROOT_CREATED=0
+if ! integration_exists "$ROOT"; then
+    ROOT_CREATED=1
 fi
-integration_directory "$ROOT/.integration" || { echo 'небезопасный каталог файлов интеграции' >&2; exit 2; }
-INTEGRATION_STAGE=$(mktemp -d "$ROOT/.integration/.stage.XXXXXX")
+INIT_DIR_CREATED=0
+INIT_CREATED_TOP=
+if ! integration_exists "$INIT_DIR"; then
+    INIT_DIR_CREATED=1
+    INIT_CREATED_TOP=$INIT_DIR
+    integration_probe=${INIT_DIR%/*}
+    while [ -n "$integration_probe" ] && [ "$integration_probe" != "/" ] &&
+        [ ! -e "$integration_probe" ] && [ ! -L "$integration_probe" ]; do
+        INIT_CREATED_TOP=$integration_probe
+        integration_probe=${integration_probe%/*}
+    done
+fi
+
+INTEGRATION_CREATED=0
+INTEGRATION_STAGE=
 INTEGRATION_PENDING=$ROOT/.integration/pending
 INTEGRATION_ACTIVE=0
 INSTALL_STARTED=0
@@ -231,9 +238,23 @@ install_integration_exit() {
             fi
         fi
     fi
-    [ ! -d "$INTEGRATION_STAGE" ] || rm -rf "$INTEGRATION_STAGE"
+    if [ -n "$INTEGRATION_STAGE" ] && [ -d "$INTEGRATION_STAGE" ]; then
+        rm -rf "$INTEGRATION_STAGE"
+    fi
     if [ "$result" -ne 0 ] && [ "$INTEGRATION_CREATED" = 1 ]; then
         rmdir "$ROOT/.integration" 2>/dev/null || true
+    fi
+    if [ "$result" -ne 0 ] && [ "$ROOT_CREATED" = 1 ]; then
+        rmdir "$ROOT" 2>/dev/null || true
+    fi
+    if [ "$result" -ne 0 ] && [ "$INIT_DIR_CREATED" = 1 ]; then
+        integration_parent=$INIT_DIR
+        while :; do
+            rmdir "$integration_parent" 2>/dev/null || break
+            [ "$integration_parent" != "$INIT_CREATED_TOP" ] || break
+            integration_parent=${integration_parent%/*}
+            [ -n "$integration_parent" ] || break
+        done
     fi
     exit "$result"
 }
@@ -241,6 +262,20 @@ trap install_integration_exit EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Создаём с безопасным umask даже при нетипичных настройках оболочки.
+(umask 022; mkdir -p "$ROOT" "$INIT_DIR")
+integration_directory "$ROOT" || { echo "небезопасный каталог установки: $ROOT" >&2; exit 2; }
+integration_prepare_directory "$INIT_DIR" || {
+    echo "небезопасный каталог интеграции: $INIT_DIR" >&2
+    exit 2
+}
+if ! integration_exists "$ROOT/.integration"; then
+    (umask 077; mkdir "$ROOT/.integration")
+    INTEGRATION_CREATED=1
+fi
+integration_directory "$ROOT/.integration" || { echo 'небезопасный каталог файлов интеграции' >&2; exit 2; }
+INTEGRATION_STAGE=$(mktemp -d "$ROOT/.integration/.stage.XXXXXX")
 
 INTEGRATION_FILES='S99r2o.shim r2o-firewall-fw3-include.sh'
 [ "$INSTALL_NDM_HOOK" != 1 ] || INTEGRATION_FILES="$INTEGRATION_FILES 001-r2o.sh"
@@ -375,6 +410,19 @@ touch "$INTEGRATION_PENDING/committed"
 sync -f "$INTEGRATION_PENDING"
 integration_restore
 INTEGRATION_ACTIVE=0
+if [ "$INIT_DIR_CREATED" = 1 ]; then
+    integration_dir=$INIT_DIR
+    (
+        umask 022
+        while :; do
+            printf '%s\n' "$integration_dir"
+            [ "$integration_dir" != "$INIT_CREATED_TOP" ] || break
+            integration_dir=${integration_dir%/*}
+            case "$integration_dir" in /*) ;; *) break ;; esac
+        done
+    ) >> "$ROOT/.integration-created-dirs" ||
+        echo 'r2o: не удалось сохранить список созданных каталогов интеграции' >&2
+fi
 if [ "$INSTALL_MODE" != off ]; then
     # enable ставит автозапуск на следующую загрузку. Для текущей загрузки нужен экземпляр procd.
     if [ "$PLATFORM" = openwrt ] && ! "$OPENWRT_SERVICE" running boot >/dev/null 2>&1; then

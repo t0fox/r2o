@@ -409,11 +409,11 @@ echo 'Проверены оставшийся официальный init, по�
 # Отказ готовности после установки файлов интеграции должен откатить их
 # собственным trap адаптера, не оставляя shim, hook и pending-транзакцию.
 FAIL_ROOT=$TEMP/fail-opt/r2o
-FAIL_INIT=$TEMP/fail-init.d
+FAIL_INIT=$TEMP/fail-init-tree/opt/etc/init.d
 FAIL_NDM=$TEMP/fail-ndm
 FAIL_BUNDLE=$TEMP/fail-bundle
 APPLY_CONFIG=$TEMP/apply.conf
-mkdir -p "$FAIL_INIT" "$FAIL_NDM"
+mkdir -p "$TEMP/fail-opt" "$FAIL_NDM"
 printf 'MODE=apply\nTG_ENABLED=0\n' > "$APPLY_CONFIG"
 cp -R "$BUNDLE" "$FAIL_BUNDLE"
 cat > "$FAIL_BUNDLE/router/S99r2o.shim" <<'EOF'
@@ -446,7 +446,32 @@ grep -Fq 'readiness fixture failed' "$TEMP/fail-readiness.log" || {
     { echo 'отказ готовности оставил fw3 include' >&2; exit 1; }
 [ ! -e "$FAIL_NDM/001-r2o.sh" ] || { echo 'отказ готовности оставил NDM hook' >&2; exit 1; }
 [ ! -e "$FAIL_ROOT/.integration" ] || { echo 'отказ готовности оставил pending-транзакцию' >&2; exit 1; }
+[ ! -e "$TEMP/fail-init-tree" ] || { echo 'отказ установки оставил созданные каталоги интеграции' >&2; exit 1; }
 echo 'Проверен откат файлов интеграции при отказе готовности'
+
+# Удаление должно убирать и пустые каталоги, которые установщик создал сам.
+CLEAN_PARENT=$TEMP/clean-parent
+CLEAN_ROOT=$CLEAN_PARENT/opt/r2o
+CLEAN_INIT=$CLEAN_PARENT/opt/etc/init.d
+CLEAN_NDM=$TEMP/clean-ndm
+mkdir -p "$CLEAN_PARENT" "$CLEAN_NDM"
+R2O_DIR="$CLEAN_ROOT" R2O_INIT_DIR="$CLEAN_INIT" R2O_NDM_DIR="$CLEAN_NDM" \
+R2O_OPENWRT_INIT_DIR="$TEMP/clean-openwrt-init.d" \
+R2O_CONFIG="$OFF_CONFIG" R2O_PLATFORM=local R2O_RUNTIME_DIR="$TEMP/clean-runtime" \
+PATH="$TEST_BIN:$PATH" \
+    sh "$ROOT/router/install.sh" "$BUNDLE" r2o-clean-install testhost ||
+    { echo 'установка во вложенные создаваемые каталоги не удалась' >&2; exit 1; }
+[ -x "$CLEAN_INIT/S99r2o" ] || { echo 'shim не установлен во вложенный каталог' >&2; exit 1; }
+R2O_DIR="$CLEAN_ROOT" R2O_INIT_DIR="$CLEAN_INIT" R2O_NDM_DIR="$CLEAN_NDM" \
+R2O_OPENWRT_INIT_DIR="$TEMP/clean-openwrt-init.d" \
+R2O_CONFIG="$OFF_CONFIG" R2O_PLATFORM=local R2O_RUNTIME_DIR="$TEMP/clean-runtime" \
+PATH="$TEST_BIN:$PATH" \
+    sh "$ROOT/router/uninstall.sh" --yes ||
+    { echo 'удаление из вложенных каталогов не удалось' >&2; exit 1; }
+[ ! -e "$CLEAN_ROOT" ] && [ ! -e "$CLEAN_INIT" ] &&
+    [ ! -e "$CLEAN_PARENT/opt" ] && [ ! -e "$CLEAN_NDM/001-r2o.sh" ] ||
+    { echo 'удаление оставило созданные установщиком каталоги' >&2; exit 1; }
+echo 'Проверена очистка созданных установщиком каталогов при удалении'
 
 mkdir "$TEMP/foreign-root"
 printf 'данные владельца\n' > "$TEMP/foreign-root/config"

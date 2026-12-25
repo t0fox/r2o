@@ -925,6 +925,13 @@ cleanup_incomplete_first_install() {
         rm -rf "$item"
     done
     rmdir "$ROOT" 2>/dev/null || true
+    for integration_parent in "$INIT_DIR" "${ROOT%/*}"; do
+        while [ -n "$integration_parent" ] && [ "$integration_parent" != "/" ] &&
+            integration_directory "$integration_parent"; do
+            rmdir "$integration_parent" 2>/dev/null || break
+            integration_parent=${integration_parent%/*}
+        done
+    done
     say 'удалены файлы незавершённой первой установки; зависимости системы сохранены'
 }
 

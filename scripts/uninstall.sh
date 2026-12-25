@@ -691,6 +691,16 @@ remove_integration_files
 remove_owned_temporaries
 
 [ ! -d "$RUNTIME_DIR" ] || rm -rf "$RUNTIME_DIR" || fail 'не удалось удалить временное состояние'
+INTEGRATION_CREATED_DIRS=
+if integration_regular "$ROOT/.integration-created-dirs"; then
+    INTEGRATION_CREATED_DIRS=$(cat "$ROOT/.integration-created-dirs") ||
+        fail 'не удалось прочитать список созданных каталогов интеграции'
+fi
+for integration_temporary in /tmp/r2o-lists-update-last-attempt \
+    /tmp/r2o-instagram-dns-last-attempt; do
+    integration_regular "$integration_temporary" || continue
+    rm -f "$integration_temporary" || fail "не удалось удалить временный файл: $integration_temporary"
+done
 # Сведения о принадлежности и завершённой остановке удаляются последними.
 for item in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
     integration_exists "$item" || continue
@@ -699,6 +709,21 @@ for item in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
 done
 rm -rf "$RESCUE_DIR" && rm -f "$ROOT/release-slots" && rmdir "$ROOT" ||
     fail 'не удалось полностью удалить каталог установки'
+if [ -n "$INTEGRATION_CREATED_DIRS" ]; then
+    printf '%s\n' "$INTEGRATION_CREATED_DIRS" | while IFS= read -r integration_created_dir; do
+        [ -n "$integration_created_dir" ] || continue
+        case "$integration_created_dir" in
+            /*) ;;
+            *) continue ;;
+        esac
+        case "/$integration_created_dir/" in
+            *'/../'*|*'/./'*) continue ;;
+        esac
+        [ "$integration_created_dir" != "/" ] || continue
+        integration_directory "$integration_created_dir" || continue
+        rmdir "$integration_created_dir" 2>/dev/null || true
+    done
+fi
 if [ "$PRESERVED" = 1 ]; then
     echo "Подтверждённые компоненты R2O удалены из $ROOT. Изменённые и сторонние файлы сохранены."
 else
