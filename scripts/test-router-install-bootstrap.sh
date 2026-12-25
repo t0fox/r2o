@@ -737,6 +737,18 @@ grep -q '^opkg .*kmod-nfnetlink-queue' "$CASE/packages.log" || fail 'OpenWrt opk
 grep -Fxq 'apply 1' "$CASE/probes.log" || fail 'datapath did not check IPv6-enabled configuration'
 [ -e "$CASE/installed/r2o-procd" ] || fail 'OpenWrt installation left recovery inactive until reboot'
 
+new_case openwrt-group-writable-integration
+chmod 0775 "$CASE/etc" "$CASE/etc/init.d" "$CASE/opt/etc/init.d" "$CASE/opt/etc/ndm/netfilter.d"
+ready_kernel
+run_install > "$CASE/out" 2>&1 ||
+    { cat "$CASE/out" >&2; fail 'OpenWrt installation rejected group-writable service directories'; }
+for directory in "$CASE/etc/init.d" "$CASE/opt/etc/init.d" "$CASE/opt/etc/ndm/netfilter.d"; do
+    [ "$(stat -c %a "$directory")" = 755 ] ||
+        fail "OpenWrt left integration directory group-writable: $directory"
+done
+[ -x "$CASE/etc/init.d/r2o" ] || fail 'OpenWrt service was not installed after directory repair'
+[ -x "$CASE/opt/etc/init.d/S99r2o" ] || fail 'startup shim was not installed after directory repair'
+
 new_case openwrt-missing-iptables-nfqueue-extension
 printf '%s\n' 'FW_BACKEND=iptables' >> "$CASE/fixtures/router/config.default"
 sign_fixture mipsel-openwrt-musl

@@ -335,6 +335,23 @@ sh "$ROOT/scripts/uninstall.sh" --yes
 sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-after-cleanup testhost
 cmp "$BUNDLE/router/openwrt-init" "$OPENWRT_INIT_DIR/r2o"
 
+# Штатный OpenWrt может иметь групповую запись в /etc/init.d и /etc/rc.d.
+chmod 0775 "$INIT_DIR" "$NDM_DIR" "$OPENWRT_INIT_DIR" "$OPENWRT_RC_DIR"
+sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-openwrt-modes testhost || {
+    echo 'установщик OpenWrt отказался работать с групповой записью системных каталогов' >&2
+    exit 1
+}
+for directory in "$INIT_DIR" "$NDM_DIR" "$OPENWRT_INIT_DIR" "$OPENWRT_RC_DIR"; do
+    case "$(LC_ALL=C ls -ldn "$directory")" in
+        drwxr-xr-x*) ;;
+        *)
+            echo "каталог интеграции сохранил небезопасные права: $directory" >&2
+            exit 1
+            ;;
+    esac
+done
+cmp "$BUNDLE/router/openwrt-init" "$OPENWRT_INIT_DIR/r2o"
+
 # Обычный каталог проходит проверку без stat, доступный другим для записи остаётся защищённым.
 chmod 0775 "$INSTALL_ROOT"
 if sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-after-cleanup testhost ||

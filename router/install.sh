@@ -86,11 +86,27 @@ if [ -L "$LEGACY_RT_REMOVAL" ] || [ ! -f "$LEGACY_RT_REMOVAL" ] || [ ! -x "$LEGA
     exit 2
 fi
 
+PLATFORM=${R2O_PLATFORM:-}
+if [ -z "$PLATFORM" ] && [ -f "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] &&
+    ! { [ -d /opt/etc/ndm ] && [ -x /opt/bin/opkg ]; }; then
+    PLATFORM=openwrt
+fi
+
 if [ -e "$ROOT" ] || [ -L "$ROOT" ]; then
     if ! integration_directory "$ROOT"; then
         echo "каталог установки должен быть обычным каталогом: $ROOT" >&2
         exit 2
     fi
+fi
+if [ -d "$INIT_DIR" ] && [ ! -L "$INIT_DIR" ]; then
+    integration_prepare_directory "$INIT_DIR" >/dev/null 2>&1 || true
+fi
+if [ "$PLATFORM" = openwrt ]; then
+    for integration_parent in "$OPENWRT_INIT_DIR" "${R2O_OPENWRT_RC_DIR:-/etc/rc.d}"; do
+        if [ -d "$integration_parent" ] && [ ! -L "$integration_parent" ]; then
+            integration_prepare_directory "$integration_parent" >/dev/null 2>&1 || true
+        fi
+    done
 fi
 integration_restore || { echo 'не удалось восстановить предыдущую запись файлов интеграции' >&2; exit 2; }
 if [ -e "$INIT_DIR" ] || [ -L "$INIT_DIR" ]; then
@@ -118,14 +134,14 @@ if [ -e "$NDM_DIR" ] || [ -L "$NDM_DIR" ]; then
     INSTALL_NDM_HOOK=1
 fi
 
-PLATFORM=${R2O_PLATFORM:-}
-if [ -z "$PLATFORM" ] && [ -f "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] &&
-    ! { [ -d /opt/etc/ndm ] && [ -x /opt/bin/opkg ]; }; then
-    PLATFORM=openwrt
-fi
 if [ "$PLATFORM" = keenetic ] && [ "$INSTALL_NDM_HOOK" = 1 ]; then
     prepare_ndm_hook_directory || {
         echo "небезопасный каталог хуков NDM: $NDM_DIR; требуется каталог root без записи для группы и остальных" >&2
+        exit 2
+    }
+elif [ "$INSTALL_NDM_HOOK" = 1 ]; then
+    integration_prepare_directory "$NDM_DIR" || {
+        echo "небезопасный каталог интеграции: $NDM_DIR" >&2
         exit 2
     }
 fi
@@ -133,6 +149,17 @@ if [ "$PLATFORM" = openwrt ]; then
     if [ -L "$OPENWRT_INIT_DIR" ] || [ ! -d "$OPENWRT_INIT_DIR" ]; then
         echo "каталог служб OpenWrt должен быть обычным каталогом: $OPENWRT_INIT_DIR" >&2
         exit 2
+    fi
+    integration_prepare_directory "$OPENWRT_INIT_DIR" || {
+        echo "небезопасный каталог служб OpenWrt: $OPENWRT_INIT_DIR; требуется каталог root без записи для группы и остальных" >&2
+        exit 2
+    }
+    integration_rc=${R2O_OPENWRT_RC_DIR:-/etc/rc.d}
+    if integration_exists "$integration_rc"; then
+        integration_prepare_directory "$integration_rc" || {
+            echo "небезопасный каталог автозапуска OpenWrt: $integration_rc; требуется каталог root без записи для группы и остальных" >&2
+            exit 2
+        }
     fi
     check_owned_file "$OPENWRT_SERVICE" "$BUNDLE/router/openwrt-init" openwrt-init
     integration_check_rc_links "$OPENWRT_SERVICE" || exit 2
@@ -165,7 +192,13 @@ fi
 # Миграция нужна и после оборванной установки, когда служба ещё не запускается.
 R2O_DIR=$ROOT R2O_CONFIG=${R2O_CONFIG:-$ROOT/config} "$LEGACY_RT_REMOVAL"
 
-mkdir -p "$ROOT" "$INIT_DIR"
+# Создаём с безопасным umask даже при нетипичных настройках оболочки.
+(umask 022; mkdir -p "$ROOT" "$INIT_DIR")
+integration_directory "$ROOT" || { echo "небезопасный каталог установки: $ROOT" >&2; exit 2; }
+integration_prepare_directory "$INIT_DIR" || {
+    echo "небезопасный каталог интеграции: $INIT_DIR" >&2
+    exit 2
+}
 INTEGRATION_CREATED=0
 if ! integration_exists "$ROOT/.integration"; then
     (umask 077; mkdir "$ROOT/.integration")
@@ -215,7 +248,7 @@ INTEGRATION_FILES='S99r2o.shim r2o-firewall-fw3-include.sh'
 for name in $INTEGRATION_FILES; do
     destination=$(integration_destination "$name")
     source=$BUNDLE/router/$name
-    integration_directory "${destination%/*}" ||
+    integration_prepare_directory "${destination%/*}" ||
         { echo "небезопасный каталог интеграции: ${destination%/*}" >&2; exit 2; }
     integration_regular "$source" ||
         { echo "небезопасный файл в распакованном выпуске: $source" >&2; exit 2; }

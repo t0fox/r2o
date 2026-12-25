@@ -26,6 +26,23 @@ EOF
 integration_regular() { integration_owned_path "$1" -; }
 integration_directory() { integration_owned_path "$1" d; }
 
+# Снимает запись для группы и остальных у принадлежащего пользователю каталога
+# интеграции, после чего повторяет строгую проверку. На OpenWrt штатные /etc и
+# /etc/init.d имеют режим 0775, поэтому установщик не должен из-за них падать.
+integration_prepare_directory() (
+    integration_dir=$1
+    integration_directory "$integration_dir" && return 0
+    [ ! -L "$integration_dir" ] && [ -d "$integration_dir" ] || return 1
+    integration_metadata=$(LC_ALL=C ls -ldn -- "$integration_dir") || return 1
+    read -r integration_mode _ integration_uid _ <<EOF
+$integration_metadata
+EOF
+    case "$integration_mode" in d*) ;; *) return 1 ;; esac
+    [ "$integration_uid" = "$(id -u)" ] || return 1
+    chmod go-w "$integration_dir" || return 1
+    integration_directory "$integration_dir"
+)
+
 integration_same_file() (
     if integration_identity=$(stat -Lc '%d:%i' "$1" 2>/dev/null) &&
         integration_other_identity=$(stat -Lc '%d:%i' "$2" 2>/dev/null); then
