@@ -1,3 +1,4 @@
+#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::*;
 use grammers_tl_types::Serializable;
 use tokio::net::TcpListener;

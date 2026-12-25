@@ -220,6 +220,7 @@ pub fn make_cipher(key: &[u8], iv: &[u8]) -> AesCtr256 {
 }
 
 /// Создать обратный obfuscated2 CTR-поток для расшифровки данных Telegram.
+#[cfg(test)]
 pub(crate) fn direct_server_stream_cipher(init: &[u8; HANDSHAKE_LEN]) -> AesCtr256 {
     let mut reversed = [0_u8; PREKEY_LEN + IV_LEN];
     for (to, from) in reversed.iter_mut().zip(init[SKIP_LEN..56].iter().rev()) {

@@ -1,6 +1,8 @@
 //! Проверка первого ответа Telegram в прямом WSS-потоке.
 
-use crate::crypto::{AesCtr256, ProtoTag, direct_server_stream_cipher};
+#[cfg(test)]
+use crate::crypto::direct_server_stream_cipher;
+use crate::crypto::{AesCtr256, ProtoTag};
 use cipher::{StreamCipher, StreamCipherSeek};
 use grammers_tl_types::Identifiable;
 
@@ -22,6 +24,7 @@ pub(crate) struct MtprotoResponseObserver {
 }
 
 impl MtprotoResponseObserver {
+    #[cfg(test)]
     pub(crate) fn new(init: &[u8; crate::crypto::HANDSHAKE_LEN], proto: ProtoTag) -> Self {
         Self::with_cipher(Some(direct_server_stream_cipher(init)), proto)
     }

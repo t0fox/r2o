@@ -15,7 +15,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::bridge::{PayloadActivity, SESSION_IDLE_TIMEOUT};
-use crate::crypto::{AesCtr256, HANDSHAKE_LEN, ProtoTag, direct_server_stream_cipher};
+use crate::crypto::{AesCtr256, ProtoTag};
 use crate::dc_discovery::{plain_probe_request, validate_res_pq_probe_response};
 use crate::memory_budget::{BudgetReservation, MemoryBudget};
 use crate::runtime::Runtime;
@@ -513,21 +513,6 @@ impl MediaClient {
             return self.post(packet, MAX_PACKET).await;
         }
         Ok(reply)
-    }
-
-    pub(crate) async fn relay(
-        self,
-        stream: TcpStream,
-        init: [u8; HANDSHAKE_LEN],
-        proto: ProtoTag,
-        route: &mut LiveRoute,
-        telemetry: &ConnectionTelemetry,
-    ) -> Result<(), MediaError> {
-        let io = stream.into_split();
-        let (decrypt, _) = crate::transparent::direct_stream_ciphers(&init);
-        let encrypt = direct_server_stream_cipher(&init);
-        self.relay_with_ciphers(io, (decrypt, encrypt), proto, route, telemetry)
-            .await
     }
 
     pub(crate) async fn relay_with_ciphers<R, W>(

@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Разрешение HTTPS-записей и выбор совместимой конфигурации ECH.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};

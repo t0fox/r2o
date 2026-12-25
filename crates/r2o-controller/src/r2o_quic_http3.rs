@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! HTTP/3-пробы QUIC по заранее привязанному UDP-сокету.
 
 use std::collections::VecDeque;

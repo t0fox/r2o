@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Локальный DoH-сервер для TG14 differential: TLS с SAN всех четырёх
 //! D2O endpoints, HTTP/1.1 и HTTP/2 (ALPN), DNS-wire ответы.
 //!

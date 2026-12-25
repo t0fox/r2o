@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! tg-ws-proxy-rs — прокси-мост Telegram MTProto через WebSocket
 //!
 //! Прослушивает соединения Telegram Desktop MTProto и перенаправляет их через туннели WebSocket на

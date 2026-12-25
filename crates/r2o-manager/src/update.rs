@@ -1,3 +1,4 @@
+#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 mod catalog;
 mod lifecycle;
 mod mirrors;

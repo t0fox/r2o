@@ -1,3 +1,4 @@
+#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::{ServerName, capsule::varint, check_response, valid_ip};
 use crate::MTU;
 use bytes::{BufMut as _, Bytes, BytesMut};

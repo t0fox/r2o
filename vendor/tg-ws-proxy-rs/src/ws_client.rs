@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! Клиент WebSocket для подключений Telegram DC.
 //!
 //! Telegram предоставляет конечные точки WebSocket по адресу `wss://kwsN.web.telegram.org/apiws`

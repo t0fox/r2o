@@ -1,3 +1,4 @@
+#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::MAX_H2_PACKET;
 use super::{ServerName, capsule, check_response};
 #[cfg(test)]

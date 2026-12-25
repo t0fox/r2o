@@ -4,10 +4,13 @@
 //! встроенном движке `tg-ws-proxy-rs`; здесь остались только константы и
 //! вспомогательные типы, общие для R2O и HTTP/2-медиа.
 
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(test)]
 use tokio::sync::Notify;
 
 pub(crate) const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -17,12 +20,14 @@ pub(crate) const MEDIA_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const WORKER_MEDIA_RESPONSE_TIMEOUT: Duration = Duration::from_secs(6);
 pub(crate) const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ResponseProgress {
     pending_since: Mutex<Option<tokio::time::Instant>>,
     changed: Notify,
 }
 
+#[cfg(test)]
 impl ResponseProgress {
     pub(crate) fn sent(&self) {
         let mut pending = self.pending_since.lock().unwrap();

@@ -1,3 +1,4 @@
+#![allow(deprecated)] // rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 use super::{HOST, Probe, parse_trace, probe_addresses};
 use crate::{MTU, Protocol, masque, transport};
 use bytes::Bytes;

@@ -148,10 +148,6 @@ impl MsgSplitter {
         vec![std::mem::take(&mut self.packet)]
     }
 
-    pub(crate) fn pending_len(&self) -> usize {
-        self.packet.len()
-    }
-
     fn required_header_len(&self) -> usize {
         match self.proto {
             ProtoTag::Abridged

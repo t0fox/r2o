@@ -615,15 +615,6 @@ pub(crate) enum WsFraming {
     Tunnel,
 }
 
-impl WsFraming {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Packets => "пакетное",
-            Self::Tunnel => "потоковое",
-        }
-    }
-}
-
 pub(crate) enum Upstream {
     Ws {
         ws: Box<TgWsStream>,

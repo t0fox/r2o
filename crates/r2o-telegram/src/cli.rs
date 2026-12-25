@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+// rustls 0.23.49: R2O сознательно использует ring без пост-квантовых алгоритмов
 //! r2o-telegram — прозрачный мост Telegram MTProto через WebSocket.
 //!
 //! Принимает соединения MTProto и передаёт их по WebSocket к узлам Telegram,

@@ -72,7 +72,9 @@ mod linux {
             {
                 return Err(io::Error::last_os_error());
             }
-            let events = Self(AsyncFd::new(socket)?);
+            // SAFETY: `OwnedFd` владеет открытым netlink-сокетом и не заменяет
+            // дескриптор, пока `AsyncFd` хранит его внутри.
+            let events = Self(unsafe { AsyncFd::register(socket) }?);
             state.families.store(local_families(), Ordering::Relaxed);
             Ok(events)
         }
