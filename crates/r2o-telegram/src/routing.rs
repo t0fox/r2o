@@ -368,7 +368,7 @@ pub(crate) fn reject_route(feedback: &RouteFeedback) {
 /// Ошибка Worker относится к конкретному DC, media hint, IP и домену Worker.
 static CF_WORKER_FAIL: CooldownMap<WorkerRouteKey> = CooldownMap::new();
 static CF_WORKER_DOMAIN_FAIL: CooldownMap<String> = CooldownMap::new();
-/// DC, где медиа через Worker недавно сорвалось: сначала пробуется CF Proxy.
+/// DC, где медиа-сессия через Worker недавно оборвалась: сначала пробуется CF Proxy.
 static CF_WORKER_MEDIA_DEGRADED: CooldownMap<u32> = CooldownMap::new();
 const WORKER_MEDIA_DEGRADED_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
 static ACTIVE_CF_WORKER_PROBES: ProbeSet<WorkerRouteKey> = ProbeSet::new();
@@ -467,7 +467,6 @@ fn record_worker_connect_failure(
     route_cooldown: Duration,
     since_epoch: Duration,
 ) {
-    let media_dc = key.1.then_some(key.0);
     match result {
         WsConnectResult::HttpStatus(429) => {
             const DAY: u64 = 86_400;
@@ -493,11 +492,6 @@ fn record_worker_connect_failure(
             CF_WORKER_DOMAIN_FAIL.extend(key.3, Duration::from_secs(60));
         }
         _ => {}
-    }
-    if let Some(dc) = media_dc {
-        // Недоступный Worker на медиа-маршруте не должен задерживать медиа:
-        // новые сессии этого DC сначала пробуют CF Proxy.
-        CF_WORKER_MEDIA_DEGRADED.set(dc, WORKER_MEDIA_DEGRADED_COOLDOWN);
     }
 }
 
@@ -2438,30 +2432,6 @@ mod tests {
         assert!(!super::worker_media_degraded(dc));
         super::CF_WORKER_FAIL.clear(&media);
         super::CF_WORKER_FAIL.clear(&normal);
-    }
-
-    #[test]
-    fn отказ_подключения_медиа_worker_помечает_dc_деградированным() {
-        use super::{
-            CF_WORKER_DOMAIN_FAIL, CF_WORKER_FAIL, WorkerTarget, record_worker_connect_failure,
-        };
-        let dc = 996;
-        let ip = "149.154.167.151";
-        let domain = "worker-media-fail.example";
-        let key = (dc, true, ip.to_string(), domain.to_string());
-        record_worker_connect_failure(
-            WorkerTarget::Standard(ip),
-            key.clone(),
-            &WsConnectResult::HttpStatus(504),
-            Duration::from_secs(30),
-            Duration::ZERO,
-        );
-        assert!(super::worker_media_degraded(dc));
-        assert!(CF_WORKER_FAIL.active(&key));
-        assert!(!super::worker_media_degraded(995));
-        CF_WORKER_FAIL.clear(&key);
-        CF_WORKER_DOMAIN_FAIL.clear(domain);
-        super::CF_WORKER_MEDIA_DEGRADED.clear(&dc);
     }
 
     #[tokio::test]

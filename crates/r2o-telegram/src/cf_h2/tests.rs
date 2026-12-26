@@ -542,8 +542,7 @@ async fn закрытие_клиента_освобождает_h2_не_дожи
     let connection = stats.connection_started();
     let telemetry = connection.telemetry();
     let mut route = LiveRoute::admit(1).unwrap();
-    let (client_side, proxy_side) = tokio::io::duplex(64 * 1024);
-    let (_client_reader, mut client_writer) = tokio::io::split(client_side);
+    let (mut client_side, proxy_side) = tokio::io::duplex(64 * 1024);
     let (proxy_reader, proxy_writer) = tokio::io::split(proxy_side);
     let cipher_key = [0x42; 32];
     let cipher_iv = [0x24; 16];
@@ -554,7 +553,7 @@ async fn закрытие_клиента_освобождает_h2_не_дожи
     packet[..4].copy_from_slice(&40u32.to_le_bytes());
     packet[4..].fill(0x33);
     client_encrypt.apply_keystream(&mut packet);
-    client_writer.write_all(&packet).await.unwrap();
+    client_side.write_all(&packet).await.unwrap();
 
     let relay = client.relay_with_ciphers(
         (proxy_reader, proxy_writer),
@@ -573,8 +572,8 @@ async fn закрытие_клиента_освобождает_h2_не_дожи
     .await
     .expect("сервер должен получить POST /api");
 
-    // Закрываем клиентскую сторону, пока POST ещё висит без заголовков.
-    drop(client_writer);
+    // Закрываем запись клиента, пока POST ещё висит без заголовков.
+    client_side.shutdown().await.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(2), &mut relay)
         .await
         .expect("relay не должен ждать тайм-аут зависшего POST после закрытия клиента");
