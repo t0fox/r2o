@@ -360,7 +360,7 @@ pub struct Config {
     #[arg(
         long = "cf-worker-chunk-bytes",
         env = "TG_CF_WORKER_CHUNK_BYTES",
-        default_value_t = 6144,
+        default_value_t = 0,
         value_parser = parse_worker_chunk_bytes
     )]
     pub cf_worker_chunk_bytes: usize,

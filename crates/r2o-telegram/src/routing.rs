@@ -280,6 +280,9 @@ pub(crate) fn confirm_route(feedback: &RouteFeedback, latency: Duration) {
     match &feedback.kind {
         RouteFeedbackKind::CfWorker { route_key, .. } => {
             CF_WORKER_FAIL.clear(route_key);
+            if route_key.1 {
+                CF_WORKER_MEDIA_DEGRADED.clear(&feedback.dc_key.0);
+            }
             crate::stats::global().record_worker_success(&route_key.3);
         }
         RouteFeedbackKind::CfProxy {
@@ -341,6 +344,11 @@ pub(crate) fn reject_route(feedback: &RouteFeedback) {
             cooldown,
         } => {
             CF_WORKER_FAIL.fail(route_key.clone(), *cooldown);
+            if route_key.1 {
+                // Если медиа-туннель Worker сорвался, новые медиа-сессии этого DC
+                // сначала идут через CF Proxy; Worker остаётся резервом.
+                CF_WORKER_MEDIA_DEGRADED.set(route_key.0, WORKER_MEDIA_DEGRADED_COOLDOWN);
+            }
         }
         RouteFeedbackKind::CfProxy {
             route_key,
@@ -360,6 +368,9 @@ pub(crate) fn reject_route(feedback: &RouteFeedback) {
 /// Ошибка Worker относится к конкретному DC, media hint, IP и домену Worker.
 static CF_WORKER_FAIL: CooldownMap<WorkerRouteKey> = CooldownMap::new();
 static CF_WORKER_DOMAIN_FAIL: CooldownMap<String> = CooldownMap::new();
+/// DC, где медиа через Worker недавно сорвалось: сначала пробуется CF Proxy.
+static CF_WORKER_MEDIA_DEGRADED: CooldownMap<u32> = CooldownMap::new();
+const WORKER_MEDIA_DEGRADED_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
 static ACTIVE_CF_WORKER_PROBES: ProbeSet<WorkerRouteKey> = ProbeSet::new();
 /// Ошибка CF proxy относится к конкретному DC, media hint, IP и домену.
 static CF_PROXY_FAIL: CooldownMap<CfProxyRouteKey> = CooldownMap::new();
@@ -373,6 +384,7 @@ static ACTIVE_HEDGES: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn network_changed() {
     CF_WORKER_FAIL.clear_all();
+    CF_WORKER_MEDIA_DEGRADED.clear_all();
     CF_PROXY_FAIL.clear_all();
     CF_PROXY_503_FAIL.clear_all();
     CF_PROXY_ROUTE_FAIL.clear_all();
@@ -455,6 +467,7 @@ fn record_worker_connect_failure(
     route_cooldown: Duration,
     since_epoch: Duration,
 ) {
+    let media_dc = key.1.then_some(key.0);
     match result {
         WsConnectResult::HttpStatus(429) => {
             const DAY: u64 = 86_400;
@@ -481,10 +494,19 @@ fn record_worker_connect_failure(
         }
         _ => {}
     }
+    if let Some(dc) = media_dc {
+        // Недоступный Worker на медиа-маршруте не должен задерживать медиа:
+        // новые сессии этого DC сначала пробуют CF Proxy.
+        CF_WORKER_MEDIA_DEGRADED.set(dc, WORKER_MEDIA_DEGRADED_COOLDOWN);
+    }
 }
 
 pub(crate) fn worker_domain_cooling(domain: &str) -> bool {
     CF_WORKER_DOMAIN_FAIL.active(domain)
+}
+
+fn worker_media_degraded(dc: u32) -> bool {
+    CF_WORKER_MEDIA_DEGRADED.active(&dc)
 }
 
 fn should_stop_cf_proxy_race(failures: &[(String, CfCandidateFailure)]) -> bool {
@@ -840,29 +862,61 @@ impl Route<'_> {
     }
 
     /// Сначала Worker, затем CF Proxy (HTTP/2 для медиа или WebSocket).
+    ///
+    /// Если медиа через Worker уже срывалось на этом DC, первой пробуется
+    /// CF Proxy (WS/H2), а Worker остаётся резервом.
     async fn cf_tiers(&self, dst: &str, reason: &str) -> Option<Upstream> {
         let started = Instant::now();
         let deadline = started + self.timeouts.cf_connect;
         let has_proxy = !self.runtime.cf_domains().domains.is_empty();
-        let worker_deadline = if has_proxy {
-            started + self.timeouts.cf_connect / 2
-        } else {
-            deadline
-        };
+        let has_worker = !self.config.cf_worker_domains().is_empty();
+        let prefer_proxy = self.is_media && has_proxy && worker_media_degraded(self.dc);
+        if prefer_proxy {
+            let proxy_deadline = if has_worker {
+                started + self.timeouts.cf_connect / 2
+            } else {
+                deadline
+            };
+            if let Some(proxy) = self.cf_proxy_tier(dst, reason, proxy_deadline).await {
+                return Some(proxy);
+            }
+            if !has_worker {
+                return None;
+            }
+            return self.worker_first_tier(dst, reason, deadline).await;
+        }
+        if has_worker {
+            let worker_deadline = if has_proxy {
+                started + self.timeouts.cf_connect / 2
+            } else {
+                deadline
+            };
+            if let Some(worker) = self.worker_first_tier(dst, reason, worker_deadline).await {
+                return Some(worker);
+            }
+        }
+        if !has_proxy {
+            return None;
+        }
+        self.cf_proxy_tier(dst, reason, deadline).await
+    }
+
+    async fn worker_first_tier(
+        &self,
+        dst: &str,
+        reason: &str,
+        deadline: Instant,
+    ) -> Option<Upstream> {
+        let started = Instant::now();
         let first = self.worker_start();
         let alternate = self.worker_media_fallback.map(|ip| ip.to_string());
         let (preferred, reserve) = match alternate.as_deref() {
             Some(ip) if self.prefer_media_reserve(first, dst, ip) => (ip, Some(dst)),
             _ => (dst, alternate.as_deref()),
         };
-        let primary = self.worker_tier(
-            WorkerTarget::Standard(preferred),
-            reason,
-            worker_deadline,
-            first,
-        );
-        let worker = if let Some(reserve) = reserve {
-            let budget = worker_deadline - started;
+        let primary = self.worker_tier(WorkerTarget::Standard(preferred), reason, deadline, first);
+        if let Some(reserve) = reserve {
+            let budget = deadline.saturating_duration_since(started);
             let backup = async {
                 let dial = self.worker_tier(
                     WorkerTarget::Standard(reserve),
@@ -871,10 +925,7 @@ impl Route<'_> {
                     self.worker_start(),
                 );
                 // Отмена при исчерпании общего бюджета не означает отказ резервного адреса.
-                timeout_at(worker_deadline, Box::pin(dial))
-                    .await
-                    .ok()
-                    .flatten()
+                timeout_at(deadline, Box::pin(dial)).await.ok().flatten()
             };
             let permit = HedgePermit::try_acquire(self.hedging_budget());
             // При занятом лимите резерв начинает работу только после отказа основного.
@@ -882,10 +933,10 @@ impl Route<'_> {
             first_wss_success(Box::pin(primary), backup, delay).await
         } else {
             primary.await
-        };
-        if worker.is_some() {
-            return worker;
         }
+    }
+
+    async fn cf_proxy_tier(&self, dst: &str, reason: &str, deadline: Instant) -> Option<Upstream> {
         let wss = async {
             timeout_at(deadline, self.cf_proxy(dst, reason, deadline))
                 .await
@@ -898,8 +949,7 @@ impl Route<'_> {
                     feedback,
                 })
         };
-        if !has_proxy
-            || !self.is_media
+        if !self.is_media
             || !(1..=5).contains(&self.dc)
             || self.config.cf_transport == CfTransportMode::Plain
         {
@@ -922,6 +972,33 @@ impl Route<'_> {
                 .flatten()
         };
         first_wss_success(Box::pin(h2), Box::pin(wss), delay).await
+    }
+
+    /// Переоткрыть только Worker-туннель: CF Proxy не подходит по формату кадров.
+    pub(crate) async fn reconnect_worker_ws(
+        &self,
+        destination: SocketAddr,
+        mode: WorkerPort,
+    ) -> Option<TgWsStream> {
+        let deadline = Instant::now() + self.timeouts.cf_connect;
+        let upstream = if mode == WorkerPort::Standard {
+            self.worker_first_tier(
+                &destination.ip().to_string(),
+                "переоткрытие Worker-туннеля",
+                deadline,
+            )
+            .await
+        } else {
+            self.exact_worker(destination).await
+        };
+        match upstream {
+            Some(Upstream::Ws {
+                ws,
+                framing: WsFraming::Tunnel,
+                ..
+            }) => Some(*ws),
+            _ => None,
+        }
     }
 
     async fn cf_media(&self, deadline: Instant) -> Option<Upstream> {
@@ -2245,5 +2322,213 @@ mod tests {
         };
         assert_eq!(feedback.edge().unwrap().0, "kws2.pool.example");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn сорвавшийся_медиа_worker_переключает_dc_на_cf_proxy() {
+        use crate::config::Config;
+        use crate::runtime::Runtime;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let config = Config::try_from_cli_line(
+            "--cf-domain pool.example --cf-worker-domain worker.example --cf-ip 127.0.0.1 --cf-transport plain",
+        )
+        .unwrap();
+        let runtime = Runtime::new(OutboundConnector::direct())
+            .with_cf_ips(config.cf_ips.clone())
+            .with_cf_transport(config.cf_transport)
+            .with_cf_domain_pool(config.cf_domains.clone(), false, std::path::PathBuf::new())
+            .with_cf_worker_domains(config.cf_worker_domains.clone());
+        let failed = RouteFeedback::cf_worker(
+            203,
+            true,
+            "91.105.192.100",
+            "worker.example",
+            Duration::from_secs(30),
+        );
+        super::reject_route(&failed);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |request: &Request, mut response: Response| {
+                    assert_eq!(request.headers()["Host"], "kws203.pool.example");
+                    assert_eq!(request.uri().path(), "/apiws");
+                    response
+                        .headers_mut()
+                        .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let route = Route::new(
+            "127.0.0.1:32001".parse().unwrap(),
+            &config,
+            &runtime,
+            203,
+            true,
+            None,
+        );
+        let upstream = tokio::time::timeout(
+            Duration::from_secs(4),
+            crate::ws_client::TEST_WS_PORT.scope(
+                port,
+                route.connect(
+                    "91.105.192.100:443".parse().unwrap(),
+                    super::WorkerPort::Standard,
+                    true,
+                ),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let super::Upstream::Ws { feedback, .. } = upstream else {
+            panic!("ожидался CF Proxy")
+        };
+        assert_eq!(feedback.edge().unwrap().0, "kws203.pool.example");
+        server.await.unwrap();
+        super::CF_WORKER_MEDIA_DEGRADED.clear(&203);
+        super::CF_WORKER_FAIL.clear(&(203, true, "91.105.192.100".into(), "worker.example".into()));
+    }
+
+    #[test]
+    fn успех_обычного_worker_не_снимает_деградацию_медиа() {
+        let dc = 997;
+        let media = (
+            dc,
+            true,
+            "149.154.167.151".to_string(),
+            "worker.example".to_string(),
+        );
+        let normal = (
+            dc,
+            false,
+            "149.154.167.51".to_string(),
+            "worker.example".to_string(),
+        );
+        super::reject_route(&RouteFeedback::cf_worker(
+            dc,
+            true,
+            &media.2,
+            &media.3,
+            Duration::from_secs(30),
+        ));
+        assert!(super::worker_media_degraded(dc));
+
+        record_mtproto_response(
+            &RouteFeedback::cf_worker(dc, false, &normal.2, &normal.3, Duration::from_secs(30)),
+            Duration::from_millis(50),
+        );
+        assert!(
+            super::worker_media_degraded(dc),
+            "подтверждение обычной сессии не должно возвращать медиа на Worker"
+        );
+
+        record_mtproto_response(
+            &RouteFeedback::cf_worker(dc, true, &media.2, &media.3, Duration::from_secs(30)),
+            Duration::from_millis(50),
+        );
+        assert!(!super::worker_media_degraded(dc));
+        super::CF_WORKER_FAIL.clear(&media);
+        super::CF_WORKER_FAIL.clear(&normal);
+    }
+
+    #[test]
+    fn отказ_подключения_медиа_worker_помечает_dc_деградированным() {
+        use super::{
+            CF_WORKER_DOMAIN_FAIL, CF_WORKER_FAIL, WorkerTarget, record_worker_connect_failure,
+        };
+        let dc = 996;
+        let ip = "149.154.167.151";
+        let domain = "worker-media-fail.example";
+        let key = (dc, true, ip.to_string(), domain.to_string());
+        record_worker_connect_failure(
+            WorkerTarget::Standard(ip),
+            key.clone(),
+            &WsConnectResult::HttpStatus(504),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert!(super::worker_media_degraded(dc));
+        assert!(CF_WORKER_FAIL.active(&key));
+        assert!(!super::worker_media_degraded(995));
+        CF_WORKER_FAIL.clear(&key);
+        CF_WORKER_DOMAIN_FAIL.clear(domain);
+        super::CF_WORKER_MEDIA_DEGRADED.clear(&dc);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn переоткрытие_worker_не_уходит_в_cf_proxy() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let domain = "reconnect-only.example";
+        let config = Config::try_from_cli_line(&format!(
+            "--cf-domain pool.example --cf-worker-domain {domain} --cf-ip 127.0.0.1 --cf-transport plain"
+        ))
+        .unwrap();
+        let runtime = Runtime::new(OutboundConnector::direct())
+            .with_cf_ips(config.cf_ips.clone())
+            .with_cf_transport(config.cf_transport)
+            .with_cf_domain_pool(config.cf_domains.clone(), false, std::path::PathBuf::new())
+            .with_cf_worker_domains(config.cf_worker_domains.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let worker =
+                tokio_tungstenite::accept_hdr_async(tcp, |request: &Request, _: Response| {
+                    assert_eq!(request.headers()["Host"], domain);
+                    assert_eq!(
+                        request.uri().query(),
+                        Some("dst=149.154.167.51&dc=2&media=0")
+                    );
+                    Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                        .status(503)
+                        .body(Some("Worker недоступен".to_owned()))
+                        .unwrap())
+                })
+                .await;
+            assert!(worker.is_err());
+            // CF Proxy не подходит для формата кадров Worker-туннеля,
+            // поэтому переоткрытие не должно к нему подключаться.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let route = Route::new(
+            "127.0.0.1:32001".parse().unwrap(),
+            &config,
+            &runtime,
+            2,
+            false,
+            None,
+        );
+        let reconnected = tokio::time::timeout(
+            Duration::from_secs(4),
+            crate::ws_client::TEST_WS_PORT.scope(
+                port,
+                route.reconnect_worker_ws(
+                    "149.154.167.51:443".parse().unwrap(),
+                    super::WorkerPort::Standard,
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(reconnected.is_none());
+        server.await.unwrap();
+        super::CF_WORKER_FAIL.clear(&(2, false, "149.154.167.51".into(), domain.into()));
+        super::CF_WORKER_DOMAIN_FAIL.clear(domain);
     }
 }

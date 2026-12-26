@@ -36,8 +36,13 @@ const SMALL_WINDOW: usize = 64 * 1024;
 pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const MAX_SETUP_TIMEOUT: Duration = Duration::from_secs(6);
 const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Пауза между блоками уже начавшегося ответа `/api`.
 const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ожидание заголовков `POST /api`: Telegram держит запрос открытым, пока для
+/// сессии не появится ответ, поэтому прежние 8 секунд обрывали живой маршрут.
+const RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Общий предел одного запроса `/api` вместе с повтором пустого ответа.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 const MEDIA_RETRY_DELAY: Duration = Duration::from_secs(60);
 const WS_FALLBACK_DELAY: Duration = Duration::from_secs(60);
 const MAX_WS_FALLBACK_DELAY: Duration = Duration::from_secs(300);
@@ -60,6 +65,8 @@ static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
 tokio::task_local!(static TEST_H2_PORT: u16);
 #[cfg(test)]
 tokio::task_local!(static TEST_H2_TLS_CONFIG: Arc<rustls::ClientConfig>);
+#[cfg(test)]
+tokio::task_local!(static TEST_RESPONSE_HEADERS_TIMEOUT: Duration);
 
 fn h2_tls_config() -> Arc<rustls::ClientConfig> {
     #[cfg(test)]
@@ -67,6 +74,14 @@ fn h2_tls_config() -> Arc<rustls::ClientConfig> {
         return config;
     }
     TLS_CONFIG.clone()
+}
+
+fn response_headers_timeout() -> Duration {
+    #[cfg(test)]
+    if let Ok(timeout) = TEST_RESPONSE_HEADERS_TIMEOUT.try_with(|timeout| *timeout) {
+        return timeout;
+    }
+    RESPONSE_HEADERS_TIMEOUT
 }
 
 pub(crate) struct MediaClient {
@@ -495,7 +510,7 @@ impl MediaClient {
                 .send_data(chunk, data.is_empty())
                 .map_err(http_error)?;
         }
-        let response = tokio::time::timeout(RESPONSE_IDLE_TIMEOUT, response)
+        let response = tokio::time::timeout(response_headers_timeout(), response)
             .await
             .map_err(|_| {
                 MediaError::new("http", "тайм-аут заголовков POST /api")
@@ -722,8 +737,15 @@ impl MediaClient {
             }
             Ok(())
         };
+        tokio::pin!(upload);
+        tokio::pin!(download);
         tokio::select! {
-            result = async { tokio::try_join!(upload, download) } => result.map(|_| ()),
+            result = &mut upload => {
+                // Клиент закрыл или оборвал соединение: не ждём зависшие
+                // POST /api, иначе слот HTTP/2 остаётся занят до тайм-аута.
+                result
+            }
+            result = &mut download => result,
             _ = activity.idle_reached(SESSION_IDLE_TIMEOUT) => {
                 telemetry.finish("idle", Some("session_idle"));
                 Ok(())

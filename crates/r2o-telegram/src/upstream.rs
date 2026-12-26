@@ -249,7 +249,7 @@ impl RouterPolicy for Policy {
                 destination,
                 dc,
                 media,
-                intercepted,
+                intercepted: _,
                 worker_port,
             } = request;
             let mut route = routing::Route::new(peer, &self.config, &self.runtime, dc, media, None);
@@ -260,14 +260,7 @@ impl RouterPolicy for Policy {
                 route.worker_media_fallback =
                     self.runtime.dc_map().worker_media_fallback(dc, destination);
             }
-            match route.connect(destination, worker_port, intercepted).await? {
-                Upstream::Ws {
-                    ws,
-                    framing: WsFraming::Tunnel,
-                    ..
-                } => Some(*ws),
-                _ => None,
-            }
+            route.reconnect_worker_ws(destination, worker_port).await
         })
     }
 }
