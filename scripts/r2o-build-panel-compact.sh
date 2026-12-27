@@ -21,10 +21,10 @@ if [ "$TARGET" = mipsel-unknown-linux-musl ]; then
         panel_flags="$panel_flags --remap-path-prefix=$registry=deps"
     done
 fi
-# Для статических сборок панели убираем из сообщений о панике только
-# встроенные пути и номера строк: это уменьшает ELF производственных ABI,
-# не меняя штатные ответы API, CLI и журналы работы панели.
-export "CARGO_TARGET_${target_env}_RUSTFLAGS=${panel_flags:+$panel_flags }-Zlocation-detail=none"
+# Для компактных сборок панели убираем из аварийных сообщений встроенные
+# пути, номера строк и вывод производного Debug: это уменьшает ELF
+# производственных ABI, не меняя штатные ответы API, CLI и журналы панели.
+export "CARGO_TARGET_${target_env}_RUSTFLAGS=${panel_flags:+$panel_flags }-Zlocation-detail=none -Zfmt-debug=none"
 
 # В аварийном отчёте остаются адреса кадров. Панель не возит с собой
 # разбор DWARF для символизации адресов при панике.
