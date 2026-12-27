@@ -2684,6 +2684,67 @@ fn serve_catalog_prepared(
 }
 
 #[cfg(unix)]
+type FamilyHandler = std::thread::JoinHandle<(&'static str, Result<(), String>)>;
+
+#[cfg(unix)]
+fn r2o_supervise_family_handlers(
+    handles: Vec<FamilyHandler>,
+    stop: &AtomicBool,
+) -> Result<(), Box<dyn Error>> {
+    if handles.is_empty() {
+        return Err("нет семейных обработчиков".into());
+    }
+    let total = handles.len();
+    // Любой завершившийся обработчик (ошибка, паника или закрытие
+    // управляющего сокета) должен остановить второй и завершить процесс,
+    // чтобы служба перезапустила контроллер, а не оставляла его без IPv4/IPv6.
+    while !handles.iter().any(std::thread::JoinHandle::is_finished) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let requested_stop = stop.load(Ordering::Relaxed);
+    if !requested_stop {
+        stop.store(true, Ordering::Relaxed);
+    }
+    let mut succeeded = 0_usize;
+    let mut first_error = None;
+    for handle in handles {
+        match handle.join() {
+            Ok((name, Ok(()))) => {
+                if requested_stop {
+                    succeeded += 1;
+                    eprintln!("r2o-controller: обработчик {name} остановлен штатно");
+                } else {
+                    eprintln!("r2o-controller: обработчик {name} завершился до остановки службы");
+                    if first_error.is_none() {
+                        first_error =
+                            Some(format!("{name}: обработчик завершился до остановки службы"));
+                    }
+                }
+            }
+            Ok((name, Err(error))) => {
+                eprintln!("r2o-controller: обработчик {name} отказал: {error}");
+                if first_error.is_none() {
+                    first_error = Some(format!("{name}: {error}"));
+                }
+            }
+            Err(_) => {
+                eprintln!("r2o-controller: семейный обработчик паниковал");
+                if first_error.is_none() {
+                    first_error = Some("семейный обработчик паниковал".into());
+                }
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        Err(error.into())
+    } else if succeeded == total {
+        Ok(())
+    } else {
+        Err(format!("семейные обработчики завершились: {succeeded}/{total}").into())
+    }
+}
+
+#[cfg(unix)]
 fn serve_catalog_both(options: ServeBothOptions) -> Result<(), Box<dyn Error>> {
     let ServeBothOptions {
         serve4,
@@ -2729,34 +2790,7 @@ fn serve_catalog_both(options: ServeBothOptions) -> Result<(), Box<dyn Error>> {
         }))
     })
     .collect();
-    let mut succeeded = 0_usize;
-    let mut first_error = None;
-    for handle in handles {
-        match handle.join() {
-            Ok((name, Ok(()))) => {
-                succeeded += 1;
-                eprintln!("r2o-controller: обработчик {name} остановлен штатно");
-            }
-            Ok((name, Err(error))) => {
-                eprintln!("r2o-controller: обработчик {name} отказал: {error}");
-                if first_error.is_none() {
-                    first_error = Some(format!("{name}: {error}"));
-                }
-            }
-            Err(_) => {
-                if first_error.is_none() {
-                    first_error = Some("семейный обработчик паниковал".into());
-                }
-            }
-        }
-    }
-    if succeeded == 0 {
-        Err(first_error
-            .unwrap_or_else(|| "оба семейных обработчика завершились".into())
-            .into())
-    } else {
-        Ok(())
-    }
+    r2o_supervise_family_handlers(handles, &R2O_CONTROLLER_STOP)
 }
 
 #[cfg(unix)]
@@ -85537,6 +85571,81 @@ group_block_proven: false,
             ])
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_supervisor_stops_sibling_after_handler_error() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling_stop = std::sync::Arc::clone(&stop);
+        let failed: super::FamilyHandler =
+            std::thread::spawn(|| ("IPv4", Err("датапат закрыл управляющий сокет".into())));
+        let sibling: super::FamilyHandler = std::thread::spawn(move || {
+            while !sibling_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            ("IPv6", Ok(()))
+        });
+        let error = super::r2o_supervise_family_handlers(vec![failed, sibling], &stop)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("IPv4: датапат закрыл управляющий сокет"),
+            "{error}"
+        );
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_supervisor_rejects_unexpected_clean_exit() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling_stop = std::sync::Arc::clone(&stop);
+        let early: super::FamilyHandler = std::thread::spawn(|| ("IPv4", Ok(())));
+        let sibling: super::FamilyHandler = std::thread::spawn(move || {
+            while !sibling_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            ("IPv6", Ok(()))
+        });
+        let error = super::r2o_supervise_family_handlers(vec![early, sibling], &stop)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("IPv4"), "{error}");
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_supervisor_stops_sibling_after_handler_panic() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling_stop = std::sync::Arc::clone(&stop);
+        let panicked: super::FamilyHandler =
+            std::thread::spawn(|| -> (&'static str, Result<(), String>) {
+                panic!("тестовая паника семейного обработчика");
+            });
+        let sibling: super::FamilyHandler = std::thread::spawn(move || {
+            while !sibling_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            ("IPv6", Ok(()))
+        });
+        let error = super::r2o_supervise_family_handlers(vec![panicked, sibling], &stop)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("паниковал"), "{error}");
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_supervisor_allows_requested_stop() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let handles: Vec<super::FamilyHandler> = vec![
+            std::thread::spawn(|| ("IPv4", Ok(()))),
+            std::thread::spawn(|| ("IPv6", Ok(()))),
+        ];
+        assert!(super::r2o_supervise_family_handlers(handles, &stop).is_ok());
     }
 
     #[test]
