@@ -509,6 +509,7 @@ fn событие_rst_после_tls_app_data_кодируется_и_строг
     key[35..37].copy_from_slice(&443_u16.to_be_bytes());
     key[37] = 6;
     let event = R2oTcpRstAfterAppEvent {
+        progress: None,
         key,
         client_is_low: true,
         planned: true,
@@ -518,6 +519,25 @@ fn событие_rst_после_tls_app_data_кодируется_и_строг
         body: (event.event_body().unwrap()).into(),
     };
     assert_eq!(decode_r2o_tcp_rst_after_app(&frame).unwrap(), event);
+
+    assert_eq!(frame.body.len(), KEY_LEN + 2);
+    let extended = R2oTcpRstAfterAppEvent {
+        progress: Some(r2o_core::control::TcpResetProgress {
+            sent: 8192,
+            received: 6_757_376,
+            unanswered: 3,
+        }),
+        ..event
+    };
+    let mut extra = Frame {
+        kind: EVENT_R2O_TCP_RST_AFTER_APP,
+        body: extended.event_body().unwrap().into(),
+    };
+    assert_eq!(decode_r2o_tcp_rst_after_app(&extra).unwrap(), extended);
+    extra.edit_body(|body| {
+        body.pop();
+    });
+    assert!(decode_r2o_tcp_rst_after_app(&extra).is_err());
 
     let mut invalid = frame;
     invalid.edit_body(|body| body[KEY_LEN + 1] = 2);

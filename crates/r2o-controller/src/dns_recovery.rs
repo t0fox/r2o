@@ -906,7 +906,7 @@ impl Recovery {
                             permit,
                             started_at: now,
                             deny_recheck: false,
-                            stall_cut: false,
+                            signals: Default::default(),
                             cooldown_key: None,
                             dns: Some(QuicDnsDiscovery {
                                 generation: attempt.request.generation,

@@ -766,6 +766,7 @@ fn журнал_сохраняет_все_типы_подозрений_r2o() {
         (
             EVENT_R2O_TCP_RST_AFTER_APP,
             R2oTcpRstAfterAppEvent {
+                progress: None,
                 key: tcp_key,
                 client_is_low: true,
                 planned: true,

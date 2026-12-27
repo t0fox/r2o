@@ -90,6 +90,7 @@ pub(crate) struct TcpWindows {
     client: ReceiveWindow,
     server: ReceiveWindow,
     established: bool,
+    unanswered: u8,
 }
 
 pub(crate) struct TcpObservation {
@@ -117,6 +118,7 @@ impl TcpWindows {
             client,
             server: ReceiveWindow::new(client_start, syn_ack, server_scale),
             established: false,
+            unanswered: 0,
         }
     }
 
@@ -126,6 +128,26 @@ impl TcpWindows {
 
     pub(crate) fn saw_fin(&self) -> bool {
         self.client.fin_end.is_some() || self.server.fin_end.is_some()
+    }
+
+    pub(crate) fn reset_progress(
+        &self,
+        hello_seq: u32,
+        hello_ack: u32,
+    ) -> Option<r2o_core::control::TcpResetProgress> {
+        if !self.established || self.saw_fin() || self.client.next != self.client.left {
+            return None;
+        }
+        let sent = self.server.next.wrapping_sub(hello_seq);
+        let received = self.client.left.wrapping_sub(hello_ack);
+        if sent == 0 || received == 0 || sent > i32::MAX as u32 || received > i32::MAX as u32 {
+            return None;
+        }
+        Some(r2o_core::control::TcpResetProgress {
+            sent,
+            received,
+            unanswered: self.unanswered,
+        })
     }
 
     pub(crate) fn observe(
@@ -203,6 +225,16 @@ impl TcpWindows {
             receiver.next = end;
             receiver.fin_end = Some(end);
         }
+        // ACK может подтвердить ответ, миновавший очередь. Повтор сегмента
+        // и чистый ACK не добавляют новых данных от клиента.
+        if (reverse && new_payload.is_some())
+            || (!reverse && before(sender.next, tcp.acknowledgment))
+        {
+            self.unanswered = 0;
+        }
+        if !reverse && new_payload.is_some() {
+            self.unanswered = self.unanswered.saturating_add(1);
+        }
         sender.acknowledge(tcp);
         let finished =
             |side: &ReceiveWindow| side.fin_end.is_some_and(|fin| !before(side.left, fin));
@@ -238,6 +270,30 @@ mod tests {
             options: 20..20,
             payload: 20..20 + size,
         }
+    }
+
+    #[test]
+    fn reset_progress_counts_new_data_only_and_respects_ack_gaps() {
+        let start = u32::MAX - 2;
+        let syn_ack = segment(500, start, 0x12, 4096, 0);
+        let mut tcp = TcpWindows::from_syn_ack(start, 4096, &[], &syn_ack, &[]);
+        tcp.observe(&segment(start, 501, 0x18, 4096, 6), false)
+            .unwrap();
+        tcp.observe(&segment(501, 3, 0x18, 4096, 500), true)
+            .unwrap();
+        assert_eq!(tcp.reset_progress(start, 501), None);
+        for (seq, len) in [(3, 4), (3, 4), (7, 0), (7, 4)] {
+            tcp.observe(&segment(seq, 1001, 0x18, 4096, len), false)
+                .unwrap();
+        }
+        let p = tcp.reset_progress(start, 501).unwrap();
+        assert_eq!((p.sent, p.received, p.unanswered), (14, 500, 2));
+        tcp.observe(&segment(11, 1501, 0x10, 4096, 0), false)
+            .unwrap();
+        assert_eq!(tcp.reset_progress(start, 501).unwrap().unanswered, 0);
+        tcp.observe(&segment(11, 1501, 0x11, 4096, 0), false)
+            .unwrap();
+        assert_eq!(tcp.reset_progress(start, 501), None);
     }
 
     #[test]

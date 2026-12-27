@@ -46,6 +46,7 @@ pub struct R2oLateRxInput {
     pub options: FetchOptions,
     pub discovery_target: Option<DiscoveryTarget>,
     pub alternate_path: Option<String>,
+    pub client_progress: Option<r2o_core::control::TcpResetProgress>,
 }
 
 impl R2oLateRxInput {
@@ -191,14 +192,17 @@ impl R2oLateRxCache {
         mark: Option<u32>,
         now: Instant,
     ) -> Option<R2oLateRxInput> {
-        self.take_for_flow(
+        let mut input = self.take_for_flow(
             &reset.key,
             reset.client_is_low,
             mark,
             now,
             LateRxSignal::Reset,
             reset.planned,
-        )
+        )?;
+        // Недавний SNI на том же IP не даёт права переносить счётчики.
+        input.client_progress = reset.progress;
+        Some(input)
     }
 
     /// Fallback для RST после TLS app-data, когда точного ClientHello потока
@@ -261,6 +265,7 @@ impl R2oLateRxCache {
             discovery_target: Some(target),
             options,
             alternate_path: None,
+            client_progress: None,
         })
     }
 
@@ -416,6 +421,7 @@ impl R2oLateRxCache {
             discovery_target: Some(discovery_target),
             options,
             alternate_path: None,
+            client_progress: None,
         })
     }
 
@@ -544,6 +550,7 @@ mod tests {
         greeting.host = Some(b"voice.discord.media".to_vec());
         greeting.key[35..37].copy_from_slice(&2053u16.to_be_bytes());
         let mut reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: greeting.key,
             client_is_low: true,
             planned: false,
@@ -574,6 +581,7 @@ mod tests {
         assert!(super::DiscoveryTarget::from_event(&hello).is_none());
         assert!(cache.capture(&hello, now));
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: hello.key,
             client_is_low: true,
             planned: false,
@@ -595,6 +603,7 @@ mod tests {
         let hello = hello(SHAPE_MODERN, true, Some(812));
         assert!(cache.capture(&hello, now));
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: hello.key,
             client_is_low: true,
             planned: true,
@@ -632,6 +641,7 @@ mod tests {
         );
         assert!(cache.capture(&hello, now));
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: hello.key,
             client_is_low: false,
             planned: true,
@@ -658,6 +668,7 @@ mod tests {
 
         let later = now + Duration::from_secs(61);
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: first.key,
             client_is_low: true,
             planned: true,
@@ -691,6 +702,7 @@ mod tests {
 
     fn reset_for(hello: &HelloEvent) -> R2oTcpRstAfterAppEvent {
         R2oTcpRstAfterAppEvent {
+            progress: None,
             key: hello.key,
             client_is_low: true,
             planned: true,
@@ -707,6 +719,7 @@ mod tests {
         let mut reset_key = hello.key;
         reset_key[33..35].copy_from_slice(&52_002u16.to_be_bytes());
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: reset_key,
             client_is_low: true,
             planned: true,
@@ -737,6 +750,7 @@ mod tests {
         let mut reset_key = first.key;
         reset_key[33..35].copy_from_slice(&52_004u16.to_be_bytes());
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: reset_key,
             client_is_low: true,
             planned: true,
@@ -758,6 +772,7 @@ mod tests {
         wrong_port[33..35].copy_from_slice(&52_002u16.to_be_bytes());
         wrong_port[35..37].copy_from_slice(&8443u16.to_be_bytes());
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: wrong_port,
             client_is_low: true,
             planned: true,
@@ -767,6 +782,7 @@ mod tests {
         let mut right_port = hello.key;
         right_port[33..35].copy_from_slice(&52_002u16.to_be_bytes());
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: right_port,
             client_is_low: true,
             planned: true,
@@ -793,6 +809,7 @@ mod tests {
         let mut reset_key = first.key;
         reset_key[33..35].copy_from_slice(&52_004u16.to_be_bytes());
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: reset_key,
             client_is_low: true,
             planned: true,
@@ -819,6 +836,7 @@ mod tests {
         let mut reset_key = first.key;
         reset_key[33..35].copy_from_slice(&52_004u16.to_be_bytes());
         let reset = R2oTcpRstAfterAppEvent {
+            progress: None,
             key: reset_key,
             client_is_low: true,
             planned: true,
@@ -944,6 +962,7 @@ mod tests {
             cache
                 .take_for_rst(
                     &R2oTcpRstAfterAppEvent {
+                        progress: None,
                         key: foreign,
                         client_is_low: true,
                         planned: false,
@@ -957,6 +976,7 @@ mod tests {
             cache
                 .take_for_rst(
                     &R2oTcpRstAfterAppEvent {
+                        progress: None,
                         key: hello.key,
                         client_is_low: true,
                         planned: false,
@@ -977,6 +997,7 @@ mod tests {
         let input = cache
             .take_for_rst(
                 &R2oTcpRstAfterAppEvent {
+                    progress: None,
                     key: ech.key,
                     client_is_low: true,
                     planned: true,
@@ -1009,6 +1030,7 @@ mod tests {
             cache
                 .take_for_rst(
                     &R2oTcpRstAfterAppEvent {
+                        progress: None,
                         key: first_key.unwrap(),
                         client_is_low: true,
                         planned: false,

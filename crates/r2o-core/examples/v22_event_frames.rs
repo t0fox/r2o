@@ -156,6 +156,7 @@ fn main() {
     emit(
         EVENT_R2O_TCP_RST_AFTER_APP,
         &R2oTcpRstAfterAppEvent {
+            progress: None,
             key,
             client_is_low: true,
             planned: true,

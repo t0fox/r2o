@@ -1081,6 +1081,18 @@ pub struct R2oTcpRstAfterAppEvent {
     pub key: [u8; KEY_LEN],
     pub client_is_low: bool,
     pub planned: bool,
+    /// Только при известном состоянии TCP в обоих направлениях.
+    pub progress: Option<TcpResetProgress>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TcpResetProgress {
+    /// Продвижение SEQ клиента от начала ClientHello.
+    pub sent: u32,
+    /// Байты сервера, подтверждённые клиентом с начала ClientHello.
+    pub received: u32,
+    /// Новые сегменты клиента без встречных данных, с насыщением.
+    pub unanswered: u8,
 }
 
 impl R2oTcpFinRetryEvent {
@@ -1101,10 +1113,16 @@ impl R2oTcpRstAfterAppEvent {
         if !valid_flow_key(&self.key) || self.key[37] != 6 {
             return None;
         }
-        let mut body = Vec::with_capacity(KEY_LEN + 2);
+        let mut body =
+            Vec::with_capacity(KEY_LEN + 2 + if self.progress.is_some() { 9 } else { 0 });
         body.extend_from_slice(&self.key);
         body.push(u8::from(self.client_is_low));
         body.push(u8::from(self.planned));
+        if let Some(progress) = self.progress {
+            body.extend_from_slice(&progress.sent.to_be_bytes());
+            body.extend_from_slice(&progress.received.to_be_bytes());
+            body.push(progress.unanswered);
+        }
         Some(body)
     }
 }
@@ -4359,7 +4377,9 @@ pub fn decode_r2o_tcp_fin_retry(frame: &Frame) -> Result<R2oTcpFinRetryEvent, &'
 }
 
 pub fn decode_r2o_tcp_rst_after_app(frame: &Frame) -> Result<R2oTcpRstAfterAppEvent, &'static str> {
-    if frame.kind != EVENT_R2O_TCP_RST_AFTER_APP || frame.body.len() != KEY_LEN + 2 {
+    if frame.kind != EVENT_R2O_TCP_RST_AFTER_APP
+        || ![KEY_LEN + 2, KEY_LEN + 11].contains(&frame.body.len())
+    {
         return Err("неверная длина события позднего RST после TLS app-data");
     }
     let key: [u8; KEY_LEN] = frame.body[..KEY_LEN]
@@ -4370,7 +4390,18 @@ pub fn decode_r2o_tcp_rst_after_app(frame: &Frame) -> Result<R2oTcpRstAfterAppEv
     if !valid_flow_key(&key) || key[37] != 6 || client_is_low > 1 || planned > 1 {
         return Err("событие позднего RST содержит неверный TCP-поток");
     }
+    // Короткое событие прежней версии остаётся допустимым.
+    let progress = match &frame.body[KEY_LEN + 2..] {
+        [] => None,
+        [a, b, c, d, e, f, g, h, count] => Some(TcpResetProgress {
+            sent: u32::from_be_bytes([*a, *b, *c, *d]),
+            received: u32::from_be_bytes([*e, *f, *g, *h]),
+            unanswered: *count,
+        }),
+        _ => return Err("неверная длина счётчиков позднего RST"),
+    };
     Ok(R2oTcpRstAfterAppEvent {
+        progress,
         key,
         client_is_low: client_is_low == 1,
         planned: planned == 1,

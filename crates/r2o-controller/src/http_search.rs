@@ -511,6 +511,7 @@ struct ParsedResponseHead {
     status: u16,
     body: BodyMode,
     connection_close: bool,
+    explicit_close: bool,
     /// Сжатое тело не сканируется на подпись
     /// блокировки, поэтому `gzip`/несколько `Content-Encoding` дают `false`.
     identity_encoding: bool,
@@ -523,6 +524,8 @@ pub struct HttpProbeResponse {
     pub complete: bool,
     pub body_bytes: u64,
     pub connection_close: bool,
+    /// Сервер явно завершил один успешный ответ с проверяемой длиной тела.
+    pub complete_close: bool,
     pub reply_us: i64,
     /// Исход проверки тела/редиректа.
     pub reply: crate::fetch::R2oFetchHttpOutcome,
@@ -565,6 +568,7 @@ pub fn read_probe_response(
                 complete: false,
                 body_bytes: 0,
                 connection_close: false,
+                complete_close: false,
                 reply_us,
                 reply: crate::fetch::R2oFetchHttpOutcome::Neutral,
                 reply_evidence: "",
@@ -585,6 +589,7 @@ pub fn read_probe_response(
                     complete: false,
                     body_bytes: 0,
                     connection_close: false,
+                    complete_close: false,
                     reply_us,
                     reply: crate::fetch::R2oFetchHttpOutcome::Neutral,
                     reply_evidence: "",
@@ -594,6 +599,7 @@ pub fn read_probe_response(
                 status,
                 body: BodyMode::Empty,
                 connection_close: true,
+                explicit_close: false,
                 identity_encoding: true,
             };
             break (head, response, Vec::new(), 0, false);
@@ -653,6 +659,13 @@ pub fn read_probe_response(
         complete,
         body_bytes,
         connection_close: response.connection_close,
+        // Закрытие по EOF без длины не отличает штатный конец от усечения.
+        complete_close: response.explicit_close
+            && response.status == 200
+            && answer == Answer::Real
+            && complete
+            && body_bytes > 0
+            && matches!(response.body, BodyMode::Length(_) | BodyMode::Chunked),
         reply_us,
         reply: reply.outcome,
         reply_evidence: reply.evidence,
@@ -890,7 +903,7 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedResponseHead> {
         .ok()?;
     let mut content_length = None;
     let mut chunked = false;
-    let mut close = status_line[7] == b'0';
+    let mut explicit_close = false;
     let mut keep_alive = false;
     let mut identity_encoding = true;
     for raw_line in lines {
@@ -931,7 +944,7 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedResponseHead> {
                 chunked = true;
             }
             b"connection" => {
-                close |= header_has_token(&value, b"close");
+                explicit_close |= header_has_token(&value, b"close");
                 keep_alive |= header_has_token(&value, b"keep-alive");
             }
             b"content-encoding" => {
@@ -955,17 +968,16 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedResponseHead> {
     } else if let Some(length) = content_length {
         BodyMode::Length(length)
     } else {
-        close = true;
         BodyMode::UntilClose
     };
-    close |= status == 101;
-    if status_line[7] == b'0' && !keep_alive {
-        close = true;
-    }
     Some(ParsedResponseHead {
         status,
         body,
-        connection_close: close,
+        connection_close: status_line[7] == b'0'
+            || explicit_close
+            || status == 101
+            || body == BodyMode::UntilClose,
+        explicit_close: explicit_close && !keep_alive,
         identity_encoding,
     })
 }

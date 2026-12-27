@@ -9942,6 +9942,19 @@ fn r2o_http_search_diagnostic_event(
 }
 
 #[cfg(unix)]
+#[derive(Default)]
+struct QuicTrialSignals {
+    stall_cut: bool,
+    direct_clear: bool,
+}
+
+#[cfg(unix)]
+struct QuicCooldown {
+    until: std::time::Instant,
+    allow_ech_retry: bool,
+}
+
+#[cfg(unix)]
 struct R2oQuicDiscoveryTask {
     server: std::net::SocketAddr,
     snapshot: Vec<u8>,
@@ -9951,7 +9964,7 @@ struct R2oQuicDiscoveryTask {
     permit: r2o_controller::r2o_resource_limit::R2oMeasurementPermit,
     started_at: std::time::Instant,
     deny_recheck: bool,
-    stall_cut: bool,
+    signals: QuicTrialSignals,
     cooldown_key: Option<R2oQuicCooldownKey>,
     dns: Option<dns_recovery::QuicDnsDiscovery>,
 }
@@ -9990,7 +10003,7 @@ struct R2oQuicDiscoveryOutcome {
     host: String,
     probe_path: String,
     deny_recheck: bool,
-    stall_cut: bool,
+    signals: QuicTrialSignals,
     dns: Option<dns_recovery::QuicDnsDiscovery>,
     result: Result<Option<(String, String, R2oQuicConfirmProof)>, String>,
 }
@@ -10821,22 +10834,25 @@ fn r2o_quic_snapshot_client_name(snapshot: &[u8]) -> Option<String> {
 
 #[cfg(unix)]
 fn r2o_quic_snapshot_has_ech(snapshot: &[u8]) -> bool {
-    let Some(parsed) = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot) else {
-        return false;
-    };
-    let Some(client_hello) =
-        r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(parsed.datagrams())
-    else {
-        return false;
-    };
-    let Ok(record_length) = u16::try_from(client_hello.len()) else {
-        return false;
-    };
-    let mut record = Vec::with_capacity(5 + client_hello.len());
+    r2o_quic_snapshot_ech(snapshot, None).unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn r2o_quic_snapshot_ech(snapshot: &[u8], host: Option<&str>) -> Option<bool> {
+    let parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot)?;
+    let hello = r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(parsed.datagrams())?;
+    let len = u16::try_from(hello.len()).ok()?;
+    let mut record = Vec::with_capacity(5 + hello.len());
     record.extend_from_slice(&[0x16, 0x03, 0x01]);
-    record.extend_from_slice(&record_length.to_be_bytes());
-    record.extend_from_slice(&client_hello);
-    r2o_core::tls::parse(&record).ech_offer
+    record.extend_from_slice(&len.to_be_bytes());
+    record.extend_from_slice(&hello);
+    if let Some(host) = host {
+        let sni = r2o_core::tls::complete_sni(&record)?;
+        if !record[sni].eq_ignore_ascii_case(host.as_bytes()) {
+            return None;
+        }
+    }
+    Some(r2o_core::tls::parse(&record).ech_offer)
 }
 
 #[cfg(unix)]
@@ -16602,7 +16618,7 @@ struct R2oQuicDiscoveryWorker {
     stun_active: HashSet<std::net::SocketAddr>,
     plain_dns_active: bool,
     stun_cooldowns: HashMap<std::net::SocketAddr, std::time::Instant>,
-    trial_cooldowns: HashMap<R2oQuicCooldownKey, std::time::Instant>,
+    trial_cooldowns: HashMap<R2oQuicCooldownKey, QuicCooldown>,
     pending_snapshots: Arc<std::sync::Mutex<HashMap<std::net::SocketAddr, (Vec<u8>, String)>>>,
     runner: Arc<R2oQuicDiscoveryRunner>,
     idle_timeout: std::time::Duration,
@@ -16633,7 +16649,7 @@ impl R2oQuicDiscoveryWorker {
                 &mut task.permit,
                 task.r2o_mark,
                 task.deny_recheck,
-                &mut task.stall_cut,
+                &mut task.signals,
                 task.dns.as_ref(),
                 &|question, sent| {
                     // C `qp_progress`: sent==0 не двигает live-вопрос.
@@ -16795,7 +16811,7 @@ impl R2oQuicDiscoveryWorker {
                         if let Some((snapshot, probe_path)) = replacement {
                             job.task.snapshot = snapshot;
                             job.task.probe_path = probe_path;
-                            job.task.stall_cut = false;
+                            job.task.signals = QuicTrialSignals::default();
                             result = worker_runner(
                                 &mut job.task,
                                 worker_commands.clone(),
@@ -16814,7 +16830,7 @@ impl R2oQuicDiscoveryWorker {
                                     .unwrap_or_else(|| server.ip().to_string()),
                                 probe_path: job.task.probe_path.clone(),
                                 deny_recheck,
-                                stall_cut: job.task.stall_cut,
+                                signals: job.task.signals,
                                 dns: job.task.dns,
                                 result,
                             })
@@ -16925,22 +16941,39 @@ impl R2oQuicDiscoveryWorker {
     }
 
     fn r2o_trial_suppressed(
-        &self,
+        &mut self,
         pending: &VecDeque<R2oPendingQuicDiscovery>,
         key: &R2oQuicCooldownKey,
         now: std::time::Instant,
+        client_snapshot: Option<&[u8]>,
     ) -> bool {
-        self.trial_cooldowns
-            .get(key)
-            .is_some_and(|until| *until > now)
-            || self
-                .active
-                .get(&key.server)
-                .and_then(|entry| entry.cooldown_key.as_ref())
-                == Some(key)
+        if self
+            .active
+            .get(&key.server)
+            .and_then(|entry| entry.cooldown_key.as_ref())
+            == Some(key)
             || pending
                 .iter()
                 .any(|entry| entry.cooldown_key.as_ref() == Some(key))
+        {
+            return true;
+        }
+        let Some(delay) = self
+            .trial_cooldowns
+            .get_mut(key)
+            .filter(|delay| now < delay.until)
+        else {
+            return false;
+        };
+        // Не создаём вторую очередь на тот же адрес. Учитываем только Initial
+        // текущего потока, а не сохранённый или сгенерированный профиль.
+        if delay.allow_ech_retry
+            && client_snapshot.and_then(|s| r2o_quic_snapshot_ech(s, Some(&key.host))) == Some(true)
+        {
+            delay.allow_ech_retry = false;
+            return false;
+        }
+        true
     }
 
     fn queue_client_snapshot(
@@ -17054,18 +17087,34 @@ impl R2oQuicDiscoveryWorker {
             .and_then(|entry| entry.cooldown_key)
         {
             let now = std::time::Instant::now();
-            self.trial_cooldowns.retain(|_, until| *until > now);
-            if self.trial_cooldowns.len() == R2O_DISCOVERY_COOLDOWN_CAPACITY
+            self.trial_cooldowns.retain(|_, delay| delay.until > now);
+            let retry = self.trial_cooldowns.contains_key(&key);
+            if !retry
+                && self.trial_cooldowns.len() == R2O_DISCOVERY_COOLDOWN_CAPACITY
                 && let Some(oldest) = self
                     .trial_cooldowns
                     .iter()
-                    .min_by_key(|(_, until)| *until)
+                    .min_by_key(|(_, delay)| delay.until)
                     .map(|(key, _)| key.clone())
             {
                 self.trial_cooldowns.remove(&oldest);
             }
-            self.trial_cooldowns
-                .insert(key, now + r2o_quic_discovery_cooldown(&outcome.result));
+            // Берём профиль последней фактической пробы, включая замену
+            // снимка у работающей задачи. Повтор не открывает ещё один повтор.
+            let allow_ech_retry = !retry
+                && key.server.port() == 443
+                && outcome.dns.is_none()
+                && !outcome.deny_recheck
+                && outcome.signals.direct_clear
+                && matches!(outcome.result, Ok(None))
+                && r2o_quic_snapshot_ech(&outcome.snapshot, Some(&key.host)) == Some(false);
+            self.trial_cooldowns.insert(
+                key,
+                QuicCooldown {
+                    until: now + r2o_quic_discovery_cooldown(&outcome.result),
+                    allow_ech_retry,
+                },
+            );
         }
         self.pending_snapshots
             .lock()
@@ -38234,7 +38283,7 @@ impl ControlClient {
                     }
                     let family = if outcome.server.is_ipv4() { 4 } else { 6 };
                     if outcome.deny_recheck {
-                        if outcome.stall_cut {
+                        if outcome.signals.stall_cut {
                             if let Some((_, catalog, path, _)) = &mut discovery {
                                 match self.r2o_install_quic_deny(
                                     &outcome.host,
@@ -38290,7 +38339,7 @@ impl ControlClient {
                                     );
                                 }
                             }
-                            Ok(None) if outcome.stall_cut => {
+                            Ok(None) if outcome.signals.stall_cut => {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
                                     r2o_note_session_result(
                                         outcomes,
@@ -38622,7 +38671,7 @@ impl ControlClient {
                                 permit,
                                 started_at: std::time::Instant::now(),
                                 deny_recheck: pending.deny_recheck,
-                                stall_cut: false,
+                                signals: Default::default(),
                                 cooldown_key: pending.cooldown_key,
                                 dns: None,
                             }) {
@@ -39386,12 +39435,13 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     }
-                    let (snapshot, captured) = match quic_snapshots.remove(&event.key) {
+                    let (snapshot, captured, from_client) = match quic_snapshots.remove(&event.key)
+                    {
                         Some((snapshot, captured))
                             if now.saturating_duration_since(captured)
                                 <= std::time::Duration::from_secs(60) =>
                         {
-                            (snapshot, captured)
+                            (snapshot, captured, true)
                         }
                         _ => {
                             let server_name = quic_hello_names
@@ -39459,7 +39509,7 @@ impl ControlClient {
                                     server_name.unwrap_or("без SNI")
                                 );
                             }
-                            (snapshot, now)
+                            (snapshot, now, false)
                         }
                     };
                     let Some(host) = r2o_quic_snapshot_server_name(&snapshot, server) else {
@@ -39483,8 +39533,13 @@ impl ControlClient {
                     }
                     let cooldown_key =
                         r2o_quic_cooldown_key(server, host, *r2o_mark, event.planned);
-                    if quic_discovery.as_ref().is_some_and(|worker| {
-                        worker.r2o_trial_suppressed(&r2o_pending_quic_discovery, &cooldown_key, now)
+                    if quic_discovery.as_mut().is_some_and(|worker| {
+                        worker.r2o_trial_suppressed(
+                            &r2o_pending_quic_discovery,
+                            &cooldown_key,
+                            now,
+                            from_client.then_some(snapshot.as_slice()),
+                        )
                     }) {
                         println!(
                             "QUIC-проба {} {server} пропущена: измерение уже в очереди, идёт или действует интервал повтора",
@@ -41383,8 +41438,13 @@ impl ControlClient {
                             )
                         });
                         if let Some(key) = &cooldown_key
-                            && quic_discovery.as_ref().is_some_and(|worker| {
-                                worker.r2o_trial_suppressed(&r2o_pending_quic_discovery, key, now)
+                            && quic_discovery.as_mut().is_some_and(|worker| {
+                                worker.r2o_trial_suppressed(
+                                    &r2o_pending_quic_discovery,
+                                    key,
+                                    now,
+                                    Some(snapshot),
+                                )
                             })
                         {
                             worker
@@ -44060,7 +44120,7 @@ impl ControlClient {
         measurement_permit: &mut r2o_controller::r2o_resource_limit::R2oMeasurementPermit,
         r2o_mark: Option<u32>,
         deny_recheck: bool,
-        stall_cut: &mut bool,
+        signals: &mut QuicTrialSignals,
         scoped_dns: Option<&dns_recovery::QuicDnsDiscovery>,
         progress: &dyn Fn(&str, usize),
     ) -> Result<Option<(String, String, R2oQuicConfirmProof)>, Box<dyn Error>> {
@@ -44140,7 +44200,7 @@ impl ControlClient {
                 ),
             );
             let first_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&result);
-            *stall_cut = false;
+            signals.stall_cut = false;
             if r2o_controller::quic_replay::r2o_quic_direct_data_action(first_verdict, None)
                 == r2o_controller::quic_replay::R2oQuicDirectDataAction::Repeat
             {
@@ -44169,7 +44229,7 @@ impl ControlClient {
                         );
                         let repeated_verdict =
                             r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&repeated);
-                        *stall_cut = r2o_controller::quic_replay::r2o_quic_direct_data_action(
+                        signals.stall_cut = r2o_controller::quic_replay::r2o_quic_direct_data_action(
                             first_verdict,
                             Some(repeated_verdict),
                         )
@@ -44711,6 +44771,9 @@ impl ControlClient {
                     None,
                 ) {
                     r2o_controller::quic_replay::R2oQuicDirectDataAction::Clear => {
+                        // Другие ветки Ok(None) включают тайм-ауты и локальные ошибки.
+                        signals.direct_clear =
+                            baseline_result.complete && !baseline_result.r2o_quic_stalled;
                         println!("прямой HTTP/3 GET проходит; QUIC-план не устанавливаю");
                         return Ok(None);
                     }
@@ -44764,7 +44827,7 @@ impl ControlClient {
                             Some(repeated_verdict),
                         ) {
                             r2o_controller::quic_replay::R2oQuicDirectDataAction::CutConfirmed => {
-                                *stall_cut = true;
+                                signals.stall_cut = true;
                                 repeated_baseline = Some(repeated_result);
                                 println!("прямой обрыв HTTP/3 воспроизведён на двух соединениях");
                             }
@@ -44965,7 +45028,8 @@ impl ControlClient {
                     continue;
                 }
             };
-            *stall_cut |= outcome.applied && outcome.data.as_ref().is_some_and(r2o_quic_data_cut);
+            signals.stall_cut |=
+                outcome.applied && outcome.data.as_ref().is_some_and(r2o_quic_data_cut);
             let decision = if outcome.applied {
                 outcome.decision
             } else {
@@ -45112,7 +45176,7 @@ impl ControlClient {
                         continue;
                     }
                 };
-                *stall_cut |=
+                signals.stall_cut |=
                     outcome.applied && outcome.data.as_ref().is_some_and(r2o_quic_data_cut);
                 if candidate.kind
                     == r2o_controller::quic_replay::R2oQuicCandidateKind::FragmentControl
@@ -47674,10 +47738,36 @@ impl BoundTcpProbe {
 }
 
 #[cfg(unix)]
+#[derive(Default, Clone, Copy)]
+struct HttpExchange {
+    complete_responses: usize,
+    complete_close: bool,
+}
+
+#[cfg(unix)]
+impl HttpExchange {
+    fn record(
+        &mut self,
+        response: &r2o_controller::http_search::HttpProbeResponse,
+        path: &[u8],
+        request_path: &[u8],
+    ) {
+        self.complete_responses += 1;
+        // Ответ на корневой запрос не подтверждает ещё не проверенный путь клиента.
+        self.complete_close =
+            response.complete_close && (request_path.is_empty() || path == request_path);
+    }
+
+    fn complete(self) -> bool {
+        self.complete_responses >= 2 || (self.complete_responses == 1 && self.complete_close)
+    }
+}
+
+#[cfg(unix)]
 struct HttpTrialSocketResult {
     answer: r2o_controller::http_search::Answer,
     requests_sent: usize,
-    complete_responses: usize,
+    exchange: HttpExchange,
     client: std::net::IpAddr,
 }
 
@@ -47692,13 +47782,13 @@ enum HttpCandidateProgress {
 #[cfg(unix)]
 fn r2o_http_trial_is_judged(
     answer: Option<r2o_controller::http_search::Answer>,
-    complete_responses: usize,
+    exchange: HttpExchange,
     execution_confirmed: bool,
 ) -> bool {
     use r2o_controller::http_search::Answer;
     execution_confirmed
         && (matches!(answer, Some(Answer::Injected | Answer::Cut))
-            || answer == Some(Answer::Real) && complete_responses >= 2)
+            || answer == Some(Answer::Real) && exchange.complete())
 }
 
 #[cfg(unix)]
@@ -47721,7 +47811,7 @@ struct HttpCandidateHistory {
 fn advance_http_candidate(
     history: &mut HttpCandidateHistory,
     answer: Option<r2o_controller::http_search::Answer>,
-    complete_responses: usize,
+    exchange: HttpExchange,
     execution_confirmed: bool,
 ) -> HttpCandidateProgress {
     use r2o_controller::http_search::Answer;
@@ -47730,7 +47820,7 @@ fn advance_http_candidate(
         return HttpCandidateProgress::Next;
     }
     match answer {
-        Some(Answer::Real) if complete_responses >= 2 => {
+        Some(Answer::Real) if exchange.complete() => {
             history.had_complete_server_trial = true;
             history.confirmations += 1;
             if history.confirmations >= 2 {
@@ -47752,7 +47842,7 @@ fn advance_http_candidate(
 struct HttpTrialResult {
     answer: Option<r2o_controller::http_search::Answer>,
     requests_sent: usize,
-    complete_responses: usize,
+    exchange: HttpExchange,
     execution_confirmed: bool,
 }
 
@@ -47768,7 +47858,7 @@ enum HttpBaselineError {
 #[cfg(unix)]
 struct HttpBaselineResult {
     answer: r2o_controller::http_search::Answer,
-    complete_responses: usize,
+    exchange: HttpExchange,
 }
 
 #[cfg(unix)]
@@ -47963,7 +48053,7 @@ fn run_http_search_task(
             HttpSearchDisposition::Recheck,
             if baseline.as_ref().is_some_and(|response| {
                 response.answer == r2o_controller::http_search::Answer::Real
-                    && response.complete_responses >= 2
+                    && response.exchange.complete()
             }) {
                 "probe-direct"
             } else {
@@ -48009,21 +48099,18 @@ fn run_http_search_task(
                 commands,
             )?;
             use r2o_controller::http_search::Answer;
-            any_judged_trial |= r2o_http_trial_is_judged(
-                trial.answer,
-                trial.complete_responses,
-                trial.execution_confirmed,
-            );
+            any_judged_trial |=
+                r2o_http_trial_is_judged(trial.answer, trial.exchange, trial.execution_confirmed);
             if trial.execution_confirmed
                 && trial.answer == Some(Answer::Real)
-                && trial.complete_responses >= 2
+                && trial.exchange.complete()
             {
                 any_complete_server_trial = true;
             }
             let progress = advance_http_candidate(
                 &mut history,
                 trial.answer,
-                trial.complete_responses,
+                trial.exchange,
                 trial.execution_confirmed,
             );
             match progress {
@@ -48058,7 +48145,7 @@ fn run_http_search_task(
                     if trial.answer == Some(Answer::Cut) {
                         println!(
                             "HTTP {}: «{key}» — обрыв тела после ответа сервера (запросов {}, полных ответов {}), диагностический повтор",
-                            target.host, trial.requests_sent, trial.complete_responses
+                            target.host, trial.requests_sent, trial.exchange.complete_responses
                         );
                     }
                 }
@@ -48066,11 +48153,11 @@ fn run_http_search_task(
                     if trial.answer == Some(Answer::Cut) {
                         println!(
                             "HTTP {}: «{key}» — обрыв тела после ответа сервера (запросов {}, полных ответов {}); кандидат не подтверждён, проверяю следующий",
-                            target.host, trial.requests_sent, trial.complete_responses
+                            target.host, trial.requests_sent, trial.exchange.complete_responses
                         );
                     } else {
                         println!(
-                            "HTTP {}: кандидат «{key}» не подтвердил два полных ответа сервера; проверяю следующий",
+                            "HTTP {}: кандидат «{key}» не подтвердил полный обмен с сервером; проверяю следующий",
                             target.host
                         );
                     }
@@ -48197,7 +48284,7 @@ fn run_http_trial_task(
         return Ok(HttpTrialResult {
             answer: None,
             requests_sent: 0,
-            complete_responses: 0,
+            exchange: HttpExchange::default(),
             execution_confirmed: false,
         });
     }
@@ -48209,7 +48296,7 @@ fn run_http_trial_task(
         return Ok(HttpTrialResult {
             answer: None,
             requests_sent: 0,
-            complete_responses: 0,
+            exchange: HttpExchange::default(),
             execution_confirmed: false,
         });
     }
@@ -48280,7 +48367,7 @@ fn run_http_trial_task(
         return Ok(HttpTrialResult {
             answer: None,
             requests_sent: 0,
-            complete_responses: 0,
+            exchange: HttpExchange::default(),
             execution_confirmed: false,
         });
     };
@@ -48297,7 +48384,7 @@ fn run_http_trial_task(
     Ok(HttpTrialResult {
         answer: Some(result.answer),
         requests_sent: result.requests_sent,
-        complete_responses: result.complete_responses,
+        exchange: result.exchange,
         execution_confirmed: proof.is_some(),
     })
 }
@@ -48453,7 +48540,7 @@ fn run_http_baseline_on_stream<S: std::io::Read + std::io::Write>(
 ) -> Result<HttpBaselineResult, HttpBaselineError> {
     let mut result = HttpBaselineResult {
         answer: r2o_controller::http_search::Answer::Real,
-        complete_responses: 0,
+        exchange: HttpExchange::default(),
     };
     for request_index in 0..2 {
         let path = r2o_http_probe_path(request_index, cut, request_path);
@@ -48469,7 +48556,7 @@ fn run_http_baseline_on_stream<S: std::io::Read + std::io::Write>(
             sent,
         ) {
             Ok(response) => response,
-            Err(_) if result.complete_responses > 0 => break,
+            Err(_) if result.exchange.complete_responses > 0 => break,
             Err(error) => return Err(HttpBaselineError::Response(error)),
         };
         result.answer = response.answer;
@@ -48480,7 +48567,7 @@ fn run_http_baseline_on_stream<S: std::io::Read + std::io::Write>(
             result.answer = r2o_controller::http_search::Answer::Cut;
             break;
         }
-        result.complete_responses += 1;
+        result.exchange.record(&response, path, request_path);
         if response.connection_close {
             break;
         }
@@ -48522,7 +48609,7 @@ fn r2o_run_http_trial_stream(
     let mut result = HttpTrialSocketResult {
         answer: r2o_controller::http_search::Answer::Real,
         requests_sent: 0,
-        complete_responses: 0,
+        exchange: HttpExchange::default(),
         client,
     };
     for request_index in 0..2 {
@@ -48545,10 +48632,7 @@ fn r2o_run_http_trial_stream(
         if response.answer != r2o_controller::http_search::Answer::Real || !response.complete {
             break;
         }
-        result.complete_responses += 1;
-        if response.connection_close {
-            break;
-        }
+        result.exchange.record(&response, path, request_path);
         if response.connection_close {
             break;
         }
@@ -59264,6 +59348,7 @@ mod tests {
             route: Some([1; 16]),
         };
         let input = super::R2oLateRxInput {
+            client_progress: None,
             options: r2o_controller::fetch::FetchOptions {
                 name: target.host.to_string(),
                 ip: Some("192.0.2.1".parse().unwrap()),
@@ -59361,6 +59446,7 @@ mod tests {
                 route: requested_route,
             };
             let make_input = || super::R2oLateRxInput {
+                client_progress: None,
                 options: FetchOptions {
                     name: target.host.to_string(),
                     ip: Some("192.0.2.1".parse().unwrap()),
@@ -59487,6 +59573,7 @@ mod tests {
                 .is_some_and(std::thread::JoinHandle::is_finished)
         );
         let input = super::R2oLateRxInput {
+            client_progress: None,
             options: r2o_controller::fetch::FetchOptions {
                 name: "idle-rx.example".into(),
                 ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
@@ -73994,16 +74081,77 @@ group_block_proven: false,
         let mut worker = super::R2oQuicDiscoveryWorker::new();
         let pending = VecDeque::new();
         let until = now + std::time::Duration::from_secs(600);
-        worker.trial_cooldowns.insert(first.clone(), until);
-        assert!(worker.r2o_trial_suppressed(&pending, &first, now));
+        worker.trial_cooldowns.insert(
+            first.clone(),
+            super::QuicCooldown {
+                until,
+                allow_ech_retry: false,
+            },
+        );
+        assert!(worker.r2o_trial_suppressed(&pending, &first, now, None));
         for other in [
             key(server, "video-b.example".into(), None, false),
             key(server, "video-a.example".into(), Some(42), false),
             key(server, "video-a.example".into(), None, true),
         ] {
-            assert!(!worker.r2o_trial_suppressed(&pending, &other, now));
+            assert!(!worker.r2o_trial_suppressed(&pending, &other, now, None));
         }
-        assert!(!worker.r2o_trial_suppressed(&pending, &first, until));
+        assert!(!worker.r2o_trial_suppressed(&pending, &first, until, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quic_direct_clear_admits_one_new_client_ech_offer() {
+        let server = "198.51.100.1:443".parse().unwrap();
+        let host = "media.example.net";
+        let key = super::r2o_quic_cooldown_key(server, host.into(), None, false);
+        let plain = r2o_controller::quic_replay::r2o_quic_profile_snapshot(Some(host)).unwrap();
+        let ech = r2o_test_quic_ech_snapshot();
+        let wrong =
+            r2o_controller::quic_replay::r2o_quic_profile_snapshot(Some("other.example")).unwrap();
+        let pending = VecDeque::new();
+        for (clear, snapshot, allowed) in [
+            (true, &plain, true),
+            (true, &ech, false),
+            (false, &plain, false),
+            (true, &wrong, false),
+        ] {
+            let mut worker = super::R2oQuicDiscoveryWorker::new();
+            worker.active.insert(
+                server,
+                super::R2oQuicActiveSnapshot {
+                    host: host.into(),
+                    remeasured: Default::default(),
+                    cooldown_key: Some(key.clone()),
+                },
+            );
+            worker
+                .outcome_sender
+                .send(super::R2oQuicDiscoveryOutcome {
+                    server,
+                    host: host.into(),
+                    snapshot: snapshot.clone(),
+                    probe_path: "/".into(),
+                    signals: super::QuicTrialSignals {
+                        direct_clear: clear,
+                        ..Default::default()
+                    },
+                    result: Ok(None),
+                    dns: None,
+                    deny_recheck: false,
+                })
+                .unwrap();
+            worker.try_outcome().unwrap();
+            let now = std::time::Instant::now();
+            for captured in [None, Some(&[0u8, 1][..]), Some(plain.as_slice())] {
+                assert!(worker.r2o_trial_suppressed(&pending, &key, now, captured));
+            }
+            assert_eq!(
+                worker.r2o_trial_suppressed(&pending, &key, now, Some(&ech)),
+                !allowed
+            );
+            assert!(worker.r2o_trial_suppressed(&pending, &key, now, Some(&ech)));
+        }
     }
 
     #[cfg(unix)]
@@ -74206,25 +74354,33 @@ group_block_proven: false,
     }
 
     #[cfg(unix)]
+    fn keep_alive(complete_responses: usize) -> super::HttpExchange {
+        super::HttpExchange {
+            complete_responses,
+            complete_close: false,
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn http_candidate_retries_one_cut_after_a_complete_server_trial() {
         use r2o_controller::http_search::Answer;
 
         let mut history = HttpCandidateHistory::default();
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Real), 2, true),
+            advance_http_candidate(&mut history, Some(Answer::Real), keep_alive(2), true),
             HttpCandidateProgress::Repeat
         );
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Cut), 1, true),
+            advance_http_candidate(&mut history, Some(Answer::Cut), keep_alive(1), true),
             HttpCandidateProgress::Repeat
         );
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Real), 2, true),
+            advance_http_candidate(&mut history, Some(Answer::Real), keep_alive(2), true),
             HttpCandidateProgress::Repeat
         );
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Real), 2, true),
+            advance_http_candidate(&mut history, Some(Answer::Real), keep_alive(2), true),
             HttpCandidateProgress::Confirmed
         );
     }
@@ -74236,11 +74392,11 @@ group_block_proven: false,
 
         let mut history = HttpCandidateHistory::default();
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Real), 3, true),
+            advance_http_candidate(&mut history, Some(Answer::Real), keep_alive(3), true),
             HttpCandidateProgress::Repeat
         );
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Real), 3, true),
+            advance_http_candidate(&mut history, Some(Answer::Real), keep_alive(3), true),
             HttpCandidateProgress::Confirmed
         );
     }
@@ -74252,25 +74408,25 @@ group_block_proven: false,
 
         let mut history = HttpCandidateHistory::default();
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Cut), 0, true),
+            advance_http_candidate(&mut history, Some(Answer::Cut), keep_alive(0), true),
             HttpCandidateProgress::Next
         );
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Real), 2, false),
+            advance_http_candidate(&mut history, Some(Answer::Real), keep_alive(2), false),
             HttpCandidateProgress::Next
         );
 
         let mut history = HttpCandidateHistory::default();
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Real), 2, true),
+            advance_http_candidate(&mut history, Some(Answer::Real), keep_alive(2), true),
             HttpCandidateProgress::Repeat
         );
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Cut), 0, true),
+            advance_http_candidate(&mut history, Some(Answer::Cut), keep_alive(0), true),
             HttpCandidateProgress::Repeat
         );
         assert_eq!(
-            advance_http_candidate(&mut history, Some(Answer::Cut), 0, true),
+            advance_http_candidate(&mut history, Some(Answer::Cut), keep_alive(0), true),
             HttpCandidateProgress::Next
         );
     }
@@ -74328,26 +74484,34 @@ group_block_proven: false,
 
         assert!(!super::r2o_http_trial_is_judged(
             Some(Answer::Cut),
-            0,
+            keep_alive(0),
             false
         ));
         assert!(!super::r2o_http_trial_is_judged(
             Some(Answer::Real),
-            1,
+            keep_alive(1),
             true
         ));
         assert!(!super::r2o_http_trial_is_judged(
             Some(Answer::Early),
-            0,
+            keep_alive(0),
             true
         ));
         assert!(super::r2o_http_trial_is_judged(
             Some(Answer::Injected),
-            0,
+            keep_alive(0),
             true
         ));
-        assert!(super::r2o_http_trial_is_judged(Some(Answer::Cut), 0, true));
-        assert!(super::r2o_http_trial_is_judged(Some(Answer::Real), 2, true));
+        assert!(super::r2o_http_trial_is_judged(
+            Some(Answer::Cut),
+            keep_alive(0),
+            true
+        ));
+        assert!(super::r2o_http_trial_is_judged(
+            Some(Answer::Real),
+            keep_alive(2),
+            true
+        ));
         let completion = super::r2o_http_failed_completion(false, 0, false);
         assert_eq!(completion.disposition, HttpSearchDisposition::Inconclusive);
         assert_eq!(
@@ -75845,7 +76009,7 @@ group_block_proven: false,
             permit,
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         }));
@@ -75982,7 +76146,7 @@ group_block_proven: false,
             permit,
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         }));
@@ -76237,7 +76401,7 @@ group_block_proven: false,
             permit: gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         };
@@ -76250,7 +76414,7 @@ group_block_proven: false,
             permit: gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         };
@@ -76342,7 +76506,7 @@ group_block_proven: false,
             permit: gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         };
@@ -76355,7 +76519,7 @@ group_block_proven: false,
             permit: gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         };
@@ -76404,7 +76568,7 @@ group_block_proven: false,
             permit: gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         }));
@@ -76449,7 +76613,7 @@ group_block_proven: false,
             permit: first_gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         }));
@@ -76483,7 +76647,7 @@ group_block_proven: false,
             permit: second_gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         }));
@@ -76522,7 +76686,7 @@ group_block_proven: false,
             permit: gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         }));
@@ -76739,7 +76903,7 @@ group_block_proven: false,
             permit: gate.r2o_try_acquire().unwrap(),
             started_at: std::time::Instant::now(),
             deny_recheck: false,
-            stall_cut: false,
+            signals: Default::default(),
             cooldown_key: None,
             dns: None,
         }));
@@ -78096,14 +78260,14 @@ group_block_proven: false,
         let paths = http_request_paths(&stream.requests);
 
         assert_eq!(response.answer, r2o_controller::http_search::Answer::Real);
-        assert_eq!(response.complete_responses, 2);
+        assert_eq!(response.exchange.complete_responses, 2);
         assert_eq!(paths, ["/", "/watch/42"]);
         if let Ok(path) = std::env::var("R2O_HTTP_BASELINE_DIFF_OUTPUT") {
             std::fs::write(
                 path,
                 format!(
                     "answer=REAL\ncomplete_responses={}\nfirst={}\nsecond={}\n",
-                    response.complete_responses, paths[0], paths[1]
+                    response.exchange.complete_responses, paths[0], paths[1]
                 ),
             )
             .unwrap();
@@ -78118,7 +78282,7 @@ group_block_proven: false,
             super::run_http_baseline_on_stream("example.com", b"/watch/42", true, &mut stream, 0)
                 .unwrap();
 
-        assert_eq!(response.complete_responses, 2);
+        assert_eq!(response.exchange.complete_responses, 2);
         assert_eq!(
             http_request_paths(&stream.requests),
             ["/watch/42", "/watch/42"]
@@ -78160,11 +78324,117 @@ group_block_proven: false,
             super::run_http_baseline_on_stream("example.com", b"/watch/42", true, &mut stream, 0)
                 .unwrap();
         assert_eq!(response.answer, Answer::Real);
-        assert_eq!(response.complete_responses, 1);
+        assert_eq!(response.exchange.complete_responses, 1);
         assert_eq!(
             http_request_paths(&stream.requests),
             ["/watch/42", "/watch/42"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_http_close_needs_two_fresh_confirmed_trials() {
+        use super::{HttpExchange, r2o_run_http_trial_stream};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: Close\r\nContent-Length: 4\r\n\r\nbody",
+                    )
+                    .unwrap();
+            }
+        });
+        let mut history = HttpCandidateHistory::default();
+        for expected in [
+            HttpCandidateProgress::Repeat,
+            HttpCandidateProgress::Confirmed,
+        ] {
+            let stream = TcpStream::connect(addr).unwrap();
+            let client = stream.local_addr().unwrap().ip();
+            let result =
+                r2o_run_http_trial_stream(stream, client, 0, "forum.example", b"/", true).unwrap();
+            assert_eq!(result.requests_sent, 1);
+            let HttpExchange {
+                complete_responses,
+                complete_close,
+            } = result.exchange;
+            assert_eq!(complete_responses, 1);
+            assert!(complete_close);
+            assert_eq!(
+                advance_http_candidate(
+                    &mut HttpCandidateHistory::default(),
+                    Some(result.answer),
+                    result.exchange,
+                    false
+                ),
+                HttpCandidateProgress::Next
+            );
+            assert_eq!(
+                advance_http_candidate(&mut history, Some(result.answer), result.exchange, true),
+                expected
+            );
+        }
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_single_answer_requires_an_explicit_close_and_complete_framing() {
+        for (raw, accepted) in [
+            ("200 OK\r\nContent-Length: 2\r\n\r\nok", false),
+            (
+                "200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nok",
+                false,
+            ),
+            ("200 OK\r\nConnection: close\r\n\r\nok", false),
+            (
+                "200 OK\r\nConnection: close\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+                false,
+            ),
+            (
+                "200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                false,
+            ),
+            (
+                "403 Forbidden\r\nConnection: close\r\nContent-Length: 2\r\n\r\nno",
+                false,
+            ),
+            (
+                "200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                true,
+            ),
+        ] {
+            let mut stream = HttpBaselineFixture {
+                responses: std::io::Cursor::new(format!("HTTP/1.1 {raw}").into_bytes()),
+                requests: Vec::new(),
+            };
+            let result =
+                super::run_http_baseline_on_stream("forum.example", b"/", true, &mut stream, 0)
+                    .unwrap();
+            assert_eq!(result.exchange.complete(), accepted, "{raw}");
+            stream.responses.set_position(0);
+            let root_only = super::run_http_baseline_on_stream(
+                "forum.example",
+                b"/article",
+                false,
+                &mut stream,
+                0,
+            )
+            .unwrap();
+            assert!(!root_only.exchange.complete(), "{raw}");
+        }
     }
 
     #[cfg(unix)]
@@ -78210,7 +78480,7 @@ group_block_proven: false,
         assert_eq!(server.join().unwrap(), ["/", "/watch/42"]);
 
         assert_eq!(result.requests_sent, 2);
-        assert_eq!(result.complete_responses, 2);
+        assert_eq!(result.exchange.complete_responses, 2);
         assert_eq!(
             result.client,
             "127.0.0.1".parse::<std::net::IpAddr>().unwrap()

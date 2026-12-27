@@ -24,6 +24,7 @@ struct Slot {
     origin: R2oLateRxKey,
     until: Instant,
     threshold: u64,
+    client_floor: Option<u64>,
     state: State,
 }
 
@@ -106,14 +107,43 @@ impl Followups {
                     && !response.cloudflare_challenge
                     && response.http_outcome != R2oFetchHttpOutcome::LegalDenial
             });
-        if !short && rx.evidence.is_none() {
-            return;
+        let margin = 16 * 1024;
+        if let Some(cut) = &rx.evidence {
+            self.reserve(
+                &outcome.key,
+                u64::from(cut.cut_kb) * 1024 + margin,
+                None,
+                now,
+            );
+        } else if short {
+            self.reserve(&outcome.key, margin, None, now);
+        } else if !rx.direct_complete
+            && (rx.rx_tls_unavailable || rx.rx_unmeasured)
+            && outcome.key.signal == LateRxSignal::Reset
+            && let Some(progress) = outcome.input.client_progress
+            && progress.unanswered >= 2
+            && progress.sent >= u32::from(progress.unanswered)
+            && u64::from(progress.received) >= margin
+        {
+            // Объём до RST даёт повод проверить следующую загрузку на том же
+            // адресе. Для смены плана всё равно требуется активное подтверждение.
+            let bytes = u64::from(progress.received);
+            self.reserve(
+                &outcome.key,
+                bytes + margin,
+                Some(bytes.saturating_sub(margin).max(margin)),
+                now,
+            );
         }
-        let limit = rx.evidence.as_ref().map_or(0, |cut| u64::from(cut.cut_kb));
-        self.reserve(&outcome.key, (limit + 16) * 1024, now);
     }
 
-    fn reserve(&mut self, key: &R2oLateRxKey, threshold: u64, now: Instant) {
+    fn reserve(
+        &mut self,
+        key: &R2oLateRxKey,
+        threshold: u64,
+        client_floor: Option<u64>,
+        now: Instant,
+    ) {
         self.slots.retain(|slot| now < slot.until);
         if self.slots.len() >= CAPACITY
             || self.slots.iter().any(|slot| {
@@ -131,6 +161,7 @@ impl Followups {
             origin: key.clone(),
             until: now + LIFETIME,
             threshold,
+            client_floor,
             state: State::Waiting,
         });
     }
@@ -161,6 +192,8 @@ impl Followups {
                 && origin.target.tcp_profile
                     == r2o_core::control::tcp_profile_from_has_timestamp(hello.tcp_has_timestamp)
                 && port(&origin.target) == Some(server.port())
+                && (slot.client_floor.is_none()
+                    || origin.target.endpoint.parse::<SocketAddr>().ok() == Some(server))
                 && hello
                     .host
                     .as_deref()
@@ -237,6 +270,10 @@ impl Followups {
                 slot.state = State::Finished;
                 continue;
             };
+            if slot.client_floor.is_some() && received >= slot.threshold {
+                slot.state = State::Finished;
+                continue;
+            }
             let sample = Sample {
                 id,
                 sent,
@@ -251,6 +288,9 @@ impl Followups {
                         "RX {} {}: трафик продолжается, получено {received} байт по conntrack",
                         flow.target.host, flow.target.endpoint
                     );
+                }
+                Verdict::Recheck if slot.client_floor.is_some_and(|floor| received < floor) => {
+                    continue;
                 }
                 Verdict::Recheck => {
                     let target = flow.target.clone();
@@ -274,6 +314,7 @@ impl Followups {
                         },
                         discovery_target: Some(target),
                         alternate_path: None,
+                        client_progress: None,
                     };
                     slot.state = State::Finished;
                     input.options.validate().ok()?;
@@ -327,10 +368,106 @@ mod tests {
             route: None,
         };
         let mut checks = Followups::default();
-        checks.reserve(&key, 16384, now);
-        checks.reserve(&key, 16384, now);
+        checks.reserve(&key, 16384, None, now);
+        checks.reserve(&key, 16384, None, now);
         assert_eq!(checks.slots.len(), 1);
         checks
+    }
+
+    #[test]
+    fn ambiguous_probe_after_reset_watches_only_the_original_download_once() {
+        use r2o_controller::r2o_late_rx::R2oLateRxCache;
+        use r2o_core::control::{R2oTcpRstAfterAppEvent, TcpResetProgress};
+        let now = Instant::now();
+        let mut cache = R2oLateRxCache::default();
+        assert!(cache.capture(&hello(), now));
+        let progress = TcpResetProgress {
+            sent: 1800,
+            received: 100 * 1024,
+            unanswered: 2,
+        };
+        let reset = R2oTcpRstAfterAppEvent {
+            key: hello().key,
+            client_is_low: true,
+            planned: false,
+            progress: Some(progress),
+        };
+        let input = cache.take_for_rst(&reset, Some(7), now).unwrap();
+        assert_eq!(input.client_progress, Some(progress));
+        let key = R2oLateRxKey {
+            target: input.discovery_target.clone().unwrap(),
+            client: input.client,
+            signal: input.signal,
+            planned: false,
+            wire_len: Some(1530),
+            mark: 7,
+            route: None,
+        };
+        let mut outcome = R2oLateRxOutcome {
+            key,
+            input,
+            result: Default::default(),
+        };
+        let mut checks = Followups::default();
+        checks.arm(&outcome, now);
+        assert!(checks.slots.is_empty());
+        outcome.result.rx_tls_unavailable = true;
+        for weak in [
+            None,
+            Some(TcpResetProgress {
+                unanswered: 1,
+                ..progress
+            }),
+            Some(TcpResetProgress {
+                received: 1024,
+                ..progress
+            }),
+        ] {
+            outcome.input.client_progress = weak;
+            checks.arm(&outcome, now);
+            assert!(checks.slots.is_empty());
+        }
+        outcome.input.client_progress = Some(progress);
+        outcome.result.direct_complete = true;
+        checks.arm(&outcome, now);
+        assert!(checks.slots.is_empty());
+        outcome.result.direct_complete = false;
+        for received in [32 * 1024, 100 * 1024, 130 * 1024] {
+            let mut checks = Followups::default();
+            checks.arm(&outcome, now);
+            checks.arm(&outcome, now);
+            assert_eq!(checks.slots.len(), 1);
+            let mut other = hello();
+            other.key[20] += 1;
+            checks.hello(&other, Some(7), now);
+            assert!(matches!(checks.slots[0].state, State::Waiting));
+            checks.hello(&hello(), Some(7), now);
+            checks.exchange(&R2oTcpExchangeEvent {
+                key: hello().key,
+                first_record_type: 22,
+                bytes_after_client_hello: 6000,
+                record_types: 12,
+                server_hello: true,
+                planned: false,
+            });
+            let mut poll = |t, sent| {
+                Followups::sample(
+                    &mut checks.slots,
+                    now + Duration::from_secs(t),
+                    Some(7),
+                    |_| Some((1, sent, received)),
+                )
+            };
+            assert!(poll(0, 10).is_none());
+            assert!(poll(1, 11).is_none());
+            let retry = poll(4, 13);
+            assert_eq!(retry.is_some(), received == 100 * 1024);
+            if let Some(retry) = retry {
+                assert_eq!(retry.discovery_target, outcome.input.discovery_target);
+                assert!(retry.client_progress.is_none());
+            }
+            assert!(poll(8, 18).is_none());
+        }
     }
 
     #[test]

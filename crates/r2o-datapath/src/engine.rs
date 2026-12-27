@@ -2005,7 +2005,21 @@ impl TcpSessions {
                 .as_ref()
                 .is_none_or(|windows| !windows.saw_fin())
         {
+            let progress = if reverse
+                && close
+                && !rst_dropped
+                && session
+                    .flags
+                    .contains(TcpSessionFlags::REVERSE_SERVER_HELLO)
+            {
+                session.receive_windows.as_ref().and_then(|windows| {
+                    windows.reset_progress(session.hello_seq?, session.hello_ack?)
+                })
+            } else {
+                None
+            };
             rst_after_app_event = Some(R2oTcpRstAfterAppEvent {
+                progress,
                 key: key.wire_key(),
                 client_is_low: session.initiator == key.low,
                 planned: session.flags.contains(TcpSessionFlags::PLAN_DONE),
@@ -6492,6 +6506,54 @@ mod tests {
         let events = sessions.fin_retry_candidates();
         assert_eq!(events.len(), 1);
         assert!(events[0].planned);
+    }
+
+    #[test]
+    fn late_reset_carries_acknowledged_download_only_for_the_server() {
+        let client = ([192, 0, 2, 10], 41000);
+        let server = ([198, 51, 100, 20], 443);
+        let start = Instant::now();
+        for server_reset in [true, false] {
+            let mut sessions = TcpSessions::default();
+            let hello = client_hello();
+            let tx = 701 + hello.len() as u32;
+            let mut reply = vec![0x16, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3];
+            reply.resize(47, 0);
+            let mut data = vec![0x17, 3, 3, 0x03, 0xfb];
+            data.resize(1024, 1);
+            let mut send = |src, dst, flags, seq, ack, bytes: &[u8]| {
+                let packet = ipv4_tcp_with_ack(src, dst, flags, 64, seq, ack, bytes);
+                sessions.track_packet(&packet, start);
+            };
+            send(client, server, 0x02, 700, 0, &[]);
+            send(server, client, 0x12, 900, 701, &[]);
+            send(client, server, 0x18, 701, 901, &hello);
+            send(server, client, 0x18, 901, tx, &reply);
+            let mut rx = 901 + reply.len() as u32;
+            for _ in 0..16 {
+                send(client, server, 0x10, tx, rx, &[]);
+                send(server, client, 0x18, rx, tx, &data);
+                rx += data.len() as u32;
+            }
+            send(client, server, 0x18, tx, rx, b"ab");
+            send(client, server, 0x18, tx, rx, b"ab");
+            send(client, server, 0x18, tx + 2, rx, b"cd");
+            if server_reset {
+                send(server, client, 0x14, rx, tx + 4, &[]);
+            } else {
+                send(client, server, 0x14, tx + 4, rx, &[]);
+            }
+            let events = sessions.rst_after_app_candidates();
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0].progress,
+                server_reset.then_some(r2o_core::control::TcpResetProgress {
+                    sent: hello.len() as u32 + 4,
+                    received: 16 * 1024 + 47,
+                    unanswered: 2,
+                })
+            );
+        }
     }
 
     #[test]
