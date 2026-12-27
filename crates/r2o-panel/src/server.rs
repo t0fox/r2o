@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REQUEST_MAX: usize = 32 * 1024;
 const BODY_MAX: usize = 4 * 1024 * 1024;
-const LIVE_STATUS_MAX: usize = 1024 * 1024;
+const LIVE_STATUS_MAX: usize = 8 * 1024 * 1024;
+const LIVE_CATALOG_MAX: usize = 8 * 1024 * 1024;
 const STATIC_ASSET_MAX: usize = 1024 * 1024;
 const WORKER_CONFIG_MAX: usize = 1024 * 1024;
 const TELEGRAM_BODY_MAX: usize = 4096;
@@ -1271,7 +1272,7 @@ struct CachedLivePath {
 
 // Кэш ограничен и по числу путей, и по оценочному объёму памяти; старые
 // записи вытесняются по LRU, а не очищаются все сразу.
-const LIVE_CACHE_MAX_WEIGHT: usize = 8 * 1024 * 1024;
+const LIVE_CACHE_MAX_WEIGHT: usize = 48 * 1024 * 1024;
 const LIVE_CACHE_MAX_ENTRIES: usize = 48;
 
 #[derive(Default)]
@@ -1446,9 +1447,9 @@ fn rfc3339_utc(seconds: u64, nanos: u32) -> Option<String> {
     Some(text)
 }
 
-fn live_file_stamp(path: &Path) -> u64 {
+fn live_file_stamp(path: &Path, limit: usize) -> u64 {
     metadata_fingerprint(
-        open_regular_file(path, LIVE_STATUS_MAX)
+        open_regular_file(path, limit)
             .ok()
             .map(|(_, metadata)| metadata)
             .as_ref(),
@@ -1461,15 +1462,15 @@ enum LiveComponentRead {
     Changed(LiveComponentStamp, Vec<u8>),
 }
 
-fn read_live_component(path: &Path, cached: LiveComponentStamp) -> LiveComponentRead {
+fn read_live_component(path: &Path, cached: LiveComponentStamp, limit: usize) -> LiveComponentRead {
     // В Windows метаданные файла имеют грубое разрешение по времени и не
     // содержат inode/ctime, поэтому быстрый путь по штампу там может не
     // заметить перезапись того же размера. Проверяем содержимое хэшем:
     // неизменённый каталог всё равно не разбирается повторно.
-    if !cfg!(windows) && cached.stamp != 0 && live_file_stamp(path) == cached.stamp {
+    if !cfg!(windows) && cached.stamp != 0 && live_file_stamp(path, limit) == cached.stamp {
         return LiveComponentRead::Unchanged(cached);
     }
-    let Ok((bytes, metadata, _)) = read_open_file(path, LIVE_STATUS_MAX) else {
+    let Ok((bytes, metadata, _)) = read_open_file(path, limit) else {
         return LiveComponentRead::Missing;
     };
     let stamp = LiveComponentStamp {
@@ -1527,6 +1528,22 @@ fn legacy_snapshot(legacy: &LegacyLive, legacy_stamp: LiveComponentStamp) -> Arc
         include_boxes,
         revision: legacy.revision.clone(),
         modified: legacy_stamp.modified,
+        weight,
+    })
+}
+
+#[cold]
+fn status_only_snapshot(
+    status: &SplitStatus,
+    status_stamp: LiveComponentStamp,
+) -> Arc<LiveSnapshot> {
+    let weight = status_stamp.byte_len.saturating_mul(2).saturating_add(512);
+    Arc::new(LiveSnapshot {
+        dynamic: Arc::clone(&status.dynamic),
+        boxes: BoxesFragment::Null,
+        include_boxes: false,
+        revision: None,
+        modified: status_stamp.modified,
         weight,
     })
 }
@@ -1694,7 +1711,11 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
     };
     let mut content_changed = false;
     let mut pending_legacy: Option<Vec<u8>> = None;
-    match read_live_component(&live_split_catalog_path(path), entry.catalog_stamp) {
+    match read_live_component(
+        &live_split_catalog_path(path),
+        entry.catalog_stamp,
+        LIVE_CATALOG_MAX,
+    ) {
         LiveComponentRead::Missing => {
             entry.catalog_stamp = LiveComponentStamp::default();
             entry.catalog = None;
@@ -1707,7 +1728,11 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
             content_changed = true;
         }
     }
-    match read_live_component(&live_split_status_path(path), entry.status_stamp) {
+    match read_live_component(
+        &live_split_status_path(path),
+        entry.status_stamp,
+        LIVE_STATUS_MAX,
+    ) {
         LiveComponentRead::Missing => {
             entry.status_stamp = LiveComponentStamp::default();
             entry.status = None;
@@ -1720,7 +1745,7 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
             content_changed = true;
         }
     }
-    match read_live_component(path, entry.legacy_stamp) {
+    match read_live_component(path, entry.legacy_stamp, LIVE_STATUS_MAX) {
         LiveComponentRead::Missing => {
             entry.legacy_stamp = LiveComponentStamp::default();
             entry.legacy = LegacyCache::Missing;
@@ -1782,6 +1807,17 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
             if let LegacyCache::Parsed(value) = &entry.legacy {
                 let legacy = legacy_snapshot(value, entry.legacy_stamp);
                 entry.snapshot = Some(legacy);
+            } else if entry.catalog.is_none()
+                && let Some(status) = entry.status.as_ref()
+                && entry.last_good.as_ref().is_none_or(|last_good| {
+                    last_good.revision.as_deref() != Some(status.revision.as_str())
+                        || entry.status_stamp.modified > last_good.modified
+                })
+            {
+                // Большой, отсутствующий или повреждённый каталог без
+                // актуального согласованного снимка не должен скрывать свежий
+                // обзор и состояние связи с датапатом.
+                entry.snapshot = Some(status_only_snapshot(status, entry.status_stamp));
             } else {
                 entry.snapshot = entry.last_good.clone();
             }
@@ -1968,10 +2004,12 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
     let primary_mtime = prepared.as_ref().and_then(|live| live_mtime(live.modified));
     let live_fresh = extra_is_fresh(primary_mtime, now, engine_pid);
     let have_catalog = prepared.as_ref().is_some_and(|live| {
-        live.dynamic
-            .get("catalog_at")
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty())
+        live.include_boxes
+            && live
+                .dynamic
+                .get("catalog_at")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty())
     });
     let raw_linked = prepared
         .as_ref()
@@ -6342,6 +6380,230 @@ mod http_tests {
     }
 
     #[test]
+    fn live_snapshot_over_old_one_megabyte_limit_keeps_boxes() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-large-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let large_target = "x".repeat(1100 * 1024);
+        let boxes = json!([{"id": "large", "bindings": [{"target": large_target}]}]);
+        let revision = write_consistent_split(&live, &boxes, &json!([]));
+
+        let snapshot = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(snapshot.revision.as_deref(), Some(revision.as_str()));
+        assert!(snapshot.include_boxes);
+        let super::BoxesFragment::Raw(raw) = &snapshot.boxes else {
+            panic!("ожидался RawValue каталога");
+        };
+        let boxes: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(
+            boxes[0]["bindings"][0]["target"].as_str().map(str::len),
+            Some(large_target.len())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_live_snapshot_over_old_one_megabyte_limit_keeps_boxes() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "r2o-live-legacy-large-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let large_target = "y".repeat(1100 * 1024);
+        let legacy = json!({
+            "linked": true,
+            "catalog_at": "catalog.json",
+            "boxes": [{"id": "legacy-large", "bindings": [{"target": large_target}]}],
+            "groups": [],
+            "targets": 1
+        });
+        fs::write(&live, legacy.to_string()).unwrap();
+
+        let snapshot = super::load_live_snapshot(&live).unwrap();
+        assert!(snapshot.include_boxes);
+        assert_eq!(boxes_id(&snapshot), "legacy-large");
+        let super::BoxesFragment::Owned(boxes) = &snapshot.boxes else {
+            panic!("ожидался разобранный legacy-каталог");
+        };
+        assert_eq!(
+            boxes[0]["bindings"][0]["target"].as_str().map(str::len),
+            Some(large_target.len())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_snapshot_api_keeps_link_fresh_and_catalog_with_large_boxes() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-large-api-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let mut config = panel_config(&root, live.clone());
+        config.engine_pid_path = root.join("engine.pid");
+        config.controller_pid_path = root.join("controller.pid");
+        let pid = std::process::id();
+        for path in [&config.engine_pid_path, &config.controller_pid_path] {
+            fs::write(path, format!("{pid}\n")).unwrap();
+        }
+        let large_target = "z".repeat(1100 * 1024);
+        let boxes = json!([{"id": "large", "bindings": [{"target": large_target}]}]);
+        let revision = write_consistent_split(&live, &boxes, &json!([]));
+
+        let status = status_json(&config, "");
+        assert_eq!(status["snapshot"]["live_fresh"], true);
+        assert_eq!(status["snapshot"]["catalog_available"], true);
+        assert_eq!(status["knowledge"]["linked"], true);
+        assert_eq!(status["catalog_revision"], revision);
+        assert_eq!(
+            status["knowledge"]["boxes"][0]["bindings"][0]["target"]
+                .as_str()
+                .map(str::len),
+            Some(large_target.len())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_snapshot_api_stays_linked_with_status_only_fallback() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "r2o-live-status-api-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let mut config = panel_config(&root, live.clone());
+        config.engine_pid_path = root.join("engine.pid");
+        config.controller_pid_path = root.join("controller.pid");
+        let pid = std::process::id();
+        for path in [&config.engine_pid_path, &config.controller_pid_path] {
+            fs::write(path, format!("{pid}\n")).unwrap();
+        }
+        fs::write(
+            live_split_status_path(&live),
+            split_status_body(
+                &json!([]),
+                "0123456789abcdef",
+                "fedcba9876543210",
+                &json!([]),
+            ),
+        )
+        .unwrap();
+
+        let status = status_json(&config, "");
+        assert_eq!(status["snapshot"]["live_fresh"], true);
+        assert_eq!(status["snapshot"]["catalog_available"], false);
+        assert_eq!(status["knowledge"]["linked"], true);
+        assert_eq!(status["knowledge"]["confirms"], 3);
+        assert!(status.get("catalog_revision").is_none());
+        assert!(status["knowledge"].get("boxes").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_status_only_fallback_keeps_live_overview_without_catalog() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "r2o-live-status-only-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let revision = "0123456789abcdef";
+        let boxes_revision = "fedcba9876543210";
+        let status_path = super::live_split_status_path(&live);
+        fs::write(
+            &status_path,
+            split_status_body(&json!([]), revision, boxes_revision, &json!([])),
+        )
+        .unwrap();
+
+        let snapshot = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(snapshot.dynamic["linked"], true);
+        assert_eq!(snapshot.dynamic["confirms"], 3);
+        assert!(!snapshot.include_boxes);
+        assert!(matches!(snapshot.boxes, super::BoxesFragment::Null));
+        let first_modified = snapshot.modified;
+
+        let file = OpenOptions::new().write(true).open(&status_path).unwrap();
+        file.set_times(
+            fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(1)),
+        )
+        .unwrap();
+        drop(file);
+        let touched = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(touched.dynamic["linked"], true);
+        assert_ne!(touched.modified, first_modified);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_snapshot_switches_to_fresh_status_when_catalog_becomes_unreadable() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "r2o-live-recover-status-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let boxes1 = json!([{"id": "box-1"}]);
+        let revision1 = write_consistent_split(&live, &boxes1, &json!([]));
+        let initial = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(initial.revision.as_deref(), Some(revision1.as_str()));
+        assert!(initial.include_boxes);
+
+        let boxes2 = json!([{"id": "box-2"}]);
+        let revision2 = split_revision_for(&boxes2, &json!([]));
+        let boxes_revision2 = format!(
+            "{:016x}",
+            live_fnv_update(LIVE_FNV_OFFSET, &serde_json::to_vec(&boxes2).unwrap())
+        );
+        fs::write(live_split_catalog_path(&live), b"{broken").unwrap();
+        fs::write(
+            live_split_status_path(&live),
+            split_status_body(&json!([]), &revision2, &boxes_revision2, &json!([])),
+        )
+        .unwrap();
+        let degraded = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(degraded.dynamic["linked"], true);
+        assert_eq!(degraded.dynamic["confirms"], 3);
+        assert!(!degraded.include_boxes);
+        assert!(degraded.revision.is_none());
+
+        let revision_restored = write_consistent_split(&live, &boxes2, &json!([]));
+        assert_eq!(revision_restored, revision2);
+        let restored = super::load_live_snapshot(&live).unwrap();
+        assert_eq!(boxes_id(&restored), "box-2");
+        assert_eq!(restored.revision.as_deref(), Some(revision2.as_str()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn split_live_cache_skips_legacy_parse_for_100_status_updates() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6703,6 +6965,25 @@ mod http_tests {
         }
         assert!(weighted.paths.len() <= LIVE_CACHE_MAX_WEIGHT / (1024 * 1024));
         assert!(weighted.weight <= LIVE_CACHE_MAX_WEIGHT);
+
+        // Два семейных снимка с каталогом максимального читаемого размера
+        // должны одновременно помещаться в кэш, иначе каждый запрос заново
+        // разбирает оба каталога и вытесняет соседний.
+        let mut dual = LiveCache::default();
+        let family_weight = LIVE_CATALOG_MAX * 2 + 2048;
+        for (index, name) in ["live4.json", "live6.json"].into_iter().enumerate() {
+            dual.insert_path(
+                PathBuf::from(name),
+                CachedLivePath {
+                    snapshot: Some(Arc::clone(&snapshot)),
+                    weight: family_weight,
+                    tick: index as u64 + 1,
+                    ..CachedLivePath::default()
+                },
+            );
+        }
+        assert_eq!(dual.paths.len(), 2);
+        assert!(dual.weight <= LIVE_CACHE_MAX_WEIGHT);
     }
 }
 
