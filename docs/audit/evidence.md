@@ -6453,3 +6453,36 @@ Wiki подходящей статьи нет. Использован механ
 для двух раскладок, сохранение после перезагрузки и управление защитой
 при закрытой карточке. Полный сценарий браузера после проверок Meta
 останавливался при создании Unix-сокета режима мониторинга.
+
+<a id="ev-panel-live-1227"></a>
+
+### PANEL-LIVE-SNAPSHOT · Пустой обзор панели на Hopper и завершение семейного обработчика, 27 декабря 2026 года
+
+Отчёт с Keenetic Hopper (KN-3811) на выпуске `r2o-20261227-0909-11c1569-52086008755`
+(`R2O 27.12.2026 (11c1569)`): `S99r2o status` показывает работающие `r2o-datapath`
+и `r2o-controller`, привязанные очереди 2000/2001 и правила PPE 8/8, но панель
+постоянно пишет «Цифры в обзоре показаны по последнему полученному снимку.»,
+этапы capture/flow/plan/catalog красные («Контроллер не подключён к датапату»,
+«Каталог не открыт»). Случайный IPv4 peer `3449907202` — обычный отрицательный
+portid netlink, а не признак отказа.
+
+В коде найдены две причины, дающие одинаковый ответ `prepare_live = None`:
+- `serve_catalog_both` в `crates/r2o-controller/src/main.rs` по очереди ждал
+  `join` IPv4, затем IPv6. Ранний выход или паника IPv4 при простаивающем IPv6
+  оставляли процесс контроллера живым; `watch_events` при завершении удалял
+  `live4.json` и split-файлы, а `S99r2o` видел живой PID и не запускал
+  восстановление.
+- `LIVE_STATUS_MAX = 1 МиБ` в `crates/r2o-panel/src/server.rs` ограничивал чтение
+  не только статуса, но и `live4.catalog.json`, `live4.status.json` и legacy
+  `live4.json`. Снимок больше 1 МиБ `load_live_snapshot` не открывал, поэтому
+  обзор оставался без `linked`, `catalog_at` и свежих цифр.
+
+| Что изменено | Коммит | Проверки |
+| --- | --- | --- |
+| Объединённый контроллер опрашивает `JoinHandle::is_finished` обоих семейных обработчиков; при раннем выходе, ошибке или панике одного выставляет общий флаг остановки, дожидается второго и возвращает ошибку, чтобы служба перезапустила процесс. Штатное закрытие управляющего сокета одиночным контроллером сохранено | `269fb4c` | `family_supervisor_stops_sibling_after_handler_error`, `family_supervisor_stops_sibling_after_handler_panic`, `family_supervisor_rejects_unexpected_clean_exit`, `family_supervisor_allows_requested_stop` |
+| Панель читает каталог и статус до 8 МиБ и legacy до 8 МиБ; кэш до 48 МиБ удерживает оба семейных снимка с каталогом до 8 МиБ. При отсутствующем, повреждённом или слишком большом каталоге без актуального last-good отдаётся свежий статус-обзор; `catalog_available` требует наличия `boxes` в снимке | `919e383` | `live_snapshot_over_old_one_megabyte_limit_keeps_boxes`, `legacy_live_snapshot_over_old_one_megabyte_limit_keeps_boxes`, `live_snapshot_api_keeps_link_fresh_and_catalog_with_large_boxes`, `live_snapshot_api_stays_linked_with_status_only_fallback`, `live_status_only_fallback_keeps_live_overview_without_catalog`, `live_snapshot_switches_to_fresh_status_when_catalog_becomes_unreadable`, существующие проверки частичных обновлений и веса кэша |
+| Компактная сборка панели дополнительно собирается с `-Zfmt-debug=none`: аварийные сообщения не разворачивают производный `Debug`, штатные ответы API, CLI и журналы не меняются. Размер MIPSEL OpenWrt снижен с 1 121 076 (первая попытка CI) до 1 108 788 байт при базе 1 116 980 и пределе 1 120 000 | `ad1af8c` | Linux CI `52101667198`: задание `mipsel-openwrt-musl` успешно; локальная сборка `mipsel-unknown-linux-musl` с флагами скрипта: 1 259 916 → 1 251 004 байт |
+
+Проверки: `cargo fmt --all --check`; `cargo check --locked --target x86_64-unknown-linux-musl -p r2o-controller -p r2o-panel --all-targets` с `RUSTFLAGS=-D warnings`; `sh -n scripts/r2o-build-panel-compact.sh`; `python scripts/release_notes.py check` (3 фрагмента), `scripts/test-release-notes.py` (15 тестов) и `scripts/test-release-changelog.py` (14 тестов). На Windows целевые тесты панели прошли; полный локальный прогон панели дал 31 passed, 5 failed и 2 ignored — падения относятся к недоступным на Windows loopback-правам и таймеру, не к изменённому коду. В Linux CI run `52101667198` все 21 задания успешны; первая попытка упала на нестабильном тесте `discovery_worker_restarts_after_idle_exit_without_losing_task`, повторное задание прошло (в attempt 2 подтверждены все новые тесты контроллера и панели).
+
+В `llms.txt` Zapret Wiki нет статьи о жизненном цикле контроллера/панели R2O; материалы по DPI/desync к этой оркестрационной ошибке неприменимы. Проверка на реальном Keenetic Hopper не выполнялась: нет доступа к роутеру и журналам `r2o-controller.log`/`panel.log`; после выпуска нужно подтвердить, что на Hopper панель показывает свежий обзор и каталог, а при отказе обработчика контроллер перезапускается службой. Формат конфигурации, каталога и протоколов не менялся; новых зависимостей нет.
