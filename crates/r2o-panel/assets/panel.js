@@ -719,6 +719,7 @@
   App.prototype.initLayout = function () {
     var self = this, win = this.win, mobile = win.matchMedia("(max-width: 760px)");
     var memory = this.$("overview-memory"), cpu = this.$("overview-cpu"), theme = this.$("theme-toggle");
+    var meta = this.$("meta-protection-panel");
     var more = this.$("nav-more"), tools = this.$("nav-tools"), restore = this.$("nav-restore");
     var prefs = {};
     function saved(key, fallback) {
@@ -744,19 +745,24 @@
       if (compact) tools.insertBefore(search, self.$("nav-options"));
       else self.$("rail-version").before(search);
       fold(compact && saved("menuFolded", false));
-      memory.open = mobile.matches ? saved("memoryMobile", false) : saved("memory", true);
-      cpu.open = saved(mobile.matches ? "cpuMobile" : "cpu", true);
+      cards.forEach(function (item) {
+        item.card.open = saved(prefKey(item), defaultOpen(item));
+      });
     }
+    var cards = [{ card: memory, key: "memory" }, { card: cpu, key: "cpu" }, { card: meta, key: "meta" }];
+    function prefKey(item) { return item.key + (mobile.matches ? "Mobile" : ""); }
+    function defaultOpen(item) { return item.card !== memory || !mobile.matches; }
     layout();
     mobile.addEventListener("change", layout);
-    [memory, cpu].forEach(function (card) {
+    cards.forEach(function (item) {
+      var card = item.card;
       var summary = card.querySelector("summary"), tween = null, opening;
       function update() {
-        var key = (card === memory ? "memory" : "cpu") + (mobile.matches ? "Mobile" : "");
-        if (card.open !== saved(key, card === cpu || !mobile.matches)) save(key, card.open);
+        var key = prefKey(item);
+        if (card.open !== saved(key, defaultOpen(item))) save(key, card.open);
         if (!self.m) return;
         if (card === memory) self.renderOverviewMemory(self.m);
-        else if (card.open) self.renderCpuHistory(self.currentCpu);
+        else if (card === cpu && card.open) self.renderCpuHistory(self.currentCpu);
       }
       card.addEventListener("toggle", update);
       summary.addEventListener("click", function (event) {

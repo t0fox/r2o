@@ -318,45 +318,48 @@
             </div>
           </details>
           <section class="meta-protection" id="meta-protection" aria-labelledby="meta-protection-title">
-            <header class="meta-protection-head">
-              <div class="meta-identity">
-                <span class="meta-icon" aria-hidden="true"><span class="meta-mark meta-mark-quest"></span></span>
-                <div>
-                  <h2 id="meta-protection-title" translate="no">Meta Protection</h2>
-                  <p class="meta-state"><span class="lamp" id="meta-protection-lamp" aria-hidden="true"></span>
-                    <span id="meta-protection-state" role="status">Ожидаем данные…</span>
-                  </p>
-                </div>
-              </div>
-              <button type="button" class="meta-switch" id="meta-protection-switch" role="switch"
-                aria-labelledby="meta-protection-title" aria-controls="meta-protection-families meta-protection-infrastructure" aria-checked="false" disabled>
-                <span class="meta-switch-track" aria-hidden="true"><span class="meta-switch-thumb"></span></span>
-              </button>
-            </header>
-            <div id="meta-protection-families" class="meta-families" hidden></div>
-            <div id="meta-protection-infrastructure" class="meta-infrastructure" hidden>
-              <div id="meta-protection-cdn"></div>
-              <div class="meta-database card">
-                <div class="meta-database-actions">
-                  <button type="button" class="btn" id="meta-lists-refresh" data-control="meta-lists-refresh" disabled>Обновить базу</button>
-                  <div class="meta-sync" id="meta-protection-sync" hidden>
-                    <span class="meta-loader" aria-hidden="true"></span>
-                    <span id="meta-protection-sync-state" role="status"></span>
-                    <progress id="meta-protection-progress" max="100" value="0" aria-label="Обработано источников Meta" hidden></progress>
+            <button type="button" class="meta-switch" id="meta-protection-switch" role="switch"
+              aria-labelledby="meta-protection-title" aria-controls="meta-protection-families meta-protection-infrastructure" aria-checked="false" disabled>
+              <span class="meta-switch-track" aria-hidden="true"><span class="meta-switch-thumb"></span></span>
+            </button>
+            <details id="meta-protection-panel" open>
+              <summary class="meta-protection-head">
+                <div class="meta-identity">
+                  <span class="meta-icon" aria-hidden="true"><span class="meta-mark meta-mark-quest"></span></span>
+                  <div>
+                    <h2 id="meta-protection-title" translate="no">Meta Protection</h2>
+                    <p class="meta-state"><span class="lamp" id="meta-protection-lamp" aria-hidden="true"></span>
+                      <span id="meta-protection-state" role="status">Ожидаем данные…</span>
+                    </p>
                   </div>
                 </div>
-                <details class="meta-details" id="meta-protection-source-details">
-                  <summary class="meta-family-head">
-                    <span class="meta-copy">
-                      <strong>Источники базы</strong>
-                      <span class="meta-subtitle" id="meta-protection-source-count">Ожидаем данные…</span>
-                    </span>
-                    <svg class="meta-chevron" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg>
-                  </summary>
-                  <ul id="meta-protection-sources" class="meta-detail-body meta-records"></ul>
-                </details>
+                <svg class="meta-chevron" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg>
+              </summary>
+              <div id="meta-protection-families" class="meta-families" hidden></div>
+              <div id="meta-protection-infrastructure" class="meta-infrastructure" hidden>
+                <div id="meta-protection-cdn"></div>
+                <div class="meta-database card">
+                  <div class="meta-database-actions">
+                    <button type="button" class="btn" id="meta-lists-refresh" data-control="meta-lists-refresh" disabled>Обновить базу</button>
+                    <div class="meta-sync" id="meta-protection-sync" hidden>
+                      <span class="meta-loader" aria-hidden="true"></span>
+                      <span id="meta-protection-sync-state" role="status"></span>
+                      <progress id="meta-protection-progress" max="100" value="0" aria-label="Обработано источников Meta" hidden></progress>
+                    </div>
+                  </div>
+                  <details class="meta-details" id="meta-protection-source-details">
+                    <summary class="meta-family-head">
+                      <span class="meta-copy">
+                        <strong>Источники базы</strong>
+                        <span class="meta-subtitle" id="meta-protection-source-count">Ожидаем данные…</span>
+                      </span>
+                      <svg class="meta-chevron" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg>
+                    </summary>
+                    <ul id="meta-protection-sources" class="meta-detail-body meta-records"></ul>
+                  </details>
+                </div>
               </div>
-            </div>
+            </details>
           </section>
         </div>
       </section>

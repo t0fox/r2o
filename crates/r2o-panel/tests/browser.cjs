@@ -1312,6 +1312,29 @@ esac
   await evaluate(masterSwitch + ".click()");
   await waitFor(() => evaluate(masterSwitch + ".getAttribute('aria-checked') === 'true'"), "Meta Protection включается общим переключателем");
   assert.equal(await evaluate(metaDetailsHidden), false, "после включения доступны все сервисы");
+  const metaPanel = "document.getElementById('meta-protection-panel')";
+  const toggleMeta = metaPanel + ".querySelector('summary').click()";
+  const metaFolded = (key) => evaluate(`!${metaPanel}.open && !${metaPanel}.hasAttribute("data-folding")
+    && localStorage.getItem('r2o.ui.' + '${key}') === '0'
+    && !document.getElementById('meta-protection-families').checkVisibility()
+    && !document.getElementById('meta-protection-infrastructure').checkVisibility()
+    && ${masterSwitch}.checkVisibility() && ${masterSwitch}.getAttribute('aria-checked') === 'true'
+    && document.getElementById('meta-protection-state').checkVisibility()`);
+  await evaluate(toggleMeta);
+  await waitFor(() => metaFolded("meta"), "свёрнутая карточка сохраняет статус и переключатель защиты");
+  await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 900, deviceScaleFactor: 1, mobile: false });
+  await waitFor(() => evaluate(metaPanel + ".open"), "на телефоне собственное состояние карточки Meta");
+  await evaluate(toggleMeta);
+  await waitFor(() => metaFolded("metaMobile"), "сворачивание Meta на телефоне");
+  await evaluate(toggleMeta);
+  await waitFor(() => evaluate(`${metaPanel}.open && localStorage.getItem('r2o.ui.metaMobile') === '1'
+    && !${metaPanel}.hasAttribute("data-folding")`), "повторное открытие Meta на телефоне");
+  await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await waitFor(() => metaFolded("meta"), "восстановлен выбор для широкого экрана");
+  await evaluate(toggleMeta);
+  await waitFor(() => evaluate(`${metaPanel}.open && !${metaPanel}.hasAttribute("data-folding")
+    && document.getElementById('meta-protection-families').checkVisibility()
+    && document.getElementById('meta-protection-infrastructure').checkVisibility()`), "карточка снова показывает сервисы");
   const metaSwitch = "[data-family=instagram] [role=switch]";
   const metaLabel = "[data-family=instagram] .meta-family-head";
   assert.equal(await evaluate("document.querySelectorAll('#meta-protection [role=switch]').length"), 8);
@@ -1408,13 +1431,18 @@ esac
   ]);
   const masterSwitchReady = masterSwitch + ".getAttribute('aria-disabled') === 'false'";
   await waitFor(() => evaluate(masterSwitchReady), "завершение сохранения настройки Instagram");
+  await evaluate(toggleMeta);
+  await waitFor(() => metaFolded("meta"), "свернуть Meta перед переключением защиты");
   await evaluate(masterSwitch + ".click()");
   await waitFor(() => evaluate(masterSwitch + ".getAttribute('aria-checked') === 'false'"), "общий переключатель останавливает Meta Protection");
   assert.equal(await evaluate(metaDetailsHidden), true, "после выключения сервисы снова скрыты");
   assert.equal(await evaluate("document.querySelector('[data-family=facebook] [role=switch]').getAttribute('aria-checked')"), "true");
   await waitFor(() => evaluate(masterSwitchReady), "завершение остановки Meta Protection");
+  assert.equal(await evaluate(metaPanel + ".open"), false, "выключение защиты не раскрывает карточку");
   await evaluate(masterSwitch + ".click()");
-  await waitFor(() => evaluate(masterSwitch + ".getAttribute('aria-checked') === 'true'"), "общий переключатель восстанавливает Meta Protection");
+  await waitFor(() => metaFolded("meta"), "общий переключатель восстанавливает защиту в свёрнутой карточке");
+  await evaluate(toggleMeta);
+  await waitFor(() => evaluate(`${metaPanel}.open && !${metaPanel}.hasAttribute("data-folding")`), "повторное открытие Meta после включения");
   assert.equal(await evaluate(metaDetailsHidden), false);
   for (const width of [1440, 390, 320]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
