@@ -5055,7 +5055,7 @@ button.metric-card:hover .metric-go, button.metric-card:focus-visible .metric-go
   :root[data-holiday="newyear"] .ny-hello-title { background: none; color: var(--ink); -webkit-text-fill-color: var(--ink); filter: none; }
 }
 @media (forced-colors: active) {
-  :root[data-holiday="newyear"] :is(.holiday-garland, .newyear-snow, .ny-spark, .ny-logo-snow, .ny-logo-lights) { display: none !important; }
+  :root[data-holiday="newyear"] :is(.holiday-garland, .newyear-snow, .ny-caps, .ny-spark, .ny-logo-snow, .ny-logo-lights) { display: none !important; }
   :root[data-holiday="newyear"] :is(.brand-text strong, .mast-brand > span, .brand-mark, .mast-mark) {
     background: none !important; color: CanvasText !important; -webkit-text-fill-color: CanvasText;
     filter: none !important;
@@ -5089,6 +5089,8 @@ button.metric-card:hover .metric-go, button.metric-card:focus-visible .metric-go
   position: fixed; inset: 0; width: 100%; height: 100%;
   display: block; pointer-events: none; z-index: 50; contain: strict;
 }
+.ny-caps { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; pointer-events: none; z-index: 49; }
+.ny-caps canvas { position: absolute; inset: 0 auto auto 0; display: block; pointer-events: none; }
 
 /* ─── Поздравление на весь экран: до 31 декабря — с наступающим, с 1 января — с Новым годом ─── */
 .ny-hello {

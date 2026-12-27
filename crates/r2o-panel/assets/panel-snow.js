@@ -99,6 +99,13 @@
     var ctx = null;
     try { ctx = canvas.getContext("2d", { alpha: true }); } catch (error) { ctx = null; }
     if (!ctx) { canvas.remove(); return null; }
+    /* Шапки карточек живут в прокручиваемом слое документа: композитор двигает их
+       вместе с карточками без задержки rAF, поэтому при скролле и возврате на
+       вкладку снег не отрывается от панелей. */
+    var capLayer = doc.createElement("div");
+    capLayer.className = "ny-caps";
+    capLayer.setAttribute("aria-hidden", "true");
+    doc.body.appendChild(capLayer);
 
     function nowMs() {
       return win.performance && typeof win.performance.now === "function" ? win.performance.now() : Date.now();
@@ -234,6 +241,20 @@
       return true;
     }
 
+    function capOverlay(cap) {
+      if (cap.overlayCtx) return cap.overlayCtx;
+      if (cap.overlay === null) return null;
+      var c = doc.createElement("canvas"), g = null;
+      c.className = "ny-cap";
+      c.setAttribute("aria-hidden", "true");
+      try { g = c.getContext("2d", { alpha: true }); } catch (error) { g = null; }
+      if (!g) { cap.overlay = null; return null; }
+      capLayer.appendChild(c);
+      cap.overlay = c;
+      cap.overlayCtx = g;
+      return g;
+    }
+
     function spawn(f, scatter) {
       var roll = Math.random();
       f.layer = roll < 0.5 ? 0 : roll < 0.88 ? 1 : 2;
@@ -296,6 +317,7 @@
     /* Кромки карточек и кнопок читаются заново перед каждым шагом физики: прокрутка,
        смена раздела, перерисовка и возврат на вкладку не оставляют старых шапок. */
     function geometry() {
+      var scrollX = win.scrollX || win.pageXOffset || 0, scrollY = win.scrollY || win.pageYOffset || 0;
       var mast = doc.querySelector(".mast");
       headerBottom = mast ? Math.max(0, mast.getBoundingClientRect().bottom) : 0;
       var rail = doc.querySelector(".rail");
@@ -323,11 +345,13 @@
         if (!cap) {
           var radius = 12;
           try { radius = parseFloat(win.getComputedStyle(el).borderTopLeftRadius) || 12; } catch (error) { radius = 12; }
-          cap = { el: el, radius: clamp(radius, 0, 28), left: 0, width: 0, top: 0, cols: 0, colW: 5,
-            heights: null, scratch: null, depth: 10, hidden: false, chrome: false, seen: false };
+          cap = { el: el, radius: clamp(radius, 0, 28), left: 0, width: 0, top: 0,
+            docLeft: 0, docTop: 0, cols: 0, colW: 5, heights: null, scratch: null,
+            depth: 10, hidden: false, chrome: false, seen: false, overlay: undefined, overlayCtx: null };
           caps.set(el, cap);
         }
         cap.left = r.left; cap.width = r.width; cap.top = r.top;
+        cap.docLeft = r.left + scrollX; cap.docTop = r.top + scrollY;
         cap.seen = true; cap.chrome = chrome;
         cap.hidden = !chrome && r.top < headerBottom + 1;
         var nextCols = Math.round(r.width / 5) + 1;
@@ -340,7 +364,11 @@
         }
       }
       caps.forEach(function (cap, el) {
-        if (!el.isConnected) { caps.delete(el); return; }
+        if (!el.isConnected) {
+          if (cap.overlay) cap.overlay.remove();
+          caps.delete(el);
+          return;
+        }
         if (!cap.seen) cap.hidden = true;
       });
       surfaces.length = 0;
@@ -530,66 +558,90 @@
 
     /* Пушистая шапка на верхней кромке: повторяет скругление углов, без контура,
        с мягкой тенью под основанием. */
-    function drawCap(cap) {
+    function drawCap(g, cap) {
       if (cap.hidden) return;
       var n = cap.cols, h = cap.heights, peak = 0;
       for (var i = 0; i < n; i++) if (h[i] > peak) peak = h[i];
       if (peak < 0.35) return;
-      ctx.globalAlpha = 1;
+      g.globalAlpha = 1;
       var bottom = cap.top + cap.radius + 2;
-      var fill = ctx.createLinearGradient(0, cap.top - cap.depth, 0, bottom);
+      var fill = g.createLinearGradient(0, cap.top - cap.depth, 0, bottom);
       fill.addColorStop(0, colors.top);
       fill.addColorStop(0.62, colors.top);
       fill.addColorStop(0.88, colors.mid);
       fill.addColorStop(1, colors.low);
 
-      ctx.beginPath();
+      g.beginPath();
       for (var s = 0; s < n; s++) {
         var sx = cap.left + s * cap.colW, sy = capBase(cap, s) + 1.2;
-        if (s === 0) ctx.moveTo(sx, sy);
+        if (s === 0) g.moveTo(sx, sy);
         else {
           var spx = cap.left + (s - 1) * cap.colW, spy = capBase(cap, s - 1) + 1.2;
-          ctx.quadraticCurveTo(spx, spy, (spx + sx) * 0.5, (spy + sy) * 0.5);
+          g.quadraticCurveTo(spx, spy, (spx + sx) * 0.5, (spy + sy) * 0.5);
         }
       }
-      ctx.strokeStyle = colors.shade;
-      ctx.lineWidth = 2.2;
-      ctx.lineCap = "round";
-      ctx.stroke();
+      g.strokeStyle = colors.shade;
+      g.lineWidth = 2.2;
+      g.lineCap = "round";
+      g.stroke();
 
-      ctx.beginPath();
+      g.beginPath();
       var x0 = cap.left, y0 = capAt(cap, 0);
-      ctx.moveTo(x0, capBase(cap, 0));
-      ctx.lineTo(x0, y0);
+      g.moveTo(x0, capBase(cap, 0));
+      g.lineTo(x0, y0);
       var px = x0, py = y0;
       for (var a = 1; a < n; a++) {
         var ax = cap.left + a * cap.colW, ay = capAt(cap, a);
-        ctx.quadraticCurveTo(px, py, (px + ax) * 0.5, (py + ay) * 0.5);
+        g.quadraticCurveTo(px, py, (px + ax) * 0.5, (py + ay) * 0.5);
         px = ax; py = ay;
       }
-      ctx.lineTo(px, py);
+      g.lineTo(px, py);
       for (var b = n - 1; b >= 0; b--) {
         var bx = cap.left + b * cap.colW, by = capBase(cap, b);
-        if (b === n - 1) ctx.lineTo(bx, by);
+        if (b === n - 1) g.lineTo(bx, by);
         else {
           var nbx = cap.left + (b + 1) * cap.colW, nby = capBase(cap, b + 1);
-          ctx.quadraticCurveTo(nbx, nby, (nbx + bx) * 0.5, (nby + by) * 0.5);
+          g.quadraticCurveTo(nbx, nby, (nbx + bx) * 0.5, (nby + by) * 0.5);
         }
       }
-      ctx.closePath();
-      ctx.fillStyle = fill;
-      ctx.fill();
+      g.closePath();
+      g.fillStyle = fill;
+      g.fill();
 
       if (cap.width >= 150) {
-        ctx.fillStyle = colors.top;
-        for (var g = 0; g < 3; g++) {
-          var gi = Math.round((0.18 + g * 0.32) * (n - 1));
+        g.fillStyle = colors.top;
+        for (var k = 0; k < 3; k++) {
+          var gi = Math.round((0.18 + k * 0.32) * (n - 1));
           if (h[gi] < 3) continue;
-          ctx.globalAlpha = 0.12 + 0.34 * (0.5 + 0.5 * Math.sin(time * (0.9 + g * 0.31) + g * 2.1));
-          ctx.fillRect(cap.left + gi * cap.colW - 0.8, capAt(cap, gi) + Math.min(3.5, h[gi] * 0.4), 1.6, 1.6);
+          g.globalAlpha = 0.12 + 0.34 * (0.5 + 0.5 * Math.sin(time * (0.9 + k * 0.31) + k * 2.1));
+          g.fillRect(cap.left + gi * cap.colW - 0.8, capAt(cap, gi) + Math.min(3.5, h[gi] * 0.4), 1.6, 1.6);
         }
       }
-      ctx.globalAlpha = 1;
+      g.globalAlpha = 1;
+    }
+
+    function drawOverlay(cap) {
+      if (cap.hidden) {
+        if (cap.overlay && cap.overlay.style.display !== "none") cap.overlay.style.display = "none";
+        return;
+      }
+      var g = capOverlay(cap), c = cap.overlay;
+      if (!g || !c) return;
+      var padTop = cap.depth + 3, cssH = padTop + cap.radius + 4;
+      var bw = Math.max(1, Math.round(cap.width * dpr)), bh = Math.max(1, Math.round(cssH * dpr));
+      if (c.width !== bw || c.height !== bh) {
+        c.width = bw; c.height = bh;
+        c.style.width = cap.width + "px"; c.style.height = cssH + "px";
+      }
+      if (c.style.display !== "block") c.style.display = "block";
+      c.style.transform = "translate(" + cap.docLeft.toFixed(2) + "px," + (cap.docTop - padTop).toFixed(2) + "px)";
+      var n = cap.cols, h = cap.heights, peak = 0;
+      for (var i = 0; i < n; i++) if (h[i] > peak) peak = h[i];
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.clearRect(0, 0, bw, bh);
+      if (peak < 0.35) return;
+      g.setTransform(dpr, 0, 0, dpr, -cap.left * dpr, (padTop - cap.top) * dpr);
+      drawCap(g, cap);
     }
 
     function draw() {
@@ -628,7 +680,11 @@
       ctx.restore();
 
       ctx.globalAlpha = 1;
-      for (var c = 0; c < surfaces.length; c++) drawCap(surfaces[c]);
+      for (var c = 0; c < surfaces.length; c++) {
+        var cap = surfaces[c];
+        if (cap.chrome) drawCap(ctx, cap);
+        else drawOverlay(cap);
+      }
 
       for (var f = 0; f < flakes.length; f++) {
         var flake = flakes[f];
@@ -656,7 +712,12 @@
       raf = 0;
       if (stopped) return;
       raf = win.requestAnimationFrame(frame);
-      if (!last) last = now;
+      if (!last) {
+        last = now;
+        geometry();
+        draw();
+        return;
+      }
       var dt = (now - last) / 1000;
       last = now;
       if (!(dt > 0)) return;
@@ -743,11 +804,13 @@
         win.removeEventListener("pageshow", play);
         doc.removeEventListener("r2o-theme", onPalette);
         if (observer) observer.disconnect();
+        caps.forEach(function (cap) { if (cap.overlay) cap.overlay.remove(); });
         caps.clear();
         surfaces.length = 0;
         flakes.length = 0;
         puffs.length = 0;
         canvas.remove();
+        capLayer.remove();
       }
     };
   }
