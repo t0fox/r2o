@@ -21,6 +21,7 @@
   <script src="/assets/panel.js" defer></script>
   <script src="/assets/diagnostics.js" defer></script>
   <script src="/assets/panel-motion.js" defer></script>
+  <script src="/assets/panel-snow.js" defer></script>
 </head>
 <body data-monitor>
 <a class="skip" href="#app">К содержимому</a>
@@ -38,6 +39,7 @@
     <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx=".8"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.25"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42m0-14.14-1.42 1.42m-11.3 11.3-1.42 1.42"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.1A8.8 8.8 0 0 1 9.9 3.5a8.8 8.8 0 1 0 10.6 10.6Z"/></symbol>
+    <symbol id="i-evening" viewBox="0 0 24 24"><path d="M5 18h14M3 21h18"/><path d="M7.5 14.5a4.5 4.5 0 0 1 9 0"/><path d="M12 4v2M5.3 8.3l1.4 1.4M18.7 8.3l-1.4 1.4M2 14.5h2m16 0h2"/></symbol>
     <symbol id="i-timer" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M9 2h6m-3 0v4m0 8 3-4m3-2 2-2"/></symbol>
     <symbol id="i-queue" viewBox="0 0 24 24"><path d="M8 5h12M8 12h12M8 19h8M3 5h.5M3 12h.5M3 19h.5"/></symbol>
     <symbol id="i-verified" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
@@ -58,6 +60,37 @@
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m14 7 5 5-5 5"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-snowflake" viewBox="0 0 24 24"><path d="M12 2v20M3.34 7l17.32 10M3.34 17 20.66 7"/><path d="M9.4 3.7 12 6l2.6-2.3M9.4 20.3 12 18l2.6 2.3M4.5 9.4l3.1-.8-.8-3.1M19.5 14.6l-3.1.8.8 3.1M4.5 14.6l3.1.8-.8 3.1M19.5 9.4l-3.1-.8.8-3.1"/></symbol>
+    <symbol id="i-ny-star" viewBox="0 0 24 24"><path d="m12 2.8 2.8 5.9 6.4.8-4.7 4.4 1.2 6.4L12 17.2l-5.7 3.1 1.2-6.4-4.7-4.4 6.4-.8L12 2.8Z"/></symbol>
+    <!-- Новогодние пиксельные искры знака r2o: та же сетка, что и у разлетающейся иконки. -->
+    <g id="ny-spark-a">
+      <rect x="31.7" y="-2.2" width="3" height="3" fill="var(--ny-gold)"/>
+      <rect x="28.7" y="0.8" width="3" height="3" fill="var(--ny-gold)"/>
+      <rect x="31.7" y="0.8" width="3" height="3" fill="#ffffff"/>
+      <rect x="34.7" y="0.8" width="3" height="3" fill="var(--ny-gold)"/>
+      <rect x="31.7" y="3.8" width="3" height="3" fill="var(--ny-gold)"/>
+    </g>
+    <g id="ny-spark-b">
+      <rect x="25.8" y="3.4" width="1.8" height="1.8" fill="var(--ny-ice)"/>
+      <rect x="38.8" y="6.8" width="2" height="2" fill="var(--ny-berry)"/>
+      <rect x="38.4" y="-4" width="1.8" height="1.8" fill="var(--ny-ice)"/>
+      <rect x="5.4" y="1.2" width="2" height="2" fill="var(--ny-ice)"/>
+      <rect x="3.4" y="-1" width="1.5" height="1.5" fill="var(--ny-gold)"/>
+      <rect x="8.6" y="-2.4" width="1.4" height="1.4" fill="var(--ny-berry)"/>
+    </g>
+    <!-- Снежная шапка на петлях, сосульки и гирлянда из лампочек: знак r2o в праздники. -->
+    <g id="ny-logo-snow">
+      <path d="M3.6 14.8 C4.4 8.8 11.6 7.4 15.8 12.4 C13.6 15.8 7.4 16.4 3.6 14.8 Z" fill="var(--ny-cap-hi)"/>
+      <path d="M24.2 12.4 C28.4 7.4 35.6 8.8 36.4 14.8 C32.6 16.4 26.4 15.8 24.2 12.4 Z" fill="var(--ny-cap-hi)"/>
+      <path d="M4.8 14.9 C8 16 12.6 15.6 15 13.4 M25 13.4 C27.4 15.6 32 16 35.2 14.9" fill="none" stroke="var(--ny-cap-low)" stroke-width=".8" stroke-linecap="round" opacity=".9"/>
+      <path d="M5.2 15.4 L5.9 19.4 L6.7 15.5 Z M9.4 15.9 L9.9 18.4 L10.6 15.8 Z M29.4 15.8 L30.1 18.4 L30.6 15.9 Z M33.3 15.5 L34.1 19.4 L34.8 15.4 Z" fill="var(--ny-cap-mid)"/>
+      <rect x="8" y="8.4" width="1.5" height="1.5" fill="var(--ny-cap-hi)"/>
+      <rect x="30.6" y="8.6" width="1.5" height="1.5" fill="var(--ny-cap-hi)"/>
+    </g>
+    <!-- Гирлянда знака разбита на три группы, чтобы при наведении лампочки бежали по очереди. -->
+    <g id="ny-lights-a" fill="var(--ny-gold)"><circle cx="10" cy="12.2" r="3.1" opacity=".26"/><circle cx="10" cy="12.2" r="1.6"/><circle cx="2.5" cy="20.2" r="3.1" opacity=".26"/><circle cx="2.5" cy="20.2" r="1.6"/><circle cx="30" cy="12.2" r="3.1" opacity=".26"/><circle cx="30" cy="12.2" r="1.6"/><circle cx="37.5" cy="20.2" r="3.1" opacity=".26"/><circle cx="37.5" cy="20.2" r="1.6"/></g>
+    <g id="ny-lights-b" fill="var(--ny-berry)"><circle cx="5.4" cy="15.8" r="3.1" opacity=".26"/><circle cx="5.4" cy="15.8" r="1.6"/><circle cx="34.6" cy="15.8" r="3.1" opacity=".26"/><circle cx="34.6" cy="15.8" r="1.6"/><circle cx="7" cy="25.6" r="3.1" opacity=".26"/><circle cx="7" cy="25.6" r="1.6"/><circle cx="33" cy="25.6" r="3.1" opacity=".26"/><circle cx="33" cy="25.6" r="1.6"/></g>
+    <g id="ny-lights-c" fill="var(--ny-ice)"><circle cx="15" cy="14.6" r="3.1" opacity=".26"/><circle cx="15" cy="14.6" r="1.6"/><circle cx="25" cy="14.6" r="3.1" opacity=".26"/><circle cx="25" cy="14.6" r="1.6"/><circle cx="13.2" cy="25.6" r="2.8" opacity=".24"/><circle cx="13.2" cy="25.6" r="1.5"/><circle cx="26.8" cy="25.6" r="2.8" opacity=".24"/><circle cx="26.8" cy="25.6" r="1.5"/></g>
     <symbol id="i-memory" viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="11" rx="2"/><path d="M8 10v3m4-3v3m4-3v3M7 17v3m5-3v3m5-3v3"/></symbol>
     <symbol id="i-datapath" viewBox="0 0 24 24"><path d="M4 8h15m-4-4 4 4-4 4m5 4H5m4-4-4 4 4 4"/></symbol>
     <symbol id="i-controller" viewBox="0 0 24 24"><path d="M5 6h14M5 12h14M5 18h14"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></symbol>
@@ -74,7 +107,7 @@
 <div class="shell">
   <aside class="rail">
     <button class="brand" type="button" aria-label="R2O · Благодарности" aria-haspopup="dialog">
-      <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true"><g class="brand-pixels"/><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/></svg>
+      <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true"><g class="brand-pixels"/><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/><use class="ny-logo-snow" href="#ny-logo-snow"/><use class="ny-logo-lights ny-lights-a" href="#ny-lights-a"/><use class="ny-logo-lights ny-lights-b" href="#ny-lights-b"/><use class="ny-logo-lights ny-lights-c" href="#ny-lights-c"/><use class="ny-spark ny-spark-a" href="#ny-spark-a"/><use class="ny-spark ny-spark-b" href="#ny-spark-b"/></svg>
       <span class="brand-text"><strong>r2o</strong></span>
     </button>
 
@@ -144,9 +177,19 @@
 
   <div class="workspace">
     <header class="mast" id="mast">
+      <div class="holiday-garland" aria-hidden="true">
+        <svg class="garland-rope" viewBox="0 0 1000 38" preserveAspectRatio="none" focusable="false">
+          <path class="garland-pine-deep" d="M0 5.4 Q250 34.4 500 6.4 Q750 34.4 1000 5.4"/>
+          <path class="garland-pine" d="M0 3 Q250 32 500 4 Q750 32 1000 3"/>
+          <path class="garland-needles" d="M0 3 Q250 32 500 4 Q750 32 1000 3"/>
+          <path class="garland-thread" d="M0 3 Q250 32 500 4 Q750 32 1000 3"/>
+          <path class="garland-tack" d="M0 3h0M500 4h0M1000 3h0"/>
+        </svg>
+        <span class="garland-bulbs"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      </div>
       <div class="mast-id">
         <button class="mast-brand" type="button" aria-label="R2O · Благодарности" aria-haspopup="dialog">
-          <svg class="mast-mark" viewBox="0 0 40 40" aria-hidden="true"><g class="brand-pixels"/><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/></svg>
+          <svg class="mast-mark" viewBox="0 0 40 40" aria-hidden="true"><g class="brand-pixels"/><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/><use class="ny-logo-snow" href="#ny-logo-snow"/><use class="ny-logo-lights ny-lights-a" href="#ny-lights-a"/><use class="ny-logo-lights ny-lights-b" href="#ny-lights-b"/><use class="ny-logo-lights ny-lights-c" href="#ny-lights-c"/><use class="ny-spark ny-spark-a" href="#ny-spark-a"/><use class="ny-spark ny-spark-b" href="#ny-spark-b"/></svg>
           <span>r2o</span>
         </button>
         <div class="mast-context">
@@ -160,9 +203,14 @@
         <span class="mast-state-text">Получаем состояние…</span>
       </div>
       <div class="mast-actions" id="engine-actions" role="group" aria-label="Управление движком"></div>
-      <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Светлая тема" aria-pressed="false" title="Включить светлую тему">
-        <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon"/></svg><svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sun"/></svg>
-      </button>
+      <div class="mast-toggles" id="mast-toggles">
+        <button class="snow-toggle" id="snow-toggle" type="button" aria-label="Выключить снег" aria-pressed="true" title="Выключить снег">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-snowflake"/></svg>
+        </button>
+        <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Светлая тема" aria-pressed="false" title="Включить светлую тему">
+          <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon"/></svg><svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sun"/></svg>
+        </button>
+      </div>
     </header>
 
     <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
@@ -177,7 +225,7 @@
               <canvas width="1" height="1"></canvas>
             </div>
             <div class="discovery-copy">
-              <span class="eyebrow"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"/></svg>Discovery</span>
+              <span class="holiday-pill"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-snowflake"/></svg><span id="holiday-greeting">С наступающим!</span></span>
               <h2 class="statement" id="now-title">Получаем состояние…</h2>
               <p class="lede" id="now-lede"></p>
             </div>
@@ -317,24 +365,29 @@
               </details>
             </div>
           </details>
-          <section class="meta-protection" id="meta-protection" aria-labelledby="meta-protection-title">
-            <button type="button" class="meta-switch" id="meta-protection-switch" role="switch"
-              aria-labelledby="meta-protection-title" aria-controls="meta-protection-families meta-protection-infrastructure" aria-checked="false" disabled>
-              <span class="meta-switch-track" aria-hidden="true"><span class="meta-switch-thumb"></span></span>
-            </button>
-            <details id="meta-protection-panel" open>
-              <summary class="meta-protection-head">
-                <div class="meta-identity">
-                  <span class="meta-icon" aria-hidden="true"><span class="meta-mark meta-mark-quest"></span></span>
-                  <div>
-                    <h2 id="meta-protection-title" translate="no">Meta Protection</h2>
-                    <p class="meta-state"><span class="lamp" id="meta-protection-lamp" aria-hidden="true"></span>
-                      <span id="meta-protection-state" role="status">Ожидаем данные…</span>
-                    </p>
-                  </div>
-                </div>
-                <svg class="meta-chevron" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg>
-              </summary>
+          <details class="meta-protection panel-disclosure" id="meta-protection" aria-labelledby="meta-protection-title">
+            <summary class="meta-protection-head">
+              <span class="meta-identity">
+                <span class="meta-icon" aria-hidden="true"><span class="meta-mark meta-mark-quest"></span></span>
+                <span class="meta-heading">
+                  <span class="meta-title" id="meta-protection-title" translate="no">Meta Protection</span>
+                  <span class="meta-state"><span class="lamp" id="meta-protection-lamp" aria-hidden="true"></span>
+                    <span id="meta-protection-state" role="status">Ожидаем данные…</span>
+                  </span>
+                </span>
+              </span>
+            </summary>
+            <div class="meta-protection-body">
+              <div class="meta-protection-master">
+                <span class="meta-master-copy">
+                  <strong>Общая защита</strong>
+                  <span>Один переключатель для всех продуктов Meta и CDN</span>
+                </span>
+                <button type="button" class="meta-switch" id="meta-protection-switch" role="switch"
+                  aria-labelledby="meta-protection-title" aria-controls="meta-protection-families meta-protection-infrastructure" aria-checked="false" disabled>
+                  <span class="meta-switch-track" aria-hidden="true"><span class="meta-switch-thumb"></span></span>
+                </button>
+              </div>
               <div id="meta-protection-families" class="meta-families" hidden></div>
               <div id="meta-protection-infrastructure" class="meta-infrastructure" hidden>
                 <div id="meta-protection-cdn"></div>
@@ -359,8 +412,8 @@
                   </details>
                 </div>
               </div>
-            </details>
-          </section>
+            </div>
+          </details>
         </div>
       </section>
 
@@ -563,13 +616,30 @@
             <aside class="release-side" aria-label="Параметры обновлений">
               <section class="card auto-card">
                 <label class="upd-switch" for="update-auto">
-                  <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon"/></svg>
+                  <span class="auto-period" id="update-auto-period" data-period="night" aria-hidden="true">
+                    <svg class="meter-icon auto-period-day" viewBox="0 0 24 24"><use href="#i-sun"/></svg>
+                    <svg class="meter-icon auto-period-evening" viewBox="0 0 24 24"><use href="#i-evening"/></svg>
+                    <svg class="meter-icon auto-period-night" viewBox="0 0 24 24"><use href="#i-moon"/></svg>
+                  </span>
                   <span>Автообновление</span>
                   <input type="checkbox" role="switch" id="update-auto" disabled><span class="upd-knob" aria-hidden="true"></span>
                 </label>
                 <div class="update-night">
-                  <p id="update-schedule">03:00–05:00</p>
-                  <div class="night-scale" aria-hidden="true"><i></i><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+                  <div class="night-head">
+                    <p id="update-schedule">03:00–05:00</p>
+                    <span class="night-duration" id="update-window-duration">ночь · 2 ч</span>
+                  </div>
+                  <div class="night-range" id="update-window" role="group" aria-label="Окно автообновления">
+                    <span class="night-rail" aria-hidden="true"></span>
+                    <span class="night-fill" aria-hidden="true"></span>
+                    <input class="night-thumb night-thumb-start" id="update-window-start" type="range" min="0" max="1435" step="5" value="180" aria-label="Начало окна автообновления" aria-valuetext="03:00" disabled>
+                    <input class="night-thumb night-thumb-end" id="update-window-end" type="range" min="0" max="1435" step="5" value="300" aria-label="Конец окна автообновления" aria-valuetext="05:00" disabled>
+                  </div>
+                  <div class="night-scale" aria-hidden="true"><span>00</span><span>03</span><span>06</span><span>09</span><span>12</span><span>15</span><span>18</span><span>21</span><span>24</span></div>
+                  <div class="night-fields">
+                    <label class="night-field"><span>Начало</span><input id="update-window-start-time" type="time" step="60" value="03:00" disabled></label>
+                    <label class="night-field"><span>Конец</span><input id="update-window-end-time" type="time" step="60" value="05:00" disabled></label>
+                  </div>
                   <p class="auto-note" id="night-note">По времени роутера</p>
                 </div>
               </section>
@@ -996,6 +1066,47 @@
   <div class="ask-actions">
     <button type="button" class="btn" data-ask="no">Отмена</button>
     <button type="button" class="btn" data-variant="confirm" data-ask="yes"></button>
+  </div>
+</dialog>
+
+<dialog class="ny-hello" id="ny-hello" aria-labelledby="ny-hello-title" aria-describedby="ny-hello-text" data-kind="before">
+  <div class="ny-hello-inner">
+    <div class="holiday-garland" aria-hidden="true">
+      <svg class="garland-rope" viewBox="0 0 1000 38" preserveAspectRatio="none" focusable="false">
+        <path class="garland-pine-deep" d="M0 5.4 Q250 34.4 500 6.4 Q750 34.4 1000 5.4"/>
+        <path class="garland-pine" d="M0 3 Q250 32 500 4 Q750 32 1000 3"/>
+        <path class="garland-needles" d="M0 3 Q250 32 500 4 Q750 32 1000 3"/>
+        <path class="garland-thread" d="M0 3 Q250 32 500 4 Q750 32 1000 3"/>
+        <path class="garland-tack" d="M0 3h0M500 4h0M1000 3h0"/>
+      </svg>
+      <span class="garland-bulbs"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+    </div>
+    <div class="ny-hello-snow" aria-hidden="true">
+      <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+      <svg class="ny-hello-bigflake ny-hello-bigflake-a" viewBox="0 0 24 24"><use href="#i-snowflake"/></svg>
+      <svg class="ny-hello-bigflake ny-hello-bigflake-b" viewBox="0 0 24 24"><use href="#i-snowflake"/></svg>
+    </div>
+    <button class="ny-hello-sound" id="ny-hello-sound" type="button" aria-label="Включить музыку" aria-pressed="false" title="Включить музыку">
+      <span class="ny-hello-eq" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>Включить музыку</span>
+    </button>
+    <button class="ny-hello-close" id="ny-hello-close" type="button" aria-label="Закрыть поздравление" title="Закрыть">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg>
+    </button>
+    <div class="ny-hello-content">
+      <span class="ny-hello-mark" aria-hidden="true">
+        <svg class="ny-hello-logo" viewBox="0 0 40 40"><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/><use class="ny-logo-snow" href="#ny-logo-snow"/><use class="ny-logo-lights ny-lights-a" href="#ny-lights-a"/><use class="ny-logo-lights ny-lights-b" href="#ny-lights-b"/><use class="ny-logo-lights ny-lights-c" href="#ny-lights-c"/><use class="ny-spark ny-spark-a" href="#ny-spark-a"/><use class="ny-spark ny-spark-b" href="#ny-spark-b"/></svg>
+        <span class="ny-hello-burst"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      </span>
+      <p class="ny-hello-kicker">Руководство R2O поздравляет</p>
+      <h2 class="ny-hello-title" id="ny-hello-title">С наступающим Новым годом!</h2>
+      <p class="ny-hello-text" id="ny-hello-text"></p>
+      <p class="ny-hello-sign">С теплом, команда R2O</p>
+      <button class="ny-hello-ok" id="ny-hello-ok" type="button" autofocus>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-ny-star"/></svg>
+        <span>Спасибо!</span>
+      </button>
+    </div>
   </div>
 </dialog>
 </body>

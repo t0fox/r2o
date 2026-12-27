@@ -78,6 +78,37 @@
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
   function list(v) { return Array.isArray(v) ? v : []; }
   function str(v) { return v === undefined || v === null ? "" : String(v); }
+  /* Окно автообновления: минуты от полуночи, шаг ползунка 5 минут, точное время — в полях. */
+  var NIGHT_MIN_SPAN = 30, NIGHT_STEP = 5, NIGHT_SLIDER_MAX = 1435, NIGHT_LAST = 1439;
+  var NIGHT_PERIOD = { day: "день", evening: "вечер", night: "ночь" };
+  function clockText(minutes) {
+    minutes = Math.max(0, Math.min(NIGHT_LAST, Math.round(minutes)));
+    var h = Math.floor(minutes / 60), m = minutes % 60;
+    return (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m;
+  }
+  function clockMinutes(value) {
+    var match = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(str(value).trim());
+    if (!match) return null;
+    var h = Number(match[1]), m = Number(match[2]);
+    if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+    return h * 60 + m;
+  }
+  function spanText(minutes) {
+    var h = Math.floor(minutes / 60), m = minutes % 60;
+    if (h && m) return h + " ч " + m + " мин";
+    if (h) return h + " ч";
+    return m + " мин";
+  }
+  function nightPeriod(start) {
+    if (start < 6 * 60 || start >= 22 * 60) return "night";
+    return start < 18 * 60 ? "day" : "evening";
+  }
+  function nightServerWindow(status) {
+    var start = num(status && status.auto_start), end = num(status && status.auto_end);
+    if (start === null || end === null || Math.floor(start) !== start || Math.floor(end) !== end ||
+        start < 0 || end > NIGHT_LAST || end - start < NIGHT_MIN_SPAN) return { start: 180, end: 300 };
+    return { start: start, end: end };
+  }
   function bodyAttribute(doc, name) {
     var body = doc && doc.body;
     return body && typeof body.getAttribute === "function" ? body.getAttribute(name) : null;
@@ -719,7 +750,8 @@
   App.prototype.initLayout = function () {
     var self = this, win = this.win, mobile = win.matchMedia("(max-width: 760px)");
     var memory = this.$("overview-memory"), cpu = this.$("overview-cpu"), theme = this.$("theme-toggle");
-    var meta = this.$("meta-protection-panel");
+    /* Переключатель снега живёт в одной обойме с темой и переезжает вместе с ней. */
+    var toggles = this.$("mast-toggles") || theme;
     var more = this.$("nav-more"), tools = this.$("nav-tools"), restore = this.$("nav-restore");
     var prefs = {};
     function saved(key, fallback) {
@@ -740,29 +772,24 @@
       var compact = !self.monitorOnly && mobile.matches && !!tools.showPopover;
       more.hidden = !compact;
       tools.toggleAttribute("popover", compact);
-      self.$(compact ? "nav-options" : "mast").appendChild(theme);
+      self.$(compact ? "nav-options" : "mast").appendChild(toggles);
       var search = self.$("command-open");
       if (compact) tools.insertBefore(search, self.$("nav-options"));
       else self.$("rail-version").before(search);
       fold(compact && saved("menuFolded", false));
-      cards.forEach(function (item) {
-        item.card.open = saved(prefKey(item), defaultOpen(item));
-      });
+      memory.open = mobile.matches ? saved("memoryMobile", false) : saved("memory", true);
+      cpu.open = saved(mobile.matches ? "cpuMobile" : "cpu", true);
     }
-    var cards = [{ card: memory, key: "memory" }, { card: cpu, key: "cpu" }, { card: meta, key: "meta" }];
-    function prefKey(item) { return item.key + (mobile.matches ? "Mobile" : ""); }
-    function defaultOpen(item) { return item.card !== memory || !mobile.matches; }
     layout();
     mobile.addEventListener("change", layout);
-    cards.forEach(function (item) {
-      var card = item.card;
+    [memory, cpu].forEach(function (card) {
       var summary = card.querySelector("summary"), tween = null, opening;
       function update() {
-        var key = prefKey(item);
-        if (card.open !== saved(key, defaultOpen(item))) save(key, card.open);
+        var key = (card === memory ? "memory" : "cpu") + (mobile.matches ? "Mobile" : "");
+        if (card.open !== saved(key, card === cpu || !mobile.matches)) save(key, card.open);
         if (!self.m) return;
         if (card === memory) self.renderOverviewMemory(self.m);
-        else if (card === cpu && card.open) self.renderCpuHistory(self.currentCpu);
+        else if (card.open) self.renderCpuHistory(self.currentCpu);
       }
       card.addEventListener("toggle", update);
       summary.addEventListener("click", function (event) {
@@ -1356,6 +1383,140 @@
     this.$("update-auto").addEventListener("change", function () {
       return self.updateCommand(self.$("update-auto").checked ? "auto-on" : "auto-off");
     });
+    var range = this.$("update-window"), startRange = this.$("update-window-start"), endRange = this.$("update-window-end");
+    var startTime = this.$("update-window-start-time"), endTime = this.$("update-window-end-time");
+    if (range && startRange && endRange && startTime && endTime) {
+      var activate = function (input) {
+        startRange.classList.toggle("is-top", input === startRange);
+        endRange.classList.toggle("is-top", input === endRange);
+      };
+      startRange.addEventListener("pointerdown", function () { activate(startRange); });
+      endRange.addEventListener("pointerdown", function () { activate(endRange); });
+      startRange.addEventListener("focus", function () { activate(startRange); });
+      endRange.addEventListener("focus", function () { activate(endRange); });
+      startRange.addEventListener("input", function () { self.nightSlide("start", Number(startRange.value)); });
+      endRange.addEventListener("input", function () { self.nightSlide("end", Number(endRange.value)); });
+      startRange.addEventListener("change", function () { self.commitUpdateWindow(); });
+      endRange.addEventListener("change", function () { self.commitUpdateWindow(); });
+      startTime.addEventListener("change", function () { self.nightTime("start", startTime.value); });
+      endTime.addEventListener("change", function () { self.nightTime("end", endTime.value); });
+      range.addEventListener("pointerdown", function (event) {
+        if (event.target === startRange || event.target === endRange) return;
+        self.nightTrackPointer(event);
+      });
+    }
+  };
+
+  App.prototype.nightValues = function () {
+    var server = nightServerWindow(this.updateStatus || {});
+    var draft = this.updateWindowDraft;
+    return draft ? { start: draft.start, end: draft.end } : server;
+  };
+
+  App.prototype.paintUpdateWindow = function (start, end, disabled) {
+    var range = this.$("update-window");
+    if (!range) return;
+    var startRange = this.$("update-window-start"), endRange = this.$("update-window-end");
+    var startTime = this.$("update-window-start-time"), endTime = this.$("update-window-end-time");
+    var schedule = this.$("update-schedule"), duration = this.$("update-window-duration");
+    var period = this.$("update-auto-period");
+    range.style.setProperty("--ws", (start / 1440).toFixed(5));
+    range.style.setProperty("--ww", ((end - start) / 1440).toFixed(5));
+    var stepValue = function (minutes) {
+      return Math.max(0, Math.min(NIGHT_SLIDER_MAX, Math.round(minutes / NIGHT_STEP) * NIGHT_STEP));
+    };
+    if (startRange) {
+      startRange.value = String(stepValue(start));
+      startRange.disabled = disabled;
+      startRange.setAttribute("aria-valuetext", clockText(start));
+    }
+    if (endRange) {
+      endRange.value = String(stepValue(end));
+      endRange.disabled = disabled;
+      endRange.setAttribute("aria-valuetext", clockText(end));
+    }
+    if (startTime) { startTime.value = clockText(start); startTime.disabled = disabled; }
+    if (endTime) { endTime.value = clockText(end); endTime.disabled = disabled; }
+    if (duration) {
+      var kind = nightPeriod(start);
+      duration.textContent = NIGHT_PERIOD[kind] + " · " + spanText(end - start);
+    }
+    if (period) period.dataset.period = nightPeriod(start);
+    if (schedule && !(this.updateStatus && this.updateStatus.absent)) schedule.textContent = clockText(start) + "–" + clockText(end);
+  };
+
+  App.prototype.nightSlide = function (which, raw) {
+    if (this.updatePending) return;
+    var current = this.nightValues(), start = current.start, end = current.end;
+    if (which === "start") {
+      start = Math.max(0, Math.min(raw, Math.floor((end - NIGHT_MIN_SPAN) / NIGHT_STEP) * NIGHT_STEP));
+    } else {
+      end = Math.min(NIGHT_SLIDER_MAX, Math.max(raw, Math.ceil((start + NIGHT_MIN_SPAN) / NIGHT_STEP) * NIGHT_STEP));
+    }
+    if (start === current.start && end === current.end) { this.paintUpdateWindow(start, end, false); return; }
+    this.updateWindowDraft = { start: start, end: end };
+    this.paintUpdateWindow(start, end, false);
+    var self = this;
+    if (this.updateWindowTimer) this.win.clearTimeout(this.updateWindowTimer);
+    this.updateWindowTimer = this.win.setTimeout(function () {
+      self.updateWindowTimer = 0;
+      self.commitUpdateWindow();
+    }, 450);
+  };
+
+  App.prototype.nightTime = function (which, value) {
+    if (this.updatePending) return;
+    var current = this.nightValues(), start = current.start, end = current.end;
+    var minutes = clockMinutes(value);
+    if (minutes === null) {
+      this.paintUpdateWindow(start, end, false);
+      this.updateMessage("Введите время в формате ЧЧ:ММ");
+      return;
+    }
+    /* Если новое время не помещается рядом со второй границей, вторая граница
+       сдвигается, сохраняя прежнюю длительность окна (но не меньше 30 минут). */
+    var keepSpan = Math.max(NIGHT_MIN_SPAN, current.end - current.start);
+    if (which === "start") {
+      start = minutes;
+      if (end - start < NIGHT_MIN_SPAN) end = Math.min(NIGHT_LAST, start + keepSpan);
+    } else {
+      end = minutes;
+      if (end - start < NIGHT_MIN_SPAN) start = Math.max(0, end - keepSpan);
+    }
+    if (start >= end || end - start < NIGHT_MIN_SPAN) {
+      this.paintUpdateWindow(current.start, current.end, false);
+      this.updateMessage("Окно должно быть не короче 30 минут и не переходить через полночь");
+      return;
+    }
+    this.updateMessage("");
+    if (start === current.start && end === current.end) { this.paintUpdateWindow(start, end, false); return; }
+    this.updateWindowDraft = { start: start, end: end };
+    this.paintUpdateWindow(start, end, false);
+    this.commitUpdateWindow();
+  };
+
+  App.prototype.nightTrackPointer = function (event) {
+    if (this.updatePending) return;
+    var range = this.$("update-window");
+    if (!range || event.button > 0 || this.$("update-window-start").disabled) return;
+    var rect = range.getBoundingClientRect();
+    var span = Math.max(1, rect.width - 22);
+    var ratio = Math.max(0, Math.min(1, (event.clientX - rect.left - 11) / span));
+    var minute = Math.max(0, Math.min(NIGHT_SLIDER_MAX, Math.round(ratio * NIGHT_SLIDER_MAX / NIGHT_STEP) * NIGHT_STEP));
+    var current = this.nightValues();
+    var which = Math.abs(minute - current.start) <= Math.abs(minute - current.end) ? "start" : "end";
+    this.nightSlide(which, minute);
+    this.commitUpdateWindow();
+  };
+
+  App.prototype.commitUpdateWindow = function () {
+    if (this.updateWindowTimer) { this.win.clearTimeout(this.updateWindowTimer); this.updateWindowTimer = 0; }
+    if (this.updatePending) return Promise.resolve();
+    var draft = this.updateWindowDraft;
+    if (!draft) return Promise.resolve();
+    var server = nightServerWindow(this.updateStatus || {});
+    if (draft.start === server.start && draft.end === server.end) { this.updateWindowDraft = null; return Promise.resolve(); }
+    return this.updateCommand("window", "window/" + draft.start + "/" + draft.end);
   };
 
   App.prototype.updateRequest = function (path, post) {
@@ -1379,7 +1540,8 @@
   var UPDATE_ACTIONS = {
     check: "Проверяем обновления…",
     install: "Идёт установка обновления",
-    "auto-on": "Включаем автообновление…", "auto-off": "Выключаем автообновление…"
+    "auto-on": "Включаем автообновление…", "auto-off": "Выключаем автообновление…",
+    window: "Сохраняем расписание…"
   };
 
   App.prototype.updateCommand = function (action, route) {
@@ -1390,13 +1552,20 @@
     this.renderUpdates(this.updateStatus);
     return this.updateRequest("/api/control/update-" + (route || action), true).then(function (reply) {
       if (!reply.ok) {
+        if (action === "window") self.updateWindowDraft = null;
         self.updatePending = null;
         self.updateMessage(reply.code === 409 ? "Служба выполняет другую команду. Повторите через минуту." :
           reply.code === 403 ? "Управление разрешено только с этой панели." : "Команда не выполнена.");
+      } else if (action === "window") {
+        self.updateMessage("Расписание сохранено");
       }
     }).catch(function () {
       /* Ответ на установку теряется законно: панель перезапускается. */
-      if (action !== "install") { self.updatePending = null; self.updateMessage("Нет связи с панелью. Повторите позже."); }
+      if (action !== "install") {
+        if (action === "window") self.updateWindowDraft = null;
+        self.updatePending = null;
+        self.updateMessage("Нет связи с панелью. Повторите позже.");
+      }
     }).finally(function () {
       self.renderUpdates(self.updateStatus);
       return self.pollUpdates();
@@ -1578,10 +1747,16 @@
     var auto = this.$("update-auto");
     if (!(pending && /^auto-/.test(pending.action))) auto.checked = !absent && s.auto !== false;
     auto.disabled = absent || !!action || !!pending;
-    write("update-schedule", absent ? "Недоступно" : "03:00–05:00");
+    var serverWindow = nightServerWindow(s);
+    if (this.updateWindowDraft && this.updateWindowDraft.start === serverWindow.start && this.updateWindowDraft.end === serverWindow.end) {
+      this.updateWindowDraft = null;
+    }
+    var shownWindow = !absent && this.updateWindowDraft ? this.updateWindowDraft : serverWindow;
+    this.paintUpdateWindow(shownWindow.start, shownWindow.end, absent || !!action || !!pending);
+    if (absent) write("update-schedule", "Недоступно");
     write("night-note", absent ? "Автообновление не подключено." : s.auto === false ?
       "Ночью выполняется только проверка. Установку можно запустить вручную." :
-      "По времени роутера. Новые версии устанавливаются в этом окне.");
+      "По времени роутера. Потяните ползунки или введите время точно.");
     var result = !absent && num(s.last_utc) > 0 && str(s.last_message) ?
       "Последний результат: " + str(s.last_message) + " · " + localTime(num(s.last_utc) * 1000) : "";
     write("update-result", result).hidden = !result;
@@ -3516,6 +3691,16 @@
               }
               target.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
             });
+          }
+          if (jump) {
+            // Стрелка перехода — отдельный значок в круге, а не псевдоэлемент карточки:
+            // подсветка движения тоже рисуется в ::after и раньше ломала стрелку при наведении.
+            var go = el(doc, "span", "metric-go");
+            go.setAttribute("aria-hidden", "true");
+            var arrow = svgEl(doc, "svg", { viewBox: "0 0 24 24" });
+            arrow.appendChild(svgEl(doc, "use", { href: "#i-arrow" }));
+            go.appendChild(arrow);
+            card.appendChild(go);
           }
           if (!monitor && item[1]) card.href = "#" + item[1];
           if (index === 3) card.title = "Подтверждённые привязки за время работы контроллера";

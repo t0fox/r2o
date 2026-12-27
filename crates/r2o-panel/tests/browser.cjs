@@ -678,6 +678,13 @@ esac
 
   await call("Page.enable");
   await call("Runtime.enable");
+  await call("Page.addScriptToEvaluateOnNewDocument", {
+    source: `try {
+      const now = new Date();
+      localStorage.setItem("r2o.ui.greeting", now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0"));
+      localStorage.setItem("r2o.ui.greetingSound", "off");
+    } catch {}`,
+  });
   async function checkNavigation(width, warpInstalled) {
     const result = await evaluate(`(() => {
       const mobile = matchMedia("(max-width: 760px)").matches;
@@ -691,7 +698,9 @@ esac
             && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && el.scrollWidth <= r.width + .5;
         }),
         aligned: !mobile || (new Set(links.map(el => el.offsetTop)).size === 1
-          && document.querySelector(".rail").offsetHeight <= 64 && document.querySelector(".mast").offsetHeight <= 76)
+          && document.querySelector(".rail").offsetHeight <= 64
+          && document.querySelector(".mast").offsetHeight
+            <= (document.documentElement.hasAttribute("data-holiday") ? 92 : 76))
       };
     })()`);
     const destinations = ["now", "boxes", "telegram"];
@@ -1303,38 +1312,48 @@ esac
     fs.writeFileSync(path.join(captureDir, "dns-overview-desktop.png"), Buffer.from(screenshot.data, "base64"));
   }
   const masterSwitch = "document.getElementById('meta-protection-switch')";
+  const metaPanel = "document.getElementById('meta-protection')";
+  const metaToggle = `${metaPanel}.querySelector(':scope > summary').click()`;
+  const masterSwitchReady = masterSwitch + ".getAttribute('aria-disabled') === 'false'";
   const metaDetailsHidden = `(() => {
     const blocks = ["meta-protection-families", "meta-protection-infrastructure"];
     return blocks.every(id => getComputedStyle(document.getElementById(id)).display === "none");
   })()`;
-  assert.equal(await evaluate(masterSwitch + ".getAttribute('aria-checked')"), "false");
+  const metaVisible = `${metaPanel}.open && !${metaPanel}.hasAttribute("data-open-motion")
+    && !${metaPanel}.hasAttribute("data-folding")
+    && ${masterSwitch}.checkVisibility()`;
+  const metaExpanded = `(${metaVisible})`;
+  const metaOpen = `(${metaVisible}
+    && document.getElementById('meta-protection-families').checkVisibility()
+    && document.getElementById('meta-protection-infrastructure').checkVisibility())`;
+  const metaFolded = `(!${metaPanel}.open && !${metaPanel}.hasAttribute("data-open-motion")
+    && !${metaPanel}.hasAttribute("data-folding")
+    && !document.getElementById('meta-protection-families').checkVisibility()
+    && !document.getElementById('meta-protection-infrastructure').checkVisibility()
+    && !${masterSwitch}.checkVisibility()
+    && document.getElementById('meta-protection-state').checkVisibility())`;
+  assert.equal(await evaluate(`${metaPanel}.tagName + ':' + ${metaPanel}.open`), "DETAILS:false", "Meta Protection свёрнута по умолчанию");
   assert.equal(await evaluate(metaDetailsHidden), true, "при первом запуске сервисы, CDN и источники скрыты");
+  assert.equal(await evaluate(masterSwitch + ".getAttribute('aria-checked')"), "false");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaExpanded), "раскрытие Meta Protection показывает общий переключатель");
+  await waitFor(() => evaluate(masterSwitchReady), "завершение первичной загрузки Meta Protection");
   await evaluate(masterSwitch + ".click()");
   await waitFor(() => evaluate(masterSwitch + ".getAttribute('aria-checked') === 'true'"), "Meta Protection включается общим переключателем");
   assert.equal(await evaluate(metaDetailsHidden), false, "после включения доступны все сервисы");
-  const metaPanel = "document.getElementById('meta-protection-panel')";
-  const toggleMeta = metaPanel + ".querySelector('summary').click()";
-  const metaFolded = (key) => evaluate(`!${metaPanel}.open && !${metaPanel}.hasAttribute("data-folding")
-    && localStorage.getItem('r2o.ui.' + '${key}') === '0'
-    && !document.getElementById('meta-protection-families').checkVisibility()
-    && !document.getElementById('meta-protection-infrastructure').checkVisibility()
-    && ${masterSwitch}.checkVisibility() && ${masterSwitch}.getAttribute('aria-checked') === 'true'
-    && document.getElementById('meta-protection-state').checkVisibility()`);
-  await evaluate(toggleMeta);
-  await waitFor(() => metaFolded("meta"), "свёрнутая карточка сохраняет статус и переключатель защиты");
+  await waitFor(() => evaluate(masterSwitchReady), "завершение включения Meta Protection");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaFolded), "свёрнутая карточка сохраняет статус и прячет переключатель");
+  assert.match(await evaluate("document.getElementById('meta-protection-state').textContent"), /Защита/);
   await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 900, deviceScaleFactor: 1, mobile: false });
-  await waitFor(() => evaluate(metaPanel + ".open"), "на телефоне собственное состояние карточки Meta");
-  await evaluate(toggleMeta);
-  await waitFor(() => metaFolded("metaMobile"), "сворачивание Meta на телефоне");
-  await evaluate(toggleMeta);
-  await waitFor(() => evaluate(`${metaPanel}.open && localStorage.getItem('r2o.ui.metaMobile') === '1'
-    && !${metaPanel}.hasAttribute("data-folding")`), "повторное открытие Meta на телефоне");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaOpen), "на телефоне Meta Protection раскрывается отдельно");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaFolded), "сворачивание Meta на телефоне");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaOpen), "повторное открытие Meta на телефоне");
   await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-  await waitFor(() => metaFolded("meta"), "восстановлен выбор для широкого экрана");
-  await evaluate(toggleMeta);
-  await waitFor(() => evaluate(`${metaPanel}.open && !${metaPanel}.hasAttribute("data-folding")
-    && document.getElementById('meta-protection-families').checkVisibility()
-    && document.getElementById('meta-protection-infrastructure').checkVisibility()`), "карточка снова показывает сервисы");
+  await waitFor(() => evaluate(metaOpen), "после возврата к широкому экрану карточка остаётся раскрытой");
   const metaSwitch = "[data-family=instagram] [role=switch]";
   const metaLabel = "[data-family=instagram] .meta-family-head";
   assert.equal(await evaluate("document.querySelectorAll('#meta-protection [role=switch]').length"), 8);
@@ -1416,7 +1435,14 @@ esac
   assert.equal(await evaluate("document.querySelector('[data-family=facebook] [role=switch]').getAttribute('aria-checked')"), "true");
   const beforeReload = await evaluate("performance.timeOrigin");
   await call("Page.reload");
-  await waitFor(() => evaluate(`performance.timeOrigin > ${beforeReload} && document.querySelector('${metaSwitch}')?.getAttribute('aria-checked') === 'false'`), "настройка Instagram переживает перезагрузку панели");
+  await waitFor(() => evaluate(`performance.timeOrigin > ${beforeReload} && !!document.querySelector('#app')`), "перезагрузка панели");
+  await waitFor(() => evaluate(`document.querySelector('${metaSwitch}')?.getAttribute('aria-checked') === 'false'`), "настройка Instagram переживает перезагрузку панели");
+  assert.equal(await evaluate(`${metaPanel}.open`), false, "после перезагрузки Meta Protection снова свёрнута");
+  assert.equal(await evaluate(`!${masterSwitch}.checkVisibility() && !document.getElementById('meta-protection-families').checkVisibility()`), true,
+    "свёрнутая после перезагрузки карточка скрывает содержимое");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaOpen), "раскрытие Meta Protection после перезагрузки");
+  await waitFor(() => evaluate(masterSwitchReady), "готовность переключателя после перезагрузки");
   await evaluate(`document.querySelector('${metaSwitch}').scrollIntoView({block:'center'})`);
   const thumb = await evaluate(`(() => {
     const {left, right, top, height} = document.querySelector('${metaSwitch} .meta-switch-track').getBoundingClientRect();
@@ -1429,21 +1455,27 @@ esac
   assert.deepEqual(fs.readFileSync(serviceLog, "utf8").split("\n").filter(line => line.startsWith("meta-protection-product")), [
     "meta-protection-product instagram off", "meta-protection-product instagram on",
   ]);
-  const masterSwitchReady = masterSwitch + ".getAttribute('aria-disabled') === 'false'";
   await waitFor(() => evaluate(masterSwitchReady), "завершение сохранения настройки Instagram");
-  await evaluate(toggleMeta);
-  await waitFor(() => metaFolded("meta"), "свернуть Meta перед переключением защиты");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaFolded), "свернуть Meta перед переключением защиты");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaOpen), "раскрыть Meta для общего переключателя");
   await evaluate(masterSwitch + ".click()");
   await waitFor(() => evaluate(masterSwitch + ".getAttribute('aria-checked') === 'false'"), "общий переключатель останавливает Meta Protection");
   assert.equal(await evaluate(metaDetailsHidden), true, "после выключения сервисы снова скрыты");
   assert.equal(await evaluate("document.querySelector('[data-family=facebook] [role=switch]').getAttribute('aria-checked')"), "true");
   await waitFor(() => evaluate(masterSwitchReady), "завершение остановки Meta Protection");
-  assert.equal(await evaluate(metaPanel + ".open"), false, "выключение защиты не раскрывает карточку");
+  assert.equal(await evaluate(metaPanel + ".open"), true, "выключение защиты не сворачивает раскрытую карточку");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaFolded), "свёрнутая карточка после выключения сохраняет статус");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaExpanded), "общий переключатель снова доступен в раскрытой карточке");
   await evaluate(masterSwitch + ".click()");
-  await waitFor(() => metaFolded("meta"), "общий переключатель восстанавливает защиту в свёрнутой карточке");
-  await evaluate(toggleMeta);
-  await waitFor(() => evaluate(`${metaPanel}.open && !${metaPanel}.hasAttribute("data-folding")`), "повторное открытие Meta после включения");
-  assert.equal(await evaluate(metaDetailsHidden), false);
+  await waitFor(() => evaluate(masterSwitch + ".getAttribute('aria-checked') === 'true'"), "общий переключатель снова включает Meta Protection");
+  await waitFor(() => evaluate(masterSwitchReady), "завершение повторного включения Meta Protection");
+  assert.equal(await evaluate(metaDetailsHidden), false, "после включения сервисы снова доступны");
+  await evaluate(metaToggle);
+  await waitFor(() => evaluate(metaFolded), "повторное сворачивание Meta после включения");
   for (const width of [1440, 390, 320]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
     await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
@@ -1775,7 +1807,8 @@ esac
   assert.equal(await evaluate("document.querySelectorAll('#overview-metrics .metric-card').length"), 6, "сводка обзора показывает шесть ключевых чисел");
   assert.equal(await evaluate("getComputedStyle(document.body).fontFamily.includes('Manrope')"), true, "оформление использует Manrope");
   assert.equal(await evaluate("document.fonts.check('500 16px Manrope')"), true, "локальный шрифт Manrope загружен");
-  assert.equal(await evaluate("document.fonts.check('600 16px Unbounded')"), true, "локальный шрифт Unbounded загружен");
+  await evaluate("document.fonts.load('600 16px Unbounded', 'Обзор R2O').then(() => true)");
+  assert.equal(await evaluate("document.fonts.check('600 16px Unbounded', 'Обзор R2O')"), true, "локальный шрифт Unbounded загружен");
   assert.equal(await evaluate("document.fonts.check('400 16px \\\"IBM Plex Mono\\\"')"), true, "локальный IBM Plex Mono загружен");
   assert.equal(await evaluate("document.querySelectorAll('script:not([src])').length"), 0, "встроенные скрипты макета не исполняются");
   await waitFor(() => evaluate("document.querySelector('#now-title').textContent !== 'Получаем состояние…'"), "состояние из /api/status");
@@ -2482,14 +2515,22 @@ esac
     return { x, y };
   })()`), "видимый логотип панели с работающей анимацией после смены размера экрана");
   const brandTime = await evaluate("panelBrandFlow.currentTime");
+  const holidayTheme = await evaluate("document.documentElement.hasAttribute('data-holiday')");
   await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...brandPoint });
-  await waitFor(() => evaluate("document.querySelector('.brand-mark[data-mark-repel] rect[data-flow-lit]') !== null"),
-    "световой импульс остаётся видимым во время рассыпания логотипа панели");
-  const brandPulse = await evaluate(`Array.from(document.querySelectorAll(".brand-mark .brand-pixels rect"),
-    pixel => Number(pixel.hasAttribute("data-flow-lit"))).join("")`);
-  await waitFor(() => evaluate(`Array.from(document.querySelectorAll(".brand-mark .brand-pixels rect"),
-    pixel => Number(pixel.hasAttribute("data-flow-lit"))).join("") !== "${brandPulse}"`),
-    "импульс продолжает двигаться по частицам под неподвижным курсором");
+  if (holidayTheme) {
+    await waitFor(() => evaluate(`(() => {
+      const mark = document.querySelector(".brand-mark");
+      return !mark.hasAttribute("data-mark-repel") && getComputedStyle(mark).transform !== "none";
+    })()`), "в праздничной теме логотип отвечает на наведение приподнятым знаком");
+  } else {
+    await waitFor(() => evaluate("document.querySelector('.brand-mark[data-mark-repel] rect[data-flow-lit]') !== null"),
+      "световой импульс остаётся видимым во время рассыпания логотипа панели");
+    const brandPulse = await evaluate(`Array.from(document.querySelectorAll(".brand-mark .brand-pixels rect"),
+      pixel => Number(pixel.hasAttribute("data-flow-lit"))).join("")`);
+    await waitFor(() => evaluate(`Array.from(document.querySelectorAll(".brand-mark .brand-pixels rect"),
+      pixel => Number(pixel.hasAttribute("data-flow-lit"))).join("") !== "${brandPulse}"`),
+      "импульс продолжает двигаться по частицам под неподвижным курсором");
+  }
   await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 500, y: 93 });
   await waitFor(() => evaluate("!document.querySelector('.brand-mark[data-mark-repel]')"), "логотип панели собирается обратно");
   assert.equal(await evaluate(`document.querySelector(".brand-mark .brand-flow").getAnimations().includes(panelBrandFlow)

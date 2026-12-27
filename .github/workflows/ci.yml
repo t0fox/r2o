@@ -77,6 +77,8 @@ jobs:
         run: cargo build --locked --package r2o-panel
       - name: Проверить представление Telegram в статистике панели
         run: node crates/r2o-panel/tests/telegram_flow.cjs
+      - name: Проверить сезонное оформление панели
+        run: node crates/r2o-panel/tests/snow.cjs
       - name: Проверить Chrome, раскладку, навигацию и шрифты
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}

@@ -2,7 +2,7 @@ use super::*;
 use std::process::{Child, Command, Stdio};
 
 #[cfg(unix)]
-fn local_window() -> Option<u32> {
+fn local_window(start: u16, end: u16) -> Option<u32> {
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     if now < 0 {
         return None;
@@ -17,18 +17,30 @@ fn local_window() -> Option<u32> {
         time.tm_mon + 1,
         time.tm_mday,
         time.tm_hour,
+        time.tm_min,
+        start,
+        end,
     )
 }
 
 #[cfg(any(unix, test))]
-fn window(year: i32, month: i32, day: i32, hour: i32) -> Option<u32> {
-    (3..5)
-        .contains(&hour)
-        .then(|| (year * 10_000 + month * 100 + day) as u32)
+fn window(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    start: u16,
+    end: u16,
+) -> Option<u32> {
+    let start = i32::from(start);
+    let end = i32::from(end);
+    let now = hour * 60 + minute;
+    (start < end && now >= start && now < end).then(|| (year * 10_000 + month * 100 + day) as u32)
 }
 
 #[cfg(not(unix))]
-fn local_window() -> Option<u32> {
+fn local_window(_start: u16, _end: u16) -> Option<u32> {
     None
 }
 
@@ -62,7 +74,16 @@ pub fn run_update_schedule(
     let mut children: Vec<Child> = Vec::new();
     loop {
         children.retain_mut(|child| child.try_wait().is_ok_and(|status| status.is_none()));
-        if let Some(day) = local_window() {
+        let state = match read_state(root) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("r2o-manager: расписание обновлений: {error}");
+                std::thread::sleep(Duration::from_secs(60));
+                continue;
+            }
+        };
+        let (start, end) = auto_window_bounds(&state);
+        if let Some(day) = local_window(start, end) {
             match claim_day(root, day) {
                 Ok(true) => {
                     if let Ok(path) = crate::active_component_path(root, "r2o-telegram") {
@@ -71,7 +92,6 @@ pub fn run_update_schedule(
                             children.push(child);
                         }
                     }
-                    let state = read_state(root)?;
                     let auto = state["auto"].as_bool().unwrap_or(default_auto);
                     let mut update = Command::new(root.join("r2o-manager"));
                     update
@@ -136,10 +156,26 @@ mod tests {
 
     #[test]
     fn scheduler_uses_nightly_window() {
-        assert_eq!(window(2026, 11, 22, 2), None);
-        assert_eq!(window(2026, 11, 22, 3), Some(20261122));
-        assert_eq!(window(2026, 11, 22, 4), Some(20261122));
-        assert_eq!(window(2026, 11, 22, 5), None);
+        assert_eq!(window(2026, 11, 22, 2, 59, 180, 300), None);
+        assert_eq!(window(2026, 11, 22, 3, 0, 180, 300), Some(20261122));
+        assert_eq!(window(2026, 11, 22, 4, 59, 180, 300), Some(20261122));
+        assert_eq!(window(2026, 11, 22, 5, 0, 180, 300), None);
+    }
+
+    #[test]
+    fn scheduler_honors_the_saved_window_in_minutes() {
+        assert_eq!(window(2026, 11, 22, 1, 29, 90, 150), None);
+        assert_eq!(window(2026, 11, 22, 1, 30, 90, 150), Some(20261122));
+        assert_eq!(window(2026, 11, 22, 2, 29, 90, 150), Some(20261122));
+        assert_eq!(window(2026, 11, 22, 2, 30, 90, 150), None);
+        assert_eq!(window(2026, 11, 22, 23, 0, 60, 60), None);
+        let state = json!({"auto_start": 225, "auto_end": 285});
+        assert_eq!(auto_window_bounds(&state), (225, 285));
+        assert_eq!(auto_window_bounds(&json!({})), DEFAULT_AUTO_WINDOW);
+        assert_eq!(
+            auto_window_bounds(&json!({"auto_start": 300, "auto_end": 180})),
+            DEFAULT_AUTO_WINDOW
+        );
     }
 
     #[test]

@@ -313,6 +313,12 @@
   }
 
   function repelMark(sample) {
+    // В новогоднюю тему знак не рассыпается: снег, гирлянда и искры остаются на месте,
+    // а парадный эффект наведения рисует CSS.
+    if (doc.documentElement.hasAttribute("data-holiday")) {
+      if (markMotion) clearMark();
+      return;
+    }
     var mark = sample.target.closest(markSelector);
     if (markMotion) markMotion.point = null;
     if (!mark) return;

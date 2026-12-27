@@ -45,6 +45,9 @@ const GITHUB_DOWNLOAD_HOSTS: [&str; 4] = [
 ];
 const DOWNLOAD_DNS_TIMEOUT: Duration = Duration::from_millis(600);
 const DOWNLOAD_DNS_PACKET_LIMIT: usize = 4096;
+pub(super) const DEFAULT_AUTO_WINDOW: (u16, u16) = (3 * 60, 5 * 60);
+pub(super) const AUTO_WINDOW_MIN_SPAN: u16 = 30;
+const AUTO_WINDOW_LAST_MINUTE: u16 = 23 * 60 + 59;
 
 #[derive(Debug)]
 pub enum UpdateError {
@@ -55,6 +58,7 @@ pub enum UpdateError {
     InvalidArchitecture,
     PreviouslyFailedRelease(String),
     NoStagedRelease,
+    InvalidAutoWindow,
 }
 
 impl UpdateError {
@@ -79,6 +83,12 @@ impl fmt::Display for UpdateError {
             }
             Self::NoStagedRelease => {
                 write!(f, "нет подготовленного выпуска для активации")
+            }
+            Self::InvalidAutoWindow => {
+                write!(
+                    f,
+                    "окно автообновления должно быть не короче 30 минут и не переходить через полночь"
+                )
             }
         }
     }
@@ -701,11 +711,23 @@ pub fn finish_router_update(root: &Path, healthy: bool) -> Result<(), UpdateErro
     });
     write_state(root, &state)
 }
-/// Сохранить настройку автоустановки роутера, не сбрасывая историю обновлений.
-pub fn set_auto_update(root: &Path, enabled: bool) -> Result<Value, UpdateError> {
-    let _lock = UpdateLock::acquire(root)?;
-    let mut state = read_state(root)?;
-    state["auto"] = json!(enabled);
+/// Проверить и вернуть окно автообновления в минутах от полуночи: [начало, конец).
+pub(super) fn auto_window_bounds(state: &Value) -> (u16, u16) {
+    let start = state.get("auto_start").and_then(Value::as_u64);
+    let end = state.get("auto_end").and_then(Value::as_u64);
+    match (start, end) {
+        (Some(start), Some(end))
+            if start < u64::from(AUTO_WINDOW_LAST_MINUTE)
+                && end <= u64::from(AUTO_WINDOW_LAST_MINUTE)
+                && end.saturating_sub(start) >= u64::from(AUTO_WINDOW_MIN_SPAN) =>
+        {
+            (start as u16, end as u16)
+        }
+        _ => DEFAULT_AUTO_WINDOW,
+    }
+}
+
+fn refresh_install_summary(root: &Path, state: &mut Value) -> Result<(), UpdateError> {
     if let Some(slots) = read_install_slots(root)? {
         state["current"] = json!(slots.current);
         state["previous"] = json!(slots.previous);
@@ -714,8 +736,35 @@ pub fn set_auto_update(root: &Path, enabled: bool) -> Result<Value, UpdateError>
     if state.get("checked_utc").is_none() {
         state["never"] = json!(true);
     }
+    Ok(())
+}
+
+/// Сохранить настройку автоустановки роутера, не сбрасывая историю обновлений.
+pub fn set_auto_update(root: &Path, enabled: bool) -> Result<Value, UpdateError> {
+    let _lock = UpdateLock::acquire(root)?;
+    let mut state = read_state(root)?;
+    let (start, end) = auto_window_bounds(&state);
+    state["auto"] = json!(enabled);
+    state["auto_start"] = json!(start);
+    state["auto_end"] = json!(end);
+    refresh_install_summary(root, &mut state)?;
     write_state(root, &state)?;
-    Ok(json!({"auto":enabled}))
+    Ok(json!({"auto":enabled,"auto_start":start,"auto_end":end}))
+}
+
+/// Сохранить окно автообновления в минутах от полуночи: [начало, конец) в одни сутки.
+pub fn set_auto_window(root: &Path, start: u16, end: u16) -> Result<Value, UpdateError> {
+    if start >= end || end > AUTO_WINDOW_LAST_MINUTE || end - start < AUTO_WINDOW_MIN_SPAN {
+        return Err(UpdateError::InvalidAutoWindow);
+    }
+    let _lock = UpdateLock::acquire(root)?;
+    let mut state = read_state(root)?;
+    state["auto_start"] = json!(start);
+    state["auto_end"] = json!(end);
+    refresh_install_summary(root, &mut state)?;
+    write_state(root, &state)?;
+    let enabled = auto_update_enabled(&state);
+    Ok(json!({"auto":enabled,"auto_start":start,"auto_end":end}))
 }
 
 fn auto_update_enabled(state: &Value) -> bool {

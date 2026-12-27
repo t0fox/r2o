@@ -520,7 +520,10 @@ fn panel_asset(config: &Config, request: &Request<'_>) -> Response {
     };
     // Подавайте только имена из белого списка. Шрифты также используют плоские URL-адреса.
     const ASSETS: &[(&str, &[&str])] = &[
-        ("image/svg+xml", &["favicon.svg", "refresh-mask.svg"]),
+        (
+            "image/svg+xml",
+            &["favicon.svg", "favicon-newyear.svg", "refresh-mask.svg"],
+        ),
         ("image/webp", &["meta-marks.webp"]),
         (
             "text/css; charset=utf-8",
@@ -537,6 +540,7 @@ fn panel_asset(config: &Config, request: &Request<'_>) -> Response {
                 "telegram-flow-prototype.js",
                 "gsap.js",
                 "panel-motion.js",
+                "panel-snow.js",
                 "supporter-gallery.js",
                 "supporter-art.js",
                 "supporters.js",
@@ -3262,6 +3266,20 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         .filter(|(product, state)| {
             r2o_core::meta::PRODUCTS.contains(product) && matches!(*state, "on" | "off")
         });
+    let update_window = path
+        .strip_prefix("/api/control/update-window/")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(start, end)| {
+            let digits = |value: &str| {
+                !value.is_empty() && value.len() <= 4 && value.bytes().all(|b| b.is_ascii_digit())
+            };
+            if !digits(start) || !digits(end) {
+                return None;
+            }
+            let start = start.parse::<u16>().ok()?;
+            let end = end.parse::<u16>().ok()?;
+            (start < end && end <= 23 * 60 + 59 && end - start >= 30).then_some((start, end))
+        });
     let selection = path
         .strip_prefix("/api/control/update-select/")
         .and_then(|rest| rest.split_once('/'))
@@ -3281,6 +3299,8 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         (command, label)
     } else if selection.is_some() {
         ("update-install", "Установка выбранного выпуска")
+    } else if update_window.is_some() {
+        ("update-window", "Расписание автообновления")
     } else if let Some((_, state)) = meta_product {
         let label = if state == "on" {
             "Включение защиты сервиса Meta"
@@ -3312,7 +3332,11 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         return json_error(400, "Тело запроса запрещено");
     }
     let manager_present = is_executable_file(&config.manager_path);
-    let result = if let Some((product, state)) = meta_product {
+    let result = if let Some((start, end)) = update_window {
+        let clock = |minutes: u16| format!("{:02}:{:02}", minutes / 60, minutes % 60);
+        let (start, end) = (clock(start), clock(end));
+        start_service_action(config, command, &[&start, &end])
+    } else if let Some((product, state)) = meta_product {
         start_service_action(config, command, &[product, state])
     } else if telegram_check {
         start_telegram_check(config, command)

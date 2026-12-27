@@ -663,6 +663,76 @@ fn update_auto_cli_changes_only_the_auto_setting() {
 }
 
 #[test]
+fn update_window_cli_validates_and_persists_window() {
+    let temp = TestDir::new();
+    let root = temp.0.join("install");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let state_path = state_dir.join("update.json");
+    fs::write(
+        &state_path,
+        br#"{"busy":"","auto":true,"current":"r2o-1","checked_utc":123,"latest":{"release_id":"r2o-2"}}"#,
+    )
+    .unwrap();
+
+    let updated = json_output(invoke(&[
+        "update-window",
+        "--root",
+        root.to_str().unwrap(),
+        "--start",
+        "01:30",
+        "--end",
+        "04:15",
+    ]));
+    assert_eq!(updated["auto_start"], 90);
+    assert_eq!(updated["auto_end"], 255);
+    assert_eq!(updated["auto"], true);
+    let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state["auto_start"], 90);
+    assert_eq!(state["auto_end"], 255);
+    assert_eq!(state["auto"], true);
+    assert_eq!(state["current"], "r2o-1");
+    assert_eq!(state["checked_utc"], 123);
+    assert_eq!(state["latest"]["release_id"], "r2o-2");
+
+    let auto = json_output(invoke(&[
+        "update-auto",
+        "--root",
+        root.to_str().unwrap(),
+        "--enabled",
+        "0",
+    ]));
+    assert_eq!(auto["auto"], false);
+    assert_eq!(auto["auto_start"], 90);
+    assert_eq!(auto["auto_end"], 255);
+    let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state["auto_start"], 90);
+    assert_eq!(state["auto_end"], 255);
+
+    for (start, end) in [
+        ("03:00", "03:00"),
+        ("04:15", "03:00"),
+        ("03:00", "03:29"),
+        ("03:00", "24:00"),
+        ("3:0", "05:00"),
+    ] {
+        let output = invoke(&[
+            "update-window",
+            "--root",
+            root.to_str().unwrap(),
+            "--start",
+            start,
+            "--end",
+            end,
+        ]);
+        assert!(!output.status.success(), "accepted {start}–{end}");
+    }
+    let state: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+    assert_eq!(state["auto_start"], 90);
+    assert_eq!(state["auto_end"], 255);
+}
+
+#[test]
 fn router_update_recovery_clears_staged_rollback_before_journal() {
     let temp = TestDir::new();
     let root = temp.0.join("install");

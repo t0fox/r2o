@@ -1406,6 +1406,11 @@ set_update_auto() {
     AUTOUPDATE=$value
 }
 
+set_update_window() {
+    [ "$#" -eq 2 ] || die "использование: update-window HH:MM HH:MM"
+    "$MANAGER" update-window --root "$ROOT" --start "$1" --end "$2"
+}
+
 telegram_set_mode_locked() {
     # Another control request can update the config while this one waits for the lock.
     # shellcheck disable=SC1090  # конфигурация owner-managed, путь задаётся выше
@@ -1732,7 +1737,7 @@ status() {
 }
 
 case "${1:-}" in
-    "") echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    "") echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|update-window|log-tick}" >&2; exit 2 ;;
     start)
         if [ -e "$ROOT/state/update-pending.json" ]; then
             "$MANAGER" update-recover --root "$ROOT" || exit 1
@@ -1827,6 +1832,7 @@ case "${1:-}" in
     update-cancel) exec "$MANAGER" update-cancel --root "$ROOT" ;;
     update-auto-on) set_update_auto 1 ;;
     update-auto-off) set_update_auto 0 ;;
+    update-window) shift; set_update_window "$@" ;;
     clear-found) engine_action edit_catalog_locked --clear-catalog ;;
     exclusions-apply)
         # Не останавливаем работающее поколение из-за опечатки в ручной конфигурации.
@@ -1839,5 +1845,5 @@ case "${1:-}" in
     heal) heal ;;
     tg-heal) telegram_reapply ;;
     tg-stop-rules) "$TG_FIREWALL" stop ;;
-    *) echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    *) echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|update-window|log-tick}" >&2; exit 2 ;;
 esac

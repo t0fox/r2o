@@ -821,6 +821,7 @@ fn installed_manager_exposes_update_state_and_drives_update_actions() {
     for action in [
         "update-auto-on",
         "update-auto-off",
+        "update-window/210/330",
         "meta-protection-on",
         "meta-protection-off",
         "meta-product/whatsapp/off",
@@ -859,15 +860,27 @@ fn installed_manager_exposes_update_state_and_drives_update_actions() {
     let service_log = fs::read_to_string(&service_arguments).unwrap();
     assert!(service_log.contains("update-auto-on\n"));
     assert!(service_log.contains("update-auto-off\n"));
+    assert!(service_log.contains("update-window\n03:30\n05:30\n"));
     assert!(service_log.contains("meta-protection-on\n"));
     assert!(service_log.contains("meta-protection-off\n"));
     assert!(service_log.contains("meta-protection-product\nwhatsapp\noff\n"));
     assert!(service_log.contains("lists-refresh\n"));
-    let (status, _, _) = request(
-        &config,
-        "POST /api/control/meta-product/whatsapp/bad HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Length: 0\r\n\r\n",
-    );
-    assert_eq!(status, 404);
+    for bad in [
+        "meta-product/whatsapp/bad",
+        "update-window/60/60",
+        "update-window/60/80",
+        "update-window/300/180",
+        "update-window/210/1440",
+        "update-window/ab/330",
+    ] {
+        let (status, _, _) = request(
+            &config,
+            &format!(
+                "POST /api/control/{bad} HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 404, "{bad}");
+    }
 
     let mut install_config = Config::default();
     install_config.manager_path = config.manager_path.clone();

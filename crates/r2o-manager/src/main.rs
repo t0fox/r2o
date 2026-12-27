@@ -2,7 +2,8 @@ use r2o_manager::{
     activate_bundle, active_component_path, cancel_router_update, check_update,
     compact_install_rollback, config::initialize_config, decode_public_key, finish_router_update,
     install_archive, link_active_applets, mark_bad_previous_release, read_install_architecture,
-    recover_router_update, rollback, run_router_update, set_auto_update, verify_release_archive,
+    recover_router_update, rollback, run_router_update, set_auto_update, set_auto_window,
+    verify_release_archive,
 };
 use r2o_manager::{run_update_schedule, watch_router_update};
 use serde_json::json;
@@ -58,6 +59,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("update-runtime-ok") => finish_command(args, true),
         Some("update-runtime-error") => finish_command(args, false),
         Some("update-auto") => update_auto_command(args),
+        Some("update-window") => update_window_command(args),
         Some("update-mark-bad-previous") => update_mark_bad_previous_command(args),
         Some("exec") => exec_command(args),
         Some("install-local") => install_local_command(args),
@@ -307,6 +309,52 @@ fn panel_probe_only_accepts_the_panel_challenge_in_headers() {
         "HTTP/1.1 401 Unauthorized\r\n\r\n{marker}"
     )));
     assert!(!check(&format!("HTTP/1.1 403 Forbidden\r\n{marker}\r\n")));
+}
+
+fn parse_clock(text: &str) -> Result<u16, Box<dyn Error>> {
+    let (hours, minutes) = text
+        .split_once(':')
+        .ok_or("время должно быть в формате ЧЧ:ММ")?;
+    if hours.is_empty() || hours.len() > 2 || minutes.len() != 2 {
+        return Err("время должно быть в формате ЧЧ:ММ".into());
+    }
+    let hours: u16 = hours.parse().map_err(|_| "недопустимые часы")?;
+    let minutes: u16 = minutes.parse().map_err(|_| "недопустимые минуты")?;
+    if hours > 23 || minutes > 59 {
+        return Err("время должно быть в пределах 00:00–23:59".into());
+    }
+    Ok(hours * 60 + minutes)
+}
+
+fn update_window_command(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn Error>> {
+    let mut root = None;
+    let mut start = None;
+    let mut end = None;
+    while let Some(option) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {}", option.to_string_lossy()))?;
+        match option.to_str() {
+            Some("--root") => set_once(&mut root, PathBuf::from(value), "--root")?,
+            Some("--start") => {
+                let text = value.into_string().map_err(|_| "start must be UTF-8")?;
+                set_once(&mut start, parse_clock(&text)?, "--start")?;
+            }
+            Some("--end") => {
+                let text = value.into_string().map_err(|_| "end must be UTF-8")?;
+                set_once(&mut end, parse_clock(&text)?, "--end")?;
+            }
+            _ => return Err(format!("unknown option: {}", option.to_string_lossy()).into()),
+        }
+    }
+    let root = required(root, "--root")?;
+    let start = start.ok_or("missing required option --start")?;
+    let end = end.ok_or("missing required option --end")?;
+    let result = set_auto_window(&root, start, end)?;
+    println!("{}", serde_json::to_string(&result)?);
+    Ok(())
 }
 
 fn update_auto_command(
@@ -634,6 +682,7 @@ fn usage() {
     println!("  update-install-auto --root DIR [--architecture ARCH]");
     println!("  update-mark-bad-previous --root DIR");
     println!("  update-auto --root DIR --enabled 0|1");
+    println!("  update-window --root DIR --start HH:MM --end HH:MM");
     println!("  exec --root DIR --component NAME [-- ARGS...]");
     println!("  link-active-applets --root DIR");
     println!("  install-local --root DIR --bundle DIR --release-id ID --architecture ARCH");
