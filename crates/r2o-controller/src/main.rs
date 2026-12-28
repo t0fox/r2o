@@ -11668,7 +11668,9 @@ fn r2o_volume_network_boundary_passed(
         return true;
     }
     let needed = u64::from(cut_kb as u32).saturating_mul(1024);
-    fetch.body_bytes >= needed || fetch.r2o_volume_observation.rx_tls_wire_bytes >= needed
+    // Ровно прежний объём обрыва ещё не доказывает прохождение границы:
+    // нужен хотя бы один байт сверх подтверждённого порога.
+    fetch.body_bytes > needed || fetch.r2o_volume_observation.rx_tls_wire_bytes > needed
 }
 
 #[cfg(unix)]
@@ -12926,9 +12928,16 @@ mod early_tcp_preflight_tests {
         fetch.body_bytes = 15 * 1024;
         assert!(!r2o_volume_network_boundary_passed(&fetch, 16));
         fetch.body_bytes = 16 * 1024;
+        assert!(
+            !r2o_volume_network_boundary_passed(&fetch, 16),
+            "ровно прежний объём обрыва не доказывает прохождение границы"
+        );
+        fetch.body_bytes = 16 * 1024 + 1;
         assert!(r2o_volume_network_boundary_passed(&fetch, 16));
         fetch.body_bytes = 0;
         fetch.r2o_volume_observation.rx_tls_wire_bytes = 16 * 1024;
+        assert!(!r2o_volume_network_boundary_passed(&fetch, 16));
+        fetch.r2o_volume_observation.rx_tls_wire_bytes = 16 * 1024 + 1;
         assert!(r2o_volume_network_boundary_passed(&fetch, 16));
         assert!(r2o_volume_network_boundary_passed(&fetch, 0));
     }
@@ -15549,10 +15558,21 @@ fn r2o_note_session_result(
     evidence: Evidence,
     probes: usize,
 ) {
+    r2o_note_session_classified(outcomes, family, evidence, probes, None);
+}
+
+#[cfg(unix)]
+fn r2o_note_session_classified(
+    outcomes: &std::sync::Mutex<discovery_outcomes::Outcomes>,
+    family: PlanFamily,
+    evidence: Evidence,
+    probes: usize,
+    failure_class: Option<discovery_outcomes::FailureClass>,
+) {
     outcomes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .record_session(family, evidence, probes);
+        .record_session_classified(family, evidence, probes, failure_class);
 }
 
 #[cfg(unix)]
@@ -15579,12 +15599,55 @@ fn r2o_discovery_attempt_result(
         return Rejected;
     }
     match result.as_ref() {
+        Ok(fetch) if fetch.dns_probe.is_some() => {
+            if evidence.transport_established && fetch.verified_dns_reply() {
+                // Корректный DNS-ответ — протокольный успех DNS, а не
+                // прикладной HTTPS-обмен.
+                ProtocolResponse
+            } else if fetch.handshake_verified || fetch.tls.is_some() {
+                Handshake
+            } else if evidence.transport_established {
+                TransportAck
+            } else {
+                Unknown
+            }
+        }
         Ok(fetch) if evidence.transport_established && r2o_named_https_verified(fetch) => {
             Application
         }
+        Ok(fetch) if fetch.peer_name_ok == Some(true) && r2o_complete_protocol_response(fetch) => {
+            // Полный 4xx/5xx — протокольный ответ, но не прикладной успех и не
+            // подтверждённый отказ стратегии.
+            ProtocolResponse
+        }
         Ok(fetch) if fetch.handshake_verified => Handshake,
+        Ok(fetch) if evidence.transport_established && fetch.tls.is_none() && fetch.status == 0 => {
+            TransportAck
+        }
         _ => Unknown,
     }
+}
+
+#[cfg(unix)]
+fn r2o_discovery_failure_class(
+    result: &Result<r2o_controller::fetch::FetchResult, String>,
+    kind: discovery_outcomes::ResultKind,
+    family: PlanFamily,
+    evidence: R2oCandidateTrialEvidence,
+    active: bool,
+) -> Option<discovery_outcomes::FailureClass> {
+    discovery_outcomes::classify_failure(discovery_outcomes::FailureContext {
+        kind,
+        fetch: result.as_ref().ok(),
+        error: result.as_ref().err().map(String::as_str),
+        family,
+        transport_established: evidence.transport_established,
+        local_limit: evidence.local_limit,
+        dropped: evidence.dropped_before != evidence.dropped_after,
+        preparation_error: evidence.preparation_error,
+        layered_rx: evidence.layered_rx_handled,
+        active,
+    })
 }
 
 #[cfg(unix)]
@@ -26761,6 +26824,8 @@ impl DiscoveryWorker {
                     r2o_plan_wire_shape(target.shape, client_has_tcp_timestamps),
                 );
                 let family = completion.family();
+                let failure_class =
+                    r2o_discovery_failure_class(result, kind, family, evidence, active);
                 let recipe = recipe.or_else(|| {
                     if kind != ResultKind::Application || !learn_tls || scope.is_none() {
                         return None;
@@ -26814,6 +26879,7 @@ impl DiscoveryWorker {
                 completion
                     .with_recipe(recipe)
                     .with_recipe_skip(recipe_skip)
+                    .with_failure_class(failure_class)
                     .with_tls_mode(tls_mode)
                     .commit(
                         &mut outcomes
@@ -26884,9 +26950,17 @@ impl DiscoveryWorker {
                         }
                         _ => None,
                     };
+                    let failure_class = r2o_discovery_failure_class(
+                        result,
+                        kind,
+                        completion.family(),
+                        evidence,
+                        active,
+                    );
                     completion
                         .with_multicut_recipe(Some(multicut))
                         .with_recipe_skip(recipe_skip)
+                        .with_failure_class(failure_class)
                         .with_tls_mode(tls_mode)
                         .commit(
                             &mut outcomes
@@ -39760,11 +39834,23 @@ impl ControlClient {
                         AddressDiscoveryOutcome::PlainDns(server, transport, result) => {
                             if let (Some(outcomes), Ok(verdict)) = (outcome_stats.as_ref(), &result)
                             {
-                                r2o_note_session_result(
+                                let failure_class = match verdict {
+                                    PlainDnsVerdict::RouteTimeout => {
+                                        Some(discovery_outcomes::FailureClass::NetworkInstability)
+                                    }
+                                    PlainDnsVerdict::Rejected
+                                    | PlainDnsVerdict::NoAnswer
+                                    | PlainDnsVerdict::RouteNotApplied => {
+                                        Some(discovery_outcomes::FailureClass::Dns)
+                                    }
+                                    _ => None,
+                                };
+                                r2o_note_session_classified(
                                     outcomes,
                                     PlanFamily::Dns,
                                     verdict.evidence(transport),
                                     0,
+                                    failure_class,
                                 );
                             }
                             let target = PlainDnsEndpoint {
@@ -39869,11 +39955,24 @@ impl ControlClient {
                     };
                     let server = outcome.server;
                     if let Some(outcomes) = outcome_stats.as_ref() {
+                        let failure_class = match &outcome.result {
+                            Err(_) => Some(discovery_outcomes::FailureClass::LocalLimit),
+                            Ok(StunDiagnosticVerdict::NoAnswer) => {
+                                Some(discovery_outcomes::FailureClass::NetworkInstability)
+                            }
+                            _ => None,
+                        };
                         let evidence = outcome.result.as_ref().map_or_else(
                             |_| Evidence::new(ResultKind::LocalError, false, false),
                             StunDiagnosticVerdict::evidence,
                         );
-                        r2o_note_session_result(outcomes, PlanFamily::Voice, evidence, 0);
+                        r2o_note_session_classified(
+                            outcomes,
+                            PlanFamily::Voice,
+                            evidence,
+                            0,
+                            failure_class,
+                        );
                     }
                     match outcome.result {
                         Ok(StunDiagnosticVerdict::Direct) => {
@@ -39986,11 +40085,12 @@ impl ControlClient {
                             }
                             Ok(None) if outcome.signals.stall_cut => {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
-                                    r2o_note_session_result(
+                                    r2o_note_session_classified(
                                         outcomes,
                                         PlanFamily::Quic,
                                         Evidence::new(ResultKind::TransportRejected, false, false),
                                         0,
+                                        Some(discovery_outcomes::FailureClass::VolumeCut),
                                     );
                                 }
                                 if outcome.host.parse::<std::net::IpAddr>().is_ok() {
@@ -40016,21 +40116,23 @@ impl ControlClient {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
                                     // Проба выполнена, но ни прикладного ответа,
                                     // ни подтверждённого транспортного обрыва нет.
-                                    r2o_note_session_result(
+                                    r2o_note_session_classified(
                                         outcomes,
                                         PlanFamily::Quic,
                                         Evidence::new(ResultKind::Unknown, false, false),
                                         0,
+                                        Some(discovery_outcomes::FailureClass::Quic),
                                     );
                                 }
                             }
                             Err(error) => {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
-                                    r2o_note_session_result(
+                                    r2o_note_session_classified(
                                         outcomes,
                                         PlanFamily::Quic,
                                         Evidence::new(ResultKind::LocalError, false, false),
                                         0,
+                                        Some(discovery_outcomes::FailureClass::LocalLimit),
                                     );
                                 }
                                 eprintln!("QUIC-испытание не завершено: {error}");
@@ -71682,6 +71784,95 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn terminal_outcome_separates_protocol_response_dns_and_transport_ack() {
+        use super::discovery_outcomes::{FailureClass, ResultKind::*};
+        let connected = super::R2oCandidateTrialEvidence {
+            transport_established: true,
+            ..Default::default()
+        };
+        let mut fetch = r2o_test_fetch_result();
+        fetch.peer_name_ok = Some(true);
+        fetch.status = 503;
+        fetch.http_outcome = r2o_controller::fetch::R2oFetchHttpOutcome::Neutral;
+        assert_eq!(
+            super::r2o_discovery_attempt_result(&Ok(fetch.clone()), true, connected, true),
+            ProtocolResponse
+        );
+        assert!(!super::r2o_own_plan_failed(&Ok(fetch.clone()), connected));
+        let server_result = Ok(fetch);
+        assert_eq!(
+            super::r2o_discovery_failure_class(
+                &server_result,
+                ProtocolResponse,
+                super::PlanFamily::MeasuredSplit,
+                connected,
+                true,
+            ),
+            Some(FailureClass::ServerFailure)
+        );
+
+        let mut dns = r2o_test_fetch_result();
+        dns.peer_name_ok = Some(true);
+        dns.dns_probe = Some(r2o_controller::fetch::DnsTcpProtocol::Dot);
+        dns.dns_reply = true;
+        assert_eq!(
+            super::r2o_discovery_attempt_result(&Ok(dns.clone()), true, connected, true),
+            ProtocolResponse
+        );
+        let dns_result = Ok(dns.clone());
+        assert_eq!(
+            super::r2o_discovery_failure_class(
+                &dns_result,
+                ProtocolResponse,
+                super::PlanFamily::Dns,
+                connected,
+                true,
+            ),
+            None
+        );
+        dns.dns_reply = false;
+        assert_eq!(
+            super::r2o_discovery_attempt_result(&Ok(dns.clone()), true, connected, true),
+            Handshake
+        );
+        let bad_dns = Ok(dns);
+        assert_eq!(
+            super::r2o_discovery_failure_class(
+                &bad_dns,
+                Handshake,
+                super::PlanFamily::Dns,
+                connected,
+                true,
+            ),
+            Some(FailureClass::Dns)
+        );
+
+        let mut ack = r2o_test_fetch_result();
+        ack.tls = None;
+        ack.peer_name_ok = None;
+        ack.status = 0;
+        ack.complete = false;
+        ack.body_expected = None;
+        ack.body_bytes = 0;
+        assert_eq!(
+            super::r2o_discovery_attempt_result(&Ok(ack.clone()), true, connected, true),
+            TransportAck
+        );
+        let ack_result = Ok(ack);
+        assert_eq!(
+            super::r2o_discovery_failure_class(
+                &ack_result,
+                TransportAck,
+                super::PlanFamily::MeasuredSplit,
+                connected,
+                true,
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn partial_https_body_with_handshake_keeps_only_handshake_evidence() {
         let mut fetch = r2o_test_fetch_result();
         fetch.peer_name_ok = Some(true);
@@ -71736,6 +71927,16 @@ mod tests {
         fetch.complete = true;
         fetch.cloudflare_challenge = true;
         assert!(!super::r2o_own_plan_failed(&Ok(fetch), evidence));
+        for status in [429, 500, 503] {
+            let mut server = r2o_test_fetch_result();
+            server.peer_name_ok = Some(true);
+            server.status = status;
+            server.http_outcome = R2oFetchHttpOutcome::Neutral;
+            assert!(
+                !super::r2o_own_plan_failed(&Ok(server), evidence),
+                "серверный отказ HTTP {status} не должен штрафовать план"
+            );
+        }
     }
 
     #[cfg(unix)]

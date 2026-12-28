@@ -11,6 +11,8 @@ use recipes::Slot;
 pub use recipes::{RecipeDiagnostics, RecipeRejection};
 
 use crate::catalog::{CatalogError, write_atomic};
+use crate::fetch::{FetchResult, R2oFetchHttpOutcome};
+use crate::r2o_volume::{R2oVolumePacketBudget, r2o_volume_rx_partial};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize, ser::SerializeMap};
 use std::io::Read;
@@ -51,6 +53,225 @@ pub enum ResultKind {
     Unknown,
     LocalError,
     Cancelled,
+}
+
+/// Класс причины неуспешного или неполного терминального исхода. Он нужен
+/// только для раздельной диагностики и не заменяет `ResultKind`: локальные
+/// ограничения, серверные отказы и неопределённость не считаются отказом
+/// стратегии в истории ранжирования.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    Dns,
+    Tcp,
+    Tls,
+    Quic,
+    VolumeCut,
+    ServerFailure,
+    NetworkInstability,
+    LocalLimit,
+    Inconclusive,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct FailureClassCounts {
+    pub dns: u64,
+    pub tcp: u64,
+    pub tls: u64,
+    pub quic: u64,
+    pub volume_cut: u64,
+    pub server_failure: u64,
+    pub network_instability: u64,
+    pub local_limit: u64,
+    pub inconclusive: u64,
+}
+
+impl FailureClassCounts {
+    fn add(&mut self, class: FailureClass) {
+        let counter = match class {
+            FailureClass::Dns => &mut self.dns,
+            FailureClass::Tcp => &mut self.tcp,
+            FailureClass::Tls => &mut self.tls,
+            FailureClass::Quic => &mut self.quic,
+            FailureClass::VolumeCut => &mut self.volume_cut,
+            FailureClass::ServerFailure => &mut self.server_failure,
+            FailureClass::NetworkInstability => &mut self.network_instability,
+            FailureClass::LocalLimit => &mut self.local_limit,
+            FailureClass::Inconclusive => &mut self.inconclusive,
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
+/// Компактный контекст терминальной пробы для классификации причины.
+pub struct FailureContext<'a> {
+    pub kind: ResultKind,
+    pub fetch: Option<&'a FetchResult>,
+    pub error: Option<&'a str>,
+    pub family: PlanFamily,
+    pub transport_established: bool,
+    pub local_limit: bool,
+    pub dropped: bool,
+    pub preparation_error: bool,
+    pub layered_rx: bool,
+    pub active: bool,
+}
+
+fn error_contains(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| text.contains(needle))
+}
+
+fn looks_like_timeout(text: &str) -> bool {
+    error_contains(
+        text,
+        &["срок", "истёк", "истек", "таймаут", "timeout", "timed out"],
+    )
+}
+
+fn looks_like_dns_error(text: &str) -> bool {
+    error_contains(text, &["не разрешилось", "разрешил", "DNS", "dns", "имя"])
+}
+
+fn looks_like_tls_error(text: &str) -> bool {
+    error_contains(
+        text,
+        &[
+            "TLS",
+            "tls",
+            "сертификат",
+            "рукопожат",
+            "alert",
+            "ALPN",
+            "SNI",
+            "ECH",
+        ],
+    )
+}
+
+/// Разделяет DNS, TCP, TLS, QUIC, объёмный обрыв, серверный отказ, сетевую
+/// нестабильность и локальное ограничение. `None` означает успешный этап или
+/// отмену, а не отказ.
+pub fn classify_failure(ctx: FailureContext<'_>) -> Option<FailureClass> {
+    use ResultKind::*;
+    if !ctx.active || ctx.kind == Cancelled {
+        return None;
+    }
+    if ctx.local_limit
+        || ctx.preparation_error
+        || ctx.dropped
+        || ctx.kind == LocalError
+        || ctx
+            .fetch
+            .is_some_and(|fetch| fetch.r2o_volume_observation.local_limit)
+    {
+        return Some(FailureClass::LocalLimit);
+    }
+    if ctx.kind == Application {
+        return None;
+    }
+    if ctx.layered_rx {
+        return Some(FailureClass::VolumeCut);
+    }
+    if let Some(fetch) = ctx.fetch
+        && fetch.dns_probe.is_some()
+    {
+        return if fetch.verified_dns_reply() && ctx.transport_established {
+            None
+        } else {
+            Some(FailureClass::Dns)
+        };
+    }
+    if ctx.kind == TransportAck {
+        return None;
+    }
+    if ctx.family == PlanFamily::Quic {
+        return match ctx.kind {
+            Handshake | TransportAck | ProtocolResponse => None,
+            _ => Some(FailureClass::Quic),
+        };
+    }
+    if let Some(fetch) = ctx.fetch {
+        let observation = &fetch.r2o_volume_observation;
+        if fetch.tls.is_some() || fetch.handshake_verified {
+            let partial = r2o_volume_rx_partial(observation)
+                || observation.packet_budget == R2oVolumePacketBudget::Cut
+                || observation.rx_tls_record_missing != 0
+                || (!fetch.complete
+                    && (fetch.body_bytes > 0
+                        || observation.rx_tls_wire_bytes > 0
+                        || fetch
+                            .body_expected
+                            .is_some_and(|expected| fetch.body_bytes < expected)));
+            if partial {
+                return Some(FailureClass::VolumeCut);
+            }
+            if fetch.cloudflare_challenge
+                || matches!(
+                    fetch.http_outcome,
+                    R2oFetchHttpOutcome::Blocked | R2oFetchHttpOutcome::LegalDenial
+                )
+                || (fetch.complete && (400..600).contains(&fetch.status))
+            {
+                return Some(FailureClass::ServerFailure);
+            }
+            if fetch.handshake_verified {
+                return None;
+            }
+            if !fetch.complete || fetch.status == 0 {
+                return Some(FailureClass::NetworkInstability);
+            }
+            return Some(FailureClass::Inconclusive);
+        }
+        if ctx.transport_established {
+            if fetch.peer_name_ok == Some(false)
+                || fetch.reason.as_deref().is_some_and(looks_like_tls_error)
+            {
+                return Some(FailureClass::Tls);
+            }
+            if fetch.reason.as_deref().is_some_and(looks_like_timeout) {
+                return Some(FailureClass::NetworkInstability);
+            }
+            return Some(FailureClass::Tls);
+        }
+        if fetch.reason.as_deref().is_some_and(looks_like_dns_error) {
+            return Some(FailureClass::Dns);
+        }
+        return Some(FailureClass::Tcp);
+    }
+    if let Some(error) = ctx.error {
+        if looks_like_dns_error(error) && !ctx.transport_established {
+            return Some(FailureClass::Dns);
+        }
+        if looks_like_timeout(error) {
+            return if ctx.transport_established {
+                Some(FailureClass::NetworkInstability)
+            } else {
+                Some(FailureClass::Tcp)
+            };
+        }
+        if looks_like_tls_error(error) {
+            return Some(FailureClass::Tls);
+        }
+        if ctx.transport_established {
+            return Some(FailureClass::NetworkInstability);
+        }
+        return Some(FailureClass::Tcp);
+    }
+    match ctx.kind {
+        Handshake | TransportAck => None,
+        ProtocolResponse => Some(if ctx.family == PlanFamily::Dns {
+            FailureClass::Dns
+        } else {
+            FailureClass::ServerFailure
+        }),
+        Rejected | TransportRejected => Some(FailureClass::ServerFailure),
+        Unknown => Some(if ctx.family == PlanFamily::Dns {
+            FailureClass::Dns
+        } else {
+            FailureClass::NetworkInstability
+        }),
+        _ => Some(FailureClass::Inconclusive),
+    }
 }
 
 /// Семейство описывает состав или протокол плана. Числовые значения хранятся
@@ -390,6 +611,7 @@ pub struct Diagnostics {
     pub unknown_path: u64,
     pub ranked_searches: u64,
     pub changed_first: u64,
+    pub failures: FailureClassCounts,
     pub records: usize,
     pub evicted: u64,
     pub saves: u64,
@@ -597,6 +819,7 @@ pub struct Completion {
     family: PlanFamily,
     recipe_skip: Option<RecipeSkip>,
     tls_mode: Option<TlsEvidenceMode>,
+    failure_class: Option<FailureClass>,
     legacy_program: Option<u64>,
     plan_model: u16,
 }
@@ -665,6 +888,11 @@ impl Completion {
         self
     }
 
+    pub fn with_failure_class(mut self, class: Option<FailureClass>) -> Self {
+        self.failure_class = class;
+        self
+    }
+
     /// Хеш программы до перехода на канонический текст. Позволяет найти и
     /// обновить строку, записанную прежней версией, без второй истории.
     pub fn with_program_legacy(mut self, program: Option<u64>) -> Self {
@@ -692,6 +920,7 @@ impl Completion {
                 self.multicut.take(),
                 self.family,
                 self.recipe_skip.take(),
+                self.failure_class.take(),
                 self.legacy_program.take(),
                 self.plan_model,
                 now,
@@ -870,7 +1099,20 @@ impl Outcomes {
     /// Терминальные результаты протокола без ключа ранжирования TCP. Счётчик
     /// проб передаётся только тогда, когда его сообщает верификатор.
     pub fn record_session(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
+        self.record_session_classified(family, evidence, probes, None);
+    }
+
+    pub fn record_session_classified(
+        &mut self,
+        family: PlanFamily,
+        evidence: Evidence,
+        probes: usize,
+        failure_class: Option<FailureClass>,
+    ) {
         self.record_diagnostics(family, evidence, probes);
+        if let Some(class) = failure_class {
+            self.diagnostics.failures.add(class);
+        }
     }
 
     fn record_diagnostics(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
@@ -905,12 +1147,16 @@ impl Outcomes {
         multicut: Option<MultiCutOrder>,
         family: PlanFamily,
         recipe_skip: Option<RecipeSkip>,
+        failure_class: Option<FailureClass>,
         legacy_program: Option<u64>,
         plan_model: u16,
         now: u64,
     ) {
         use ResultKind::{Application, Rejected};
         self.record_diagnostics(family, observation.evidence, observation.probes);
+        if let Some(class) = failure_class {
+            self.diagnostics.failures.add(class);
+        }
         let result = observation.evidence.result;
         let has_multicut = multicut.is_some_and(|recipe| {
             !recipe.is_empty()
@@ -2599,6 +2845,260 @@ mod tests {
             outcomes.ranking(other_scope, 2, 104).is_empty(),
             "отказ без успеха в другом профиле не создаёт опыт"
         );
+    }
+
+    #[cfg(test)]
+    fn failure_fetch() -> crate::fetch::FetchResult {
+        crate::fetch::FetchResult {
+            address: "198.51.100.20:443".parse().unwrap(),
+            local_port: 41_000,
+            tls: Some("1.3"),
+            peer_name_ok: Some(true),
+            ech_accepted: None,
+            status: 200,
+            http_outcome: R2oFetchHttpOutcome::Positive,
+            cloudflare_challenge: false,
+            body_bytes: 64,
+            body_expected: Some(64),
+            body_has_length: true,
+            location: String::new(),
+            chunked: false,
+            gzip: false,
+            complete: true,
+            application_verified: true,
+            rtc_transport: crate::fetch::R2oRtcTransport::NotMeasured,
+            handshake_verified: false,
+            connection_close: false,
+            dns_probe: None,
+            dns_reply: false,
+            elapsed: Duration::from_millis(30),
+            reason: None,
+            r2o_volume_observation: Default::default(),
+            budget_note: None,
+            r2o_resources: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn failure_ctx<'a>(
+        kind: ResultKind,
+        fetch: Option<&'a crate::fetch::FetchResult>,
+        family: PlanFamily,
+    ) -> FailureContext<'a> {
+        FailureContext {
+            kind,
+            fetch,
+            error: None,
+            family,
+            transport_established: fetch.is_some(),
+            local_limit: false,
+            dropped: false,
+            preparation_error: false,
+            layered_rx: false,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn failure_classes_distinguish_network_stages_and_do_not_mark_success() {
+        let fetch = failure_fetch();
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Application,
+                Some(&fetch),
+                PlanFamily::MeasuredSplit
+            )),
+            None
+        );
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::TransportAck,
+                Some(&fetch),
+                PlanFamily::MeasuredSplit
+            )),
+            None
+        );
+
+        let mut tls_only = failure_fetch();
+        tls_only.handshake_verified = true;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Handshake,
+                Some(&tls_only),
+                PlanFamily::MeasuredSplit
+            )),
+            None
+        );
+
+        let mut server = failure_fetch();
+        server.status = 503;
+        server.http_outcome = R2oFetchHttpOutcome::Neutral;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::ProtocolResponse,
+                Some(&server),
+                PlanFamily::MeasuredSplit
+            )),
+            Some(FailureClass::ServerFailure)
+        );
+        server.cloudflare_challenge = true;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Unknown,
+                Some(&server),
+                PlanFamily::MeasuredSplit
+            )),
+            Some(FailureClass::ServerFailure)
+        );
+
+        let mut cut = failure_fetch();
+        cut.complete = false;
+        cut.body_expected = Some(65_536);
+        cut.body_bytes = 16 * 1024;
+        cut.r2o_volume_observation.stage = crate::r2o_volume::R2oVolumeProbeStage::Application;
+        cut.r2o_volume_observation.status = 200;
+        cut.r2o_volume_observation.body_encoding = crate::r2o_volume::R2oVolumeRxEncoding::Identity;
+        cut.r2o_volume_observation.body_framing_valid = true;
+        cut.r2o_volume_observation.body_has_length = true;
+        cut.r2o_volume_observation.body_bytes = 16 * 1024;
+        cut.r2o_volume_observation.body_expected = 65_536;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Handshake,
+                Some(&cut),
+                PlanFamily::MeasuredSplit
+            )),
+            Some(FailureClass::VolumeCut)
+        );
+
+        let mut short_cut = failure_fetch();
+        short_cut.complete = false;
+        short_cut.body_expected = Some(1_000);
+        short_cut.body_bytes = 100;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Unknown,
+                Some(&short_cut),
+                PlanFamily::MeasuredSplit
+            )),
+            Some(FailureClass::VolumeCut)
+        );
+
+        let mut stalled = failure_fetch();
+        stalled.complete = false;
+        stalled.status = 0;
+        stalled.body_expected = None;
+        stalled.body_bytes = 0;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Unknown,
+                Some(&stalled),
+                PlanFamily::MeasuredSplit
+            )),
+            Some(FailureClass::NetworkInstability)
+        );
+
+        let mut tls = failure_fetch();
+        tls.tls = None;
+        tls.peer_name_ok = Some(false);
+        tls.complete = false;
+        tls.body_expected = None;
+        tls.body_bytes = 0;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Unknown,
+                Some(&tls),
+                PlanFamily::MeasuredSplit
+            )),
+            Some(FailureClass::Tls)
+        );
+
+        let mut tcp = failure_fetch();
+        tcp.tls = None;
+        tcp.peer_name_ok = None;
+        tcp.complete = false;
+        tcp.body_expected = None;
+        tcp.body_bytes = 0;
+        tcp.reason = Some("dial tcp: connection refused".into());
+        let mut ctx = failure_ctx(ResultKind::Unknown, Some(&tcp), PlanFamily::MeasuredSplit);
+        ctx.transport_established = false;
+        assert_eq!(classify_failure(ctx), Some(FailureClass::Tcp));
+
+        let mut err_ctx = failure_ctx(ResultKind::Unknown, None, PlanFamily::MeasuredSplit);
+        err_ctx.error = Some("имя example.test не разрешилось: DNS error");
+        assert_eq!(classify_failure(err_ctx), Some(FailureClass::Dns));
+
+        let mut dns = failure_fetch();
+        dns.dns_probe = Some(crate::fetch::DnsTcpProtocol::Dot);
+        dns.dns_reply = true;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::ProtocolResponse,
+                Some(&dns),
+                PlanFamily::Dns
+            )),
+            None
+        );
+        dns.dns_reply = false;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Handshake,
+                Some(&dns),
+                PlanFamily::Dns
+            )),
+            Some(FailureClass::Dns)
+        );
+
+        assert_eq!(
+            classify_failure(failure_ctx(ResultKind::Unknown, None, PlanFamily::Quic)),
+            Some(FailureClass::Quic)
+        );
+        let mut quic_ok = failure_ctx(ResultKind::ProtocolResponse, None, PlanFamily::Quic);
+        quic_ok.transport_established = true;
+        assert_eq!(classify_failure(quic_ok), None);
+
+        let mut local = failure_ctx(ResultKind::Unknown, Some(&fetch), PlanFamily::MeasuredSplit);
+        local.local_limit = true;
+        assert_eq!(classify_failure(local), Some(FailureClass::LocalLimit));
+        let mut dropped = failure_ctx(ResultKind::Unknown, Some(&fetch), PlanFamily::MeasuredSplit);
+        dropped.dropped = true;
+        assert_eq!(classify_failure(dropped), Some(FailureClass::LocalLimit));
+        let mut layered = failure_ctx(ResultKind::Unknown, Some(&fetch), PlanFamily::MeasuredSplit);
+        layered.layered_rx = true;
+        assert_eq!(classify_failure(layered), Some(FailureClass::VolumeCut));
+        let mut inactive =
+            failure_ctx(ResultKind::Unknown, Some(&fetch), PlanFamily::MeasuredSplit);
+        inactive.active = false;
+        assert_eq!(classify_failure(inactive), None);
+
+        let mut blocked = failure_fetch();
+        blocked.http_outcome = R2oFetchHttpOutcome::Blocked;
+        assert_eq!(
+            classify_failure(failure_ctx(
+                ResultKind::Rejected,
+                Some(&blocked),
+                PlanFamily::MeasuredSplit
+            )),
+            Some(FailureClass::ServerFailure)
+        );
+    }
+
+    #[test]
+    fn failure_class_counts_are_diagnostic_and_do_not_penalize_history() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
+        let before = outcomes.entries[0];
+        Completion::new(observation(ResultKind::Unknown))
+            .with_failure_class(Some(FailureClass::VolumeCut))
+            .commit(&mut outcomes, 51);
+        let d = outcomes.diagnostics();
+        assert_eq!(d.failures.volume_cut, 1);
+        assert_eq!(outcomes.entries.len(), 1);
+        assert_eq!(outcomes.entries[0].failures, before.failures);
+        assert_eq!(outcomes.entries[0].successes, before.successes);
+        assert_eq!(d.rejected, 0);
+        let json = serde_json::to_value(d).unwrap();
+        assert_eq!(json["failures"]["volume_cut"], 1);
     }
 
     #[test]

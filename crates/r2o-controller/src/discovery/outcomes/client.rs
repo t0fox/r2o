@@ -588,6 +588,66 @@ mod tests {
     }
 
     #[test]
+    fn client_alert_does_not_transfer_across_profile_or_incompatible_targets() {
+        let (_, _, target, _, _) = fixture(4, SHAPE_MODERN);
+        let cases = [
+            (
+                DiscoveryTarget {
+                    tcp_profile: 2,
+                    ..target.clone()
+                },
+                "unknown-client-profile",
+            ),
+            (
+                DiscoveryTarget {
+                    host: "two.example.com".into(),
+                    ..target.clone()
+                },
+                "no-current-owner",
+            ),
+            (
+                DiscoveryTarget {
+                    host: "198.51.100.2".into(),
+                    endpoint: "198.51.100.2:443".into(),
+                    ..target.clone()
+                },
+                "unknown-client-profile",
+            ),
+            (
+                DiscoveryTarget {
+                    endpoint: "198.51.100.99:443".into(),
+                    ..target.clone()
+                },
+                "preference-withdrawn",
+            ),
+        ];
+        for (other, expected) in cases {
+            let (mut outcomes, catalog, target, scope, applied) = fixture(4, SHAPE_MODERN);
+            let now = Instant::now();
+            outcomes.client_applied(&applied, 3, 0, now);
+            let baseline = rank(&outcomes, &target, scope);
+            assert!(baseline > 0);
+            let event = evidence(&applied, Level::FatalAlert, Path::Comparable(scope.path));
+            assert_eq!(
+                outcomes.client_evidence(event, Some(other.clone()), &catalog, 3, 0, now, NOW + 1),
+                expected
+            );
+            assert_eq!(
+                rank(&outcomes, &target, scope),
+                baseline,
+                "чужой профиль, имя или endpoint не должен снимать опыт исходной цели"
+            );
+            if other.endpoint != target.endpoint {
+                assert_eq!(
+                    rank(&outcomes, &other, scope),
+                    0,
+                    "подтверждённый обрыв относится только к своему endpoint"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn client_outcome_ignores_reused_key_late_and_evicted_executions() {
         let (mut outcomes, catalog, target, scope, mut applied) = fixture(4, SHAPE_LEGACY);
         let now = Instant::now();
