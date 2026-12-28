@@ -11587,18 +11587,12 @@ fn r2o_family_recovery_pick_index(
     background_busy: bool,
 ) -> Option<usize> {
     // Просроченные задачи снимаются первыми: они быстро завершаются ошибкой
-    // срока и освобождают слот, не занимая очередь. Второй фоновой задаче
-    // они не отдаются, пока уже выполняется другой фон.
-    if let Some((index, _, _)) = pending
+    // срока и освобождают слот, не занимая очередь.
+    if let Some((index, _)) = pending
         .iter()
         .enumerate()
-        .filter(|(_, task)| {
-            task.deadline <= now
-                && !(background_busy
-                    && task.mode.priority() == R2oFamilyRecoveryPriority::Background)
-        })
+        .filter(|(_, task)| task.deadline <= now)
         .min_by_key(|(index, task)| (task.deadline, *index))
-        .map(|(index, task)| (index, task.deadline, task.mode.priority()))
     {
         return Some(index);
     }
@@ -64613,7 +64607,7 @@ mod tests {
             route_generation: None,
             cancel: Arc::new(AtomicBool::new(false)),
             queued_at,
-            deadline: queued_at + super::R2O_FAMILY_RECOVERY_BUDGET,
+            deadline: mode.deadline_from(queued_at),
         };
         let mut pending = VecDeque::new();
         pending.push_back(task(
