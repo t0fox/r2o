@@ -4031,6 +4031,9 @@ pub const EVENT_R2O_TCP_EARLY: u16 = 0x0029;
 pub const COMMAND_EARLY_TCP_RELEASE: u16 = 0x00a4;
 /// Отбросить удержанный IPv6 SYN, чтобы клиент перешёл на IPv4.
 pub const COMMAND_EARLY_TCP_DROP: u16 = 0x00a5;
+/// Разрешить ранний SYN для адресов без точной привязки: контроллер сам
+/// выберет подтверждённый сетевой план по адресу назначения.
+pub const COMMAND_SET_VOLUME_NETWORK: u16 = 0x00a6;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oEarlyTcpEvent {
@@ -4119,6 +4122,18 @@ pub fn decode_early_tcp_release(frame: &Frame) -> Result<([u8; KEY_LEN], bool), 
         return Err("освобождение раннего SYN содержит неверный поток");
     }
     Ok((key, installed == 1))
+}
+
+pub fn encode_set_volume_network(enabled: bool) -> Result<Vec<u8>, &'static str> {
+    encode_frame(COMMAND_SET_VOLUME_NETWORK, &[u8::from(enabled)])
+}
+
+pub fn decode_set_volume_network(frame: &Frame) -> Result<bool, &'static str> {
+    match (frame.kind, frame.body.as_ref()) {
+        (COMMAND_SET_VOLUME_NETWORK, [0]) => Ok(false),
+        (COMMAND_SET_VOLUME_NETWORK, [1]) => Ok(true),
+        _ => Err("команда сетевого раннего TCP должна содержать один флаг"),
+    }
 }
 
 pub fn encode_early_tcp_drop(key: &[u8; KEY_LEN]) -> Result<Vec<u8>, &'static str> {
@@ -4748,9 +4763,10 @@ mod tcp_syn_event_tests {
 #[cfg(test)]
 mod early_tcp_event_tests {
     use super::{
-        COMMAND_EARLY_TCP_DROP, COMMAND_EARLY_TCP_RELEASE, EVENT_R2O_TCP_EARLY, Frame, KEY_LEN,
-        R2oEarlyTcpEvent, decode_early_tcp_drop, decode_early_tcp_release, decode_r2o_early_tcp,
-        encode_early_tcp_drop, encode_early_tcp_release,
+        COMMAND_EARLY_TCP_DROP, COMMAND_EARLY_TCP_RELEASE, COMMAND_SET_VOLUME_NETWORK,
+        EVENT_R2O_TCP_EARLY, Frame, KEY_LEN, R2oEarlyTcpEvent, decode_early_tcp_drop,
+        decode_early_tcp_release, decode_r2o_early_tcp, decode_set_volume_network,
+        encode_early_tcp_drop, encode_early_tcp_release, encode_set_volume_network,
     };
 
     fn key() -> [u8; KEY_LEN] {
@@ -4810,6 +4826,25 @@ mod early_tcp_event_tests {
             body: (command[6..command.len() - 1].to_vec()).into(),
         };
         assert!(decode_early_tcp_drop(&bad).is_err());
+    }
+
+    #[test]
+    fn volume_network_switch_roundtrip_and_validation() {
+        for enabled in [false, true] {
+            let command = encode_set_volume_network(enabled).unwrap();
+            let frame = Frame {
+                kind: COMMAND_SET_VOLUME_NETWORK,
+                body: (command[6..].to_vec()).into(),
+            };
+            assert_eq!(decode_set_volume_network(&frame), Ok(enabled));
+        }
+        for body in [vec![], vec![2], vec![0, 1]] {
+            let frame = Frame {
+                kind: COMMAND_SET_VOLUME_NETWORK,
+                body: body.into(),
+            };
+            assert!(decode_set_volume_network(&frame).is_err());
+        }
     }
 }
 

@@ -60,6 +60,8 @@ use r2o_controller::voice_measure::{
 use r2o_controller::voice_targets::{
     r2o_clients_with_voice_flow, r2o_format_voice_targets, r2o_read_voice_targets,
 };
+#[cfg(unix)]
+use r2o_controller::volume_network::R2oVolumeNetworkHistory;
 use r2o_core::capacity::{
     CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_hash_map, maintain_hash_set,
     maintain_slab_map, maintain_vec, maintain_vec_deque,
@@ -94,7 +96,7 @@ use r2o_core::control::{
     encode_delete_voice_addr_probe, encode_set_addr, encode_set_addr_probe, encode_set_bypass,
     encode_set_https, encode_set_name, encode_set_name_bound, encode_set_name_family,
     encode_set_name_probe, encode_set_suffix, encode_set_tcp_stall_budgets, encode_set_voice_addr,
-    encode_set_voice_addr_probe, read_frame,
+    encode_set_voice_addr_probe, encode_set_volume_network, read_frame,
 };
 #[cfg(unix)]
 use r2o_core::dns_config::PlainDnsEndpoint;
@@ -11142,6 +11144,7 @@ enum R2oFamilyRecoveryMode {
     PlanNews(std::time::Instant),
     RtcRecheck(std::time::Instant),
     HttpRecheck(std::time::Instant),
+    VolumeNetwork(std::time::Instant),
 }
 
 #[cfg(unix)]
@@ -11300,6 +11303,77 @@ struct R2oEarlyTcpState {
 }
 
 #[cfg(unix)]
+fn r2o_sync_volume_network_preflight(
+    client: &mut ControlClient,
+    enabled: &mut bool,
+    desired: bool,
+) -> Result<(), Box<dyn Error>> {
+    if *enabled == desired {
+        return Ok(());
+    }
+    let command = encode_set_volume_network(desired)?;
+    client.send_command(&command, control::COMMAND_SET_VOLUME_NETWORK)?;
+    *enabled = desired;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn r2o_volume_network_check_task(
+    record: &r2o_controller::volume_network::R2oVolumeNetworkRecord,
+) -> Option<(
+    r2o_controller::discovery::DiscoveryTarget,
+    R2oFamilyRecoveryCandidate,
+)> {
+    let endpoint = record.endpoint.parse::<std::net::SocketAddr>().ok()?;
+    if endpoint.port() != 443
+        || !r2o_public_resource_ip(endpoint.ip())
+        || excluded(endpoint.ip())
+        || excluded_host(&record.host)
+        || !matches!(
+            control::r2o_link_shape_tcp_base(record.shape),
+            control::SHAPE_MODERN | control::SHAPE_LEGACY
+        )
+        || record.host.is_empty()
+        || record.host.parse::<std::net::IpAddr>().is_ok()
+        || r2o_is_ru_target(&record.host, &record.endpoint)
+    {
+        return None;
+    }
+    let prepared = PreparedCandidate::prepare(&record.plan_text, Some(record.shape)).ok()?;
+    if prepared.order_input.is_some() {
+        return None;
+    }
+    let plan_id_hex: String = prepared
+        .plan_id
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if !record.plan_id.eq_ignore_ascii_case(&plan_id_hex) {
+        return None;
+    }
+    let plan_id = prepared.plan_id;
+    let target = r2o_controller::discovery::DiscoveryTarget {
+        host: record.host.clone().into(),
+        endpoint: record.endpoint.clone().into(),
+        family: if endpoint.is_ipv4() { 4 } else { 6 },
+        shape: record.shape,
+        tcp_profile: record.tcp_profile,
+    };
+    let candidate = R2oFamilyRecoveryCandidate {
+        prepared: Some(prepared),
+        plan_id,
+        plan_text: record.plan_text.clone(),
+        group_plan: false,
+        probe_path: if record.probe_path.is_empty() {
+            "/".into()
+        } else {
+            record.probe_path.clone()
+        },
+    };
+    Some((target, candidate))
+}
+
+#[cfg(unix)]
 impl R2oEarlyTcpState {
     fn note_applied(&mut self, applied: &control::AppliedEvent) {
         for pending in &mut self.pending {
@@ -11348,9 +11422,19 @@ impl R2oEarlyTcpState {
 
 /// Выбирает ранее подтверждённую TCP/TLS-стратегию для endpoint без SNI.
 /// Форма берётся из привязки; ECH и TCP Order без ClientHello не preflight-ятся.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn r2o_early_tcp_candidate(
     catalog: &Catalog,
+    host: &str,
+    endpoint: std::net::SocketAddr,
+) -> Option<R2oEarlyTcpCandidate> {
+    r2o_early_tcp_candidate_with_history(catalog, None, host, endpoint)
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_candidate_with_history(
+    catalog: &Catalog,
+    network_history: Option<&r2o_controller::volume_network::R2oVolumeNetworkHistory>,
     host: &str,
     endpoint: std::net::SocketAddr,
 ) -> Option<R2oEarlyTcpCandidate> {
@@ -11514,8 +11598,13 @@ fn r2o_early_tcp_candidate(
         return Some(candidate);
     }
     let now = r2o_wall_now_unix().unwrap_or(0);
-    let plan =
-        r2o_controller::volume_network::r2o_volume_network_plan(catalog, host, endpoint, now)?;
+    let plan = r2o_controller::volume_network::r2o_volume_network_plan_with_history(
+        catalog,
+        network_history,
+        host,
+        endpoint,
+        now,
+    )?;
     let prepared = PreparedCandidate::prepare(&plan.plan_text, Some(plan.shape)).ok()?;
     if prepared.order_input.is_some() {
         return None;
@@ -11536,7 +11625,7 @@ fn r2o_early_tcp_candidate(
         prepared,
         scoped,
         endpoint_key: endpoint_text,
-        trusted: false,
+        trusted: plan.verified,
     })
 }
 
@@ -11680,6 +11769,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
     mut persistence: Option<&mut R2oCatalogPersistence>,
     state: &mut R2oEarlyTcpState,
     confirm_mark: Option<u32>,
+    network_history: Option<&r2o_controller::volume_network::R2oVolumeNetworkHistory>,
 ) {
     let (origin, server) = flow_socket_addresses(&event.key, event.client_is_low);
     if server.port() != 443 || excluded(server.ip()) {
@@ -11723,7 +11813,9 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         r2o_early_tcp_release(client, &event.key, false);
         return;
     }
-    let Some(candidate) = r2o_early_tcp_candidate(catalog.r2o_catalog(), &host, server) else {
+    let Some(candidate) =
+        r2o_early_tcp_candidate_with_history(catalog.r2o_catalog(), network_history, &host, server)
+    else {
         r2o_early_tcp_release(client, &event.key, false);
         return;
     };
@@ -12001,6 +12093,47 @@ mod early_tcp_preflight_tests {
             !candidate.trusted,
             "план для новой цели должен подтверждаться HTTPS-пробой"
         );
+    }
+
+    #[test]
+    fn verified_network_history_is_trusted_for_arbitrary_endpoint_and_checks_in_background() {
+        let now = r2o_wall_now_unix().unwrap_or(1);
+        let mut catalog = catalog();
+        catalog.boxes[0].fingerprint.method = 1;
+        catalog.boxes[0].fingerprint.signals = vec![r2o_controller::catalog::Signal {
+            kind: "rx-volume".into(),
+            volume: 16,
+            seen: 1,
+            ..Default::default()
+        }];
+        catalog.boxes[0].bindings[0].endpoint = "198.51.100.10:443".into();
+        catalog.boxes[0].bindings[0].target = "measured.example".into();
+        catalog.boxes[0].bindings[0].confirmed = now;
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.merge_catalog(&catalog, now));
+        let endpoint: std::net::SocketAddr = "198.51.100.20:443".parse().unwrap();
+        let candidate = r2o_early_tcp_candidate_with_history(
+            &catalog,
+            Some(&history),
+            "arbitrary.example",
+            endpoint,
+        )
+        .expect("подтверждённая сетевая история должна предложить план новому адресу");
+        assert!(candidate.trusted);
+        assert_eq!(candidate.endpoint_key, "198.51.100.20:443");
+
+        let record = history
+            .refresh_due(now)
+            .into_iter()
+            .next()
+            .expect("новый источник должен попасть в фоновую проверку");
+        let (target, candidate) =
+            r2o_volume_network_check_task(&record).expect("задача фоновой проверки");
+        assert_eq!(target.host, "measured.example");
+        assert_eq!(target.endpoint, "198.51.100.10:443");
+        assert!(!candidate.group_plan);
+        assert_eq!(candidate.plan_id, [0x11; 16]);
+        assert!(candidate.prepared.is_some());
     }
 
     #[test]
@@ -12447,7 +12580,8 @@ impl R2oFamilyRecoveryWorker {
                 R2oFamilyRecoveryMode::Fast(deadline)
                 | R2oFamilyRecoveryMode::PlanNews(deadline)
                 | R2oFamilyRecoveryMode::RtcRecheck(deadline)
-                | R2oFamilyRecoveryMode::HttpRecheck(deadline) => deadline,
+                | R2oFamilyRecoveryMode::HttpRecheck(deadline)
+                | R2oFamilyRecoveryMode::VolumeNetwork(deadline) => deadline,
             },
         });
         self.r2o_ensure_workers(self.active.len().min(R2O_FAMILY_RECOVERY_WORKERS));
@@ -12541,7 +12675,10 @@ fn r2o_family_recovery_failure_action(
         R2oFamilyRecoveryMode::Fast(_)
         | R2oFamilyRecoveryMode::PlanNews(_)
         | R2oFamilyRecoveryMode::RtcRecheck(_)
-        | R2oFamilyRecoveryMode::HttpRecheck(_) => R2oFamilyRecoveryFailureAction::WaitForEvidence,
+        | R2oFamilyRecoveryMode::HttpRecheck(_)
+        | R2oFamilyRecoveryMode::VolumeNetwork(_) => {
+            R2oFamilyRecoveryFailureAction::WaitForEvidence
+        }
     }
 }
 
@@ -36011,6 +36148,27 @@ impl ControlClient {
                 R2O_EARLY_TCP_FETCH_BUDGET.as_millis()
             );
         }
+        let volume_network_path = early_tcp_catalog
+            .as_ref()
+            .map(|(_, path)| path.with_file_name("volume-network.json"));
+        let mut volume_network_history = volume_network_path
+            .as_deref()
+            .map(R2oVolumeNetworkHistory::load)
+            .unwrap_or_default();
+        let volume_network_initial_wall = r2o_wall_now_unix().unwrap_or(0);
+        if let Some((catalog, _)) = &early_tcp_catalog
+            && volume_network_history.merge_catalog(catalog, volume_network_initial_wall)
+            && let Some(path) = &volume_network_path
+            && let Err(error) = volume_network_history.save(path)
+        {
+            eprintln!(
+                "не удалось сохранить сетевую историю небольших обрывов {}: {error}",
+                path.display()
+            );
+        }
+        let mut volume_network_preflight_enabled = false;
+        let mut volume_network_next_poll = std::time::Instant::now();
+        let mut volume_network_next_sync = std::time::Instant::now();
         let mut early_tcp_state = R2oEarlyTcpState::default();
         let mut quic_discovery = discovery.as_ref().map(|(worker, _, _, _)| {
             let searches = Arc::clone(&worker.searches);
@@ -36862,6 +37020,103 @@ impl ControlClient {
                     }
                 }
                 let r2o_now = std::time::Instant::now();
+                if r2o_early_tcp_enabled && r2o_now >= volume_network_next_sync {
+                    volume_network_next_sync = r2o_now + std::time::Duration::from_secs(30);
+                    let wall_now = r2o_wall_now_unix().unwrap_or(0);
+                    let catalog_changed = {
+                        let catalog = discovery
+                            .as_ref()
+                            .map(|(_, catalog, _, _)| catalog.as_ref())
+                            .or_else(|| {
+                                early_tcp_catalog
+                                    .as_ref()
+                                    .map(|(catalog, _)| catalog.as_ref())
+                            });
+                        catalog.is_some_and(|catalog| {
+                            volume_network_history.merge_catalog(catalog, wall_now)
+                        })
+                    };
+                    if catalog_changed
+                        && let Some(path) = &volume_network_path
+                        && let Err(error) = volume_network_history.save(path)
+                    {
+                        eprintln!(
+                            "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                        );
+                    }
+                    let desired = volume_network_history.has_fresh_records(wall_now);
+                    if desired != volume_network_preflight_enabled {
+                        match r2o_sync_volume_network_preflight(
+                            self,
+                            &mut volume_network_preflight_enabled,
+                            desired,
+                        ) {
+                            Ok(()) => println!(
+                                "сетевая память небольших обрывов: ранний SYN для произвольных адресов {}",
+                                if desired {
+                                    "включён"
+                                } else {
+                                    "выключен"
+                                }
+                            ),
+                            Err(error) => {
+                                eprintln!(
+                                    "не удалось переключить сетевой ранний TCP-preflight: {error}"
+                                );
+                                volume_network_next_sync =
+                                    r2o_now + std::time::Duration::from_secs(60);
+                            }
+                        }
+                    }
+                    if desired
+                        && r2o_now >= volume_network_next_poll
+                        && let Some(family) = family_recovery.as_mut()
+                        && family.active.is_empty()
+                        && let Some(record) = volume_network_history
+                            .refresh_due(wall_now)
+                            .into_iter()
+                            .next()
+                    {
+                        if let Some((target, candidate)) = r2o_volume_network_check_task(&record) {
+                            let host = record.host.clone();
+                            let endpoint = record.endpoint.clone();
+                            if family.queue_task(
+                                target,
+                                vec![candidate],
+                                None,
+                                false,
+                                None,
+                                R2oFamilyRecoveryMode::VolumeNetwork(
+                                    r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
+                                ),
+                            ) {
+                                volume_network_next_poll =
+                                    r2o_now + std::time::Duration::from_secs(5);
+                                println!(
+                                    "фоновая проверка сетевого плана небольших обрывов: {host} {endpoint}"
+                                );
+                            } else {
+                                volume_network_next_poll =
+                                    r2o_now + std::time::Duration::from_secs(5);
+                            }
+                        } else {
+                            let _ = volume_network_history.finish_check(
+                                &record.endpoint,
+                                &record.plan_id,
+                                wall_now.max(1),
+                                false,
+                            );
+                            if let Some(path) = &volume_network_path
+                                && let Err(error) = volume_network_history.save(path)
+                            {
+                                eprintln!(
+                                    "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                                );
+                            }
+                            volume_network_next_poll = r2o_now + std::time::Duration::from_secs(10);
+                        }
+                    }
+                }
                 // Держим дикую discovery-only привязку для голосовых портов
                 // 50000–50099 и стримовых 19294–19344, пока у клиента есть
                 // голосовой поток или недавно открыт RTC WebSocket. Для голоса
@@ -37628,6 +37883,7 @@ impl ControlClient {
                                     }
                                 }));
                             worker.catalog_changed(catalog, &active_groups);
+                            volume_network_next_sync = std::time::Instant::now();
                         }
                     }
                     std::io::stdout().flush()?;
@@ -37653,6 +37909,45 @@ impl ControlClient {
                         })
                     })
                 {
+                    if matches!(outcome.mode, R2oFamilyRecoveryMode::VolumeNetwork(_)) {
+                        if let Some(worker) = family_recovery.as_mut() {
+                            worker.complete(&outcome.target);
+                        }
+                        let now_secs = r2o_wall_now_unix().unwrap_or(0).max(1);
+                        let ok = outcome.decision() == R2oFamilyRecoveryDecision::Verified;
+                        let plan_id: String = outcome
+                            .plan_id
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect();
+                        let updated = volume_network_history.finish_check(
+                            &outcome.target.endpoint,
+                            &plan_id,
+                            now_secs,
+                            ok,
+                        );
+                        if updated
+                            && let Some(path) = &volume_network_path
+                            && let Err(error) = volume_network_history.save(path)
+                        {
+                            eprintln!(
+                                "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                            );
+                        }
+                        volume_network_next_sync = std::time::Instant::now();
+                        println!(
+                            "фоновая проверка сетевого плана {} ({}): {}",
+                            outcome.target.host,
+                            outcome.target.endpoint,
+                            if ok {
+                                "подтверждён"
+                            } else {
+                                "не подтверждён"
+                            }
+                        );
+                        std::io::stdout().flush()?;
+                        continue;
+                    }
                     let mut decision = outcome.decision();
                     if decision == R2oFamilyRecoveryDecision::Verified
                         && let Some(candidate) = &outcome.temporary_candidate
@@ -37692,6 +37987,7 @@ impl ControlClient {
                                     });
                                     worker.record_confirmation();
                                     worker.catalog_changed(catalog, &active_groups);
+                                    volume_network_next_sync = std::time::Instant::now();
                                     true
                                 }
                                 Ok(None) => false,
@@ -41205,6 +41501,7 @@ impl ControlClient {
                                 catalog_persistence.as_mut(),
                                 &mut early_tcp_state,
                                 confirm_mark,
+                                Some(&volume_network_history),
                             );
                         } else if let Some((catalog, path)) = &mut early_tcp_catalog {
                             r2o_early_tcp_start(
@@ -41215,6 +41512,7 @@ impl ControlClient {
                                 None,
                                 &mut early_tcp_state,
                                 confirm_mark,
+                                Some(&volume_network_history),
                             );
                         } else {
                             r2o_early_tcp_release(self, &event.key, false);
@@ -46715,6 +47013,7 @@ impl ControlClient {
             COMMAND_SET_VOICE_ADDR_PROBE => "SET_VOICE_ADDR_PROBE",
             COMMAND_SET_ADDR_PROBE => "команда установки временной QUIC-пробы",
             COMMAND_SET_HTTPS => "SET_HTTPS",
+            control::COMMAND_SET_VOLUME_NETWORK => "SET_VOLUME_NETWORK",
             _ => "SET_NAME",
         };
         Err(format!("{command_name} не выполнена: {reason}").into())

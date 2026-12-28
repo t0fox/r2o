@@ -10,11 +10,11 @@ use r2o_core::control::{
     COMMAND_DEL_NAME_PROBE, COMMAND_DEL_SUFFIX, COMMAND_DEL_VOICE_ADDR_PROBE, COMMAND_SET_ADDR,
     COMMAND_SET_ADDR_PROBE, COMMAND_SET_BYPASS, COMMAND_SET_HTTPS, COMMAND_SET_NAME,
     COMMAND_SET_NAME_BOUND, COMMAND_SET_NAME_PROBE, COMMAND_SET_SUFFIX, COMMAND_SET_VOICE_ADDR,
-    COMMAND_SET_VOICE_ADDR_PROBE, Frame, MAX_HTTPS_TTL_SECONDS, SHAPE_ECH_NO_TS, SHAPE_ECH_TCP,
-    SHAPE_ECH_TS, SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_LEGACY_NO_TS, SHAPE_LEGACY_TS,
-    SHAPE_MODERN, SHAPE_MODERN_NO_TS, SHAPE_MODERN_TS, SHAPE_QUIC, SHAPE_VOICE,
-    TCP_PROFILE_UNKNOWN, decode_arm_shape, decode_client_shape, is_tcp_context_shape,
-    is_tcp_plan_shape, r2o_link_shape_tcp_base, r2o_link_shape_tcp_context,
+    COMMAND_SET_VOICE_ADDR_PROBE, COMMAND_SET_VOLUME_NETWORK, Frame, MAX_HTTPS_TTL_SECONDS,
+    SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS, SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY,
+    SHAPE_LEGACY_NO_TS, SHAPE_LEGACY_TS, SHAPE_MODERN, SHAPE_MODERN_NO_TS, SHAPE_MODERN_TS,
+    SHAPE_QUIC, SHAPE_VOICE, TCP_PROFILE_UNKNOWN, decode_arm_shape, decode_client_shape,
+    is_tcp_context_shape, is_tcp_plan_shape, r2o_link_shape_tcp_base, r2o_link_shape_tcp_context,
 };
 use r2o_core::dns_config::DNS_SERVICE_MAX;
 use r2o_core::packet::PacketView;
@@ -494,6 +494,7 @@ pub struct NamePlans {
     plan_defs: PlanDefs,
     has_tcp_order: bool,
     tls_record_available: bool,
+    volume_network_preflight: bool,
     dns_plans: R2oMap<NamePlanKey, DnsBoundPlan>,
     addr_plans: R2oMap<AddrPlanKey, InstalledPlan>,
     suffix_plans: R2oMap<SuffixPlanKey, InstalledPlan>,
@@ -810,6 +811,7 @@ impl NamePlans {
             plan_defs: PlanDefs::default(),
             has_tcp_order: false,
             tls_record_available: false,
+            volume_network_preflight: false,
             dns_plans: r2o_map(),
             addr_plans: r2o_map(),
             suffix_plans: r2o_map(),
@@ -1526,10 +1528,22 @@ impl NamePlans {
                 COMMAND_DEL_ADDR => self.delete_addr(body),
                 COMMAND_DEL_NAME_PROBE => self.delete_name_probe(body, trial_id),
                 COMMAND_SET_HTTPS => self.set_https(body),
+                COMMAND_SET_VOLUME_NETWORK => match body {
+                    [0] => {
+                        self.volume_network_preflight = false;
+                        (true, control::ACK_OK)
+                    }
+                    [1] => {
+                        self.volume_network_preflight = true;
+                        (true, control::ACK_OK)
+                    }
+                    _ => (false, control::ACK_BAD_ARGS),
+                },
                 COMMAND_CLEAR if frame.body.is_empty() => {
                     self.plans.clear();
                     self.plan_defs.clear();
                     self.has_tcp_order = false;
+                    self.volume_network_preflight = false;
                     self.dns_plans.clear();
                     self.addr_plans.clear();
                     self.suffix_plans.clear();
@@ -2392,6 +2406,12 @@ impl NamePlans {
                 ))
         {
             return false;
+        }
+        // Контроллер включает этот режим только при наличии проверенной
+        // сетевой памяти. SYN без точной привязки удерживается ограниченно,
+        // а план для конкретного адреса назначает контроллер.
+        if self.volume_network_preflight && destination_port == 443 {
+            return true;
         }
         match name.filter(|name| !name.is_empty()) {
             Some(name) => {
@@ -10123,6 +10143,45 @@ mod tests {
             50_000,
             443,
         ));
+    }
+
+    #[test]
+    fn volume_network_switch_enables_only_https_early_syn_and_resets() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let address = r2o_core::addr::Address::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        let mut plans = NamePlans::default();
+        assert!(!plans.has_early_tcp_candidate(None, address, 4, 50_000, 443));
+        let enable = r2o_core::control::read_frame(&mut std::io::Cursor::new(
+            r2o_core::control::encode_set_volume_network(true).unwrap(),
+        ))
+        .unwrap();
+        assert!(plans.handle(&enable).ok);
+        assert!(plans.has_early_tcp_candidate(None, address, 4, 50_000, 443));
+        assert!(plans.has_early_tcp_candidate(Some(b"unknown.example"), address, 4, 50_000, 443));
+        assert!(!plans.has_early_tcp_candidate(None, address, 4, 50_000, 80));
+        assert!(!plans.has_early_tcp_candidate(None, address, 6, 50_000, 443));
+        assert!(!plans.has_early_tcp_candidate(
+            Some(b"c-ams20-0396c18c.discord.media"),
+            address,
+            4,
+            50_000,
+            443,
+        ));
+        let disable = r2o_core::control::read_frame(&mut std::io::Cursor::new(
+            r2o_core::control::encode_set_volume_network(false).unwrap(),
+        ))
+        .unwrap();
+        assert!(plans.handle(&disable).ok);
+        assert!(!plans.has_early_tcp_candidate(None, address, 4, 50_000, 443));
+
+        assert!(plans.handle(&enable).ok);
+        let clear = Frame {
+            kind: COMMAND_CLEAR,
+            body: Bytes::new(),
+        };
+        assert!(plans.handle(&clear).ok);
+        assert!(!plans.has_early_tcp_candidate(None, address, 4, 50_000, 443));
     }
 
     #[test]
