@@ -2,6 +2,7 @@
 SCHEMA=1
 MODE=apply
 # DNS-prewarm: первый SYN ждёт HTTPS-проверки exact/sibling-плана до ClientHello.
+# Сетевая память обрывов ищет безымянный план в фоне; база ASN загружается в state.
 R2O_EARLY_TCP_PREFLIGHT=1
 # Явное предпочтение IPv4: IPv6 SYN отбрасывается, если для имени уже есть A-ответ.
 # 0 — выключено, 1 — включено. Работает на OpenWrt и Keenetic через общий preflight.

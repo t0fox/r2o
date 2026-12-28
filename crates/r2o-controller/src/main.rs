@@ -11145,6 +11145,7 @@ enum R2oFamilyRecoveryMode {
     RtcRecheck(std::time::Instant),
     HttpRecheck(std::time::Instant),
     VolumeNetwork(std::time::Instant),
+    VolumeNetworkSearch(std::time::Instant),
 }
 
 #[cfg(unix)]
@@ -11318,6 +11319,153 @@ fn r2o_sync_volume_network_preflight(
 }
 
 #[cfg(unix)]
+fn r2o_volume_network_observe_input(
+    history: &mut R2oVolumeNetworkHistory,
+    path: Option<&PathBuf>,
+    input: &R2oLateRxInput,
+    volume_kb: i32,
+    proven: bool,
+    now_secs: i64,
+) -> bool {
+    if input.planned {
+        return false;
+    }
+    let Some(target) = input.discovery_target.as_ref() else {
+        return false;
+    };
+    let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if !matches!(target.family, 4 | 6) || now_secs <= 0 {
+        return false;
+    }
+    let probe_path = input.options.path.as_str();
+    let changed = history.observe_client_stall(
+        &target.host,
+        endpoint,
+        target.shape,
+        target.tcp_profile,
+        probe_path,
+        volume_kb,
+        now_secs,
+        proven,
+    );
+    if changed
+        && let Some(path) = path
+        && let Err(error) = history.save(path)
+    {
+        eprintln!("не удалось сохранить сетевую историю небольших обрывов: {error}");
+    }
+    changed
+}
+
+#[cfg(unix)]
+fn r2o_volume_network_packet_kb(packets: u32) -> Option<i32> {
+    if !(8..=48).contains(&packets) {
+        return None;
+    }
+    Some(((u64::from(packets) * 1400 / 1024).clamp(1, 64)) as i32)
+}
+
+#[cfg(unix)]
+fn r2o_volume_network_bytes_kb(bytes: u32) -> Option<i32> {
+    let kb = bytes / 1024;
+    (12..=64).contains(&kb).then_some(kb as i32)
+}
+
+#[cfg(unix)]
+fn r2o_family_network_rtc_probe(mode: R2oFamilyRecoveryMode, shape: u8) -> R2oRtcProbe {
+    if matches!(
+        mode,
+        R2oFamilyRecoveryMode::VolumeNetwork(_) | R2oFamilyRecoveryMode::VolumeNetworkSearch(_)
+    ) && r2o_is_ech_shape(shape)
+    {
+        R2oRtcProbe::EchGrease
+    } else {
+        R2oRtcProbe::Disabled
+    }
+}
+
+#[cfg(unix)]
+fn r2o_family_network_ech_snapshot_missing(
+    shape: u8,
+    has_client_hello: bool,
+    rtc_transport: R2oRtcProbe,
+) -> bool {
+    r2o_is_ech_shape(shape) && !has_client_hello && rtc_transport != R2oRtcProbe::EchGrease
+}
+
+#[cfg(unix)]
+fn r2o_volume_network_search_task(
+    observation: &r2o_controller::volume_network::R2oVolumeNetworkObservation,
+    send_cap: usize,
+) -> Option<(
+    r2o_controller::discovery::DiscoveryTarget,
+    Vec<R2oFamilyRecoveryCandidate>,
+)> {
+    let endpoint = observation.endpoint.parse::<std::net::SocketAddr>().ok()?;
+    if endpoint.port() != 443
+        || !matches!(observation.family, 4 | 6)
+        || endpoint.is_ipv4() != (observation.family == 4)
+        || !r2o_public_resource_ip(endpoint.ip())
+        || excluded(endpoint.ip())
+        || excluded_host(&observation.host)
+        || observation.host.is_empty()
+        || observation.host.parse::<std::net::IpAddr>().is_ok()
+        || r2o_is_ru_target(&observation.host, &observation.endpoint)
+        || !matches!(
+            control::r2o_link_shape_tcp_base(observation.shape),
+            control::SHAPE_MODERN | control::SHAPE_LEGACY | control::SHAPE_ECH_TCP
+        )
+    {
+        return None;
+    }
+    let plans = r2o_controller::volume_network::r2o_volume_network_plan_candidates(
+        observation.family,
+        observation.shape,
+        observation.tcp_profile,
+        send_cap,
+    );
+    if plans.is_empty() {
+        return None;
+    }
+    let start = usize::from(observation.cursor) % plans.len();
+    let probe_path = if observation.probe_path.is_empty() {
+        "/".to_owned()
+    } else {
+        observation.probe_path.clone()
+    };
+    let mut candidates = Vec::with_capacity(plans.len());
+    for index in 0..plans.len() {
+        let (_, text) = &plans[(start + index) % plans.len()];
+        let Ok(prepared) = PreparedCandidate::prepare(text, Some(observation.shape)) else {
+            continue;
+        };
+        if prepared.order_input.is_some() {
+            continue;
+        }
+        candidates.push(R2oFamilyRecoveryCandidate {
+            plan_id: prepared.plan_id,
+            prepared: Some(prepared),
+            plan_text: text.clone(),
+            group_plan: false,
+            probe_path: probe_path.clone(),
+        });
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let target = r2o_controller::discovery::DiscoveryTarget {
+        host: observation.host.clone().into(),
+        endpoint: observation.endpoint.clone().into(),
+        family: observation.family,
+        shape: observation.shape,
+        tcp_profile: observation.tcp_profile,
+    };
+    Some((target, candidates))
+}
+
+#[cfg(unix)]
 fn r2o_volume_network_check_task(
     record: &r2o_controller::volume_network::R2oVolumeNetworkRecord,
 ) -> Option<(
@@ -11331,7 +11479,7 @@ fn r2o_volume_network_check_task(
         || excluded_host(&record.host)
         || !matches!(
             control::r2o_link_shape_tcp_base(record.shape),
-            control::SHAPE_MODERN | control::SHAPE_LEGACY
+            control::SHAPE_MODERN | control::SHAPE_LEGACY | control::SHAPE_ECH_TCP
         )
         || record.host.is_empty()
         || record.host.parse::<std::net::IpAddr>().is_ok()
@@ -11421,7 +11569,7 @@ impl R2oEarlyTcpState {
 }
 
 /// Выбирает ранее подтверждённую TCP/TLS-стратегию для endpoint без SNI.
-/// Форма берётся из привязки; ECH и TCP Order без ClientHello не preflight-ятся.
+/// Форма берётся из привязки; TCP Order без ClientHello не preflight-ится.
 #[cfg(all(test, unix))]
 fn r2o_early_tcp_candidate(
     catalog: &Catalog,
@@ -11491,14 +11639,13 @@ fn r2o_early_tcp_candidate_with_history(
                 continue;
             };
             let base = control::r2o_link_shape_tcp_base(binding.shape);
-            let shape = if matches!(base, control::SHAPE_MODERN | control::SHAPE_LEGACY) {
-                if binding.shape == 0 {
-                    control::SHAPE_MODERN
-                } else {
-                    binding.shape
-                }
-            } else if binding.shape == 0 {
+            let shape = if binding.shape == 0 {
                 control::SHAPE_MODERN
+            } else if matches!(
+                base,
+                control::SHAPE_MODERN | control::SHAPE_LEGACY | control::SHAPE_ECH_TCP
+            ) {
+                binding.shape
             } else {
                 continue;
             };
@@ -12137,6 +12284,197 @@ mod early_tcp_preflight_tests {
     }
 
     #[test]
+    fn client_volume_observation_builds_ech_background_search_without_catalog() {
+        let now = r2o_wall_now_unix().unwrap_or(1);
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            "observed.example",
+            "198.51.100.10:443".parse().unwrap(),
+            control::SHAPE_ECH_TS,
+            2,
+            "/asset.css",
+            16,
+            now,
+        ));
+        let observation = history
+            .pending_observations(now)
+            .into_iter()
+            .next()
+            .expect("подтверждённое наблюдение должно попасть в поиск");
+        let (target, candidates) =
+            r2o_volume_network_search_task(&observation, 0).expect("задача поиска");
+        assert_eq!(target.host, "observed.example");
+        assert_eq!(target.shape, control::SHAPE_ECH_TS);
+        assert_eq!(candidates.len(), 10);
+        assert!(candidates.iter().all(|candidate| !candidate.group_plan));
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.prepared.is_some())
+        );
+    }
+
+    #[test]
+    fn volume_network_search_rotates_candidates_and_checks_ech_record() {
+        let now = r2o_wall_now_unix().unwrap_or(1);
+        let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            "observed.example",
+            endpoint,
+            control::SHAPE_ECH_TS,
+            2,
+            "/asset.css",
+            16,
+            now,
+        ));
+        let mut observation = history
+            .pending_observations(now)
+            .into_iter()
+            .next()
+            .expect("подтверждённое наблюдение");
+        let (_, first) = r2o_volume_network_search_task(&observation, 1492).expect("поиск");
+        observation.cursor = 1;
+        let (_, second) = r2o_volume_network_search_task(&observation, 1492).expect("поиск");
+        assert_eq!(second.len(), first.len());
+        assert_eq!(second[0].plan_text, first[1].plan_text);
+        assert_eq!(second[1].plan_text, first[2].plan_text);
+        assert!(r2o_volume_network_search_task(&observation, 64).is_none());
+        assert!(history.begin_observation_search(
+            "observed.example",
+            endpoint,
+            control::SHAPE_ECH_TS,
+            now + 1,
+        ));
+        let plan_id: String = first[0]
+            .plan_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(history.complete_observation_search(
+            "observed.example",
+            endpoint,
+            control::SHAPE_ECH_TS,
+            2,
+            &plan_id,
+            &first[0].plan_text,
+            now + 2,
+        ));
+        let (target, candidate) =
+            r2o_volume_network_check_task(&history.records[0]).expect("ECH-проверка");
+        assert_eq!(target.shape, control::SHAPE_ECH_TS);
+        assert_eq!(candidate.plan_text, first[0].plan_text);
+        let early = r2o_early_tcp_candidate_with_history(
+            &Catalog::default(),
+            Some(&history),
+            "neighbour.example",
+            "198.51.100.20:443".parse().unwrap(),
+        )
+        .expect("ECH-история должна предлагаться соседнему адресу");
+        assert!(early.trusted);
+        assert_eq!(early.target.shape, control::SHAPE_ECH_TS);
+    }
+
+    #[test]
+    fn volume_network_search_rejects_unsuitable_observations() {
+        let now = r2o_wall_now_unix().unwrap_or(1);
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            "observed.example",
+            "198.51.100.10:443".parse().unwrap(),
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now,
+        ));
+        let base = history.pending_observations(now).remove(0);
+        assert!(r2o_volume_network_search_task(&base, 0).is_some());
+        let mut observation = base.clone();
+        observation.endpoint = "198.51.100.10:80".into();
+        assert!(r2o_volume_network_search_task(&observation, 0).is_none());
+        observation = base.clone();
+        observation.endpoint = "10.0.0.1:443".into();
+        assert!(r2o_volume_network_search_task(&observation, 0).is_none());
+        observation = base.clone();
+        observation.host = "198.51.100.10".into();
+        assert!(r2o_volume_network_search_task(&observation, 0).is_none());
+        observation = base.clone();
+        observation.family = 6;
+        assert!(r2o_volume_network_search_task(&observation, 0).is_none());
+        observation = base.clone();
+        observation.shape = control::SHAPE_HTTP;
+        assert!(r2o_volume_network_search_task(&observation, 0).is_none());
+        observation = base;
+        observation.host = "yandex.ru".into();
+        assert!(r2o_volume_network_search_task(&observation, 0).is_none());
+    }
+
+    #[test]
+    fn volume_network_probe_and_ech_snapshot_rules() {
+        use super::R2oRtcProbe;
+        use std::time::Instant;
+        let now = Instant::now();
+        assert_eq!(
+            r2o_family_network_rtc_probe(
+                R2oFamilyRecoveryMode::VolumeNetwork(now),
+                control::SHAPE_ECH_TS
+            ),
+            R2oRtcProbe::EchGrease
+        );
+        assert_eq!(
+            r2o_family_network_rtc_probe(
+                R2oFamilyRecoveryMode::VolumeNetworkSearch(now),
+                control::SHAPE_ECH_TCP
+            ),
+            R2oRtcProbe::EchGrease
+        );
+        assert_eq!(
+            r2o_family_network_rtc_probe(
+                R2oFamilyRecoveryMode::VolumeNetworkSearch(now),
+                control::SHAPE_MODERN
+            ),
+            R2oRtcProbe::Disabled
+        );
+        assert_eq!(
+            r2o_family_network_rtc_probe(R2oFamilyRecoveryMode::Discovery, control::SHAPE_ECH_TS),
+            R2oRtcProbe::Disabled
+        );
+        assert!(!r2o_family_network_ech_snapshot_missing(
+            control::SHAPE_ECH_TS,
+            false,
+            R2oRtcProbe::EchGrease
+        ));
+        assert!(r2o_family_network_ech_snapshot_missing(
+            control::SHAPE_ECH_TS,
+            false,
+            R2oRtcProbe::Disabled
+        ));
+        assert!(!r2o_family_network_ech_snapshot_missing(
+            control::SHAPE_ECH_TS,
+            true,
+            R2oRtcProbe::Disabled
+        ));
+        assert!(!r2o_family_network_ech_snapshot_missing(
+            control::SHAPE_MODERN,
+            false,
+            R2oRtcProbe::Disabled
+        ));
+    }
+
+    #[test]
+    fn volume_network_event_size_bounds() {
+        assert_eq!(r2o_volume_network_packet_kb(7), None);
+        assert_eq!(r2o_volume_network_packet_kb(8), Some(10));
+        assert_eq!(r2o_volume_network_packet_kb(48), Some(64));
+        assert_eq!(r2o_volume_network_packet_kb(49), None);
+        assert_eq!(r2o_volume_network_bytes_kb(12 * 1024 - 1), None);
+        assert_eq!(r2o_volume_network_bytes_kb(12 * 1024), Some(12));
+        assert_eq!(r2o_volume_network_bytes_kb(64 * 1024), Some(64));
+        assert_eq!(r2o_volume_network_bytes_kb(65 * 1024), None);
+    }
+
+    #[test]
     fn candidate_prefers_plan_observed_on_target_over_sibling() {
         let plan_a = r2o_controller::catalog::Plan {
             id: "11111111111111111111111111111111".into(),
@@ -12536,7 +12874,14 @@ impl R2oFamilyRecoveryWorker {
         if target.is_excluded() {
             return false;
         }
-        if r2o_is_ech_shape(target.shape) && client_hello.is_none() {
+        if r2o_is_ech_shape(target.shape)
+            && client_hello.is_none()
+            && !matches!(
+                mode,
+                R2oFamilyRecoveryMode::VolumeNetwork(_)
+                    | R2oFamilyRecoveryMode::VolumeNetworkSearch(_)
+            )
+        {
             candidates.retain(|candidate| candidate.group_plan);
         }
         if matches!(mode, R2oFamilyRecoveryMode::RtcRecheck(_)) {
@@ -12581,7 +12926,8 @@ impl R2oFamilyRecoveryWorker {
                 | R2oFamilyRecoveryMode::PlanNews(deadline)
                 | R2oFamilyRecoveryMode::RtcRecheck(deadline)
                 | R2oFamilyRecoveryMode::HttpRecheck(deadline)
-                | R2oFamilyRecoveryMode::VolumeNetwork(deadline) => deadline,
+                | R2oFamilyRecoveryMode::VolumeNetwork(deadline)
+                | R2oFamilyRecoveryMode::VolumeNetworkSearch(deadline) => deadline,
             },
         });
         self.r2o_ensure_workers(self.active.len().min(R2O_FAMILY_RECOVERY_WORKERS));
@@ -12676,7 +13022,8 @@ fn r2o_family_recovery_failure_action(
         | R2oFamilyRecoveryMode::PlanNews(_)
         | R2oFamilyRecoveryMode::RtcRecheck(_)
         | R2oFamilyRecoveryMode::HttpRecheck(_)
-        | R2oFamilyRecoveryMode::VolumeNetwork(_) => {
+        | R2oFamilyRecoveryMode::VolumeNetwork(_)
+        | R2oFamilyRecoveryMode::VolumeNetworkSearch(_) => {
             R2oFamilyRecoveryFailureAction::WaitForEvidence
         }
     }
@@ -12924,7 +13271,12 @@ fn r2o_family_transfer_applied_grace(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
     rtc_probe: R2oRtcProbe,
 ) -> std::time::Duration {
-    if rtc_probe != R2oRtcProbe::Disabled
+    let rtc_response = rtc_probe != R2oRtcProbe::Disabled
+        && !(rtc_probe == R2oRtcProbe::EchGrease
+            && result.as_ref().is_ok_and(|fetch| {
+                fetch.rtc_transport == r2o_controller::fetch::R2oRtcTransport::NotMeasured
+            }));
+    if rtc_response
         && !result.as_ref().is_ok_and(|fetch| {
             fetch.rtc_transport == r2o_controller::fetch::R2oRtcTransport::TwoPongs
         })
@@ -13473,7 +13825,7 @@ fn r2o_family_recovery_run(
         {
             probe
         }
-        _ => R2oRtcProbe::Disabled,
+        _ => r2o_family_network_rtc_probe(task.mode, task.target.shape),
     };
 
     let candidate_count = task.candidates.len();
@@ -13687,7 +14039,8 @@ fn r2o_family_recovery_sibling_trial(
     evidence: &mut TrialEvidence,
 ) -> (Result<r2o_controller::fetch::FetchResult, String>, bool) {
     let ech = r2o_is_ech_shape(target.shape);
-    if ech && client_hello.is_none() {
+    if r2o_family_network_ech_snapshot_missing(target.shape, client_hello.is_some(), rtc_transport)
+    {
         return (
             Err("нет снимка ClientHello для семейной пробы ECH".into()),
             false,
@@ -36148,16 +36501,27 @@ impl ControlClient {
                 R2O_EARLY_TCP_FETCH_BUDGET.as_millis()
             );
         }
-        let volume_network_path = early_tcp_catalog
-            .as_ref()
-            .map(|(_, path)| path.with_file_name("volume-network.json"));
+        let volume_network_path = early_tcp_catalog.as_ref().map(|(_, path)| {
+            path.with_file_name(if ipv6 == Some(true) {
+                "volume-network6.json"
+            } else {
+                "volume-network.json"
+            })
+        });
         let mut volume_network_history = volume_network_path
             .as_deref()
             .map(R2oVolumeNetworkHistory::load)
             .unwrap_or_default();
         let volume_network_initial_wall = r2o_wall_now_unix().unwrap_or(0);
-        if let Some((catalog, _)) = &early_tcp_catalog
-            && volume_network_history.merge_catalog(catalog, volume_network_initial_wall)
+        #[cfg(not(test))]
+        if r2o_early_tcp_enabled {
+            r2o_controller::volume_network::r2o_volume_network_asn_refresh();
+        }
+        let initial_history_changed = early_tcp_catalog.as_ref().is_some_and(|(catalog, _)| {
+            volume_network_history.merge_catalog(catalog, volume_network_initial_wall)
+        }) | volume_network_history
+            .prune_observations(volume_network_initial_wall);
+        if initial_history_changed
             && let Some(path) = &volume_network_path
             && let Err(error) = volume_network_history.save(path)
         {
@@ -37022,6 +37386,8 @@ impl ControlClient {
                 let r2o_now = std::time::Instant::now();
                 if r2o_early_tcp_enabled && r2o_now >= volume_network_next_sync {
                     volume_network_next_sync = r2o_now + std::time::Duration::from_secs(30);
+                    #[cfg(not(test))]
+                    r2o_controller::volume_network::r2o_volume_network_asn_refresh();
                     let wall_now = r2o_wall_now_unix().unwrap_or(0);
                     let catalog_changed = {
                         let catalog = discovery
@@ -37036,7 +37402,8 @@ impl ControlClient {
                             volume_network_history.merge_catalog(catalog, wall_now)
                         })
                     };
-                    if catalog_changed
+                    let observations_pruned = volume_network_history.prune_observations(wall_now);
+                    if (catalog_changed || observations_pruned)
                         && let Some(path) = &volume_network_path
                         && let Err(error) = volume_network_history.save(path)
                     {
@@ -37068,52 +37435,119 @@ impl ControlClient {
                             }
                         }
                     }
-                    if desired
-                        && r2o_now >= volume_network_next_poll
+                    if r2o_now >= volume_network_next_poll
                         && let Some(family) = family_recovery.as_mut()
                         && family.active.is_empty()
-                        && let Some(record) = volume_network_history
-                            .refresh_due(wall_now)
+                    {
+                        let mut next_delay = None;
+                        if desired
+                            && let Some(record) = volume_network_history
+                                .refresh_due(wall_now)
+                                .into_iter()
+                                .next()
+                        {
+                            if let Some((target, candidate)) =
+                                r2o_volume_network_check_task(&record)
+                            {
+                                let host = record.host.clone();
+                                let endpoint = record.endpoint.clone();
+                                if family.queue_task(
+                                    target,
+                                    vec![candidate],
+                                    None,
+                                    false,
+                                    None,
+                                    R2oFamilyRecoveryMode::VolumeNetwork(
+                                        r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
+                                    ),
+                                ) {
+                                    next_delay = Some(std::time::Duration::from_secs(5));
+                                    println!(
+                                        "фоновая проверка сетевого плана небольших обрывов: {host} {endpoint}"
+                                    );
+                                } else {
+                                    next_delay = Some(std::time::Duration::from_secs(5));
+                                }
+                            } else {
+                                let _ = volume_network_history.finish_check(
+                                    &record.endpoint,
+                                    &record.plan_id,
+                                    wall_now.max(1),
+                                    false,
+                                );
+                                if let Some(path) = &volume_network_path
+                                    && let Err(error) = volume_network_history.save(path)
+                                {
+                                    eprintln!(
+                                        "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                                    );
+                                }
+                                next_delay = Some(std::time::Duration::from_secs(10));
+                            }
+                        } else if let Some(observation) = volume_network_history
+                            .pending_observations(wall_now)
                             .into_iter()
                             .next()
-                    {
-                        if let Some((target, candidate)) = r2o_volume_network_check_task(&record) {
-                            let host = record.host.clone();
-                            let endpoint = record.endpoint.clone();
-                            if family.queue_task(
-                                target,
-                                vec![candidate],
-                                None,
-                                false,
-                                None,
-                                R2oFamilyRecoveryMode::VolumeNetwork(
-                                    r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
-                                ),
-                            ) {
-                                volume_network_next_poll =
-                                    r2o_now + std::time::Duration::from_secs(5);
-                                println!(
-                                    "фоновая проверка сетевого плана небольших обрывов: {host} {endpoint}"
-                                );
-                            } else {
-                                volume_network_next_poll =
-                                    r2o_now + std::time::Duration::from_secs(5);
-                            }
-                        } else {
-                            let _ = volume_network_history.finish_check(
-                                &record.endpoint,
-                                &record.plan_id,
-                                wall_now.max(1),
-                                false,
-                            );
-                            if let Some(path) = &volume_network_path
-                                && let Err(error) = volume_network_history.save(path)
+                        {
+                            let send_cap = self.send_cap.load(Ordering::Relaxed) as usize;
+                            if let Some((target, candidates)) =
+                                r2o_volume_network_search_task(&observation, send_cap)
+                                && let Ok(endpoint) =
+                                    observation.endpoint.parse::<std::net::SocketAddr>()
                             {
-                                eprintln!(
-                                    "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                                if family.queue_task(
+                                    target,
+                                    candidates,
+                                    None,
+                                    false,
+                                    None,
+                                    R2oFamilyRecoveryMode::VolumeNetworkSearch(
+                                        r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
+                                    ),
+                                ) {
+                                    let changed = volume_network_history.begin_observation_search(
+                                        &observation.host,
+                                        endpoint,
+                                        observation.shape,
+                                        wall_now,
+                                    );
+                                    if changed
+                                        && let Some(path) = &volume_network_path
+                                        && let Err(error) = volume_network_history.save(path)
+                                    {
+                                        eprintln!(
+                                            "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                                        );
+                                    }
+                                    println!(
+                                        "фоновая проверка/поиск сетевого плана небольших обрывов: {} {}",
+                                        observation.host, observation.endpoint
+                                    );
+                                    next_delay = Some(std::time::Duration::from_secs(5));
+                                } else {
+                                    next_delay = Some(std::time::Duration::from_secs(5));
+                                }
+                            } else if let Ok(endpoint) =
+                                observation.endpoint.parse::<std::net::SocketAddr>()
+                            {
+                                let _ = volume_network_history.fail_observation_search(
+                                    &observation.host,
+                                    endpoint,
+                                    observation.shape,
+                                    wall_now.max(1),
                                 );
+                                if let Some(path) = &volume_network_path
+                                    && let Err(error) = volume_network_history.save(path)
+                                {
+                                    eprintln!(
+                                        "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                                    );
+                                }
+                                next_delay = Some(std::time::Duration::from_secs(10));
                             }
-                            volume_network_next_poll = r2o_now + std::time::Duration::from_secs(10);
+                        }
+                        if let Some(delay) = next_delay {
+                            volume_network_next_poll = r2o_now + delay;
                         }
                     }
                 }
@@ -37909,6 +38343,62 @@ impl ControlClient {
                         })
                     })
                 {
+                    if matches!(outcome.mode, R2oFamilyRecoveryMode::VolumeNetworkSearch(_)) {
+                        if let Some(worker) = family_recovery.as_mut() {
+                            worker.complete(&outcome.target);
+                        }
+                        let now_secs = r2o_wall_now_unix().unwrap_or(0).max(1);
+                        let ok = outcome.decision() == R2oFamilyRecoveryDecision::Verified;
+                        let mut updated = false;
+                        if let Ok(endpoint) =
+                            outcome.target.endpoint.parse::<std::net::SocketAddr>()
+                        {
+                            if ok && let Some(candidate) = outcome.temporary_candidate.as_ref() {
+                                let plan_id: String = candidate
+                                    .plan_id
+                                    .iter()
+                                    .map(|byte| format!("{byte:02x}"))
+                                    .collect();
+                                updated = volume_network_history.complete_observation_search(
+                                    &outcome.target.host,
+                                    endpoint,
+                                    outcome.target.shape,
+                                    outcome.target.tcp_profile,
+                                    &plan_id,
+                                    &candidate.plan_text,
+                                    now_secs,
+                                );
+                            } else {
+                                updated = volume_network_history.fail_observation_search(
+                                    &outcome.target.host,
+                                    endpoint,
+                                    outcome.target.shape,
+                                    now_secs,
+                                );
+                            }
+                        }
+                        if updated
+                            && let Some(path) = &volume_network_path
+                            && let Err(error) = volume_network_history.save(path)
+                        {
+                            eprintln!(
+                                "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                            );
+                        }
+                        volume_network_next_sync = std::time::Instant::now();
+                        println!(
+                            "фоновая проверка/поиск сетевого плана небольших обрывов {} ({}): {}",
+                            outcome.target.host,
+                            outcome.target.endpoint,
+                            if ok {
+                                "план найден"
+                            } else {
+                                "план не найден"
+                            }
+                        );
+                        std::io::stdout().flush()?;
+                        continue;
+                    }
                     if matches!(outcome.mode, R2oFamilyRecoveryMode::VolumeNetwork(_)) {
                         if let Some(worker) = family_recovery.as_mut() {
                             worker.complete(&outcome.target);
@@ -38799,6 +39289,51 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     };
+                    let volume_observation =
+                        outcome.result.evidence.as_ref().and_then(|evidence| {
+                            if outcome.input.planned {
+                                return None;
+                            }
+                            let target = outcome.input.discovery_target.as_ref()?;
+                            let endpoint = target.endpoint.parse::<std::net::SocketAddr>().ok()?;
+                            let cut_kb = i32::try_from(evidence.cut_kb).ok()?;
+                            if !(1..=r2o_controller::volume_network::R2O_VOLUME_NETWORK_MAX_KB)
+                                .contains(&cut_kb)
+                            {
+                                return None;
+                            }
+                            let path = outcome
+                                .result
+                                .measured_path
+                                .as_deref()
+                                .unwrap_or(&outcome.input.options.path)
+                                .to_owned();
+                            Some((
+                                target.host.to_string(),
+                                endpoint,
+                                target.shape,
+                                target.tcp_profile,
+                                path,
+                                cut_kb,
+                            ))
+                        });
+                    if let Some((host, endpoint, shape, profile, path, cut_kb)) = volume_observation
+                    {
+                        let wall_now = r2o_wall_now_unix().unwrap_or(0).max(1);
+                        let changed = volume_network_history.observe_volume_evidence(
+                            &host, endpoint, shape, profile, &path, cut_kb, wall_now,
+                        );
+                        if changed {
+                            if let Some(path) = &volume_network_path
+                                && let Err(error) = volume_network_history.save(path)
+                            {
+                                eprintln!(
+                                    "не удалось сохранить сетевую историю небольших обрывов: {error}"
+                                );
+                            }
+                            volume_network_next_sync = std::time::Instant::now();
+                        }
+                    }
                     #[cfg(target_os = "linux")]
                     followups.arm(&outcome, std::time::Instant::now());
                     let host = outcome.input.options.name.clone();
@@ -40516,6 +41051,21 @@ impl ControlClient {
                                 );
                             }
                             Some(mut input) => {
+                                if !event.planned
+                                    && event.server_hello
+                                    && let Some(kb) =
+                                        r2o_volume_network_packet_kb(event.estimated_packets)
+                                {
+                                    let wall_now = r2o_wall_now_unix().unwrap_or(0);
+                                    let _ = r2o_volume_network_observe_input(
+                                        &mut volume_network_history,
+                                        volume_network_path.as_ref(),
+                                        &input,
+                                        kb,
+                                        false,
+                                        wall_now,
+                                    );
+                                }
                                 if event.planned {
                                     // План сохраняется: зависание ещё не
                                     // доказанный отказ. R2O оставляет area
@@ -40720,6 +41270,21 @@ impl ControlClient {
                                 );
                             }
                             Some(mut input) => {
+                                if !event.planned
+                                    && let Some(kb) = event.progress.and_then(|progress| {
+                                        r2o_volume_network_bytes_kb(progress.received)
+                                    })
+                                {
+                                    let wall_now = r2o_wall_now_unix().unwrap_or(0);
+                                    let _ = r2o_volume_network_observe_input(
+                                        &mut volume_network_history,
+                                        volume_network_path.as_ref(),
+                                        &input,
+                                        kb,
+                                        false,
+                                        wall_now,
+                                    );
+                                }
                                 if event.planned {
                                     // Поздний RST не доказывает отказ плана:
                                     // RX-проверка ниже прямо пишет «обрыв не
@@ -69381,6 +69946,19 @@ mod tests {
         assert_eq!(
             super::r2o_family_transfer_applied_grace(&Ok(rtc), super::R2oRtcProbe::EchGrease),
             Duration::from_secs(5),
+        );
+        let mut grease = complete.clone();
+        grease.rtc_transport = R2oRtcTransport::NotMeasured;
+        assert_eq!(
+            super::r2o_family_transfer_applied_grace(
+                &Ok(grease.clone()),
+                super::R2oRtcProbe::EchGrease
+            ),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            super::r2o_family_transfer_applied_grace(&Ok(grease), super::R2oRtcProbe::Plain),
+            Duration::ZERO,
         );
         let mut incomplete = complete;
         incomplete.complete = false;

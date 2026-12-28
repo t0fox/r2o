@@ -14,8 +14,10 @@ r2o-telegram = { path = "../r2o-telegram" }
 base64 = "0.22"
 arcstr = { version = "1.2.0", default-features = false, features = ["std", "serde"] }
 arrayvec = { version = "0.7.8", default-features = false }
-asn-db2 = "0.2.2"
+csv = "1.4"
 bitflags = { version = "2.13.2", default-features = false }
+flate2 = "1.1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 compact_str = { version = "0.10.0", default-features = false, features = ["std", "serde"] }
 fst = { version = "0.4.7", default-features = false }
 libc = "0.2"

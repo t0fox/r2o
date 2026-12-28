@@ -165,19 +165,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
-name = "asn-db2"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06cdaeaa434cbef439220bb84896ce0fd36b4452f0325f0a8e5cd21a08d98901"
-dependencies = [
- "csv",
- "ipnet",
- "serde",
- "thiserror 1.0.69",
- "tracing",
-]
-
-[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2765,11 +2752,12 @@ dependencies = [
  "aes-gcm 0.10.3",
  "arcstr",
  "arrayvec",
- "asn-db2",
  "base64 0.22.1",
  "bitflags 2.13.2",
  "bytes",
  "compact_str",
+ "csv",
+ "flate2",
  "fst",
  "h2",
  "h3",
@@ -2795,6 +2783,7 @@ dependencies = [
  "tls-parser",
  "tokio",
  "tokio-rustls",
+ "ureq",
  "webpki-roots 0.26.11",
  "x509-parser",
 ]
