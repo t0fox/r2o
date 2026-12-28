@@ -780,25 +780,42 @@ fn blend_cost(average: u16, sample: u16, fraction: u8, previous_weight: i32) -> 
 struct PeerComparison {
     wins: u8,
     losses: u8,
+    measured_probes: u8,
+    /// 1 — Application, 2 — Rejected; 0 — старая запись без измерения.
+    measured_result: u8,
     target: u64,
+    /// Время собственного реального измерения строки. Не обновляется, когда
+    /// строку сравнивают с другим кандидатом.
+    measured_at: u64,
+    /// Время последнего сравнения; не продлевает актуальность измерения.
     compared_at: u64,
+    measured_ms: u16,
 }
 
 const COMPARISON_WINDOW: u64 = 10 * 60;
+const COMPARISON_RESULT_APPLICATION: u8 = 1;
+const COMPARISON_RESULT_REJECTED: u8 = 2;
 
 fn comparison_cost(ms: u16, probes: u8) -> u64 {
     u64::from(ms) + u64::from(probes) * RANK_PROBE_COST_MS
 }
 
 fn effective_peer_stats(comparison: &PeerComparison, target: u64, now: u64) -> (u64, u64) {
+    let measured_at = if comparison.measured_at != 0 {
+        comparison.measured_at
+    } else {
+        // Совместимость снимков r2c1: тогда отдельного времени измерения не
+        // было, поэтому используется прежняя отметка сравнения.
+        comparison.compared_at
+    };
     if comparison.target != target
-        || comparison.compared_at == 0
-        || comparison.compared_at > now
-        || now - comparison.compared_at > MAX_AGE
+        || measured_at == 0
+        || measured_at > now
+        || now - measured_at > MAX_AGE
     {
         return (0, 0);
     }
-    let age_days = (now - comparison.compared_at) / DAY;
+    let age_days = (now - measured_at) / DAY;
     let shift = (age_days / 3).min(8);
     (
         u64::from(comparison.wins) >> shift,
@@ -1321,6 +1338,10 @@ impl Outcomes {
         let mut peer_wins = 0_u8;
         let mut peer_losses = 0_u8;
         let mut peer_updates: Vec<(usize, bool)> = Vec::new();
+        let previous_measured_at = fresh_found
+            .map(|index| self.comparisons[index])
+            .filter(|comparison| comparison.target == observation.target)
+            .map_or(0, |comparison| comparison.measured_at);
         if matches!(result, Application | Rejected) {
             let new_is_application = result == Application;
             let new_cost = comparison_cost(stored_ms, stored_probes);
@@ -1335,16 +1356,27 @@ impl Outcomes {
                     continue;
                 }
                 let comparison = self.comparisons[index];
+                // Сравниваем только с реальным измерением той же цели в
+                // пределах окна, более свежим, чем предыдущее собственное
+                // измерение строки. Снимок r2c1 без measured_* не
+                // используется: в нём не отличить измерение от отметки
+                // сравнения, а повторная проба не пересчитывает прежние
+                // данные одного и того же кандидата.
                 if comparison.target != observation.target
-                    || comparison.compared_at == 0
-                    || comparison.compared_at > now
-                    || now.saturating_sub(comparison.compared_at) > COMPARISON_WINDOW
+                    || comparison.measured_at == 0
+                    || comparison.measured_at <= previous_measured_at
+                    || comparison.measured_at > now
+                    || now.saturating_sub(comparison.measured_at) > COMPARISON_WINDOW
                 {
                     continue;
                 }
-                let existing_is_application =
-                    existing.successes != 0 && existing.success_at >= existing.rejected_at;
-                let existing_cost = comparison_cost(existing.average_ms, existing.average_probes);
+                let existing_is_application = match comparison.measured_result {
+                    COMPARISON_RESULT_APPLICATION => true,
+                    COMPARISON_RESULT_REJECTED => false,
+                    _ => continue,
+                };
+                let existing_cost =
+                    comparison_cost(comparison.measured_ms, comparison.measured_probes);
                 let new_wins = match (existing_is_application, new_is_application) {
                     (true, true) if new_cost < existing_cost => Some(true),
                     (true, true) if new_cost > existing_cost => Some(false),
@@ -1519,19 +1551,27 @@ impl Outcomes {
             comparison.target = observation.target;
             comparison.compared_at = now;
         }
-        let mut comparison = fresh_found
-            .map(|index| self.comparisons[index])
-            .unwrap_or_default();
-        if comparison.target != observation.target {
-            comparison = PeerComparison::default();
-        }
         if matches!(result, Application | Rejected) {
+            let mut comparison = fresh_found
+                .map(|index| self.comparisons[index])
+                .unwrap_or_default();
+            if comparison.target != observation.target {
+                comparison = PeerComparison::default();
+            }
             comparison.wins = comparison.wins.saturating_add(peer_wins);
             comparison.losses = comparison.losses.saturating_add(peer_losses);
             comparison.target = observation.target;
+            comparison.measured_at = now;
+            comparison.measured_ms = stored_ms;
+            comparison.measured_probes = stored_probes;
+            comparison.measured_result = if result == Application {
+                COMPARISON_RESULT_APPLICATION
+            } else {
+                COMPARISON_RESULT_REJECTED
+            };
             comparison.compared_at = now;
+            self.comparisons[index] = comparison;
         }
-        self.comparisons[index] = comparison;
         self.multicuts[index] = stored_multicut;
         if self.update_plan_parameters(index) {
             self.diagnostics.recipe.evicted = self.diagnostics.recipe.evicted.saturating_add(1);
@@ -1652,21 +1692,27 @@ fn matches_recipe_model(recipe: PlanParameters, family: PlanFamily, tag: u16) ->
 /// Массив истории с необязательными полями первой строки. `pm` хранит теги
 /// семейств, `cf` хранит дробные части стоимости. Старые читатели видят
 /// прежний массив с целочисленными оценками.
-const COMPARISON_PREFIX: &str = "r2c1:";
-const COMPARISON_RECORD: usize = 18;
+const COMPARISON_PREFIX: &str = "r2c2:";
+const COMPARISON_PREFIX_V1: &str = "r2c1:";
+const COMPARISON_RECORD: usize = 30;
+const COMPARISON_RECORD_V1: usize = 18;
 
 fn encode_comparisons(entries: &[Entry], comparisons: &[PeerComparison]) -> Option<String> {
     let used = entries
         .iter()
         .zip(comparisons)
-        .rposition(|(_, comparison)| comparison.compared_at != 0)?
+        .rposition(|(_, comparison)| comparison.compared_at != 0 || comparison.measured_at != 0)?
         + 1;
     let mut bytes = Vec::with_capacity(used * COMPARISON_RECORD);
     for comparison in &comparisons[..used] {
         bytes.push(comparison.wins);
         bytes.push(comparison.losses);
         bytes.extend_from_slice(&comparison.target.to_le_bytes());
+        bytes.extend_from_slice(&comparison.measured_at.to_le_bytes());
         bytes.extend_from_slice(&comparison.compared_at.to_le_bytes());
+        bytes.extend_from_slice(&comparison.measured_ms.to_le_bytes());
+        bytes.push(comparison.measured_probes);
+        bytes.push(comparison.measured_result & 3);
     }
     let mut text = String::with_capacity(COMPARISON_PREFIX.len() + bytes.len().div_ceil(3) * 4);
     text.push_str(COMPARISON_PREFIX);
@@ -1675,13 +1721,40 @@ fn encode_comparisons(entries: &[Entry], comparisons: &[PeerComparison]) -> Opti
 }
 
 fn apply_comparisons(entries: &[Entry], comparisons: &mut [PeerComparison], encoded: &str) -> bool {
-    let Some(data) = encoded.strip_prefix(COMPARISON_PREFIX) else {
+    if let Some(data) = encoded.strip_prefix(COMPARISON_PREFIX) {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            return false;
+        };
+        let (chunks, remainder) = bytes.as_chunks::<COMPARISON_RECORD>();
+        if !remainder.is_empty() || chunks.len() > entries.len() || chunks.len() > CAPACITY {
+            return false;
+        }
+        for (slot, chunk) in comparisons.iter_mut().zip(chunks) {
+            let flags = chunk[29];
+            let measured_result = flags & 3;
+            if measured_result > COMPARISON_RESULT_REJECTED {
+                return false;
+            }
+            *slot = PeerComparison {
+                wins: chunk[0],
+                losses: chunk[1],
+                target: u64::from_le_bytes(chunk[2..10].try_into().unwrap()),
+                measured_at: u64::from_le_bytes(chunk[10..18].try_into().unwrap()),
+                compared_at: u64::from_le_bytes(chunk[18..26].try_into().unwrap()),
+                measured_ms: u16::from_le_bytes(chunk[26..28].try_into().unwrap()),
+                measured_probes: chunk[28],
+                measured_result,
+            };
+        }
+        return true;
+    }
+    let Some(data) = encoded.strip_prefix(COMPARISON_PREFIX_V1) else {
         return false;
     };
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
         return false;
     };
-    let (chunks, remainder) = bytes.as_chunks::<COMPARISON_RECORD>();
+    let (chunks, remainder) = bytes.as_chunks::<COMPARISON_RECORD_V1>();
     if !remainder.is_empty() || chunks.len() > entries.len() || chunks.len() > CAPACITY {
         return false;
     }
@@ -1691,6 +1764,7 @@ fn apply_comparisons(entries: &[Entry], comparisons: &mut [PeerComparison], enco
             losses: chunk[1],
             target: u64::from_le_bytes(chunk[2..10].try_into().unwrap()),
             compared_at: u64::from_le_bytes(chunk[10..18].try_into().unwrap()),
+            ..PeerComparison::default()
         };
     }
     true
@@ -2982,12 +3056,14 @@ mod tests {
             losses: 1,
             target: 7,
             compared_at: 100,
+            ..PeerComparison::default()
         };
         comparisons[1] = PeerComparison {
             wins: 1,
             losses: 3,
             target: 7,
             compared_at: 100,
+            ..PeerComparison::default()
         };
         let outcomes = Outcomes {
             entries: vec![entry("plan-a", "program-a"), entry("plan-b", "program-b")],
@@ -3173,6 +3249,269 @@ mod tests {
             decode_snapshot_full(&damaged).unwrap();
         assert!(!invalid_generated);
         assert!(invalid_comparison);
+    }
+
+    #[test]
+    fn comparison_measurement_and_comparison_times_are_separate() {
+        let a = Observation {
+            plan: plan_key("plan-a"),
+            program: plan_key("program-a"),
+            target: 9,
+            elapsed: Duration::from_millis(20),
+            probes: 1,
+            ..observation(ResultKind::Application)
+        };
+        let b = Observation {
+            plan: plan_key("plan-b"),
+            program: plan_key("program-b"),
+            target: 9,
+            elapsed: Duration::from_millis(100),
+            probes: 1,
+            ..a
+        };
+        let c = Observation {
+            plan: plan_key("plan-c"),
+            program: plan_key("program-c"),
+            target: 9,
+            elapsed: Duration::from_millis(30),
+            probes: 1,
+            ..a
+        };
+        let mut outcomes = Outcomes::default();
+        Completion::new(a).commit(&mut outcomes, 100);
+        Completion::new(b).commit(&mut outcomes, 101);
+        Completion::new(c).commit(&mut outcomes, 102);
+        let index_a = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-a"))
+            .unwrap();
+        let index_b = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-b"))
+            .unwrap();
+        let comparison_a = outcomes.comparisons[index_a];
+        let comparison_b = outcomes.comparisons[index_b];
+        assert_eq!(comparison_a.wins, 2);
+        assert_eq!(comparison_b.losses, 2);
+        assert_eq!(comparison_a.measured_at, 100);
+        assert_eq!(comparison_a.compared_at, 102);
+        assert_eq!(comparison_b.measured_at, 101);
+        assert_eq!(comparison_b.compared_at, 102);
+
+        // После истечения срока реального измерения отметка сравнения не
+        // продлевает актуальность остатков парных побед/поражений.
+        let stale = PeerComparison {
+            wins: 8,
+            losses: 0,
+            target: 7,
+            measured_at: 100,
+            measured_ms: 20,
+            measured_probes: 1,
+            measured_result: super::COMPARISON_RESULT_APPLICATION,
+            compared_at: 100 + MAX_AGE,
+        };
+        let expired_at = 100 + MAX_AGE + 1;
+        assert_eq!(effective_peer_stats(&stale, 7, expired_at), (0, 0));
+        assert!(comparison_time_adjustment(&stale, 7, expired_at).is_none());
+        let (wins, losses) = effective_peer_stats(&stale, 7, stale.compared_at);
+        assert!(wins > 0 && losses == 0);
+    }
+
+    #[test]
+    fn repeated_measurement_does_not_recount_older_peer_data() {
+        let a = Observation {
+            plan: plan_key("plan-a"),
+            program: plan_key("program-a"),
+            target: 9,
+            elapsed: Duration::from_millis(20),
+            probes: 1,
+            ..observation(ResultKind::Application)
+        };
+        let b = Observation {
+            plan: plan_key("plan-b"),
+            program: plan_key("program-b"),
+            target: 9,
+            elapsed: Duration::from_millis(100),
+            probes: 1,
+            ..a
+        };
+        let mut outcomes = Outcomes::default();
+        Completion::new(a).commit(&mut outcomes, 100);
+        Completion::new(b).commit(&mut outcomes, 101);
+        let index_a = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-a"))
+            .unwrap();
+        let index_b = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-b"))
+            .unwrap();
+        assert_eq!(outcomes.comparisons[index_a].wins, 1);
+        assert_eq!(outcomes.comparisons[index_b].losses, 1);
+
+        // Повторное измерение B не должно снова сравниваться с уже
+        // учтённым, более старым измерением A.
+        Completion::new(b).commit(&mut outcomes, 102);
+        assert_eq!(outcomes.comparisons[index_a].wins, 1);
+        assert_eq!(outcomes.comparisons[index_a].compared_at, 101);
+        assert_eq!(outcomes.comparisons[index_a].measured_at, 100);
+        assert_eq!(outcomes.comparisons[index_b].losses, 1);
+        assert_eq!(outcomes.comparisons[index_b].measured_at, 102);
+        assert_eq!(outcomes.comparisons[index_b].compared_at, 102);
+
+        let c = Observation {
+            plan: plan_key("plan-c"),
+            program: plan_key("program-c"),
+            target: 9,
+            elapsed: Duration::from_millis(10),
+            probes: 1,
+            ..a
+        };
+        Completion::new(c).commit(&mut outcomes, 103);
+        let index_c = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-c"))
+            .unwrap();
+        assert_eq!(outcomes.comparisons[index_c].wins, 2);
+        assert_eq!(outcomes.comparisons[index_a].losses, 1);
+        assert_eq!(outcomes.comparisons[index_b].losses, 2);
+
+        // Измерение старше окна не участвует в новом сравнении.
+        let late = Observation {
+            plan: plan_key("plan-late"),
+            program: plan_key("program-late"),
+            target: 9,
+            elapsed: Duration::from_millis(40),
+            probes: 1,
+            ..a
+        };
+        let late_at = 100 + super::COMPARISON_WINDOW + 1;
+        Completion::new(late).commit(&mut outcomes, late_at);
+        let index_late = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-late"))
+            .unwrap();
+        assert_eq!(outcomes.comparisons[index_late].wins, 0);
+        assert_eq!(outcomes.comparisons[index_late].losses, 0);
+        assert_eq!(outcomes.comparisons[index_a].wins, 2);
+    }
+
+    #[test]
+    fn comparison_uses_actual_measurement_for_matching_target_only() {
+        let a = Observation {
+            plan: plan_key("plan-a"),
+            program: plan_key("program-a"),
+            target: 7,
+            elapsed: Duration::from_millis(100),
+            probes: 1,
+            ..observation(ResultKind::Application)
+        };
+        let mut outcomes = Outcomes::default();
+        Completion::new(a).commit(&mut outcomes, 100);
+        let a_at_8 = Observation {
+            plan: plan_key("plan-a"),
+            program: plan_key("program-a"),
+            target: 8,
+            elapsed: Duration::from_millis(10),
+            probes: 1,
+            ..a
+        };
+        Completion::new(a_at_8).commit(&mut outcomes, 101);
+        let index_a = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-a"))
+            .unwrap();
+        assert_eq!(outcomes.comparisons[index_a].target, 8);
+        assert_eq!(outcomes.comparisons[index_a].measured_ms, 10);
+        assert_eq!(
+            outcomes.comparisons[index_a].measured_result,
+            super::COMPARISON_RESULT_APPLICATION
+        );
+
+        let b_at_8 = Observation {
+            plan: plan_key("plan-b"),
+            program: plan_key("program-b"),
+            target: 8,
+            elapsed: Duration::from_millis(40),
+            probes: 1,
+            ..a_at_8
+        };
+        Completion::new(b_at_8).commit(&mut outcomes, 102);
+        let index_b = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-b"))
+            .unwrap();
+        // A измерен на цели 8 за 10 мс, а не смешанным средним 100/10 мс:
+        // B за 40 мс проигрывает, хотя по смешанному среднему выиграл бы.
+        assert_eq!(outcomes.comparisons[index_a].wins, 1);
+        assert_eq!(outcomes.comparisons[index_a].losses, 0);
+        assert_eq!(outcomes.comparisons[index_b].wins, 0);
+        assert_eq!(outcomes.comparisons[index_b].losses, 1);
+    }
+
+    #[test]
+    fn legacy_r2c1_comparisons_decode_and_do_not_mix_with_new_measurements() {
+        let a = Observation {
+            plan: plan_key("plan-a"),
+            program: plan_key("program-a"),
+            target: 7,
+            elapsed: Duration::from_millis(20),
+            probes: 1,
+            ..observation(ResultKind::Application)
+        };
+        let mut outcomes = Outcomes::default();
+        Completion::new(a).commit(&mut outcomes, 100);
+        let mut bytes = vec![3, 1];
+        bytes.extend_from_slice(&7_u64.to_le_bytes());
+        bytes.extend_from_slice(&100_u64.to_le_bytes());
+        let mut encoded = String::from("r2c1:");
+        base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut encoded);
+        let entries = outcomes.entries.clone();
+        let mut comparisons = vec![PeerComparison::default(); entries.len()];
+        assert!(super::apply_comparisons(
+            &entries,
+            &mut comparisons,
+            &encoded
+        ));
+        let legacy = comparisons[0];
+        assert_eq!((legacy.wins, legacy.losses, legacy.target), (3, 1, 7));
+        assert_eq!(legacy.compared_at, 100);
+        assert_eq!(legacy.measured_at, 0);
+        assert_eq!(legacy.measured_result, 0);
+        assert_eq!(effective_peer_stats(&legacy, 7, 100), (3, 1));
+        assert!(comparison_time_adjustment(&legacy, 7, 100).is_some());
+        assert_eq!(effective_peer_stats(&legacy, 7, 100 + MAX_AGE + 1), (0, 0));
+
+        // Новое измерение не сравнивается с записью r2c1 без фактических
+        // measured_* и не воскрешает старую цель.
+        outcomes.comparisons[0] = legacy;
+        let b = Observation {
+            plan: plan_key("plan-b"),
+            program: plan_key("program-b"),
+            target: 7,
+            elapsed: Duration::from_millis(100),
+            probes: 1,
+            ..a
+        };
+        Completion::new(b).commit(&mut outcomes, 101);
+        let index_b = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-b"))
+            .unwrap();
+        assert_eq!(outcomes.comparisons[0].wins, 3);
+        assert_eq!(outcomes.comparisons[0].losses, 1);
+        assert_eq!(outcomes.comparisons[0].compared_at, 100);
+        assert_eq!(outcomes.comparisons[index_b].wins, 0);
+        assert_eq!(outcomes.comparisons[index_b].losses, 0);
     }
 
     #[test]
