@@ -4046,6 +4046,9 @@ pub struct R2oEarlyTcpEvent {
     /// DNS-имя, сопоставленное ответу для этого клиента и адреса.
     /// Пустая строка означает адресный путь без имени.
     pub host: Vec<u8>,
+    /// Поколение таблицы маршрутов датапата. Ноль у старых отправителей,
+    /// не передававших поле; новые события всегда несут актуальное поколение.
+    pub route_generation: u64,
 }
 
 impl R2oEarlyTcpEvent {
@@ -4058,12 +4061,13 @@ impl R2oEarlyTcpEvent {
         {
             return None;
         }
-        let mut body = Vec::with_capacity(KEY_LEN + 3 + self.host.len());
+        let mut body = Vec::with_capacity(KEY_LEN + 3 + self.host.len() + 8);
         body.extend_from_slice(&self.key);
         body.push(u8::from(self.client_is_low));
         body.push(u8::from(self.has_ipv4_answer));
         body.push(self.host.len() as u8);
         body.extend_from_slice(&self.host);
+        body.extend_from_slice(&self.route_generation.to_be_bytes());
         Some(body)
     }
 }
@@ -4078,12 +4082,24 @@ pub fn decode_r2o_early_tcp(frame: &Frame) -> Result<R2oEarlyTcpEvent, &'static 
     let client_is_low = frame.body[KEY_LEN];
     let has_ipv4_answer = frame.body[KEY_LEN + 1];
     let host_len = usize::from(frame.body[KEY_LEN + 2]);
-    let host = frame.body[KEY_LEN + 3..].to_vec();
+    let host_end = KEY_LEN
+        .checked_add(3)
+        .and_then(|offset| offset.checked_add(host_len))
+        .ok_or("неверный размер события раннего TCP-preflight")?;
+    let tail = frame
+        .body
+        .get(host_end..)
+        .ok_or("неверный размер события раннего TCP-preflight")?;
+    let route_generation = match tail {
+        [] => 0,
+        bytes if bytes.len() == 8 => u64::from_be_bytes(bytes.try_into().unwrap()),
+        _ => return Err("неверный размер события раннего TCP-preflight"),
+    };
+    let host = frame.body[KEY_LEN + 3..host_end].to_vec();
     if !valid_flow_key(&key)
         || key[37] != 6
         || client_is_low > 1
         || has_ipv4_answer > 1
-        || host_len != host.len()
         || host.len() > MAX_DNS_NAME_LEN
         || host.contains(&0)
         || !host.is_ascii()
@@ -4095,6 +4111,7 @@ pub fn decode_r2o_early_tcp(frame: &Frame) -> Result<R2oEarlyTcpEvent, &'static 
         client_is_low: client_is_low == 1,
         has_ipv4_answer: has_ipv4_answer == 1,
         host,
+        route_generation,
     })
 }
 
@@ -4912,12 +4929,24 @@ mod early_tcp_event_tests {
             client_is_low: true,
             has_ipv4_answer: true,
             host: b"example.test".to_vec(),
+            route_generation: 42,
         };
         let frame = Frame {
             kind: EVENT_R2O_TCP_EARLY,
             body: (event.event_body().unwrap()).into(),
         };
         assert_eq!(decode_r2o_early_tcp(&frame), Ok(event));
+        let legacy = R2oEarlyTcpEvent {
+            route_generation: 0,
+            ..decode_r2o_early_tcp(&frame).unwrap()
+        };
+        let legacy_frame = Frame {
+            kind: EVENT_R2O_TCP_EARLY,
+            body: (legacy.event_body().unwrap()[..KEY_LEN + 3 + "example.test".len()])
+                .to_vec()
+                .into(),
+        };
+        assert_eq!(decode_r2o_early_tcp(&legacy_frame), Ok(legacy));
         let mut bad = frame;
         bad.edit_body(|body| body.push(b'!'));
         assert!(decode_r2o_early_tcp(&bad).is_err());

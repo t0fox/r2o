@@ -11548,6 +11548,7 @@ struct R2oEarlyTcpJob {
     candidate: R2oEarlyTcpCandidate,
     shape: u8,
     probe_key: String,
+    probe_cache_key: R2oEarlyTcpProbeKey,
     probe_port: u16,
     trial_id: [u8; 16],
 }
@@ -11616,6 +11617,30 @@ struct R2oEarlyTcpProbeKey {
     endpoint: std::net::SocketAddr,
     shape: u8,
     tcp_profile: u8,
+    plan_id: [u8; 16],
+    route: [u8; 16],
+    network_generation: u64,
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_probe_key(
+    host: &str,
+    endpoint: std::net::SocketAddr,
+    candidate: &R2oEarlyTcpCandidate,
+    confirm_mark: Option<u32>,
+    network_generation: u64,
+) -> R2oEarlyTcpProbeKey {
+    let route =
+        r2o_local_probe_scope(&candidate.target, confirm_mark).map_or([0; 16], |scope| scope.path);
+    R2oEarlyTcpProbeKey {
+        host: host.to_ascii_lowercase(),
+        endpoint,
+        shape: candidate.target.shape,
+        tcp_profile: candidate.target.tcp_profile,
+        plan_id: candidate.prepared.plan_id,
+        route,
+        network_generation,
+    }
 }
 
 #[cfg(unix)]
@@ -12317,12 +12342,13 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
     } else {
         candidate.endpoint_key.to_string()
     };
-    let probe_cache_key = R2oEarlyTcpProbeKey {
-        host: host.to_ascii_lowercase(),
-        endpoint: server,
-        shape: candidate.target.shape,
-        tcp_profile: candidate.target.tcp_profile,
-    };
+    let probe_cache_key = r2o_early_tcp_probe_key(
+        &host,
+        server,
+        &candidate,
+        confirm_mark,
+        event.route_generation,
+    );
     if let Some(verified) = state.probe_verdict(&probe_cache_key, std::time::Instant::now()) {
         if verified {
             println!(
@@ -12337,6 +12363,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
                 candidate,
                 shape,
                 probe_key,
+                probe_cache_key,
                 probe_port: 0,
                 trial_id: [0; 16],
             };
@@ -12363,6 +12390,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
             candidate,
             shape,
             probe_key,
+            probe_cache_key,
             probe_port: 0,
             trial_id: [0; 16],
         };
@@ -12417,6 +12445,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         candidate,
         shape,
         probe_key,
+        probe_cache_key,
         probe_port: local_port,
         trial_id,
     };
@@ -12507,12 +12536,7 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
             && r2o_named_https_verified(fetch)
             && r2o_volume_network_boundary_passed(fetch, job.candidate.volume_kb)
     });
-    let probe_cache_key = R2oEarlyTcpProbeKey {
-        host: job.host.to_ascii_lowercase(),
-        endpoint: job.server,
-        shape: job.candidate.target.shape,
-        tcp_profile: job.candidate.target.tcp_profile,
-    };
+    let probe_cache_key = job.probe_cache_key.clone();
     if !accepted {
         state.note_probe(probe_cache_key, std::time::Instant::now(), false);
         if let Err(error) = result {
@@ -12873,6 +12897,9 @@ mod early_tcp_preflight_tests {
             endpoint,
             shape: control::SHAPE_MODERN,
             tcp_profile: 2,
+            plan_id: [0x11; 16],
+            route: [0x22; 16],
+            network_generation: 7,
         };
         assert_eq!(state.probe_verdict(&key, now), None);
         state.note_probe(key.clone(), now, true);
@@ -12898,10 +12925,59 @@ mod early_tcp_preflight_tests {
                 endpoint,
                 shape: control::SHAPE_MODERN,
                 tcp_profile: 2,
+                plan_id: [0x11; 16],
+                route: [0x22; 16],
+                network_generation: 7,
             };
             state.note_probe(key, now, false);
         }
         assert_eq!(state.probes.len(), R2O_EARLY_TCP_PROBE_CACHE_CAP);
+    }
+
+    #[test]
+    fn early_tcp_probe_cache_separates_plan_route_generation_and_profile() {
+        let mut state = R2oEarlyTcpState::default();
+        let now = std::time::Instant::now();
+        let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let key = R2oEarlyTcpProbeKey {
+            host: "example.test".into(),
+            endpoint,
+            shape: control::SHAPE_MODERN,
+            tcp_profile: 2,
+            plan_id: [0x11; 16],
+            route: [0x22; 16],
+            network_generation: 7,
+        };
+        state.note_probe(key.clone(), now, true);
+        assert_eq!(state.probe_verdict(&key, now), Some(true));
+        for isolated in [
+            R2oEarlyTcpProbeKey {
+                plan_id: [0x33; 16],
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                route: [0x44; 16],
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                network_generation: 8,
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                tcp_profile: 1,
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                shape: control::SHAPE_LEGACY,
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                endpoint: "198.51.100.11:443".parse().unwrap(),
+                ..key.clone()
+            },
+        ] {
+            assert_eq!(state.probe_verdict(&isolated, now), None);
+        }
     }
 
     #[test]

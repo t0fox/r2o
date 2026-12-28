@@ -3598,6 +3598,7 @@ mod app {
                             && !rpdb_observe_only
                             && !tcp_sessions.r2o_is_damaged_packet(bytes)
                         {
+                            early_tcp.set_route_generation(route_generation);
                             let feed = early_tcp.feed(
                                 packet_id,
                                 bytes,

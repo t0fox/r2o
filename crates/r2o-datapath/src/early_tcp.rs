@@ -172,6 +172,8 @@ pub struct EarlyTcpTable {
     client_macs: Vec<ClientMac>,
     stats: EarlyTcpStats,
     next_deadline: Option<Instant>,
+    /// Поколение маршрутов датапата, с которым подписываются события SYN.
+    route_generation: u64,
     held_release: CapacityRelease,
     dns_queries_release: CapacityRelease,
     dns_names_release: CapacityRelease,
@@ -193,6 +195,7 @@ impl EarlyTcpTable {
             client_macs: Vec::with_capacity(CLIENT_MAC_SLOTS),
             stats: EarlyTcpStats::default(),
             next_deadline: None,
+            route_generation: 0,
             held_release: CapacityRelease::default(),
             dns_queries_release: CapacityRelease::default(),
             dns_names_release: CapacityRelease::default(),
@@ -202,6 +205,11 @@ impl EarlyTcpTable {
 
     fn refresh_deadline(&mut self) {
         self.next_deadline = self.held.iter().map(|entry| entry.deadline).min();
+    }
+
+    /// Обновить поколение маршрутов, которое попадёт в следующие события SYN.
+    pub fn set_route_generation(&mut self, generation: u64) {
+        self.route_generation = generation;
     }
 
     pub fn stats(&self) -> EarlyTcpStats {
@@ -598,6 +606,7 @@ impl EarlyTcpTable {
                 client_is_low,
                 has_ipv4_answer: self.dns_has_ipv4_answer(&host, now),
                 host,
+                route_generation: self.route_generation,
             };
             if event.event_body().is_none() || !eligible(&event) {
                 self.stats.no_candidate = self.stats.no_candidate.saturating_add(1);
@@ -679,6 +688,7 @@ impl EarlyTcpTable {
                 client_is_low,
                 has_ipv4_answer: self.dns_has_ipv4_answer(&host, now),
                 host,
+                route_generation: self.route_generation,
             };
             if event.event_body().is_none() || !eligible(&event) {
                 self.stats.no_candidate = self.stats.no_candidate.saturating_add(1);
@@ -822,6 +832,7 @@ mod tests {
             client_is_low: true,
             has_ipv4_answer: false,
             host: Vec::new(),
+            route_generation: 0,
         };
         let feed = table.feed(11, &packet, now, true, None, |_| true);
         assert_eq!(feed.verdict, Some(EarlyVerdict::Hold));
@@ -834,6 +845,16 @@ mod tests {
         assert_eq!(table.stats().held, 1);
         assert_eq!(table.stats().released, 1);
         assert_eq!(table.stats().duplicates, 1);
+
+        let mut next_generation = EarlyTcpTable::new();
+        next_generation.set_route_generation(9);
+        let other = syn([192, 0, 2, 10], 40_001, [198, 51, 100, 20], 443);
+        let feed = next_generation.feed(14, &other, now, true, None, |event| {
+            assert_eq!(event.route_generation, 9);
+            true
+        });
+        assert_eq!(feed.verdict, Some(EarlyVerdict::Hold));
+        assert_eq!(feed.event.unwrap().route_generation, 9);
     }
 
     #[test]
