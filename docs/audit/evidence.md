@@ -6543,3 +6543,13 @@ portid netlink, а не признак отказа.
 **Что изменено.** Добавлены классы приоритета `R2oFamilyRecoveryPriority`, выбор задачи по приоритету с ограниченным старением и снятием просроченных задач, ограничение одновременно выполняемых фоновых задач одним слотом, вытеснение фоновой задачи из очереди при высокоприоритетном запросе, дедупликация с общим дедлайном и приоритет `priority` в `R2oMeasurementGate` для `FamilyRecovery` waiters. Потоки по-прежнему создаются по требованию и ограничены существующим adaptive gate.
 
 **Проверки.** `generic_recovery_tests::family_recovery_queue_orders_priorities_and_protects_from_starvation`, `generic_recovery_tests::family_recovery_duplicate_tightens_shared_deadline_and_promotes_priority`, `r2o_resource_limit::tests::queued_turn_prefers_fast_family_waiter_over_background` плюс существующие проверки `queued_turn_matches_family_recovery_and_quic_tcp_priority` и `family_recovery_dispatches_an_independent_probe_while_an_ack_waits`; `cargo fmt --all -- --check`; кросс-проверка с `RUSTFLAGS=-D warnings`; release-note проверки. Замеры CPU/RSS/задержек на реальном трафике недоступны; выводы об ускорении не заявляются.
+
+<a id="ev-discovery-stage3-1228"></a>
+
+### DISC-EARLY-PREFETCH · Этап 3, 28 декабря 2026 года
+
+**Источники и принципы.** Учтены `verify-strategy` (новое соединение и прикладная проверка, а не только факт отправки), `profile-independence` (совместимая форма/профиль клиента) и `dpi-analysis-pipeline` (ранний SYN — основа холодного открытия, но повторные проверки должны быть ограничены по времени и объёму). Индекс и кеши строятся на существующем каталоге и не меняют его формат.
+
+**Что изменено.** Добавлен модуль `r2o-controller/src/early_catalog.rs` (`R2oEarlyTcpCatalogIndex`, лимит 1024 sibling-привязки, наблюдения по имени), встроенный в `R2oVolumeNetworkCatalogIndex`; `r2o_early_tcp_candidate_with_cache` использует только индекс, наблюдения и LRU подготовленных планов. `R2oEarlyTcpState` получил LRU результатов проб (128 записей, 10 минут для успеха, 30 секунд для неудачи). В `r2o-datapath/src/early_tcp.rs` вытеснение DNS-имён выбирает минимальный `expires`.
+
+**Проверки.** `early_catalog::tests::sibling_index_filters_by_suffix_and_profiles`, `early_catalog::tests::sibling_index_skips_disabled_and_incompatible_shapes`, `early_tcp_preflight_tests::early_tcp_probe_cache_expires_and_bounds_entries`, `early_tcp_preflight_tests::early_tcp_plan_cache_reuses_prepared_plan`; существующие тесты раннего выбора, `cargo fmt --all -- --check`, кросс-проверка с `RUSTFLAGS=-D warnings`, release-note проверки. Массовые сетевые замеры и полевая приёмка не выполнялись; заявлений об ускорении нет.

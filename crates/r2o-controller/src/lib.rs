@@ -13,6 +13,7 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod dns_health;
 pub mod domain;
+pub mod early_catalog;
 pub mod ech;
 pub mod fetch;
 pub mod geneva;

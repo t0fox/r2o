@@ -422,7 +422,14 @@ impl EarlyTcpTable {
                     && !(known.client == client && known.address == address && known.name == name)
             });
             if self.dns_names.len() >= DNS_NAME_SLOTS {
-                self.dns_names.remove(0);
+                if let Some((index, _)) = self
+                    .dns_names
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, known)| known.expires)
+                {
+                    self.dns_names.remove(index);
+                }
             }
             if self.dns_names.try_reserve(1).is_err() {
                 return;

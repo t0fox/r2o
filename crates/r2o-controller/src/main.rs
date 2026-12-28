@@ -11566,9 +11566,81 @@ struct R2oEarlyTcpPending {
 }
 
 #[cfg(unix)]
-#[derive(Default)]
+const R2O_EARLY_TCP_PLAN_CACHE_CAP: usize = 128;
+#[cfg(unix)]
+const R2O_EARLY_TCP_PROBE_CACHE_CAP: usize = 128;
+#[cfg(unix)]
+const R2O_EARLY_TCP_VERIFIED_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+#[cfg(unix)]
+const R2O_EARLY_TCP_FAILED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(unix)]
+struct R2oEarlyTcpPlanCache {
+    entries: LruCache<(u64, u8), (PreparedCandidate, bool)>,
+}
+
+#[cfg(unix)]
+impl Default for R2oEarlyTcpPlanCache {
+    fn default() -> Self {
+        Self {
+            entries: r2o_sparse_lru(R2O_EARLY_TCP_PLAN_CACHE_CAP),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl R2oEarlyTcpPlanCache {
+    fn prepare(&mut self, plan_text: &str, shape: u8) -> Option<(PreparedCandidate, bool)> {
+        let key = (r2o_controller::r2o_fallback::tried_key(plan_text), shape);
+        if let Some((prepared, scoped)) = self.entries.get(&key) {
+            return Some((prepared.clone(), *scoped));
+        }
+        let prepared = PreparedCandidate::prepare(plan_text, Some(shape)).ok()?;
+        if prepared.order_input.is_some() {
+            return None;
+        }
+        let compiled = compile_plan(plan_text).ok()?;
+        let scoped = compiled.plan().scoped_tls_target().is_some();
+        if scoped && !control::is_tcp_context_shape(shape) {
+            return None;
+        }
+        self.entries.put(key, (prepared.clone(), scoped));
+        Some((prepared, scoped))
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct R2oEarlyTcpProbeKey {
+    host: String,
+    endpoint: std::net::SocketAddr,
+    shape: u8,
+    tcp_profile: u8,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum R2oEarlyTcpProbeVerdict {
+    Verified(std::time::Instant),
+    Failed(std::time::Instant),
+}
+
+#[cfg(unix)]
 struct R2oEarlyTcpState {
     pending: Vec<R2oEarlyTcpPending>,
+    plans: R2oEarlyTcpPlanCache,
+    probes: LruCache<R2oEarlyTcpProbeKey, R2oEarlyTcpProbeVerdict>,
+}
+
+#[cfg(unix)]
+impl Default for R2oEarlyTcpState {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            plans: R2oEarlyTcpPlanCache::default(),
+            probes: r2o_sparse_lru(R2O_EARLY_TCP_PROBE_CACHE_CAP),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -11814,6 +11886,39 @@ fn r2o_volume_network_check_task(
 
 #[cfg(unix)]
 impl R2oEarlyTcpState {
+    fn probe_verdict(
+        &mut self,
+        key: &R2oEarlyTcpProbeKey,
+        now: std::time::Instant,
+    ) -> Option<bool> {
+        match self.probes.get(key).copied() {
+            Some(R2oEarlyTcpProbeVerdict::Verified(until)) if now < until => Some(true),
+            Some(R2oEarlyTcpProbeVerdict::Failed(until)) if now < until => Some(false),
+            Some(_) => {
+                self.probes.pop(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn note_probe(&mut self, key: R2oEarlyTcpProbeKey, now: std::time::Instant, verified: bool) {
+        let until = now
+            + if verified {
+                R2O_EARLY_TCP_VERIFIED_TTL
+            } else {
+                R2O_EARLY_TCP_FAILED_TTL
+            };
+        self.probes.put(
+            key,
+            if verified {
+                R2oEarlyTcpProbeVerdict::Verified(until)
+            } else {
+                R2oEarlyTcpProbeVerdict::Failed(until)
+            },
+        );
+    }
+
     fn note_applied(&mut self, applied: &control::AppliedEvent) {
         for pending in &mut self.pending {
             if pending.key == applied.key
@@ -11879,6 +11984,26 @@ fn r2o_early_tcp_candidate_with_history(
     host: &str,
     endpoint: std::net::SocketAddr,
 ) -> Option<R2oEarlyTcpCandidate> {
+    let mut plans = R2oEarlyTcpPlanCache::default();
+    r2o_early_tcp_candidate_with_cache(
+        catalog,
+        catalog_index,
+        network_history,
+        host,
+        endpoint,
+        &mut plans,
+    )
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_candidate_with_cache(
+    _catalog: &Catalog,
+    catalog_index: &R2oVolumeNetworkCatalogIndex,
+    network_history: Option<&r2o_controller::volume_network::R2oVolumeNetworkHistory>,
+    host: &str,
+    endpoint: std::net::SocketAddr,
+    plans: &mut R2oEarlyTcpPlanCache,
+) -> Option<R2oEarlyTcpCandidate> {
     if host.is_empty() {
         return None;
     }
@@ -11889,159 +12014,66 @@ fn r2o_early_tcp_candidate_with_history(
     }
     let family = if endpoint.is_ipv4() { 4 } else { 6 };
     let endpoint_text = endpoint.to_string();
-    let suffix = r2o_controller::domain::registrable_domain(host);
-    let observations = catalog
-        .domain_state
-        .as_ref()
-        .map(|state| state.observations.as_slice())
-        .unwrap_or(&[]);
-    let mut exact_binding = false;
+    let host_lower = host.to_ascii_lowercase();
+    let early = catalog_index.early_catalog();
     let mut best: Option<((u8, u8, u8, u8, u8, u8, u8, i32, i64), R2oEarlyTcpCandidate)> = None;
-    for record in &catalog.boxes {
-        for binding in &record.bindings {
-            if !binding.enabled
-                || binding.level < 3
-                || r2o_catalog_binding_transport(binding) != 6
-                || r2o_catalog_binding_family(binding) != family
-                || (binding.port != 0 && binding.port != endpoint.port())
-            {
-                continue;
-            }
-            let exact_name = binding.kind == "name" && binding.target.eq_ignore_ascii_case(host);
-            let exact_addr = binding.kind == "addr"
-                && binding
-                    .target
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address == endpoint.ip());
-            let sibling = binding.kind == "name"
-                && !exact_name
-                && binding.recheck_since.is_none()
-                && binding.ech_origin.is_empty()
-                && suffix.is_some()
-                && r2o_controller::domain::registrable_domain(&binding.target).as_deref()
-                    == suffix.as_deref();
-            if !exact_name && !exact_addr && !sibling {
-                continue;
-            }
-            // Точная привязка уже имеет быстрый путь S4/ClientHello. Полная
-            // HTTPS-проба перед SYN для неё только добавляет задержку
-            // быстрым origin-ам (Discord) и лишнюю нагрузку. Preflight нужен
-            // для sibling/role-переноса, где иначе была бы полная проверка.
-            if exact_name || exact_addr {
-                if !binding.plan_id.is_empty() {
-                    exact_binding = true;
-                }
-                continue;
-            }
-            let Some(plan) = record
-                .plans
-                .iter()
-                .find(|plan| plan.id == binding.plan_id && plan.enabled && plan.proto == "tls")
-            else {
-                continue;
-            };
-            let base = control::r2o_link_shape_tcp_base(binding.shape);
-            let shape = if binding.shape == 0 {
-                control::SHAPE_MODERN
-            } else if matches!(
-                base,
-                control::SHAPE_MODERN | control::SHAPE_LEGACY | control::SHAPE_ECH_TCP
-            ) {
-                binding.shape
-            } else {
-                continue;
-            };
-            let Ok(prepared) = PreparedCandidate::prepare(&plan.text, Some(shape)) else {
-                continue;
-            };
-            if prepared.order_input.is_some() {
-                continue;
-            }
-            let Ok(compiled) = compile_plan(&plan.text) else {
-                continue;
-            };
-            let scoped = compiled.plan().scoped_tls_target().is_some();
-            if scoped && !control::is_tcp_context_shape(shape) {
-                continue;
-            }
-            let target = r2o_controller::discovery::DiscoveryTarget {
+    for binding in early.siblings_for(host) {
+        if binding.family != family
+            || (binding.port != 0 && binding.port != endpoint.port())
+            || binding.target.eq_ignore_ascii_case(host)
+        {
+            continue;
+        }
+        let Some(target_observation) =
+            early.target_observation(&host_lower, &binding.plan_id, family)
+        else {
+            // Sibling без наблюдения именно на цели — это гадание, которое
+            // тянет полноценную HTTPS-пробу на каждый новый CDN-узел.
+            continue;
+        };
+        let Some((prepared, scoped)) = plans.prepare(&binding.plan_text, binding.shape) else {
+            continue;
+        };
+        let target_shape_fits = group_shape_fits(
+            control::r2o_link_shape_tcp_base(target_observation.shape),
+            control::SHAPE_MODERN,
+        );
+        let binding_observation =
+            early.binding_observation(&binding.target_lower, &binding.plan_id);
+        let source = binding_observation
+            .map_or(0, |observation| observation.source)
+            .max(target_observation.source);
+        let score = (
+            0,
+            0,
+            u8::from(target_shape_fits),
+            1,
+            1,
+            source,
+            r2o_verified_by_rank(binding.verified_by),
+            binding.successes.max(0),
+            binding.confirmed.max(0),
+        );
+        let trusted = target_observation.source > 0 && target_observation.last_success > 0;
+        let candidate = R2oEarlyTcpCandidate {
+            target: r2o_controller::discovery::DiscoveryTarget {
                 host: host.to_owned().into(),
                 endpoint: endpoint_text.clone().into(),
                 family,
-                shape,
+                shape: binding.shape,
                 tcp_profile: binding.tcp_profile,
-            };
-            // Тот же приоритет, что и у sibling-слота: план, уже
-            // подтверждённый на этом имени с совместимой формой, важнее
-            // первого плана из каталога.
-            let target_observation = observations
-                .iter()
-                .filter(|observation| {
-                    observation.plan_id == binding.plan_id
-                        && observation.name.eq_ignore_ascii_case(host)
-                        && observation.evidence & 1 != 0
-                        && observation.evidence & (2 | 4) == 0
-                        && (observation.key.transport == 6 || observation.key.transport == 0)
-                        && (observation.key.family == family || observation.key.family == 0)
-                })
-                .max_by_key(|observation| {
-                    (
-                        u8::from(group_shape_fits(
-                            control::r2o_link_shape_tcp_base(observation.key.shape),
-                            control::SHAPE_MODERN,
-                        )),
-                        observation.source,
-                        r2o_verified_by_rank(observation.verified_by),
-                        observation.last_success,
-                    )
-                });
-            let target_shape_fits = target_observation.is_some_and(|observation| {
-                group_shape_fits(
-                    control::r2o_link_shape_tcp_base(observation.key.shape),
-                    control::SHAPE_MODERN,
-                )
-            });
-            // Sibling без наблюдения именно на цели — это гадание, которое
-            // тянет полноценную HTTPS-пробу на каждый новый CDN-узел.
-            // Оставляем его обычному SYN/family-пути; preflight пробует
-            // sibling только когда план уже подтверждался на этом имени.
-            if sibling && target_observation.is_none() {
-                continue;
-            }
-            let binding_observation = observations.iter().find(|observation| {
-                observation.plan_id == binding.plan_id
-                    && observation.name.eq_ignore_ascii_case(&binding.target)
-            });
-            let source = binding_observation
-                .map_or(0, |observation| observation.source)
-                .max(target_observation.map_or(0, |observation| observation.source));
-            let score = (
-                u8::from(exact_name),
-                u8::from(exact_addr),
-                u8::from(target_shape_fits),
-                u8::from(target_observation.is_some()),
-                u8::from(sibling),
-                source,
-                r2o_verified_by_rank(binding.verified_by),
-                binding.successes.max(0),
-                binding.confirmed.max(0),
-            );
-            let trusted = target_observation
-                .is_some_and(|observation| observation.source > 0 && observation.last_success > 0);
-            let candidate = R2oEarlyTcpCandidate {
-                target,
-                prepared,
-                scoped,
-                endpoint_key: endpoint_text.clone(),
-                trusted,
-                volume_kb: 0,
-            };
-            if best
-                .as_ref()
-                .is_none_or(|(best_score, _)| score > *best_score)
-            {
-                best = Some((score, candidate));
-            }
+            },
+            prepared,
+            scoped,
+            endpoint_key: endpoint_text.clone(),
+            trusted,
+            volume_kb: 0,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, candidate));
         }
     }
     if let Some((_, candidate)) = best {
@@ -12056,17 +12088,9 @@ fn r2o_early_tcp_candidate_with_history(
         None,
         None,
         now,
-        exact_binding,
+        false,
     )?;
-    let prepared = PreparedCandidate::prepare(&plan.plan_text, Some(plan.shape)).ok()?;
-    if prepared.order_input.is_some() {
-        return None;
-    }
-    let compiled = compile_plan(&plan.plan_text).ok()?;
-    let scoped = compiled.plan().scoped_tls_target().is_some();
-    if scoped && !control::is_tcp_context_shape(plan.shape) {
-        return None;
-    }
+    let (prepared, scoped) = plans.prepare(&plan.plan_text, plan.shape)?;
     Some(R2oEarlyTcpCandidate {
         target: r2o_controller::discovery::DiscoveryTarget {
             host: host.to_owned().into(),
@@ -12270,12 +12294,13 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         r2o_early_tcp_release(client, &event.key, false);
         return;
     }
-    let Some(candidate) = r2o_early_tcp_candidate_with_history(
+    let Some(candidate) = r2o_early_tcp_candidate_with_cache(
         catalog.r2o_catalog(),
         catalog_index,
         network_history,
         &host,
         server,
+        &mut state.plans,
     ) else {
         r2o_early_tcp_release(client, &event.key, false);
         return;
@@ -12290,6 +12315,39 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
     } else {
         candidate.endpoint_key.to_string()
     };
+    let probe_cache_key = R2oEarlyTcpProbeKey {
+        host: host.to_ascii_lowercase(),
+        endpoint: server,
+        shape: candidate.target.shape,
+        tcp_profile: candidate.target.tcp_profile,
+    };
+    if let Some(verified) = state.probe_verdict(&probe_cache_key, std::time::Instant::now()) {
+        if verified {
+            println!(
+                "ранний TCP-preflight {} {}: недавняя HTTPS-проверка этого адреса подтверждена, ставлю план без повторной пробы",
+                host, server
+            );
+            let job = R2oEarlyTcpJob {
+                key: event.key,
+                client: origin,
+                server,
+                host,
+                candidate,
+                shape,
+                probe_key,
+                probe_port: 0,
+                trial_id: [0; 16],
+            };
+            r2o_early_tcp_install_client(client, catalog, catalog_path, persistence, state, &job);
+        } else {
+            println!(
+                "ранний TCP-preflight {} {}: недавняя HTTPS-проверка не удалась, пауза без повторной пробы",
+                host, server
+            );
+            r2o_early_tcp_release(client, &event.key, false);
+        }
+        return;
+    }
     if candidate.trusted {
         println!(
             "ранний TCP-preflight {} {}: план подтверждён на этом имени, ставлю до ClientHello без HTTPS-пробы",
@@ -12447,7 +12505,14 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
             && r2o_named_https_verified(fetch)
             && r2o_volume_network_boundary_passed(fetch, job.candidate.volume_kb)
     });
+    let probe_cache_key = R2oEarlyTcpProbeKey {
+        host: job.host.to_ascii_lowercase(),
+        endpoint: job.server,
+        shape: job.candidate.target.shape,
+        tcp_profile: job.candidate.target.tcp_profile,
+    };
     if !accepted {
+        state.note_probe(probe_cache_key, std::time::Instant::now(), false);
         if let Err(error) = result {
             println!(
                 "ранний TCP-preflight {} {}: отказ fail-open: {error}",
@@ -12457,6 +12522,7 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
         r2o_early_tcp_release(client, &job.key, false);
         return;
     }
+    state.note_probe(probe_cache_key, std::time::Instant::now(), true);
     if let Ok(fetch) = &result {
         println!(
             "ранний TCP-preflight {} {}: полный HTTPS подтверждён (HTTP {}, TLS {:?}, {} байт, {} мс), ставлю план до ClientHello",
@@ -12793,6 +12859,62 @@ mod early_tcp_preflight_tests {
             false,
             R2oRtcProbe::Disabled
         ));
+    }
+
+    #[test]
+    fn early_tcp_probe_cache_expires_and_bounds_entries() {
+        let mut state = R2oEarlyTcpState::default();
+        let now = std::time::Instant::now();
+        let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let key = R2oEarlyTcpProbeKey {
+            host: "example.test".into(),
+            endpoint,
+            shape: control::SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        assert_eq!(state.probe_verdict(&key, now), None);
+        state.note_probe(key.clone(), now, true);
+        assert_eq!(
+            state.probe_verdict(&key, now + R2O_EARLY_TCP_VERIFIED_TTL),
+            None
+        );
+        state.note_probe(key.clone(), now, false);
+        assert_eq!(
+            state.probe_verdict(
+                &key,
+                now + R2O_EARLY_TCP_FAILED_TTL - Duration::from_millis(1)
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            state.probe_verdict(&key, now + R2O_EARLY_TCP_FAILED_TTL),
+            None
+        );
+        for index in 0..(R2O_EARLY_TCP_PROBE_CACHE_CAP + 8) {
+            let key = R2oEarlyTcpProbeKey {
+                host: format!("host-{index}.example"),
+                endpoint,
+                shape: control::SHAPE_MODERN,
+                tcp_profile: 2,
+            };
+            state.note_probe(key, now, false);
+        }
+        assert_eq!(state.probes.len(), R2O_EARLY_TCP_PROBE_CACHE_CAP);
+    }
+
+    #[test]
+    fn early_tcp_plan_cache_reuses_prepared_plan() {
+        let text = "r2o-plan 1 14\nid 11111111111111111111111111111111\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\nsplit sni_middle +0\norder forward\n";
+        let mut cache = R2oEarlyTcpPlanCache::default();
+        let (first, scoped) = cache
+            .prepare(text, control::SHAPE_MODERN)
+            .expect("план должен подготовиться");
+        let (second, scoped_again) = cache
+            .prepare(text, control::SHAPE_MODERN)
+            .expect("повторный план из кеша");
+        assert_eq!(first.plan_id, second.plan_id);
+        assert_eq!(scoped, scoped_again);
+        assert_eq!(cache.entries.len(), 1);
     }
 
     #[test]

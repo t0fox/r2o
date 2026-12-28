@@ -134,6 +134,7 @@ pub struct R2oVolumeNetworkCatalogIndex {
     /// Точные именные и адресные привязки: их ранний preflight не трогает.
     exact_names: Vec<R2oVolumeNetworkExactName>,
     exact_addrs: Vec<R2oVolumeNetworkExactAddr>,
+    early: crate::early_catalog::R2oEarlyTcpCatalogIndex,
 }
 
 impl R2oVolumeNetworkCatalogIndex {
@@ -231,7 +232,12 @@ impl R2oVolumeNetworkCatalogIndex {
             sources,
             exact_names,
             exact_addrs,
+            early: crate::early_catalog::R2oEarlyTcpCatalogIndex::from_catalog(catalog),
         }
+    }
+
+    pub fn early_catalog(&self) -> &crate::early_catalog::R2oEarlyTcpCatalogIndex {
+        &self.early
     }
 
     pub fn has_exact_binding(&self, host: &str, endpoint: SocketAddr) -> bool {
@@ -285,6 +291,7 @@ impl R2oVolumeNetworkCatalogIndex {
                 .map(|entry| entry.name.len())
                 .sum::<usize>()
             + self.exact_addrs.capacity() * std::mem::size_of::<R2oVolumeNetworkExactAddr>()
+            + self.early.memory_bytes()
     }
 }
 
