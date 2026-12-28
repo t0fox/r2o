@@ -1427,6 +1427,13 @@ impl Outcomes {
         ranking
     }
 
+    /// Оценка памяти, удерживаемой строками истории и многоразрезными
+    /// дескрипторами; используется для диагностики и регрессионных замеров.
+    pub fn retained_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.multicuts.len() * std::mem::size_of::<MultiCutOrder>()
+    }
+
     pub fn note_ranked(&mut self, changed_first: bool) {
         self.diagnostics.ranked_searches = self.diagnostics.ranked_searches.saturating_add(1);
         self.diagnostics.changed_first = self
