@@ -6627,6 +6627,14 @@ portid netlink, а не признак отказа.
 
 **Проверки.** Новые тесты `control::tests::early_tcp_event_keeps_dns_name_and_rejects_bad_lengths` (круговой обмен с поколением и декодирование старого формата), `early_tcp::tests::first_syn_is_held_once_and_released_once` (событие несёт поколение таблицы), `early_tcp_preflight_tests::early_tcp_probe_cache_separates_plan_route_generation_and_profile`, обновлён `early_tcp_preflight_tests::early_tcp_probe_cache_expires_and_bounds_entries`. На ПК выполнены `cargo fmt --all -- --check` и `cargo check --offline --locked --target aarch64-unknown-linux-musl -p r2o-controller -p r2o-core -p r2o-datapath --tests` с `RUSTFLAGS=-D warnings`; исполнение Linux-тестов и сетевые замеры — в CI и на целевом Linux-хосте, выводы об ускорении не заявляются.
 
+<a id="ev-disc-strict-volume-1229"></a>
+
+### DISC-STRICT-VOLUME · Фактический Range, encoding и граница во всех путях, 29 декабря 2026 года
+
+**Что исправлено.** `R2oVolumeBoundary::from_rx` строит проверку из RX-свидетельства, а `r2o_rx_volume_boundary` использует максимальную фактическую границу частичного ответа (для HTTP Body или TLS Wire), не завышая её округлённым `cut_kb`; округление применяется только при отсутствии частичного замера. `passed_for_request` требует совпадения ресурса, фактического Range и identity/IdentityRange encoding запроса; `passed` сохраняет строгую проверку домена, полноты, статуса и диапазона ответа. `r2o_fetch_connected_stream_with_optional_lab_ca_encoding` позволяет ранней пробе передать encoding/Range; `r2o_family_recovery_fetch` и обе ветви `r2o_family_recovery_run` используют encoding из границы, а объёмное восстановление проверяет перенос через `R2oVolumeBoundary::from_rx` с тем же путём и encoding. Фоновые исходы `VolumeNetwork`/`VolumeNetworkSearch` проверяются методом `passed_for_request`.
+
+**Проверки (локально).** `cargo fmt --all -- --check`; кросс-проверка `cargo check --offline --locked --target aarch64-unknown-linux-musl -p r2o-controller -p r2o-core -p r2o-datapath --tests` с `RUSTFLAGS=-D warnings` — успешно. Добавлен тест `volume_boundary_requires_matching_range_encoding_resource_and_actual_cut` (несовпадение пути/Range/encoding и фактическая граница 16 000 байт вместо округлённых 16 КиБ), существующие тесты доменов, диапазона и сетевой истории обновлены/проходят. Linux-исполнение и полевые замеры — в CI/на стенде; выводы об ускорении не заявляются.
+
 <a id="ev-disc-strict-volume-1228"></a>
 
 ### DISC-STRICT-VOLUME · Строгая проверка объёмного обрыва, 28 декабря 2026 года

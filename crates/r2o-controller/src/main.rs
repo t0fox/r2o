@@ -12158,11 +12158,16 @@ impl R2oVolumeBoundary {
         } else {
             return None;
         };
+        let resource_path = if plan.probe_path.is_empty() {
+            "/"
+        } else {
+            plan.probe_path.as_str()
+        };
         Self::new(
             R2oVolumeBoundaryDomain::from_code(plan.volume_domain),
             cut_bytes,
             plan.range_bytes,
-            &plan.probe_path,
+            resource_path,
         )
     }
 
@@ -12177,11 +12182,16 @@ impl R2oVolumeBoundary {
             return None;
         };
         let range_bytes = (record.range_bytes > 0).then_some(u64::from(record.range_bytes));
+        let resource_path = if record.probe_path.is_empty() {
+            "/"
+        } else {
+            record.probe_path.as_str()
+        };
         Self::new(
             R2oVolumeBoundaryDomain::from_code(record.volume_domain),
             cut_bytes,
             range_bytes,
-            &record.probe_path,
+            resource_path,
         )
     }
 
@@ -12197,28 +12207,39 @@ impl R2oVolumeBoundary {
         };
         let range_bytes =
             (observation.range_bytes > 0).then_some(u64::from(observation.range_bytes));
+        let resource_path = if observation.probe_path.is_empty() {
+            "/"
+        } else {
+            observation.probe_path.as_str()
+        };
         Self::new(
             R2oVolumeBoundaryDomain::from_code(observation.volume_domain),
             cut_bytes,
             range_bytes,
-            &observation.probe_path,
+            resource_path,
         )
     }
 
-    fn request_encoding(&self, path: &str) -> r2o_controller::fetch::R2oFetchEncoding {
+    fn from_rx(
+        rx: &r2o_controller::fetch::R2oFetchVolumeRxResult,
+        evidence: &r2o_controller::r2o_volume::R2oVolumeRxEvidence,
+        resource_path: &str,
+    ) -> Option<Self> {
+        let (cut_bytes, range_bytes) = r2o_rx_volume_boundary(rx, evidence.domain);
+        let domain = R2oVolumeBoundaryDomain::from_code(
+            r2o_controller::volume_network::r2o_volume_domain_code(Some(evidence.domain)),
+        );
+        let resource_path = if resource_path.is_empty() {
+            "/"
+        } else {
+            resource_path
+        };
+        Self::new(domain, cut_bytes, range_bytes, resource_path)
+    }
+
+    fn request_encoding(&self, _path: &str) -> r2o_controller::fetch::R2oFetchEncoding {
         use r2o_controller::fetch::R2oFetchEncoding;
-        match self.domain {
-            R2oVolumeBoundaryDomain::HttpBody | R2oVolumeBoundaryDomain::TlsWire => {
-                R2oFetchEncoding::Identity.with_range(self.range_bytes)
-            }
-            R2oVolumeBoundaryDomain::Unknown => {
-                if self.range_bytes.is_some() {
-                    R2oFetchEncoding::Identity.with_range(self.range_bytes)
-                } else {
-                    r2o_controller::fetch::r2o_verification_encoding(path)
-                }
-            }
-        }
+        R2oFetchEncoding::Identity.with_range(self.range_bytes)
     }
 
     fn passed_for_request(
@@ -12227,16 +12248,29 @@ impl R2oVolumeBoundary {
         request_path: &str,
         request_encoding: r2o_controller::fetch::R2oFetchEncoding,
     ) -> bool {
-        if request_encoding.range_bytes() != self.range_bytes {
-            return false;
-        }
-        self.passed(fetch, request_path)
+        use r2o_controller::fetch::R2oFetchEncoding;
+        let encoding_matches = match self.domain {
+            R2oVolumeBoundaryDomain::HttpBody | R2oVolumeBoundaryDomain::TlsWire => matches!(
+                request_encoding,
+                R2oFetchEncoding::Identity | R2oFetchEncoding::IdentityRange(_)
+            ),
+            R2oVolumeBoundaryDomain::Unknown => true,
+        };
+        encoding_matches
+            && request_encoding.range_bytes() == self.range_bytes
+            && !self.resource_path.is_empty()
+            && request_path == self.resource_path
+            && self.passed_inner(fetch, request_path)
     }
 
     /// Строгая проверка результата HTTPS-пробы. Для TLS Wire используются
     /// только байты TLS-записи, для HTTP Body — только тело ответа в
     /// identity-кодировке; подмена одного домена другим невозможна.
     fn passed(&self, fetch: &r2o_controller::fetch::FetchResult, request_path: &str) -> bool {
+        self.passed_inner(fetch, request_path)
+    }
+
+    fn passed_inner(&self, fetch: &r2o_controller::fetch::FetchResult, request_path: &str) -> bool {
         use r2o_controller::r2o_volume::R2oVolumeRxEncoding;
         if !r2o_named_https_verified(fetch)
             || fetch.r2o_volume_observation.resource_mismatch
@@ -12244,14 +12278,12 @@ impl R2oVolumeBoundary {
         {
             return false;
         }
-        if !self.resource_path.is_empty()
-            && !request_path.is_empty()
-            && self.resource_path != request_path
-        {
+        if !self.resource_path.is_empty() && self.resource_path != request_path {
             return false;
         }
         let body_passed = || {
             matches!(fetch.status, 200 | 206)
+                && (fetch.status != 206 || self.range_bytes.is_some())
                 && fetch.r2o_volume_observation.body_encoding == R2oVolumeRxEncoding::Identity
                 && fetch.body_bytes > self.cut_bytes
                 && match self.range_bytes {
@@ -12297,22 +12329,34 @@ fn r2o_rx_volume_boundary(
     domain: r2o_controller::r2o_volume::R2oVolumeRxDomain,
 ) -> (u64, Option<u64>) {
     use r2o_controller::r2o_volume::R2oVolumeRxDomain;
-    let cut = rx
+    let rounded_cut = rx
         .evidence
         .as_ref()
         .map_or(0, |evidence| u64::from(evidence.cut_kb) * 1024);
-    let partials = [&rx.first, &rx.second, &rx.third]
+    let actual_http = [&rx.first, &rx.second, &rx.third]
         .into_iter()
         .flatten()
         .filter(|probe| {
             r2o_controller::r2o_volume::r2o_volume_rx_partial(&probe.r2o_volume_observation)
-        });
+                && probe.body_bytes > 0
+        })
+        .map(|probe| probe.body_bytes)
+        .max();
+    let actual_wire = [&rx.first, &rx.second, &rx.third]
+        .into_iter()
+        .flatten()
+        .filter(|probe| {
+            r2o_controller::r2o_volume::r2o_volume_rx_partial(&probe.r2o_volume_observation)
+                && probe.r2o_volume_observation.rx_tls_wire_bytes > 0
+        })
+        .map(|probe| probe.r2o_volume_observation.rx_tls_wire_bytes)
+        .max();
+    // Фактическая граница конкретного частичного ответа важнее округлённого
+    // значения КБ; округление используется только как запасной вариант,
+    // когда детального замера нет.
     let cut_bytes = match domain {
-        R2oVolumeRxDomain::HttpBody => partials.map(|probe| probe.body_bytes).max().unwrap_or(cut),
-        R2oVolumeRxDomain::TlsWire => partials
-            .map(|probe| probe.r2o_volume_observation.rx_tls_wire_bytes)
-            .max()
-            .unwrap_or(cut),
+        R2oVolumeRxDomain::HttpBody => actual_http.unwrap_or(rounded_cut),
+        R2oVolumeRxDomain::TlsWire => actual_wire.unwrap_or(rounded_cut),
     };
     let expected = [&rx.first, &rx.second, &rx.third]
         .into_iter()
@@ -12326,7 +12370,7 @@ fn r2o_rx_volume_boundary(
         Some(expected) => expected.min(range),
         None => range,
     });
-    (cut_bytes.max(cut), range)
+    (cut_bytes, range)
 }
 
 #[cfg(unix)]
@@ -14044,6 +14088,82 @@ mod early_tcp_preflight_tests {
     }
 
     #[test]
+    fn volume_boundary_requires_matching_range_encoding_resource_and_actual_cut() {
+        use r2o_controller::fetch::{R2oFetchEncoding, R2oFetchVolumeRxResult};
+        use r2o_controller::r2o_volume::{
+            R2oVolumeObservation, R2oVolumeRxDomain, R2oVolumeRxEncoding, R2oVolumeRxEvidence,
+        };
+        let mut fetch = super::tests::r2o_test_fetch_result();
+        fetch.peer_name_ok = Some(true);
+        fetch.status = 206;
+        fetch.body_bytes = 32 * 1024;
+        fetch.body_expected = Some(32 * 1024);
+        fetch.r2o_volume_observation.body_encoding = R2oVolumeRxEncoding::Identity;
+        let boundary = R2oVolumeBoundary::new(
+            R2oVolumeBoundaryDomain::HttpBody,
+            16 * 1024,
+            Some(32 * 1024),
+            "/asset.css",
+        )
+        .unwrap();
+        assert!(boundary.passed_for_request(
+            &fetch,
+            "/asset.css",
+            R2oFetchEncoding::Identity.with_range(Some(32 * 1024))
+        ));
+        assert!(!boundary.passed_for_request(&fetch, "/asset.css", R2oFetchEncoding::Identity));
+        assert!(!boundary.passed_for_request(
+            &fetch,
+            "/asset.css",
+            R2oFetchEncoding::Identity.with_range(Some(16 * 1024))
+        ));
+        assert!(!boundary.passed_for_request(
+            &fetch,
+            "/asset.css",
+            R2oFetchEncoding::Gzip.with_range(Some(32 * 1024))
+        ));
+        assert!(!boundary.passed_for_request(
+            &fetch,
+            "/",
+            R2oFetchEncoding::Identity.with_range(Some(32 * 1024))
+        ));
+        // Фактическая граница частичного ответа важнее округлённого значения КБ.
+        let mut partial = super::tests::r2o_test_fetch_result();
+        partial.status = 200;
+        partial.body_bytes = 16_000;
+        partial.body_expected = Some(24_576);
+        partial.complete = false;
+        partial.application_verified = false;
+        partial.r2o_volume_observation = R2oVolumeObservation {
+            status: 200,
+            body_complete: false,
+            body_encoding: R2oVolumeRxEncoding::Identity,
+            body_framing_valid: true,
+            body_has_length: true,
+            body_expected: 24_576,
+            body_bytes: 16_000,
+            ..Default::default()
+        };
+        let rx = R2oFetchVolumeRxResult {
+            first: Some(partial),
+            range_bytes: Some(32 * 1024),
+            evidence: Some(R2oVolumeRxEvidence {
+                domain: R2oVolumeRxDomain::HttpBody,
+                cut_kb: 16,
+                expected_kb: 24,
+                cut_packets: 12,
+                compressed_complete: false,
+                reason: "тест".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            r2o_rx_volume_boundary(&rx, R2oVolumeRxDomain::HttpBody),
+            (16_000, Some(24_576))
+        );
+    }
+
+    #[test]
     fn volume_network_event_size_bounds() {
         assert_eq!(r2o_volume_network_packet_kb(7), None);
         assert_eq!(r2o_volume_network_packet_kb(8), Some(10));
@@ -14978,26 +15098,16 @@ fn r2o_named_https_verified(fetch: &r2o_controller::fetch::FetchResult) -> bool 
 fn r2o_discovery_verifies_ranged_transfer(
     fetch: &r2o_controller::fetch::FetchResult,
     rx: &r2o_controller::fetch::R2oFetchVolumeRxResult,
+    request_path: &str,
+    request_encoding: r2o_controller::fetch::R2oFetchEncoding,
 ) -> bool {
-    use r2o_controller::r2o_volume::{R2oVolumeRxDomain, R2oVolumeRxEncoding};
-
-    let (Some(range), Some(evidence)) = (rx.range_bytes, rx.evidence.as_ref()) else {
+    let Some(evidence) = rx.evidence.as_ref() else {
         return false;
     };
-    if !r2o_named_https_verified(fetch)
-        || !matches!(fetch.status, 200 | 206)
-        || fetch.r2o_volume_observation.body_encoding != R2oVolumeRxEncoding::Identity
-    {
+    let Some(boundary) = R2oVolumeBoundary::from_rx(rx, evidence, request_path) else {
         return false;
-    }
-
-    let (cut_bytes, expected) = r2o_rx_volume_boundary(rx, evidence.domain);
-    match evidence.domain {
-        R2oVolumeRxDomain::HttpBody => {
-            fetch.body_bytes > cut_bytes && fetch.body_bytes >= expected.unwrap_or(range)
-        }
-        R2oVolumeRxDomain::TlsWire => fetch.r2o_volume_observation.rx_tls_wire_bytes > cut_bytes,
-    }
+    };
+    boundary.passed_for_request(fetch, request_path, request_encoding)
 }
 
 // Наблюдение APPLIED и протокольная проверка независимы. В частности,
@@ -15462,6 +15572,7 @@ fn r2o_family_recovery_fetch(
     wire_len: Option<usize>,
     deadline: std::time::Instant,
     rtc_transport: R2oRtcProbe,
+    request_encoding: r2o_controller::fetch::R2oFetchEncoding,
     evidence: &mut TrialEvidence,
 ) -> Result<r2o_controller::fetch::FetchResult, String> {
     let endpoint = target
@@ -15481,10 +15592,7 @@ fn r2o_family_recovery_fetch(
     if rtc_transport != R2oRtcProbe::Disabled {
         r2o_controller::fetch::r2o_fetch_rtc_transport_detailed(&options, rtc_transport)
     } else {
-        r2o_controller::fetch::r2o_fetch_with_encoding_detailed(
-            &options,
-            r2o_controller::fetch::r2o_verification_encoding(probe_path),
-        )
+        r2o_controller::fetch::r2o_fetch_with_encoding_detailed(&options, request_encoding)
     }
     .inspect(|fetch| evidence.observe_response(fetch))
     .map_err(|error| {
@@ -15709,6 +15817,7 @@ fn r2o_family_recovery_run(
                 wire_len,
                 deadline,
                 probe,
+                r2o_controller::fetch::r2o_verification_encoding("/"),
                 &mut Default::default(),
             ),
             destination,
@@ -15756,6 +15865,10 @@ fn r2o_family_recovery_run(
             .unwrap_or_default()
             .as_millis();
         let mut evidence = TrialEvidence::default();
+        let request_encoding = volume_boundary.as_ref().map_or_else(
+            || r2o_controller::fetch::r2o_verification_encoding(&candidate.probe_path),
+            |boundary| boundary.request_encoding(&candidate.probe_path),
+        );
         let trial = if candidate.group_plan {
             evidence.trial_id = Some([0; 16]);
             let result = r2o_family_recovery_fetch(
@@ -15765,6 +15878,7 @@ fn r2o_family_recovery_run(
                 None,
                 deadline,
                 rtc_transport,
+                request_encoding,
                 &mut evidence,
             );
             let applied = match &result {
@@ -15825,6 +15939,7 @@ fn r2o_family_recovery_run(
                 task.client_hello.as_deref(),
                 Some(deadline),
                 rtc_transport,
+                request_encoding,
                 &mut evidence,
             )
         };
@@ -15845,6 +15960,7 @@ fn r2o_family_recovery_run(
                     wire_len,
                     deadline,
                     probe,
+                    r2o_controller::fetch::r2o_verification_encoding("/"),
                     &mut Default::default(),
                 ),
                 destination,
@@ -15881,10 +15997,9 @@ fn r2o_family_recovery_run(
         if decision == R2oFamilyRecoveryDecision::Verified
             && let Some(boundary) = &volume_boundary
         {
-            let passed = outcome
-                .result
-                .as_ref()
-                .is_ok_and(|fetch| boundary.passed(fetch, &candidate.probe_path));
+            let passed = outcome.result.as_ref().is_ok_and(|fetch| {
+                boundary.passed_for_request(fetch, &candidate.probe_path, request_encoding)
+            });
             if !passed {
                 // Недостаточный ответ не завершает перебор: кандидат не
                 // считается подтверждённым, следующий кандидат проверяется
@@ -15970,6 +16085,7 @@ fn r2o_family_recovery_sibling_trial(
     client_hello: Option<&[u8]>,
     probe_deadline: Option<std::time::Instant>,
     rtc_transport: R2oRtcProbe,
+    request_encoding: r2o_controller::fetch::R2oFetchEncoding,
     evidence: &mut TrialEvidence,
 ) -> (Result<r2o_controller::fetch::FetchResult, String>, bool) {
     let ech = r2o_is_ech_shape(target.shape);
@@ -16012,7 +16128,7 @@ fn r2o_family_recovery_sibling_trial(
         false,
         wire_len,
         None,
-        r2o_controller::fetch::r2o_verification_encoding(&candidate.probe_path),
+        request_encoding,
         probe_deadline.map_or(R2oFamilyTrialBudget::Standalone, |deadline| {
             if rtc_transport != R2oRtcProbe::Disabled {
                 R2oFamilyTrialBudget::RtcTransfer(deadline, rtc_transport)
@@ -35813,19 +35929,46 @@ fn r2o_discovery_volume_recovery(
         .rx
         .range_bytes
         .filter(|_| search.rx.evidence.is_some());
+    let candidate_probe_path = {
+        let path = search
+            .rx
+            .measured_path
+            .as_deref()
+            .unwrap_or(&search.key.probe_path);
+        if path.is_empty() {
+            "/".to_owned()
+        } else {
+            path.to_owned()
+        }
+    };
+    let rx_boundary = search.rx.evidence.as_ref().and_then(|evidence| {
+        R2oVolumeBoundary::from_rx(&search.rx, evidence, &candidate_probe_path)
+    });
+    let candidate_request_encoding = rx_boundary.as_ref().map_or_else(
+        || {
+            r2o_controller::fetch::r2o_volume_candidate_encoding(
+                &candidate_probe_path,
+                search.rx.evidence.is_some(),
+            )
+            .with_range(range)
+        },
+        |boundary| boundary.request_encoding(&candidate_probe_path),
+    );
     let verifies_range = |fetch: &r2o_controller::fetch::FetchResult| {
-        range.is_none() || r2o_discovery_verifies_ranged_transfer(fetch, &search.rx)
+        rx_boundary.is_some()
+            && r2o_discovery_verifies_ranged_transfer(
+                fetch,
+                &search.rx,
+                &candidate_probe_path,
+                candidate_request_encoding,
+            )
     };
     let verifies_transfer = |result: &Result<r2o_controller::fetch::FetchResult, String>,
                              applied| {
-        if range.is_some() && !result.as_ref().is_ok_and(verifies_range) {
-            return false;
+        if rx_boundary.is_some() {
+            return applied && result.as_ref().is_ok_and(verifies_range);
         }
-        if rx_body_cut {
-            applied && result.as_ref().is_ok_and(r2o_named_https_verified)
-        } else {
-            r2o_family_recovery_decision(result, applied) == R2oFamilyRecoveryDecision::Verified
-        }
+        r2o_family_recovery_decision(result, applied) == R2oFamilyRecoveryDecision::Verified
     };
     outcome.direct_clear = false;
     outcome.volume_recovery = true;
@@ -35846,17 +35989,6 @@ fn r2o_discovery_volume_recovery(
 
     let mut observed_fingerprint = r2o_discovery_volume_fingerprint(&search.tx, &search.rx);
     observed_fingerprint.merge_observed(suspect_fingerprint);
-    let candidate_probe_path = search
-        .rx
-        .measured_path
-        .as_deref()
-        .unwrap_or(&search.key.probe_path)
-        .to_owned();
-    let candidate_request_encoding = r2o_controller::fetch::r2o_volume_candidate_encoding(
-        &candidate_probe_path,
-        search.rx.evidence.is_some(),
-    )
-    .with_range(range);
     if rx_body_cut
         && r2o_control_wire() == control::WireProfile::V48
         && !cancel.load(Ordering::Relaxed)
@@ -35893,18 +36025,20 @@ fn r2o_discovery_volume_recovery(
             trial.probes,
             attempt_started,
         );
-        let partial = search.rx.evidence.as_ref().expect("подтверждён обрыв тела");
-        let expected = [&search.rx.first, &search.rx.second, &search.rx.third]
-            .into_iter()
-            .flatten()
-            .filter(|fetch| !fetch.complete && !fetch.gzip)
-            .filter_map(|fetch| fetch.body_expected)
-            .max();
         let verified = trial.applied
             && trial.result.as_ref().is_ok_and(|fetch| {
-                if range.is_some() {
+                if rx_boundary.is_some() {
                     return verifies_range(fetch);
                 }
+                let Some(partial) = search.rx.evidence.as_ref() else {
+                    return false;
+                };
+                let expected = [&search.rx.first, &search.rx.second, &search.rx.third]
+                    .into_iter()
+                    .flatten()
+                    .filter(|fetch| !fetch.complete && !fetch.gzip)
+                    .filter_map(|fetch| fetch.body_expected)
+                    .max();
                 r2o_named_https_verified(fetch)
                     && !fetch.gzip
                     && (200..300).contains(&fetch.status)
@@ -36318,7 +36452,7 @@ fn r2o_discovery_volume_recovery(
             tx_ladder_requires_packet_budget,
         ) == R2oFamilyRecoveryDecision::Verified
             && ladder_gate.is_none()
-            && (range.is_none() || result.as_ref().is_ok_and(verifies_range))
+            && (rx_boundary.is_none() || result.as_ref().is_ok_and(verifies_range))
             && (!rx_body_cut || result.as_ref().is_ok_and(r2o_named_https_verified));
         live_searches
             .lock()
@@ -40930,7 +41064,11 @@ impl ControlClient {
                                     })
                             });
                         let boundary_ok = match (&boundary, outcome.result.as_ref().ok()) {
-                            (Some((boundary, path)), Some(fetch)) => boundary.passed(fetch, path),
+                            (Some((boundary, path)), Some(fetch)) => boundary.passed_for_request(
+                                fetch,
+                                path,
+                                boundary.request_encoding(path),
+                            ),
                             _ => false,
                         };
                         let ok = verified && boundary_ok;
@@ -41038,7 +41176,11 @@ impl ControlClient {
                                     .map(|boundary| (boundary, path))
                             });
                         let boundary_ok = match (&boundary, outcome.result.as_ref().ok()) {
-                            (Some((boundary, path)), Some(fetch)) => boundary.passed(fetch, path),
+                            (Some((boundary, path)), Some(fetch)) => boundary.passed_for_request(
+                                fetch,
+                                path,
+                                boundary.request_encoding(path),
+                            ),
                             _ => false,
                         };
                         let ok = verified && boundary_ok;
@@ -72992,6 +73134,7 @@ mod tests {
             None,
             None,
             super::R2oRtcProbe::Disabled,
+            r2o_controller::fetch::r2o_verification_encoding("/"),
             &mut evidence,
         );
         assert!(!applied);
@@ -82008,6 +82151,7 @@ group_block_proven: false,
             None,
             Some(Instant::now() + Duration::from_secs(4)),
             super::R2oRtcProbe::Disabled,
+            r2o_controller::fetch::r2o_verification_encoding("/"),
             &mut evidence,
         );
         let elapsed = controller.join().unwrap();
