@@ -1015,7 +1015,7 @@ mod tests {
         });
         wire.extend_from_slice(&[0, 1]);
         wire.extend_from_slice(&(answers.len() as u16).to_be_bytes());
-        wire.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        wire.extend_from_slice(&[0, 0, 0, 0]);
         for label in name.split('.') {
             wire.push(label.len() as u8);
             wire.extend_from_slice(label.as_bytes());
