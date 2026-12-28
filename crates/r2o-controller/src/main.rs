@@ -15275,17 +15275,25 @@ fn r2o_rtc_recheck_candidate(
 }
 
 #[cfg(unix)]
-fn r2o_family_recovery_cancel_outcome(
-    mut task: R2oFamilyRecoveryTask,
-    remaining: VecDeque<R2oFamilyRecoveryCandidate>,
+fn r2o_family_recovery_cancel_task(
+    task: R2oFamilyRecoveryTask,
     mut outcome: R2oFamilyRecoveryOutcome,
 ) -> R2oFamilyRecoveryOutcome {
-    task.candidates = remaining.into_iter().collect();
     outcome.requeue = Some(Box::new(task));
     outcome.failure = Some(discovery_outcomes::ProbeFailureKind::Cancelled);
     outcome.result = Err("проверка семейного плана отменена".into());
     outcome.applied = false;
     outcome
+}
+
+#[cfg(unix)]
+fn r2o_family_recovery_cancel_outcome(
+    mut task: R2oFamilyRecoveryTask,
+    remaining: VecDeque<R2oFamilyRecoveryCandidate>,
+    outcome: R2oFamilyRecoveryOutcome,
+) -> R2oFamilyRecoveryOutcome {
+    task.candidates = remaining.into_iter().collect();
+    r2o_family_recovery_cancel_task(task, outcome)
 }
 
 #[cfg(unix)]
@@ -15317,6 +15325,9 @@ fn r2o_family_recovery_run(
         outcome.queue_expired = true;
         outcome.failure = Some(discovery_outcomes::ProbeFailureKind::Deadline);
         return outcome;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return r2o_family_recovery_cancel_task(task, outcome);
     }
     println!(
         "семейная проверка {}: очередь={} мс, кандидатов={}",
@@ -15357,6 +15368,9 @@ fn r2o_family_recovery_run(
                 .blocked
             });
         if !blocked {
+            if cancel.load(Ordering::Relaxed) {
+                return r2o_family_recovery_cancel_task(task, outcome);
+            }
             outcome.result = Err("базовый вопрос не подтвердил блокировку при перепроверке".into());
             return outcome;
         }
@@ -92646,7 +92660,7 @@ mod layout_tests {
             assert_eq!(std::mem::align_of::<super::R2oConfirmVolumeLadder>(), 1);
             assert_eq!(std::mem::size_of::<super::R2oDiscoverySearch>(), 744);
             assert_eq!(std::mem::align_of::<super::R2oDiscoverySearch>(), 8);
-            assert_eq!(std::mem::size_of::<super::R2oDiscoverySearches>(), 1072);
+            assert_eq!(std::mem::size_of::<super::R2oDiscoverySearches>(), 1096);
             assert_eq!(std::mem::align_of::<super::R2oDiscoverySearches>(), 8);
         }
         #[cfg(target_pointer_width = "32")]
@@ -92665,7 +92679,7 @@ mod layout_tests {
             assert_eq!(std::mem::align_of::<super::R2oConfirmVolumeLadder>(), 1);
             assert_eq!(std::mem::size_of::<super::R2oDiscoverySearch>(), 512);
             assert_eq!(std::mem::align_of::<super::R2oDiscoverySearch>(), 4);
-            assert_eq!(std::mem::size_of::<super::R2oDiscoverySearches>(), 760);
+            assert_eq!(std::mem::size_of::<super::R2oDiscoverySearches>(), 772);
             assert_eq!(std::mem::align_of::<super::R2oDiscoverySearches>(), 4);
         }
     }
