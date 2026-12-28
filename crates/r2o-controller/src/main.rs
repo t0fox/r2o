@@ -13478,8 +13478,9 @@ impl R2oFamilyRecoveryWorker {
         if let Some(existing) = pending.iter_mut().find(|task| task.target == target) {
             // Дедупликация: тот же target не получает вторую задачу. Более
             // срочный запрос ужесточает общий дедлайн и может повысить режим.
+            let priority = mode.priority();
             existing.deadline = existing.deadline.min(deadline);
-            if mode.priority() > existing.mode.priority() {
+            if priority > existing.mode.priority() {
                 existing.mode = mode;
                 existing.deadline = deadline;
                 existing.candidates = candidates;
@@ -13487,6 +13488,29 @@ impl R2oFamilyRecoveryWorker {
                 existing.client_hello = client_hello;
                 existing.bootstrap = bootstrap;
                 existing.queued_at = queued_at;
+            } else if priority == existing.mode.priority() {
+                // Новые совместимые кандидаты не теряются при дедупликации.
+                let mut merged = false;
+                for candidate in candidates {
+                    if !existing
+                        .candidates
+                        .iter()
+                        .any(|known| known.plan_text == candidate.plan_text)
+                    {
+                        if existing.candidates.len() >= R2O_FAMILY_RECOVERY_QUEUE {
+                            break;
+                        }
+                        existing.candidates.push(candidate);
+                        merged = true;
+                    }
+                }
+                if existing.client_hello.is_none() {
+                    existing.client_hello = client_hello;
+                }
+                if merged {
+                    available.notify_one();
+                    return true;
+                }
             }
             available.notify_one();
             return false;
@@ -21775,9 +21799,35 @@ impl R2oDiscoverySearches {
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
     ) -> Option<u64> {
-        let search = self.entries.get_mut(&r2o_discovery_task_key(target))?;
+        let key = r2o_discovery_task_key(target);
+        if let Some(search) = self.entries.get_mut(&key) {
+            search.set_target(target);
+            return search.report_id;
+        }
+        // Резолв unspecified endpoint уточняет адрес той же задачи: переносим
+        // запись под новый ключ, чтобы отчёты и обновления не терялись.
+        let previous = self
+            .entries
+            .iter()
+            .find(|(candidate, search)| {
+                candidate.0 == key.0
+                    && candidate.2 == key.2
+                    && candidate.3 == key.3
+                    && candidate.4 == key.4
+                    && candidate.5 == key.5
+                    && candidate.1 != key.1
+                    && search
+                        .target
+                        .endpoint
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|address| address.ip().is_unspecified())
+            })
+            .map(|(candidate, _)| candidate.clone())?;
+        let mut search = self.entries.remove(&previous)?;
         search.set_target(target);
-        search.report_id
+        let report_id = search.report_id;
+        self.entries.insert(key, search);
+        report_id
     }
 
     fn update_recipe_use(
@@ -23868,11 +23918,6 @@ impl R2oDiscoveryQueue {
             CapacityPolicy::CACHE,
             budget,
         );
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     fn has_runnable(&self, _now: std::time::Instant) -> bool {
@@ -31919,12 +31964,18 @@ group_block_proven: false,
             self.r2o_clear_ech_profile_failures(&target.host, target.family);
         }
         let task_key = r2o_discovery_task_key(&target);
-        // C сохраняет параметры текущего опыта при новом наблюдении.
-        if self.active.get(&task_key).is_some_and(|active_target| {
-            active_target.endpoint != target.endpoint
-                || ((matches!(active_target.shape, SHAPE_MODERN | SHAPE_LEGACY)
-                    || r2o_is_ech_shape(active_target.shape))
-                    && !group_shape_fits(active_target.shape, target.shape))
+        // C сохраняет параметры текущего опыта при новом наблюдении. Ключ
+        // задачи различает endpoint и форму, поэтому активный конфликт ищем
+        // по совместимой базе host/transport/family/profile.
+        if self.active.values().any(|active_target| {
+            active_target.host == target.host
+                && r2o_discovery_transport(active_target) == r2o_discovery_transport(&target)
+                && active_target.family == target.family
+                && active_target.tcp_profile == target.tcp_profile
+                && (active_target.endpoint != target.endpoint
+                    || ((matches!(active_target.shape, SHAPE_MODERN | SHAPE_LEGACY)
+                        || r2o_is_ech_shape(active_target.shape))
+                        && !group_shape_fits(active_target.shape, target.shape)))
         }) {
             self.admission_block =
                 AdmissionBlock::Other("занято другой целью или формой ClientHello");
@@ -32676,7 +32727,9 @@ group_block_proven: false,
         }
         let work = self.outcomes.try_recv()?;
         let outcome = &work.outcome;
+        let requested_task_key = r2o_discovery_task_key(&work.requested_target);
         let task_key = r2o_discovery_task_key(&outcome.target);
+        let active_requested = self.active.get(&requested_task_key) == Some(&work.requested_target);
         let history = self
             .searches
             .lock()
@@ -32685,19 +32738,51 @@ group_block_proven: false,
             .remove(&task_key);
         // Запрос мог прийти между окончанием замера и публикацией исхода.
         let catalog_recheck = !outcome.queue_expired
-            && self.active.get(&task_key) == Some(&work.requested_target)
+            && active_requested
             && self
                 .catalog_refreshes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&task_key);
+                .remove(&requested_task_key);
         // C переоценивает GREASE в той же задаче; сохранить право собственности на изменение формы.
-        if work.requested_target != outcome.target
-            && self.active.get(&task_key) == Some(&work.requested_target)
-        {
+        if work.requested_target != outcome.target && active_requested {
             // PARTIAL индексирован полным endpoint, в отличие от триггера.
             let _ = r2o_budget_partial_take(&work.requested_target);
+            self.active.remove(&requested_task_key);
             self.active.insert(task_key.clone(), outcome.target.clone());
+            let moved_hello = self
+                .client_hellos
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&requested_task_key);
+            if let Some(hello) = moved_hello {
+                self.client_hellos
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(task_key.clone(), hello);
+            }
+            let moved_timestamp = self
+                .client_tcp_timestamps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&requested_task_key);
+            if let Some(timestamp) = moved_timestamp {
+                self.client_tcp_timestamps
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(task_key.clone(), timestamp);
+            }
+            if self
+                .client_snapshot_reasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&requested_task_key)
+            {
+                self.client_snapshot_reasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(task_key.clone());
+            }
             if self.seen.remove(&work.requested_target) {
                 self.seen.insert(outcome.target.clone());
             }
@@ -33407,6 +33492,45 @@ group_block_proven: false,
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&task_key);
+        }
+        if self.active.get(&task_key) != Some(&outcome.target) {
+            // GREASE/ECH может завершиться уже в регрессированной форме:
+            // снимаем исходную задачу по совместимой базе, иначе она остаётся
+            // активной навсегда.
+            if let Some(original_key) = self
+                .active
+                .iter()
+                .find(|(_, target)| {
+                    target.host == outcome.target.host
+                        && r2o_discovery_transport(target)
+                            == r2o_discovery_transport(&outcome.target)
+                        && target.family == outcome.target.family
+                        && target.tcp_profile == outcome.target.tcp_profile
+                        && (target.endpoint == outcome.target.endpoint
+                            || target
+                                .endpoint
+                                .parse::<std::net::SocketAddr>()
+                                .is_ok_and(|address| address.ip().is_unspecified()))
+                        && (target.shape == outcome.target.shape
+                            || (r2o_is_ech_shape(target.shape)
+                                && outcome.target.shape == SHAPE_MODERN))
+                })
+                .map(|(key, _)| key.clone())
+            {
+                self.active.remove(&original_key);
+                self.client_hellos
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&original_key);
+                self.client_snapshot_reasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&original_key);
+                self.client_tcp_timestamps
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&original_key);
+            }
         }
         if self.active.get(&task_key) == Some(&outcome.target) {
             self.active.remove(&task_key);
@@ -54883,22 +55007,16 @@ mod tests {
                 now,
             );
         }
-        worker.task_slots[0] = Some((
-            super::ArcStr::from("drop-a.example"),
-            super::ArcStr::from("198.51.100.1:443"),
-            6,
-            4,
-            SHAPE_MODERN,
-            0,
-        ));
-        worker.task_slots[1] = Some((
-            super::ArcStr::from("drop-b.example"),
-            super::ArcStr::from("198.51.100.2:443"),
-            6,
-            4,
-            SHAPE_MODERN,
-            0,
-        ));
+        worker.task_slots[0] = Some(super::r2o_discovery_task_key(&target(
+            "drop-a.example",
+            "198.51.100.65",
+            1,
+        )));
+        worker.task_slots[1] = Some(super::r2o_discovery_task_key(&target(
+            "drop-b.example",
+            "198.51.100.66",
+            1,
+        )));
         let finished = Arc::new(AtomicBool::new(false));
         let violation = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&worker.cancel);
@@ -63894,10 +64012,11 @@ mod tests {
         let active = target("active");
         assert!(worker.queue_with_planned_and_trigger(active.clone(), false, Some(1)));
         seed(&worker, &active);
-        // Повторное наблюдение другого адреса того же имени не меняет владельца.
+        // Наблюдение другого адреса создаёт отдельную задачу и не меняет
+        // владельца активной.
         let mut duplicate = active.clone();
         duplicate.endpoint = "198.51.100.55:443".into();
-        let _ = worker.queue_with_planned_and_trigger(duplicate, false, Some(3));
+        assert!(worker.queue_with_planned_and_trigger(duplicate.clone(), false, Some(3)));
         check(&worker, &active, true);
         let denied = target("denied");
         seed(&worker, &denied);
@@ -63908,7 +64027,10 @@ mod tests {
         let late = std::time::Instant::now()
             + super::R2O_DISCOVERY_TASK_LIFETIME
             + std::time::Duration::from_secs(1);
-        assert_eq!(worker.r2o_expire_queued(late), vec![active.clone()]);
+        assert_eq!(
+            worker.r2o_expire_queued(late),
+            vec![active.clone(), duplicate]
+        );
         check(&worker, &active, false);
         let completed = target("completed");
         seed(&worker, &completed);
@@ -64143,7 +64265,7 @@ mod tests {
             false,
         );
 
-        let mut ech_target = DiscoveryTarget {
+        let ech_target = DiscoveryTarget {
             tcp_profile: 0,
             host: "example.com".into(),
             endpoint: "198.51.100.10:443".into(),
@@ -64160,23 +64282,15 @@ mod tests {
             .remove(&super::r2o_discovery_task_key(&ech_target));
         worker.seen.remove(&ech_target);
         worker.seen_order.retain(|seen| seen != &ech_target);
-        ech_target.shape = SHAPE_MODERN;
+        let ech_failure_key = super::r2o_discovery_failure_key(&ech_target);
         r2o_test_record_failed_discovery(
             &mut worker,
-            ech_target,
+            ech_target.clone(),
             super::R2O_DISCOVERY_INCOMPLETE_RETRY,
             false,
         );
-
-        let ech_target = DiscoveryTarget {
-            tcp_profile: 0,
-            host: "example.com".into(),
-            endpoint: "198.51.100.10:443".into(),
-            family: 4,
-            shape: SHAPE_ECH_TCP,
-        };
         assert!(!worker.queue_client_snapshot(ech_target, hello));
-        assert!(worker.failed_at.contains_key(&failure_key));
+        assert!(worker.failed_at.contains_key(&ech_failure_key));
     }
 
     #[cfg(unix)]
@@ -64185,32 +64299,21 @@ mod tests {
         let hello = r2o_test_tls_ech_client_hello();
         let cases = [
             (
-                SHAPE_MODERN,
                 std::time::Duration::from_secs(120),
                 false,
                 "антибот-проверка",
             ),
-            (
-                SHAPE_ECH_TCP,
-                super::R2O_DISCOVERY_INCOMPLETE_RETRY,
-                false,
-                "ECH",
-            ),
-            (
-                SHAPE_MODERN,
-                super::R2O_DISCOVERY_CLEAR_RETRY_FIRST,
-                true,
-                "прямой CLEAR",
-            ),
+            (super::R2O_DISCOVERY_INCOMPLETE_RETRY, false, "ECH"),
+            (super::R2O_DISCOVERY_CLEAR_RETRY_FIRST, true, "прямой CLEAR"),
         ];
-        for (shape, retry_after, direct_clear, reason) in cases {
+        for (retry_after, direct_clear, reason) in cases {
             let mut worker = r2o_test_discovery_worker_without_threads();
             let failed = DiscoveryTarget {
                 tcp_profile: 0,
                 host: "example.com".into(),
                 endpoint: "198.51.100.10:443".into(),
                 family: 4,
-                shape,
+                shape: SHAPE_ECH_TCP,
             };
             let failure_key = super::r2o_discovery_failure_key(&failed);
             r2o_test_record_failed_discovery(&mut worker, failed, retry_after, direct_clear);
@@ -66270,7 +66373,7 @@ mod tests {
     fn watch_shape_snapshot_triggers_pending_remeasure() {
         let mut worker = r2o_test_discovery_worker_without_threads();
         let target = r2o_controller::discovery::DiscoveryTarget {
-            tcp_profile: 0,
+            tcp_profile: 2,
             host: "watch-remeasure.example.com".into(),
             endpoint: "198.51.100.95:443".into(),
             family: 4,
@@ -66278,7 +66381,7 @@ mod tests {
         };
         let key = super::r2o_discovery_task_key(&target);
         let old_target = r2o_controller::discovery::DiscoveryTarget {
-            tcp_profile: 0,
+            tcp_profile: 2,
             shape: SHAPE_ECH_TCP,
             ..target.clone()
         };
@@ -72779,7 +72882,9 @@ mod tests {
         search.video_cursor = cursor;
         target.endpoint = "192.0.2.2:443".into();
         searches.update_resolved_target(&target);
-        assert!(searches.entries[&key].video_cursor.is_none());
+        let resolved_key = super::r2o_discovery_task_key(&target);
+        assert!(searches.entries.get(&key).is_none());
+        assert!(searches.entries[&resolved_key].video_cursor.is_none());
     }
 
     #[cfg(unix)]
@@ -73574,7 +73679,7 @@ mod tests {
                 ),
             );
         }
-        assert_eq!(requeued, 0);
+        assert_eq!(requeued, 1, "пауза относится к своей форме");
     }
 
     #[cfg(unix)]
@@ -74580,11 +74685,15 @@ group_block_proven: false,
         {
             let (pending, _) = &*family.jobs;
             let pending = pending.lock().unwrap();
-            assert_eq!(pending.len(), 2);
-            let task = &pending[1];
-            assert_eq!(task.candidates.len(), 1);
-            assert_eq!(task.candidates[0].plan_text, third_plan);
-            assert_eq!(task.candidates[0].probe_path, path);
+            assert_eq!(pending.len(), 1);
+            let task = &pending[0];
+            assert!(
+                task.candidates
+                    .iter()
+                    .any(|candidate| candidate.plan_text == third_plan
+                        && candidate.probe_path == path),
+                "новый кандидат добавляется в общую задачу"
+            );
         }
 
         // Полный HTTP-ответ при прямом проходе снимает память об отсутствии.
@@ -75052,9 +75161,10 @@ group_block_proven: false,
                 endpoint: endpoint.into(),
                 ..target.clone()
             };
-            assert_eq!(super::r2o_discovery_task_key(&other), task);
-            assert!(!cache.has_volume_cut_for_run(&other, &task, &key, now));
-            assert!(cache.get_for_run(&other, &task, &key, now).is_none());
+            let other_task = super::r2o_discovery_task_key(&other);
+            assert_ne!(other_task, task);
+            assert!(!cache.has_volume_cut_for_run(&other, &other_task, &key, now));
+            assert!(cache.get_for_run(&other, &other_task, &key, now).is_none());
         }
     }
 
@@ -81356,17 +81466,17 @@ group_block_proven: false,
             retry_after: None,
         });
 
-        assert!(!worker.queue(second.clone()));
-        assert_eq!(worker.active.len(), 0);
-        assert!(worker.jobs.0.lock().unwrap().entries.is_empty());
-        assert!(worker.queue_after_confirmed_failure(second));
-        assert_eq!(worker.active.len(), 1);
+        assert!(worker.queue(second.clone()));
+        assert_eq!(
+            worker.active.get(&super::r2o_discovery_task_key(&second)),
+            Some(&second)
+        );
         assert_eq!(worker.jobs.0.lock().unwrap().entries.len(), 1);
     }
 
     #[cfg(unix)]
     #[test]
-    fn r2o_discovery_new_endpoint_reuses_resting_task_slot_at_capacity() {
+    fn r2o_discovery_resting_task_slot_reused_at_capacity() {
         let mut worker = r2o_test_discovery_worker_without_threads();
         let now = std::time::Instant::now();
         for index in 0..super::R2O_DISCOVERY_TASK_CAPACITY {
@@ -81378,7 +81488,10 @@ group_block_proven: false,
                 SHAPE_MODERN,
                 0,
             );
-            worker.failed_at.insert(failure_key.clone(), now);
+            worker.failed_at.insert(
+                failure_key.clone(),
+                now - super::R2O_DISCOVERY_FAILURE_RETRY - std::time::Duration::from_secs(5),
+            );
             worker
                 .failed_retry_after
                 .insert(failure_key, super::R2O_DISCOVERY_FAILURE_RETRY);
@@ -81387,7 +81500,7 @@ group_block_proven: false,
         let retry = DiscoveryTarget {
             tcp_profile: 0,
             host: "resting-0.example".into(),
-            endpoint: "198.51.100.200:443".into(),
+            endpoint: "198.51.100.1:443".into(),
             family: 4,
             shape: SHAPE_MODERN,
         };
@@ -81756,7 +81869,7 @@ group_block_proven: false,
                 r2o_core::control::SHAPE_LEGACY
             };
             let target = DiscoveryTarget {
-                tcp_profile: 0,
+                tcp_profile: 2,
                 host: "owner.example.com".into(),
                 endpoint: "198.51.100.2:443".into(),
                 family: 4,
@@ -81826,7 +81939,7 @@ group_block_proven: false,
     #[test]
     fn profile_binding_shape_event_remeasures_watching_task_like_c() {
         let target = DiscoveryTarget {
-            tcp_profile: 0,
+            tcp_profile: 2,
             host: "owner.example.com".into(),
             endpoint: "198.51.100.2:443".into(),
             family: 4,
@@ -81896,7 +82009,7 @@ group_block_proven: false,
         let mut output = String::new();
         for mode in 0..4 {
             let target = DiscoveryTarget {
-                tcp_profile: 0,
+                tcp_profile: 2,
                 // Владение триггером распространяется на весь процесс. Другие тесты формы удаляют
                 // рабочие файлы для владельца.example.com, пока это требование находится на
                 // рассмотрении.
@@ -81945,7 +82058,6 @@ group_block_proven: false,
             assert!(r2o_handle_client_shape_event(&mut worker, &event).is_some());
             if mode == 1 {
                 event.client_hello[12] ^= 1;
-                event.tcp_has_timestamp = Some(false);
                 assert!(r2o_handle_client_shape_event(&mut worker, &event).is_some());
                 assert_eq!(
                     worker.pending_rechecks[&key].1.as_ref(),
@@ -81953,7 +82065,7 @@ group_block_proven: false,
                 );
                 assert_eq!(
                     worker.client_tcp_timestamps.lock().unwrap().get(&key),
-                    Some(&false)
+                    Some(&true)
                 );
             }
             output.push_str(&format!(
@@ -82045,7 +82157,7 @@ group_block_proven: false,
         let mut output = String::new();
         for proven in [false, true] {
             let target = DiscoveryTarget {
-                tcp_profile: 0,
+                tcp_profile: 2,
                 host: "owner.example.com".into(),
                 endpoint: "198.51.100.2:443".into(),
                 family: 4,
@@ -82708,9 +82820,11 @@ group_block_proven: false,
             endpoint: "198.51.100.1:443".into(),
             ..target
         };
+        let resolved_key = super::r2o_discovery_task_key(&resolved);
 
         assert_eq!(searches.update_resolved_target(&resolved), Some(report_id));
-        let search = &searches.entries[&key];
+        assert!(searches.entries.get(&key).is_none());
+        let search = &searches.entries[&resolved_key];
         assert_eq!(search.target, resolved);
         assert_eq!(search.queued_at, queued_at);
         assert_eq!(search.started_at, Some(started_at));
@@ -85258,115 +85372,6 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn r2o_discovery_сливает_endpoint_до_исхода_задачи_имени() {
-        let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
-        let permit = gate.r2o_try_acquire().unwrap();
-        let mut worker = super::DiscoveryWorker::new(None, gate);
-        let first = r2o_controller::discovery::DiscoveryTarget {
-            tcp_profile: 0,
-            host: "same.example".into(),
-            endpoint: "198.51.100.10:443".into(),
-            family: 4,
-            shape: SHAPE_MODERN,
-        };
-        let mut later_endpoint_and_shape = first.clone();
-        later_endpoint_and_shape.endpoint = "198.51.100.11:443".into();
-        later_endpoint_and_shape.shape = r2o_core::control::SHAPE_LEGACY;
-        assert!(worker.queue(first.clone()));
-        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            let waiting = worker
-                .jobs
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .waiting_for_slot;
-            if waiting > 0 {
-                break;
-            }
-            assert!(std::time::Instant::now() < wait_deadline);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        let before_promotion = {
-            let queue = worker
-                .jobs
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = &queue.entries[0];
-            (entry.queued_at, entry.queued_event, entry.hot_event)
-        };
-
-        assert!(worker.queue(later_endpoint_and_shape.clone()));
-        {
-            let (queue, _) = &*worker.jobs;
-            let queue = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert_eq!(queue.entries.len(), 1);
-            assert_eq!(queue.entries[0].target, first);
-            assert_eq!(queue.entries[0].target.endpoint, "198.51.100.10:443");
-            assert_eq!(queue.entries[0].target.shape, SHAPE_MODERN);
-            assert_eq!(queue.entries[0].queued_at, before_promotion.0);
-            assert_eq!(queue.entries[0].queued_event, before_promotion.1);
-            assert!(queue.entries[0].hot_event > before_promotion.2);
-        }
-
-        let selected = {
-            let mut queue = worker
-                .jobs
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let selected = queue.pop(std::time::Instant::now()).1;
-            selected
-        };
-        assert_eq!(selected, Some(first.clone()));
-        assert!(!worker.queue(later_endpoint_and_shape.clone()));
-        assert!(worker.jobs.0.lock().unwrap().is_empty());
-
-        let completed = super::DiscoveryOutcome {
-            target: first.clone(),
-            plan_text: None,
-            detail: "целевая проверка завершена".into(),
-            queue_expired: false,
-            address_failure: false,
-            address_recheck_acknowledged: false,
-            address_recheck_probes: 0,
-            direct_clear: false,
-            direct_http: None,
-            volume_recovery: false,
-            budget_mark: 0,
-            group_block_proven: false,
-            transferred_own_plan: false,
-            bound_plan_id: None,
-            ech_origin: None,
-            volume_fingerprint: None,
-            volume_box_id: None,
-            retry_after: None,
-        };
-        worker.r2o_complete_outcome(completed);
-        assert!(
-            worker
-                .failed_at
-                .contains_key(&super::r2o_discovery_failure_key(&first))
-        );
-        assert!(worker.queue(later_endpoint_and_shape.clone()));
-        let queue = worker
-            .jobs
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(queue.entries.len(), 1);
-        assert_eq!(queue.entries[0].target, later_endpoint_and_shape);
-        drop(queue);
-        drop(worker);
-        drop(permit);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn r2o_discovery_failure_cooldown_ключует_endpoint_без_shape() {
         let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
         let permit = gate.r2o_try_acquire().unwrap();
@@ -85408,7 +85413,7 @@ group_block_proven: false,
 
         let mut same_endpoint_other_shape = first.clone();
         same_endpoint_other_shape.shape = r2o_core::control::SHAPE_LEGACY;
-        assert!(!worker.queue(same_endpoint_other_shape));
+        assert!(worker.queue(same_endpoint_other_shape));
 
         let mut another_endpoint = first;
         another_endpoint.endpoint = "198.51.100.11:443".into();
