@@ -117,6 +117,8 @@ fn r2o_sparse_lru<K: Eq + std::hash::Hash, V>(capacity: usize) -> LruCache<K, V>
 }
 
 #[cfg(unix)]
+use arcstr::ArcStr;
+#[cfg(unix)]
 use lru::LruCache;
 #[cfg(unix)]
 use r2o_controller::portable_atomic::R2oAtomicU64;
@@ -149,6 +151,15 @@ static R2O_GROUP_TRANSFER_DEMOTED: R2oAtomicU64 = R2oAtomicU64::new(0);
 static R2O_GROUP_PROBES_SAVED: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
 static R2O_FIRST_PLAN_MS: R2oAtomicU64 = R2oAtomicU64::new(0);
+#[cfg(unix)]
+static R2O_FIRST_PLAN_SAMPLES: R2oAtomicU64 = R2oAtomicU64::new(0);
+#[cfg(unix)]
+const R2O_FIRST_PLAN_BOUNDS_MS: [u64; 8] = [50, 100, 250, 500, 1_000, 2_000, 5_000, u64::MAX];
+#[cfg(unix)]
+static R2O_FIRST_PLAN_BUCKETS: [R2oAtomicU64; R2O_FIRST_PLAN_BOUNDS_MS.len()] =
+    [const { R2oAtomicU64::new(0) }; R2O_FIRST_PLAN_BOUNDS_MS.len()];
+#[cfg(unix)]
+static R2O_FIRST_PLAN_MAX_MS: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
 static R2O_SIBLING_SYN_HITS: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
@@ -7822,11 +7833,88 @@ mod generic_recovery_tests {
     #[test]
     fn fast_family_failure_waits_for_evidence() {
         assert_eq!(
-            r2o_family_recovery_failure_action(R2oFamilyRecoveryMode::Fast(
-                std::time::Instant::now()
-            )),
+            r2o_family_recovery_failure_action(R2oFamilyRecoveryMode::Fast {
+                deadline: std::time::Instant::now(),
+                saved_probes: 0,
+            }),
             R2oFamilyRecoveryFailureAction::WaitForEvidence
         );
+    }
+
+    #[test]
+    fn fast_attempt_cache_is_bounded_lru_with_ttl() {
+        let target = |host: &str, endpoint: &str, shape: u8| DiscoveryTarget {
+            host: host.into(),
+            endpoint: endpoint.into(),
+            family: 4,
+            shape,
+            tcp_profile: 2,
+        };
+        let first = target("a.example", "198.51.100.1:443", SHAPE_MODERN);
+        let second = target("b.example", "198.51.100.2:443", SHAPE_MODERN);
+        let third = target("c.example", "198.51.100.3:443", SHAPE_MODERN);
+        let now = std::time::Instant::now();
+        let mut cache = R2oFastAttemptCache::new(2, std::time::Duration::from_secs(60));
+        assert!(cache.allow(&first, now));
+        assert!(cache.allow(&second, now));
+        assert!(!cache.allow(&first, now + std::time::Duration::from_secs(1)));
+        assert_eq!(cache.len(), 2);
+        // LRU-вытеснение: второй давно не трогали, после третьего он снова допустим.
+        assert!(cache.allow(&third, now + std::time::Duration::from_secs(2)));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.allow(&second, now + std::time::Duration::from_secs(3)));
+        assert!(!cache.allow(&second, now + std::time::Duration::from_secs(4)));
+        // По истечении TTL цель снова можно проверить быстро.
+        assert!(cache.allow(&third, now + std::time::Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn discovery_task_key_separates_endpoint_shape_and_profile() {
+        let base = DiscoveryTarget {
+            host: "edge.example".into(),
+            endpoint: "198.51.100.1:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let mut endpoint = base.clone();
+        endpoint.endpoint = "198.51.100.2:443".into();
+        let mut shape = base.clone();
+        shape.shape = SHAPE_ECH_TCP;
+        let mut profile = base.clone();
+        profile.tcp_profile = 1;
+        let key = r2o_discovery_task_key(&base);
+        assert!(r2o_discovery_matches_task_key(&base, &key));
+        for other in [&endpoint, &shape, &profile] {
+            let other_key = r2o_discovery_task_key(other);
+            assert_ne!(other_key, key);
+            assert!(!r2o_discovery_matches_task_key(other, &key));
+        }
+        let failure = r2o_discovery_failure_key(&base);
+        assert!(r2o_discovery_failure_matches_task_key(&failure, &key));
+        let failure_task = r2o_discovery_failure_task_key(&failure);
+        assert_eq!(failure_task, key);
+        let other_failure = r2o_discovery_failure_key(&profile);
+        assert!(!r2o_discovery_failure_matches_task_key(
+            &other_failure,
+            &key
+        ));
+    }
+
+    #[test]
+    fn first_plan_histogram_reports_upper_bounds() {
+        let counts = [1, 1, 2, 0, 0, 0, 0, 0];
+        assert_eq!(
+            r2o_histogram_percentile(4, &counts, 321, 50),
+            R2O_FIRST_PLAN_BOUNDS_MS[1]
+        );
+        assert_eq!(
+            r2o_histogram_percentile(4, &counts, 321, 95),
+            R2O_FIRST_PLAN_BOUNDS_MS[2]
+        );
+        let slow = [0, 0, 0, 0, 0, 0, 0, 3];
+        assert_eq!(r2o_histogram_percentile(3, &slow, 7_500, 95), 7_500);
+        assert_eq!(r2o_histogram_percentile(0, &slow, 7_500, 50), 0);
     }
 
     #[cfg(unix)]
@@ -11148,12 +11236,17 @@ const R2O_FAMILY_RECOVERY_QUEUE: usize = 8;
 const R2O_FAST_FAMILY_BUDGET: std::time::Duration = std::time::Duration::from_millis(1000);
 #[cfg(unix)]
 const R2O_FAST_FAMILY_CAP: usize = 128;
+#[cfg(unix)]
+const R2O_FAST_FAMILY_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum R2oFamilyRecoveryMode {
     Discovery,
-    Fast(std::time::Instant),
+    Fast {
+        deadline: std::time::Instant,
+        saved_probes: u64,
+    },
     PlanNews(std::time::Instant),
     RtcRecheck(std::time::Instant),
     HttpRecheck(std::time::Instant),
@@ -12815,9 +12908,50 @@ struct R2oFamilyRecoveryWorker {
     confirm_mark: Option<u32>,
     cancel: Arc<AtomicBool>,
     active: HashMap<r2o_controller::discovery::DiscoveryTarget, VecDeque<[u8; 16]>>,
-    fast_attempted: HashSet<r2o_controller::discovery::DiscoveryTarget>,
+    fast_attempted: R2oFastAttemptCache,
     worker_live: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+struct R2oFastAttemptCache {
+    entries: LruCache<r2o_controller::discovery::DiscoveryTarget, std::time::Instant>,
+    ttl: std::time::Duration,
+}
+
+#[cfg(unix)]
+impl R2oFastAttemptCache {
+    fn new(capacity: usize, ttl: std::time::Duration) -> Self {
+        Self {
+            entries: r2o_sparse_lru(capacity),
+            ttl,
+        }
+    }
+
+    fn allow(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        now: std::time::Instant,
+    ) -> bool {
+        if self
+            .entries
+            .get(target)
+            .is_some_and(|seen| now.saturating_duration_since(*seen) < self.ttl)
+        {
+            return false;
+        }
+        self.entries.put(target.clone(), now);
+        true
+    }
+
+    fn remove(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
+        self.entries.pop(target);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 #[cfg(unix)]
@@ -12841,7 +12975,7 @@ impl R2oFamilyRecoveryWorker {
             confirm_mark,
             cancel: Arc::new(AtomicBool::new(false)),
             active: HashMap::new(),
-            fast_attempted: HashSet::new(),
+            fast_attempted: R2oFastAttemptCache::new(R2O_FAST_FAMILY_CAP, R2O_FAST_FAMILY_TTL),
             worker_live: Arc::new(AtomicUsize::new(0)),
             threads: Vec::new(),
         };
@@ -12936,11 +13070,10 @@ impl R2oFamilyRecoveryWorker {
         candidates: Vec<R2oFamilyRecoveryCandidate>,
         mark: Option<u32>,
         client_hello: Option<Vec<u8>>,
+        saved_probes: u64,
     ) -> bool {
-        if candidates.is_empty() || self.fast_attempted.len() >= R2O_FAST_FAMILY_CAP {
-            return false;
-        }
-        if !self.fast_attempted.insert(target.clone()) {
+        let now = std::time::Instant::now();
+        if candidates.is_empty() || !self.fast_attempted.allow(&target, now) {
             return false;
         }
         let queued = self.queue_task(
@@ -12949,7 +13082,10 @@ impl R2oFamilyRecoveryWorker {
             mark,
             false,
             client_hello,
-            R2oFamilyRecoveryMode::Fast(std::time::Instant::now() + R2O_FAST_FAMILY_BUDGET),
+            R2oFamilyRecoveryMode::Fast {
+                deadline: now + R2O_FAST_FAMILY_BUDGET,
+                saved_probes,
+            },
         );
         if !queued {
             self.fast_attempted.remove(&target);
@@ -13017,7 +13153,7 @@ impl R2oFamilyRecoveryWorker {
             queued_at,
             deadline: match mode {
                 R2oFamilyRecoveryMode::Discovery => queued_at + R2O_FAMILY_RECOVERY_BUDGET,
-                R2oFamilyRecoveryMode::Fast(deadline)
+                R2oFamilyRecoveryMode::Fast { deadline, .. }
                 | R2oFamilyRecoveryMode::PlanNews(deadline)
                 | R2oFamilyRecoveryMode::RtcRecheck(deadline)
                 | R2oFamilyRecoveryMode::HttpRecheck(deadline)
@@ -13113,7 +13249,7 @@ fn r2o_family_recovery_failure_action(
 ) -> R2oFamilyRecoveryFailureAction {
     match mode {
         R2oFamilyRecoveryMode::Discovery => R2oFamilyRecoveryFailureAction::FullClassifier,
-        R2oFamilyRecoveryMode::Fast(_)
+        R2oFamilyRecoveryMode::Fast { .. }
         | R2oFamilyRecoveryMode::PlanNews(_)
         | R2oFamilyRecoveryMode::RtcRecheck(_)
         | R2oFamilyRecoveryMode::HttpRecheck(_)
@@ -14077,18 +14213,16 @@ fn r2o_family_recovery_run(
         }
         if decision == R2oFamilyRecoveryDecision::Verified {
             let elapsed = task.queued_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            let _ = R2O_FIRST_PLAN_MS.compare_exchange(
-                0,
-                elapsed,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-            if matches!(task.mode, R2oFamilyRecoveryMode::Fast(_)) {
+            if matches!(
+                task.mode,
+                R2oFamilyRecoveryMode::Discovery | R2oFamilyRecoveryMode::Fast { .. }
+            ) {
+                r2o_note_first_plan_ms(elapsed);
+            }
+            if let R2oFamilyRecoveryMode::Fast { saved_probes, .. } = task.mode {
                 R2O_FAST_FAMILY_HITS.fetch_add(1, Ordering::Relaxed);
-                R2O_PROBES_SAVED_FAMILY.fetch_add(
-                    candidate_count.saturating_sub(index + 1) as u64,
-                    Ordering::Relaxed,
-                );
+                let saved = saved_probes.max(candidate_count.saturating_sub(index + 1) as u64);
+                R2O_PROBES_SAVED_FAMILY.fetch_add(saved, Ordering::Relaxed);
                 println!(
                     "быстрый семейный план {}: first_plan_ms={} probes_saved_family={}",
                     task.target.host,
@@ -19292,11 +19426,64 @@ const R2O_DISCOVERY_CANDIDATE_VERIFY_RETRIES: u8 = 2;
 #[cfg(unix)]
 const R2O_DISCOVERY_PROBE_CAP: usize = 67;
 
+/// Зафиксировать время от первого сигнала цели до первого подтверждённого
+/// плана. Значение не защёлкивается на первом событии процесса: хранится
+/// последнее измерение и компактная гистограмма для p50/p95.
+#[cfg(unix)]
+fn r2o_note_first_plan_ms(elapsed_ms: u64) {
+    R2O_FIRST_PLAN_MS.store(elapsed_ms, Ordering::Relaxed);
+    R2O_FIRST_PLAN_SAMPLES.fetch_add(1, Ordering::Relaxed);
+    let bucket = R2O_FIRST_PLAN_BOUNDS_MS
+        .iter()
+        .position(|bound| elapsed_ms <= *bound)
+        .unwrap_or(R2O_FIRST_PLAN_BOUNDS_MS.len() - 1);
+    R2O_FIRST_PLAN_BUCKETS[bucket].fetch_add(1, Ordering::Relaxed);
+    let mut current = R2O_FIRST_PLAN_MAX_MS.load(Ordering::Relaxed);
+    while elapsed_ms > current {
+        match R2O_FIRST_PLAN_MAX_MS.compare_exchange(
+            current,
+            elapsed_ms,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn r2o_histogram_percentile(samples: u64, counts: &[u64], max_ms: u64, percentile: u64) -> u64 {
+    if samples == 0 || counts.is_empty() {
+        return 0;
+    }
+    let target = samples
+        .saturating_mul(percentile.min(100))
+        .saturating_add(99)
+        / 100;
+    let mut cumulative = 0_u64;
+    for (index, count) in counts.iter().copied().enumerate() {
+        cumulative = cumulative.saturating_add(count);
+        if cumulative >= target {
+            let bound = R2O_FIRST_PLAN_BOUNDS_MS
+                .get(index)
+                .copied()
+                .unwrap_or(u64::MAX);
+            return if bound == u64::MAX { max_ms } else { bound };
+        }
+    }
+    max_ms
+}
+
 /// `probes_saved` учитывает фактически пропущенные SYN-кандидаты: каждый
 /// установленный групповой кандидат `#6` не перебирает кандидаты `0..5`.
 #[cfg(unix)]
 fn r2o_group_transfer_totals() -> r2o_controller::diagnostics::GroupTransferTotals {
     let verified = R2O_GROUP_VERIFIED.load(Ordering::Relaxed);
+    let first_plan_samples = R2O_FIRST_PLAN_SAMPLES.load(Ordering::Relaxed);
+    let first_plan_buckets: [u64; R2O_FIRST_PLAN_BOUNDS_MS.len()] =
+        std::array::from_fn(|index| R2O_FIRST_PLAN_BUCKETS[index].load(Ordering::Relaxed));
+    let first_plan_max = R2O_FIRST_PLAN_MAX_MS.load(Ordering::Relaxed);
     r2o_controller::diagnostics::GroupTransferTotals {
         group_hits: R2O_GROUP_HITS.load(Ordering::Relaxed),
         group_verified: verified,
@@ -19308,6 +19495,19 @@ fn r2o_group_transfer_totals() -> r2o_controller::diagnostics::GroupTransferTota
         sibling_syn_hits: R2O_SIBLING_SYN_HITS.load(Ordering::Relaxed),
         false_binding_demoted: R2O_FALSE_BINDING_DEMOTED.load(Ordering::Relaxed),
         time_to_first_plan_ms: R2O_FIRST_PLAN_MS.load(Ordering::Relaxed),
+        time_to_first_plan_samples: first_plan_samples,
+        time_to_first_plan_p50_ms: r2o_histogram_percentile(
+            first_plan_samples,
+            &first_plan_buckets,
+            first_plan_max,
+            50,
+        ),
+        time_to_first_plan_p95_ms: r2o_histogram_percentile(
+            first_plan_samples,
+            &first_plan_buckets,
+            first_plan_max,
+            95,
+        ),
     }
 }
 
@@ -19873,15 +20073,23 @@ fn r2o_handle_outer_appdata_followup(
         return false;
     };
     let name = name.to_owned();
-    // R2oDiscoveryTaskKey = (host, transport, family) — транспорт раньше
-    // семейства, как в `r2o_discovery_task_key`.
-    let task_key = (name.clone(), event.key[37], event.key[0]);
-    if !worker.r2o_is_watching_task(&task_key) {
-        return false;
+    let mut task_key = None;
+    for key in worker.completed.iter().chain(worker.dns_watching.keys()) {
+        if key.0.as_str() != name
+            || key.2 != event.key[37]
+            || key.3 != event.key[0]
+            || !worker.r2o_is_watching_task(key)
+        {
+            continue;
+        }
+        if worker.r2o_watching_flow_matches(key, &event.key) {
+            return false;
+        }
+        task_key.get_or_insert_with(|| key.clone());
     }
-    if worker.r2o_watching_flow_matches(&task_key, &event.key) {
+    let Some(task_key) = task_key else {
         return false;
-    }
+    };
     let now = std::time::Instant::now();
     if !worker.r2o_finish_watching_task(&task_key, now) {
         return false;
@@ -20811,7 +21019,7 @@ impl R2oDiscoverySearches {
             .filter(|key| {
                 self.entries.get(*key).is_some_and(|search| {
                     (search.started_at.is_some() && search.target.shape != SHAPE_VOICE)
-                        || (key.1 == 17 && queued_quic_snapshots.contains(*key))
+                        || (key.2 == 17 && queued_quic_snapshots.contains(*key))
                 })
             })
             .count()
@@ -21965,11 +22173,18 @@ fn r2o_new_quic_candidate_probe<'a>(
     Ok(probes.last_mut().expect("только что добавлен QUIC-сокет"))
 }
 
+/// Ключ задачи Discovery: несовместимые endpoint, форма и TCP-профиль
+/// не должны склеиваться в одну задачу.
 #[cfg(unix)]
-type R2oDiscoveryTaskKey = (String, u8, u8);
+type R2oDiscoveryTaskKey = (ArcStr, ArcStr, u8, u8, u8, u8);
+
+/// Ключ подтверждённого отказа/паузы: имя, транспорт, семейство, endpoint,
+/// форма и TCP-профиль.
+#[cfg(unix)]
+type R2oDiscoveryFailureKey = (String, u8, u8, String, u8, u8);
 
 #[cfg(unix)]
-type R2oDiscoveryFailureKey = (String, u8, u8, String);
+type R2oDiscoveryChallengeKey = (String, u8, u8);
 
 #[cfg(unix)]
 type R2oDeadAddressKey = (String, u8, u8, String);
@@ -22174,7 +22389,7 @@ fn r2o_saved_address_recheck(
 #[derive(Clone, Eq, PartialEq)]
 enum R2oDiscoveryCooldownKey {
     Endpoint(R2oDiscoveryFailureKey),
-    Challenge(R2oDiscoveryTaskKey),
+    Challenge(R2oDiscoveryChallengeKey),
 }
 
 #[cfg(unix)]
@@ -22313,14 +22528,23 @@ impl R2oDiscoveryCooldownRing {
             if entry.cause != R2oCooldownCause::HttpRefused || entry.expires_at <= now {
                 return None;
             }
-            let R2oDiscoveryCooldownKey::Endpoint((host, transport, family, endpoint)) = &entry.key
+            let R2oDiscoveryCooldownKey::Endpoint((
+                host,
+                transport,
+                family,
+                endpoint,
+                shape,
+                profile,
+            )) = &entry.key
             else {
                 return None;
             };
             (*family == target.family
                 && *transport == r2o_discovery_transport(target)
-                && host == &target.host
-                && endpoint == &target.endpoint)
+                && host == target.host.as_str()
+                && endpoint == target.endpoint.as_str()
+                && *shape == target.shape
+                && *profile == target.tcp_profile)
                 .then_some(entry.expires_at)
         })
     }
@@ -22348,13 +22572,12 @@ fn r2o_discovery_task_key(
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> R2oDiscoveryTaskKey {
     (
-        if target.shape == SHAPE_VOICE || target.address_key().is_some() {
-            format!("{}@{}", target.host, target.endpoint)
-        } else {
-            target.host.to_string()
-        },
+        target.host.clone(),
+        target.endpoint.clone(),
         r2o_discovery_transport(target),
         target.family,
+        target.shape,
+        target.tcp_profile,
     )
 }
 
@@ -22363,18 +22586,37 @@ fn r2o_discovery_matches_task_key(
     target: &r2o_controller::discovery::DiscoveryTarget,
     key: &R2oDiscoveryTaskKey,
 ) -> bool {
-    if target.family != key.2 || r2o_discovery_transport(target) != key.1 {
-        return false;
-    }
-    let Some(suffix) = key.0.strip_prefix(target.host.as_str()) else {
-        return false;
-    };
-    if let Some(endpoint) = suffix.strip_prefix('@') {
-        endpoint == target.endpoint
-            && (target.shape == SHAPE_VOICE || target.address_key().is_some())
-    } else {
-        suffix.is_empty() && target.shape != SHAPE_VOICE && target.address_key().is_none()
-    }
+    target.host.as_str() == key.0.as_str()
+        && target.endpoint.as_str() == key.1.as_str()
+        && r2o_discovery_transport(target) == key.2
+        && target.family == key.3
+        && target.shape == key.4
+        && target.tcp_profile == key.5
+}
+
+#[cfg(unix)]
+fn r2o_discovery_failure_matches_task_key(
+    failure: &R2oDiscoveryFailureKey,
+    task: &R2oDiscoveryTaskKey,
+) -> bool {
+    failure.0 == task.0.as_str()
+        && failure.1 == task.2
+        && failure.2 == task.3
+        && failure.3 == task.1.as_str()
+        && failure.4 == task.4
+        && failure.5 == task.5
+}
+
+#[cfg(unix)]
+fn r2o_discovery_failure_task_key(failure: &R2oDiscoveryFailureKey) -> R2oDiscoveryTaskKey {
+    (
+        ArcStr::from(failure.0.as_str()),
+        ArcStr::from(failure.3.as_str()),
+        failure.1,
+        failure.2,
+        failure.4,
+        failure.5,
+    )
 }
 
 /// Реальное окно C `T_TRIAL_SETTLE`: пробный план уже принят датапатом, но
@@ -23173,6 +23415,8 @@ fn r2o_discovery_failure_key(
         r2o_discovery_transport(target),
         target.family,
         target.endpoint.to_string(),
+        target.shape,
+        target.tcp_profile,
     )
 }
 
@@ -23838,7 +24082,7 @@ struct DiscoveryWorker {
     failed_at: HashMap<R2oDiscoveryFailureKey, std::time::Instant>,
     failed_retry_after: HashMap<R2oDiscoveryFailureKey, std::time::Duration>,
     dead_addresses: Arc<std::sync::Mutex<R2oDeadAddressCache>>,
-    challenge_cooldowns: HashMap<(String, u8, u8), std::time::Instant>,
+    challenge_cooldowns: HashMap<R2oDiscoveryChallengeKey, std::time::Instant>,
     cooldown_ring: R2oDiscoveryCooldownRing,
     ech_witness_exhaustions:
         Arc<std::sync::Mutex<HashSet<r2o_controller::discovery::DiscoveryTarget>>>,
@@ -30330,7 +30574,7 @@ group_block_proven: false,
             .collect::<HashSet<_>>();
         for (failure_key, failed_at) in &self.failed_at {
             if now.saturating_duration_since(*failed_at) < R2O_DISCOVERY_TASK_REST {
-                task_keys.insert((failure_key.0.clone(), failure_key.1, failure_key.2));
+                task_keys.insert(r2o_discovery_failure_task_key(failure_key));
             }
         }
         task_keys.extend(
@@ -30355,13 +30599,13 @@ group_block_proven: false,
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
-            .filter(|key| key.1 == 17)
+            .filter(|key| key.2 == 17)
             .cloned()
             .collect::<HashSet<_>>();
         queued_quic_snapshots.extend(
             self.pending_rechecks
                 .iter()
-                .filter(|(key, (_, hello, _))| key.1 == 17 && hello.is_some())
+                .filter(|(key, (_, hello, _))| key.2 == 17 && hello.is_some())
                 .map(|(key, _)| key.clone()),
         );
         let searches = self
@@ -30407,7 +30651,7 @@ group_block_proven: false,
         live.extend(self.completed.iter().cloned());
         for (failure_key, failed_at) in &self.failed_at {
             if now.saturating_duration_since(*failed_at) < R2O_DISCOVERY_TASK_REST {
-                live.insert((failure_key.0.clone(), failure_key.1, failure_key.2));
+                live.insert(r2o_discovery_failure_task_key(failure_key));
             }
         }
 
@@ -30738,26 +30982,23 @@ group_block_proven: false,
             r2o_drop_client_tcp_profile(&mut timestamps, task_key);
         }
         self.failed_at.retain(|failure_key, _| {
-            (failure_key.0.clone(), failure_key.1, failure_key.2) != *task_key
+            !r2o_discovery_failure_matches_task_key(failure_key, task_key)
         });
         self.failed_retry_after.retain(|failure_key, _| {
-            (failure_key.0.clone(), failure_key.1, failure_key.2) != *task_key
+            !r2o_discovery_failure_matches_task_key(failure_key, task_key)
         });
-        self.ech_input_clearable_failures.retain(|failure_key| {
-            (failure_key.0.clone(), failure_key.1, failure_key.2) != *task_key
-        });
+        self.ech_input_clearable_failures
+            .retain(|failure_key| !r2o_discovery_failure_matches_task_key(failure_key, task_key));
         self.clear_streaks.retain(|failure_key, _| {
-            (failure_key.0.clone(), failure_key.1, failure_key.2) != *task_key
+            !r2o_discovery_failure_matches_task_key(failure_key, task_key)
         });
         self.clear_signal_codes.retain(|failure_key, _| {
-            (failure_key.0.clone(), failure_key.1, failure_key.2) != *task_key
+            !r2o_discovery_failure_matches_task_key(failure_key, task_key)
         });
-        self.clear_bypass_pending.retain(|failure_key| {
-            (failure_key.0.clone(), failure_key.1, failure_key.2) != *task_key
-        });
-        self.late_rst_only_bypass_pending.retain(|failure_key| {
-            (failure_key.0.clone(), failure_key.1, failure_key.2) != *task_key
-        });
+        self.clear_bypass_pending
+            .retain(|failure_key| !r2o_discovery_failure_matches_task_key(failure_key, task_key));
+        self.late_rst_only_bypass_pending
+            .retain(|failure_key| !r2o_discovery_failure_matches_task_key(failure_key, task_key));
     }
 
     #[cfg(test)]
@@ -31467,7 +31708,7 @@ group_block_proven: false,
         let failures = self
             .ech_input_clearable_failures
             .iter()
-            .filter(|(failed_host, _, failed_family, _)| {
+            .filter(|(failed_host, _, failed_family, _, _, _)| {
                 failed_host == host && *failed_family == family
             })
             .cloned()
@@ -37182,8 +37423,11 @@ impl ControlClient {
                                 || group_transfer.group_verified != 0
                                 || group_transfer.group_rejected != 0
                                 || group_transfer.probes_saved != 0
+                                || group_transfer.probes_saved_family != 0
                                 || group_transfer.fast_family_hits != 0
                                 || group_transfer.sibling_syn_hits != 0
+                                || group_transfer.false_binding_demoted != 0
+                                || group_transfer.time_to_first_plan_samples != 0
                             {
                                 let signature = group_transfer
                                     .group_hits
@@ -37191,14 +37435,19 @@ impl ControlClient {
                                     ^ group_transfer.group_verified.rotate_left(13)
                                     ^ group_transfer.group_rejected.rotate_left(29)
                                     ^ group_transfer.probes_saved.rotate_left(41)
+                                    ^ group_transfer.probes_saved_family.rotate_left(43)
                                     ^ group_transfer.fast_family_hits.rotate_left(47)
                                     ^ group_transfer.sibling_syn_hits.rotate_left(51)
+                                    ^ group_transfer.false_binding_demoted.rotate_left(55)
+                                    ^ group_transfer
+                                        .time_to_first_plan_samples
+                                        .rotate_left(59)
                                     ^ group_transfer.time_to_first_plan_ms.rotate_left(53);
                                 if R2O_GROUP_TOTALS_LOGGED.swap(signature, Ordering::Relaxed)
                                     != signature
                                 {
                                     println!(
-                                        "групповой перенос: hit={} verified={} rejected={} demoted={} probes_saved={} probes_saved_family={} fast_family={} sibling_syn={} first_plan_ms={}",
+                                        "групповой перенос: hit={} verified={} rejected={} demoted={} probes_saved={} probes_saved_family={} fast_family={} sibling_syn={} false_binding={} first_plan_ms={} first_plan_samples={} first_plan_p50={} first_plan_p95={}",
                                         group_transfer.group_hits,
                                         group_transfer.group_verified,
                                         group_transfer.group_rejected,
@@ -37207,7 +37456,11 @@ impl ControlClient {
                                         group_transfer.probes_saved_family,
                                         group_transfer.fast_family_hits,
                                         group_transfer.sibling_syn_hits,
+                                        group_transfer.false_binding_demoted,
                                         group_transfer.time_to_first_plan_ms,
+                                        group_transfer.time_to_first_plan_samples,
+                                        group_transfer.time_to_first_plan_p50_ms,
+                                        group_transfer.time_to_first_plan_p95_ms,
                                     );
                                 }
                             }
@@ -42652,6 +42905,7 @@ impl ControlClient {
                             r2o_sort_recovery_candidates(&mut sibling, ranking.as_ref());
                             sibling
                         };
+                        let fast_candidate_count = candidates.len();
                         candidates.truncate(1);
                         if !candidates.is_empty()
                             && !worker.r2o_http_retry_blocked(&target, std::time::Instant::now())
@@ -42663,7 +42917,13 @@ impl ControlClient {
                             } else {
                                 None
                             };
-                            if family.queue_fast(target.clone(), candidates, *mark, client_hello) {
+                            if family.queue_fast(
+                                target.clone(),
+                                candidates,
+                                *mark,
+                                client_hello,
+                                fast_candidate_count.saturating_sub(1) as u64,
+                            ) {
                                 println!(
                                     "быстрая семейная проверка {}: один кандидат, бюджет {} мс",
                                     target.host,
@@ -43293,12 +43553,7 @@ impl ControlClient {
                     } else {
                         R2O_SIBLING_SYN_HITS.fetch_add(1, Ordering::Relaxed);
                     }
-                    let _ = R2O_FIRST_PLAN_MS.compare_exchange(
-                        0,
-                        elapsed,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
+                    r2o_note_first_plan_ms(elapsed);
                     println!(
                         "SYN {}: {} #{} подтверждён ServerHello за {} мс, probes_saved={}",
                         probe.host,
@@ -54170,8 +54425,22 @@ mod tests {
                 now,
             );
         }
-        worker.task_slots[0] = Some(("drop-a.example".to_string(), 6, 4));
-        worker.task_slots[1] = Some(("drop-b.example".to_string(), 6, 4));
+        worker.task_slots[0] = Some((
+            super::ArcStr::from("drop-a.example"),
+            super::ArcStr::from("198.51.100.1:443"),
+            6,
+            4,
+            SHAPE_MODERN,
+            0,
+        ));
+        worker.task_slots[1] = Some((
+            super::ArcStr::from("drop-b.example"),
+            super::ArcStr::from("198.51.100.2:443"),
+            6,
+            4,
+            SHAPE_MODERN,
+            0,
+        ));
         let finished = Arc::new(AtomicBool::new(false));
         let violation = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&worker.cancel);
@@ -54901,29 +55170,31 @@ mod tests {
     fn dns_watching_is_capped_by_sched_max_tasks() {
         let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
         let mut worker = super::DiscoveryWorker::new(None, gate);
+        let target_for = |index: usize| r2o_controller::discovery::DiscoveryTarget {
+            tcp_profile: 0,
+            host: format!("dns-{index}.example").into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
         for index in 0..(super::R2O_DNS_TASK_CAPACITY + 1) {
-            worker.r2o_remember_dns_watching(
-                (format!("dns-{index}.example"), 6, 4),
-                r2o_controller::discovery::DiscoveryTarget {
-                    tcp_profile: 0,
-                    host: format!("dns-{index}.example").into(),
-                    endpoint: "198.51.100.80:443".into(),
-                    family: 4,
-                    shape: SHAPE_MODERN,
-                },
-            );
+            let target = target_for(index);
+            let key = super::r2o_discovery_task_key(&target);
+            worker.r2o_remember_dns_watching(key, target);
         }
         assert_eq!(worker.dns_watching.len(), super::R2O_DNS_TASK_CAPACITY);
         assert!(
             !worker
                 .dns_watching
-                .contains_key(&("dns-0.example".to_owned(), 6, 4))
+                .contains_key(&super::r2o_discovery_task_key(&target_for(0)))
         );
-        assert!(worker.dns_watching.contains_key(&(
-            format!("dns-{}.example", super::R2O_DNS_TASK_CAPACITY),
-            6,
-            4
-        )));
+        assert!(
+            worker
+                .dns_watching
+                .contains_key(&super::r2o_discovery_task_key(&target_for(
+                    super::R2O_DNS_TASK_CAPACITY
+                )))
+        );
     }
 
     #[cfg(unix)]
@@ -64067,6 +64338,8 @@ mod tests {
                         6,
                         4,
                         format!("192.0.2.{}:443", index % 250 + 1),
+                        SHAPE_MODERN,
+                        0,
                     ))
                 };
                 *slot = Some(super::R2oDiscoveryCooldownEntry {
@@ -64077,7 +64350,7 @@ mod tests {
             }
         }
         let cooldown_label = |key: &super::R2oDiscoveryCooldownKey| match key {
-            super::R2oDiscoveryCooldownKey::Endpoint((name, transport, family, endpoint)) => {
+            super::R2oDiscoveryCooldownKey::Endpoint((name, transport, family, endpoint, _, _)) => {
                 let (ip, port) = endpoint
                     .rsplit_once(':')
                     .unwrap_or((endpoint.as_str(), "0"));
@@ -64095,6 +64368,8 @@ mod tests {
                 6,
                 4,
                 "203.0.113.1:443".to_owned(),
+                SHAPE_MODERN,
+                0,
             ))
         };
         let mut victim_ring = super::R2oDiscoveryCooldownRing::default();
@@ -64933,7 +65208,14 @@ mod tests {
     #[test]
     fn followup_tls_observation_frees_watching_task_like_c() {
         let mut worker = r2o_test_discovery_worker_without_threads();
-        let watched = ("watched.example".to_string(), 4, 6);
+        let watched = (
+            super::ArcStr::from("watched.example"),
+            super::ArcStr::from("198.51.100.1:443"),
+            6,
+            4,
+            SHAPE_MODERN,
+            0,
+        );
         worker.completed.insert(watched.clone());
         worker
             .completed_started_at
@@ -64944,7 +65226,14 @@ mod tests {
         // Повтор по уже снятой задаче наблюдением не считается.
         assert!(!worker.r2o_note_followup_tls_observation(&watched));
         // Имя без подтверждённой задачи не освобождается.
-        let unknown = ("unknown.example".to_string(), 4, 6);
+        let unknown = (
+            super::ArcStr::from("unknown.example"),
+            super::ArcStr::from("198.51.100.2:443"),
+            6,
+            4,
+            SHAPE_MODERN,
+            0,
+        );
         assert!(!worker.r2o_note_followup_tls_observation(&unknown));
     }
 
@@ -73496,7 +73785,10 @@ group_block_proven: false,
             confirm_mark: None,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             active: std::collections::HashMap::new(),
-            fast_attempted: std::collections::HashSet::new(),
+            fast_attempted: super::R2oFastAttemptCache::new(
+                super::R2O_FAST_FAMILY_CAP,
+                super::R2O_FAST_FAMILY_TTL,
+            ),
             worker_live: std::sync::Arc::new(AtomicUsize::new(super::R2O_FAMILY_RECOVERY_WORKERS)),
             threads: Vec::new(),
         }
@@ -80474,6 +80766,8 @@ group_block_proven: false,
                 6,
                 4,
                 format!("198.51.100.{}:443", index + 1),
+                SHAPE_MODERN,
+                0,
             );
             worker.failed_at.insert(failure_key.clone(), now);
             worker
@@ -80541,6 +80835,8 @@ group_block_proven: false,
                 6,
                 4,
                 format!("198.51.100.{}:443", index + 1),
+                SHAPE_MODERN,
+                0,
             );
             worker.failed_at.insert(failure_key.clone(), now);
             worker

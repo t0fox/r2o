@@ -471,12 +471,23 @@ impl EarlyTcpTable {
     }
 
     fn dns_name(&self, client: IpAddr, address: IpAddr, now: Instant) -> Vec<u8> {
-        self.dns_names
+        let mut chosen: Option<(&[u8], Instant)> = None;
+        for name in self
+            .dns_names
             .iter()
             .filter(|name| name.expires > now && name.client == client && name.address == address)
-            .max_by_key(|name| name.expires)
-            .map(|name| name.name.clone())
-            .unwrap_or_default()
+        {
+            match chosen {
+                Some((known, expires)) if known.eq_ignore_ascii_case(&name.name) => {
+                    if name.expires > expires {
+                        chosen = Some((&name.name, name.expires));
+                    }
+                }
+                Some(_) => return Vec::new(),
+                None => chosen = Some((&name.name, name.expires)),
+            }
+        }
+        chosen.map(|(name, _)| name.to_vec()).unwrap_or_default()
     }
 
     /// Имя для SYN: сначала точная пара клиент+адрес, затем тот же MAC
@@ -1207,6 +1218,58 @@ mod tests {
         );
         assert_eq!(held.verdict, Some(EarlyVerdict::Hold));
         assert_eq!(held.event.unwrap().host, b"v6.example.test");
+    }
+
+    #[test]
+    fn shared_ip_dns_names_are_ambiguous_for_same_client_and_expire_by_ttl() {
+        let mut table = EarlyTcpTable::new();
+        let now = Instant::now();
+        let client = IpAddr::V4([192, 0, 2, 10].into());
+        let resolver = IpAddr::V4([192, 0, 2, 53].into());
+        let shared = IpAddr::V4([198, 51, 100, 30].into());
+        for (id, name, ttl) in [
+            (0x2301, "one.example.test", 30_u32),
+            (0x2302, "two.example.test", 120_u32),
+        ] {
+            let query = dns_payload(id, false, name, 1, &[]);
+            table.observe_dns(
+                &udp4_dns([192, 0, 2, 10], [192, 0, 2, 53], 40_010, 53, &query),
+                now,
+                None,
+            );
+            let answer = dns_payload(id, true, name, 1, &[(shared, ttl)]);
+            table.observe_dns(
+                &udp4_dns([192, 0, 2, 53], [192, 0, 2, 10], 53, 40_010, &answer),
+                now + Duration::from_millis(10),
+                None,
+            );
+        }
+        assert!(
+            table
+                .dns_name(client, shared, now + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            table
+                .dns_name_for_syn(
+                    client,
+                    Some([0x02, 1, 2, 3, 4, 5]),
+                    shared,
+                    now + Duration::from_secs(1)
+                )
+                .is_empty()
+        );
+        // После истечения общего IP остаётся только запись с большим TTL.
+        assert_eq!(
+            table.dns_name(client, shared, now + Duration::from_secs(31)),
+            b"two.example.test"
+        );
+        assert!(
+            table
+                .dns_name(client, shared, now + Duration::from_secs(121))
+                .is_empty()
+        );
+        assert_eq!(resolver, IpAddr::V4([192, 0, 2, 53].into()));
     }
 
     #[test]

@@ -29,8 +29,12 @@ pub struct GroupTransferTotals {
     pub fast_family_hits: u64,
     pub sibling_syn_hits: u64,
     pub false_binding_demoted: u64,
-    /// 0 означает «ещё не измерено».
+    /// Последнее измерение первого подтверждённого плана; 0 — ещё не измерялось.
     pub time_to_first_plan_ms: u64,
+    pub time_to_first_plan_samples: u64,
+    /// Верхние границы корзин гистограммы (приближение p50/p95).
+    pub time_to_first_plan_p50_ms: u64,
+    pub time_to_first_plan_p95_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
