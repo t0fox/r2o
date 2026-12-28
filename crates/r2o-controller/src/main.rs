@@ -7201,10 +7201,10 @@ fn r2o_plan_id_text(id: &[u8; 16]) -> String {
     text
 }
 
-/// Сортировка кандидатов: сначала групповой план, затем более высокий
-/// ранг `Outcomes::ranking`. При равном ранге сохраняется порядок,
-/// собранный по наблюдениям (`source`, `verified_by`, `last_success`,
-/// `cost_ms`, `probes`).
+/// Сортировка кандидатов: выше более убедительный локальный опыт
+/// `Outcomes::ranking`. При равном ранге (в том числе без опыта) групповой
+/// план идёт раньше, затем сохраняется порядок наблюдений (`source`,
+/// `verified_by`, `last_success`, `cost_ms`, `probes`).
 #[cfg(unix)]
 fn r2o_sort_recovery_candidates(
     candidates: &mut [R2oFamilyRecoveryCandidate],
@@ -7215,7 +7215,7 @@ fn r2o_sort_recovery_candidates(
     };
     candidates.sort_by_key(|candidate| {
         let rank = ranking.for_plan(&r2o_plan_id_text(&candidate.plan_id), &candidate.plan_text);
-        (!candidate.group_plan, std::cmp::Reverse(rank))
+        (std::cmp::Reverse(rank), !candidate.group_plan)
     });
 }
 
@@ -7659,9 +7659,19 @@ mod generic_recovery_tests {
             },
         ];
         r2o_sort_recovery_candidates(&mut candidates, Some(&ranking));
-        assert!(candidates[0].group_plan);
-        assert_eq!(candidates[1].plan_id, [0x22; 16]);
+        assert_eq!(
+            candidates[0].plan_id, [0x22; 16],
+            "подтверждённый локальный опыт обгоняет безусловный групповой план"
+        );
+        assert!(!candidates[0].group_plan);
+        assert!(candidates[1].group_plan);
         assert_eq!(candidates[2].plan_id, [0x11; 16]);
+
+        // Без более убедительного локального опыта групповой план остаётся
+        // первым, а строгая совместимость и полное подтверждение не меняются.
+        let empty_ranking = Outcomes::default().ranking(scope, target_key, 101);
+        r2o_sort_recovery_candidates(&mut candidates, Some(&empty_ranking));
+        assert!(candidates[0].group_plan);
     }
 
     #[test]

@@ -6604,6 +6604,16 @@ portid netlink, а не признак отказа.
 
 **Проверки.** Новые тесты `generic_recovery_tests::volume_boundary_from_observation_keeps_domain_actual_cut_range_and_resource` и переработанный `early_tcp_preflight_tests::volume_network_boundary_requires_bytes_past_cut` (раздельные домены, строгое `>`, диапазон, ресурс, кодировка, недостаточный/серверный ответ); существующие `r2o_volume::tests::повтор_tls_сверяет_порог_перед_контролем_gzip`, `повтор_206_подтверждает_только_тот_же_диапазон`, `volume_network::tests::*`. Выполнены `cargo fmt --all -- --check` и кросс-проверка `cargo check --offline --locked --target aarch64-unknown-linux-musl -p r2o-controller -p r2o-core -p r2o-datapath --tests` с `RUSTFLAGS=-D warnings`; исполнение Linux-тестов, сетевые и полевые проверки — в CI и на целевом Linux-хосте. Заявления об ускорении отсутствуют.
 
+<a id="ev-disc-adaptive-first-candidate-1228"></a>
+
+### DISC-ADAPTIVE-FIRST-CANDIDATE · Адаптивный первый кандидат, 28 декабря 2026 года
+
+**Источники и принципы.** [`Zapret2/profile-independence`](https://vzvbllsxjz.zapret.moe/Zapret2/profile-independence.md) — порядок профилей и совместимость области важнее слепого переноса; [`Zapret2/verify-strategy`](https://vzvbllsxjz.zapret.moe/Zapret2/verify-strategy.md) — первый кандидат всё равно требует полноценного подтверждения; [`Zapret/Blockcheck`](https://vzvbllsxjz.zapret.moe/Zapret/Blockcheck.md) — быстрая проверка одной стратегии не отменяет последующего полного обхода. Использованы существующие `Outcomes::ranking`, `r2o_sort_recovery_candidates`, `queue_fast` и `fast_attempted`; новых зависимостей и потоков нет.
+
+**Что изменено.** Ключ сортировки `r2o_sort_recovery_candidates` изменён с `(!group_plan, Reverse(rank))` на `(Reverse(rank), !group_plan)`: при наличии более высокого ранга Outcomes локальный совместимый кандидат идёт раньше группового плана; при равном ранге или пустом рейтинге групповой план по-прежнему первый. Фильтры совместимости в `matching_domain_recovery_candidates` (форма, семейство, транспорт, TCP-профиль, подтверждённая привязка и путь) не ослаблены. Быстрая проба остаётся одна на цель в пределах LRU/TTL `fast_attempted` и работает в режиме `Fast` с тем же бюджетом; решение о подтверждении по-прежнему принимает `r2o_family_recovery_decision` (полный протокольный ответ + APPLIED), а `volume_boundary` проверяется внутри цикла кандидатов.
+
+**Проверки.** Обновлён тест `generic_recovery_tests::recovery_candidates_follow_outcomes_ranking`: локальный кандидат с подтверждённым опытом выше группового плана, групповой план остаётся первым при пустом рейтинге; существующие тесты `learned_group_is_available_for_syn_candidate`, `fast_family_failure_waits_for_evidence`, `fast_attempt_cache_is_bounded_lru_with_ttl`, тесты совместимости `matching_domain_recovery_candidates` и проверки семейного подтверждения/границы обрыва. Выполнены `cargo fmt --all -- --check` и кросс-проверка `cargo check --offline --locked --target aarch64-unknown-linux-musl -p r2o-controller --tests` с `RUSTFLAGS=-D warnings`; Linux-исполнение, полевые замеры и сравнение p50/p95 — в CI и на целевом Linux-хосте. Выводы об ускорении не заявляются.
+
 <a id="ev-disc-comparative-learning-1228"></a>
 
 ### DISC-COMPARATIVE-LEARNING · Сравнительное обучение Outcomes, 28 декабря 2026 года
