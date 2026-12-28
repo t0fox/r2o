@@ -12044,6 +12044,7 @@ impl R2oVolumeBoundary {
         })
     }
 
+    #[cfg(test)]
     fn from_cut_kb(domain: R2oVolumeBoundaryDomain, cut_kb: i32) -> Option<Self> {
         (cut_kb > 0).then(|| Self {
             domain,
@@ -12153,7 +12154,7 @@ impl R2oVolumeBoundary {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn r2o_volume_network_boundary_passed(
     fetch: &r2o_controller::fetch::FetchResult,
     cut_kb: i32,
@@ -28279,6 +28280,14 @@ impl DiscoveryWorker {
             };
             let resume_after =
                 video_cursor.or_else(|| resume.resume_after.map(|key| (key, i64::MAX)));
+            if resume.position != 0 {
+                println!(
+                    "Discovery {}: продолжаю сохранённый контекст с позиции {}, проверено кандидатов={}",
+                    target.host,
+                    resume.position,
+                    resume.tried.len()
+                );
+            }
             own_tried.extend(resume.tried.iter().copied());
             let mut own_probes = 0;
             let network_probe =
