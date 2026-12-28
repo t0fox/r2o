@@ -366,6 +366,8 @@ pub struct HistorySnapshot {
     pub rejection_fresh: bool,
     pub average_ms: u16,
     pub average_probes: u8,
+    pub failures: u16,
+    pub average_failure_ms: u16,
     pub recipe: Option<PlanParameters>,
     pub vetoed: bool,
     pub plan_model: u16,
@@ -419,6 +421,12 @@ struct Entry {
     plan_model: u16,
     rejected_at: u64,
     rejected_target: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    failures: u16,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    failure_at: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    average_failure_ms: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_strike: Option<client::Strike>,
     #[serde(
@@ -428,6 +436,10 @@ struct Entry {
         skip_serializing_if = "Slot::absent_from_legacy"
     )]
     recipe: Slot,
+}
+
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl Entry {
@@ -754,24 +766,82 @@ fn fresh(at: u64, now: u64) -> bool {
     at != 0 && at <= now && now - at <= MAX_AGE
 }
 
-fn evidence_rank(entry: &Entry, now: u64) -> u32 {
-    let age = ((now - entry.success_at) / DAY) as u32;
-    // Доверие уменьшается вдвое каждые три дня. Учитываем до восьми подтверждений.
-    let samples = usize::from(entry.successes.min(8)) >> (age / 3);
-    if samples < 2 {
-        return 8 - age;
-    }
+const RANK_PROBE_COST_MS: u64 = 25;
+const RANK_AGE_COST_MS: u64 = 25;
+const RANK_DEFAULT_FAILURE_MS: u64 = 500;
+// Повторное доверие включается только при оценке ожидаемого времени ниже
+// этого предела; более медленный или рискованный план не вытесняет новую цель.
+const RANK_EXPECTED_TIME_CEILING_MS: u64 = 8_000;
+const RANK_UNCERTAINTY: [u64; 9] = [0, 0, 80, 54, 40, 32, 27, 23, 20];
 
-    // Условная стоимость дополнительной пробы, одного дня и неопределённости
-    // по малой выборке. Все надбавки выражены в единицах времени.
-    const PROBE_COST: u32 = 25;
-    const AGE_COST: u32 = 25;
-    const UNCERTAINTY: [u32; 9] = [0, 0, 80, 54, 40, 32, 27, 23, 20];
-    let cost = u32::from(entry.average_ms)
-        + u32::from(entry.average_probes) * PROBE_COST
-        + age * AGE_COST
-        + UNCERTAINTY[samples];
-    REPEATED_EVIDENCE_RANK * 2 - cost
+/// Ожидаемое время до успешного прикладного обмена с учётом стоимости
+/// успешной попытки, вероятности успеха по сглаженной статистике и цены
+/// подтверждённых неудач. Возвращает `None`, когда достоверных повторных
+/// данных ещё недостаточно и остаётся только слабый сигнал давности.
+fn expected_success_time_ms(entry: &Entry, now: u64) -> Option<u64> {
+    if entry.successes == 0 || entry.success_at == 0 || entry.success_at > now {
+        return None;
+    }
+    let age_days = ((now - entry.success_at) / DAY) as u32;
+    let effective_successes = u32::from(entry.successes.min(16)) >> (age_days / 3);
+    // Подтверждённые неудачи стареют отдельно от последнего успеха: давний
+    // отказ на прежнем маршруте не должен бессрочно портить свежую статистику.
+    let effective_failures =
+        if entry.failures == 0 || entry.failure_at == 0 || entry.failure_at > now {
+            0
+        } else {
+            let failure_age_days = ((now - entry.failure_at) / DAY) as u32;
+            u32::from(entry.failures.min(16)) >> (failure_age_days / 3).min(4)
+        };
+    if effective_successes < 2 && effective_failures == 0 {
+        return None;
+    }
+    if effective_successes == 0 {
+        return None;
+    }
+    // Сглаженная вероятность успеха: (s+1)/(s+f+2). Ниже 0,6 план не
+    // получает повторного приоритета над непроверенными: половинчатая
+    // статистика должна проверяться обычным порядком.
+    let probability_ppm = u64::from(effective_successes + 1) * 1_000_000
+        / u64::from(effective_successes + effective_failures + 2);
+    if probability_ppm < 600_000 {
+        return None;
+    }
+    let success_ms =
+        u64::from(entry.average_ms) + u64::from(entry.average_probes) * RANK_PROBE_COST_MS;
+    let failure_ms = if entry.average_failure_ms == 0 {
+        RANK_DEFAULT_FAILURE_MS
+    } else {
+        u64::from(entry.average_failure_ms)
+    };
+    let extra_failures_ms = if effective_failures == 0 {
+        0
+    } else {
+        // E[дополнительные неудачи до успеха] = f/(s+1) при сглаженной p.
+        (u64::from(effective_failures) * failure_ms + u64::from(effective_successes + 1) / 2)
+            / u64::from(effective_successes + 1)
+    };
+    let samples = (effective_successes + effective_failures).min(8) as usize;
+    Some(
+        success_ms
+            .saturating_add(extra_failures_ms)
+            .saturating_add(u64::from(age_days) * RANK_AGE_COST_MS)
+            .saturating_add(RANK_UNCERTAINTY[samples]),
+    )
+}
+
+fn evidence_rank(entry: &Entry, now: u64) -> u32 {
+    let age = ((now - entry.success_at.max(1)) / DAY).min(7) as u32;
+    let weak = 8_u32.saturating_sub(age).max(1);
+    let Some(expected_ms) = expected_success_time_ms(entry, now) else {
+        return weak;
+    };
+    if expected_ms >= RANK_EXPECTED_TIME_CEILING_MS {
+        return weak;
+    }
+    let quality =
+        (RANK_EXPECTED_TIME_CEILING_MS - expected_ms) * 1_000 / RANK_EXPECTED_TIME_CEILING_MS;
+    REPEATED_EVIDENCE_RANK.saturating_add(quality as u32)
 }
 
 impl Outcomes {
@@ -900,6 +970,9 @@ impl Outcomes {
                 plan_model: 0,
                 rejected_at: 0,
                 rejected_target: 0,
+                failures: 0,
+                failure_at: 0,
+                average_failure_ms: 0,
                 client_strike: None,
                 recipe: Slot::EMPTY,
             });
@@ -972,7 +1045,13 @@ impl Outcomes {
             Application => {
                 let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
                 let probes = observation.probes.min(u8::MAX.into()) as u8;
+                let success_was_fresh = entry.successes != 0 && fresh(entry.success_at, now);
                 entry.record_cost(ms, probes, now);
+                if !success_was_fresh && !fresh(entry.failure_at, now) {
+                    entry.failures = 0;
+                    entry.failure_at = 0;
+                    entry.average_failure_ms = 0;
+                }
                 entry.success_at = now;
                 if entry.rejected_target == observation.target {
                     entry.rejected_at = 0;
@@ -981,6 +1060,18 @@ impl Outcomes {
             Rejected => {
                 entry.rejected_at = now;
                 entry.rejected_target = observation.target;
+                let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
+                if entry.failures == 0 || entry.average_failure_ms == 0 {
+                    entry.average_failure_ms = ms;
+                } else {
+                    let weight = u32::from(entry.failures.min(3));
+                    let total = weight + 1;
+                    entry.average_failure_ms =
+                        ((u32::from(entry.average_failure_ms) * weight + u32::from(ms) + total / 2)
+                            / total) as u16;
+                }
+                entry.failures = entry.failures.saturating_add(1);
+                entry.failure_at = now;
             }
             _ => unreachable!(),
         }
@@ -1092,6 +1183,8 @@ impl Outcomes {
                 rejection_fresh: fresh(entry.rejected_at, now),
                 average_ms: entry.average_ms,
                 average_probes: entry.average_probes,
+                failures: entry.failures,
+                average_failure_ms: entry.average_failure_ms,
                 recipe: entry.recipe.get(),
                 vetoed: entry.recipe.is_veto(),
                 plan_model: entry.plan_model,
@@ -2165,6 +2258,207 @@ mod tests {
 
         Completion::new(app_b).commit(&mut outcomes, 54);
         assert!(rank(&outcomes, 2, 54) > 0);
+    }
+
+    fn ready_rank(outcomes: &Outcomes, target: u64, now: u64) -> u32 {
+        outcomes
+            .ranking(SCOPE, target, now)
+            .for_plan("ready", "ready program")
+    }
+
+    fn commit_ready(
+        outcomes: &mut Outcomes,
+        result: ResultKind,
+        target: u64,
+        probes: usize,
+        elapsed_ms: u64,
+        now: u64,
+    ) {
+        Completion::new(Observation {
+            target,
+            probes,
+            elapsed: Duration::from_millis(elapsed_ms),
+            evidence: Evidence::new(result, true, true),
+            ..observation(result)
+        })
+        .commit(outcomes, now);
+    }
+
+    #[test]
+    fn ranking_uses_probability_failure_cost_and_probe_cost() {
+        let mut base = Outcomes::default();
+        for now in 100..104 {
+            commit_ready(&mut base, ResultKind::Application, 1, 1, 20, now);
+        }
+        let baseline = ready_rank(&base, 3, 104);
+        assert!(baseline >= REPEATED_EVIDENCE_RANK);
+
+        let mut failing_fast = Outcomes::default();
+        for now in 100..104 {
+            commit_ready(&mut failing_fast, ResultKind::Application, 1, 1, 20, now);
+        }
+        commit_ready(&mut failing_fast, ResultKind::Rejected, 2, 1, 100, 104);
+        let fast_failure = ready_rank(&failing_fast, 3, 104);
+        assert!(fast_failure < baseline);
+        assert!(fast_failure >= REPEATED_EVIDENCE_RANK);
+
+        let mut failing_slow = Outcomes::default();
+        for now in 100..104 {
+            commit_ready(&mut failing_slow, ResultKind::Application, 1, 1, 20, now);
+        }
+        commit_ready(&mut failing_slow, ResultKind::Rejected, 2, 1, 1_500, 104);
+        let slow_failure = ready_rank(&failing_slow, 3, 104);
+        assert!(slow_failure < fast_failure);
+
+        let mut probes_heavy = Outcomes::default();
+        for now in 100..104 {
+            commit_ready(&mut probes_heavy, ResultKind::Application, 1, 6, 20, now);
+        }
+        let heavy = ready_rank(&probes_heavy, 3, 104);
+        assert!(heavy < baseline);
+        assert!(heavy >= REPEATED_EVIDENCE_RANK);
+
+        let mut half = Outcomes::default();
+        for now in 100..102 {
+            commit_ready(&mut half, ResultKind::Application, 1, 1, 20, now);
+        }
+        commit_ready(&mut half, ResultKind::Rejected, 2, 1, 100, 102);
+        assert!(ready_rank(&half, 3, 102) >= REPEATED_EVIDENCE_RANK);
+        for now in 103..106 {
+            commit_ready(&mut half, ResultKind::Rejected, 2, 1, 100, now);
+        }
+        // Две удачи и три отказа дают вероятность ниже порога: план больше не
+        // получает сильный повторный приоритет, но остаётся слабым кандидатом.
+        assert_eq!(outcomes_failures(&half), 4);
+        let weak = ready_rank(&half, 3, 106);
+        assert!(weak > 0);
+        assert!(weak < REPEATED_EVIDENCE_RANK);
+    }
+
+    fn outcomes_failures(outcomes: &Outcomes) -> u16 {
+        outcomes.entries[0].failures
+    }
+
+    #[test]
+    fn expected_time_decays_old_failures_and_old_successes() {
+        let entry = Entry {
+            scope: SCOPE,
+            plan: 1,
+            program: 2,
+            successes: 4,
+            success_at: 1_000_000,
+            average_ms: 100,
+            average_probes: 1,
+            cost_fraction: 0,
+            plan_model: 0,
+            rejected_at: 0,
+            rejected_target: 0,
+            failures: 1,
+            failure_at: 1_000_000 - 4 * DAY,
+            average_failure_ms: 1_000,
+            client_strike: None,
+            recipe: Slot::EMPTY,
+        };
+        let stale_failure =
+            expected_success_time_ms(&entry, entry.success_at).expect("свежий успех");
+        let recent_failure = Entry {
+            failure_at: entry.success_at - 60,
+            ..entry
+        };
+        let with_failure =
+            expected_success_time_ms(&recent_failure, entry.success_at).expect("свежий успех");
+        assert!(stale_failure < with_failure);
+
+        let aged_success = expected_success_time_ms(&entry, entry.success_at + 4 * DAY);
+        assert!(
+            aged_success.is_none() || aged_success > Some(stale_failure),
+            "старый успех не может оцениваться лучше свежего"
+        );
+    }
+
+    #[test]
+    fn ranking_is_scoped_to_route_profile_and_endpoint() {
+        let mut outcomes = Outcomes::default();
+        for now in 100..102 {
+            commit_ready(&mut outcomes, ResultKind::Application, 1, 1, 20, now);
+        }
+        assert!(ready_rank(&outcomes, 3, 102) >= REPEATED_EVIDENCE_RANK);
+        for scope in [
+            ProbeScope {
+                path: [8; 16],
+                ..SCOPE
+            },
+            ProbeScope {
+                port: 8443,
+                ..SCOPE
+            },
+            ProbeScope { family: 6, ..SCOPE },
+            ProbeScope { shape: 2, ..SCOPE },
+            ProbeScope {
+                profile: 2,
+                ..SCOPE
+            },
+        ] {
+            assert!(
+                outcomes.ranking(scope, 3, 102).is_empty(),
+                "чужой маршрут/профиль не должен получать опыт: {scope:?}"
+            );
+        }
+
+        let other_scope = ProbeScope {
+            path: [8; 16],
+            ..SCOPE
+        };
+        Completion::new(Observation {
+            scope: Some(other_scope),
+            target: 3,
+            evidence: Evidence::new(ResultKind::Rejected, true, true),
+            probes: 1,
+            elapsed: Duration::from_millis(500),
+            ..observation(ResultKind::Rejected)
+        })
+        .commit(&mut outcomes, 103);
+        assert!(ready_rank(&outcomes, 3, 103) >= REPEATED_EVIDENCE_RANK);
+
+        let bytes = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
+        let (reloaded, _) = decode_snapshot(&bytes).unwrap();
+        let row = reloaded
+            .iter()
+            .find(|entry| entry.scope == SCOPE)
+            .expect("строка текущего маршрута");
+        assert_eq!(
+            (row.failures, row.failure_at, row.average_failure_ms),
+            (0, 0, 0)
+        );
+        let foreign = reloaded
+            .iter()
+            .find(|entry| entry.scope == other_scope)
+            .expect("строка чужого маршрута");
+        assert_eq!((foreign.failures, foreign.average_failure_ms), (1, 500));
+    }
+
+    #[test]
+    fn local_and_uncertain_results_do_not_count_as_failures() {
+        let mut outcomes = Outcomes::default();
+        let mut clear = Outcomes::default();
+        for now in 100..102 {
+            commit_ready(&mut outcomes, ResultKind::Application, 1, 1, 20, now);
+            commit_ready(&mut clear, ResultKind::Application, 1, 1, 20, now);
+        }
+        for kind in [
+            ResultKind::Unknown,
+            ResultKind::LocalError,
+            ResultKind::Cancelled,
+            ResultKind::Handshake,
+            ResultKind::TransportAck,
+            ResultKind::ProtocolResponse,
+            ResultKind::TransportRejected,
+        ] {
+            commit_ready(&mut outcomes, kind, 1, 255, 65_000, 103);
+        }
+        assert_eq!(outcomes.entries[0].failures, 0);
+        assert_eq!(outcomes.entries[0].average_failure_ms, 0);
+        assert_eq!(ready_rank(&outcomes, 3, 103), ready_rank(&clear, 3, 103));
     }
 
     #[test]
