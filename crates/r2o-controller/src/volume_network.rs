@@ -37,6 +37,17 @@ pub const R2O_VOLUME_NETWORK_OBSERVATION_MAX_FAILURES: u8 = 5;
 const R2O_VOLUME_NETWORK_OBSERVATION_TOMBSTONE_SECS: i64 = 3600;
 
 const VOLUME_SIGNAL_KINDS: [&str; 3] = ["volume", "rx-volume", "rx-volume-wire"];
+pub const R2O_VOLUME_DOMAIN_UNKNOWN: u8 = 0;
+pub const R2O_VOLUME_DOMAIN_HTTP_BODY: u8 = 1;
+pub const R2O_VOLUME_DOMAIN_TLS_WIRE: u8 = 2;
+
+pub fn r2o_volume_domain_code(domain: Option<crate::r2o_volume::R2oVolumeRxDomain>) -> u8 {
+    match domain {
+        Some(crate::r2o_volume::R2oVolumeRxDomain::HttpBody) => R2O_VOLUME_DOMAIN_HTTP_BODY,
+        Some(crate::r2o_volume::R2oVolumeRxDomain::TlsWire) => R2O_VOLUME_DOMAIN_TLS_WIRE,
+        None => R2O_VOLUME_DOMAIN_UNKNOWN,
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oVolumeNetworkPlan {
@@ -45,6 +56,12 @@ pub struct R2oVolumeNetworkPlan {
     pub shape: u8,
     pub tcp_profile: u8,
     pub volume_kb: i32,
+    /// 0 — неизвестно, 1 — HTTP Body, 2 — TLS Wire.
+    pub volume_domain: u8,
+    /// Фактическая подтверждённая граница обрыва в байтах (0 — оценка по `volume_kb`).
+    pub cut_bytes: u64,
+    pub range_bytes: Option<u64>,
+    pub probe_path: String,
     pub matched_asn: bool,
     /// План уже проверен HTTPS-пробой на исходном адресе.
     pub verified: bool,
@@ -65,6 +82,10 @@ pub struct R2oVolumeNetworkRecord {
     pub plan_id: String,
     pub plan_text: String,
     pub volume_kb: i32,
+    /// 0 — неизвестно, 1 — HTTP Body, 2 — TLS Wire.
+    pub volume_domain: u8,
+    pub cut_bytes: u32,
+    pub range_bytes: u32,
     pub confirmed: i64,
     pub checked: i64,
     pub failures: u8,
@@ -84,6 +105,10 @@ pub struct R2oVolumeNetworkObservation {
     pub tcp_profile: u8,
     pub probe_path: String,
     pub volume_kb: i32,
+    /// 0 — неизвестно, 1 — HTTP Body, 2 — TLS Wire.
+    pub volume_domain: u8,
+    pub cut_bytes: u32,
+    pub range_bytes: u32,
     pub seen: i64,
     /// Время подтверждения обрыва объёмным измерением; 0 — только оценка события.
     pub evidence: i64,
@@ -106,6 +131,7 @@ struct R2oVolumeNetworkCatalogSource {
     host: Arc<str>,
     endpoint: SocketAddr,
     volume_kb: i32,
+    volume_domain: u8,
     confirmed: i64,
     successes: u32,
     plan_id: Arc<str>,
@@ -145,7 +171,7 @@ impl R2oVolumeNetworkCatalogIndex {
         let mut exact_names = Vec::new();
         let mut exact_addrs = Vec::new();
         for record in &catalog.boxes {
-            let volume_kb = volume_cut_kb(&record.fingerprint.signals);
+            let volume = volume_cut_info(&record.fingerprint.signals);
             for binding in &record.bindings {
                 if binding.enabled
                     && binding.level >= 3
@@ -169,7 +195,7 @@ impl R2oVolumeNetworkCatalogIndex {
                         }
                     }
                 }
-                let Some(volume_kb) = volume_kb else {
+                let Some((volume_kb, volume_domain)) = volume else {
                     continue;
                 };
                 if !binding.enabled
@@ -205,6 +231,7 @@ impl R2oVolumeNetworkCatalogIndex {
                     host,
                     endpoint,
                     volume_kb,
+                    volume_domain,
                     confirmed: binding.confirmed,
                     successes: binding.successes.max(0) as u32,
                     plan_id: Arc::from(plan.id.as_str()),
@@ -320,7 +347,7 @@ fn same_neighbourhood(first: IpAddr, second: IpAddr) -> bool {
     }
 }
 
-fn volume_cut_kb(signals: &[Signal]) -> Option<i32> {
+fn volume_cut_info(signals: &[Signal]) -> Option<(i32, u8)> {
     signals
         .iter()
         .filter(|signal| {
@@ -328,8 +355,15 @@ fn volume_cut_kb(signals: &[Signal]) -> Option<i32> {
                 && signal.volume > 0
                 && signal.volume <= R2O_VOLUME_NETWORK_MAX_KB
         })
-        .map(|signal| signal.volume)
-        .min_by_key(|volume| volume.abs_diff(R2O_VOLUME_NETWORK_TARGET_KB))
+        .min_by_key(|signal| signal.volume.abs_diff(R2O_VOLUME_NETWORK_TARGET_KB))
+        .map(|signal| {
+            let domain = match signal.kind.as_str() {
+                "rx-volume" => R2O_VOLUME_DOMAIN_HTTP_BODY,
+                "rx-volume-wire" => R2O_VOLUME_DOMAIN_TLS_WIRE,
+                _ => R2O_VOLUME_DOMAIN_UNKNOWN,
+            };
+            (signal.volume, domain)
+        })
 }
 
 fn binding_transport(binding: &Binding) -> u8 {
@@ -401,6 +435,10 @@ struct VolumeCandidateView<'a> {
     plan_text: &'a str,
     asn: Option<u32>,
     volume_kb: i32,
+    volume_domain: u8,
+    cut_bytes: u32,
+    range_bytes: u32,
+    probe_path: &'a str,
     confirmed: i64,
     failures: u8,
     successes: u32,
@@ -515,6 +553,14 @@ fn consider_volume_candidate(
             shape: candidate.shape,
             tcp_profile: candidate.tcp_profile,
             volume_kb: candidate.volume_kb,
+            volume_domain: candidate.volume_domain,
+            cut_bytes: if candidate.cut_bytes > 0 {
+                u64::from(candidate.cut_bytes)
+            } else {
+                u64::from(candidate.volume_kb.max(1) as u32).saturating_mul(1024)
+            },
+            range_bytes: (candidate.range_bytes > 0).then_some(u64::from(candidate.range_bytes)),
+            probe_path: candidate.probe_path.to_owned(),
             matched_asn,
             verified: candidate.verified,
             same_target: exact_target,
@@ -585,6 +631,10 @@ fn select_plan_indexed(
                     plan_text: &record.plan_text,
                     asn: asn_number(asn_database, endpoint.ip()),
                     volume_kb: record.volume_kb,
+                    volume_domain: record.volume_domain,
+                    cut_bytes: record.cut_bytes,
+                    range_bytes: record.range_bytes,
+                    probe_path: &record.probe_path,
                     confirmed: record.confirmed,
                     failures: record.failures,
                     successes: record.successes,
@@ -624,6 +674,10 @@ fn select_plan_indexed(
                 plan_text: &source.plan_text,
                 asn: asn_number(asn_database, source.endpoint.ip()),
                 volume_kb: source.volume_kb,
+                volume_domain: source.volume_domain,
+                cut_bytes: 0,
+                range_bytes: 0,
+                probe_path: &source.probe_path,
                 confirmed: source.confirmed,
                 failures: 0,
                 successes: source.successes,
@@ -939,6 +993,38 @@ impl R2oVolumeNetworkHistory {
         proven: bool,
         kind: u8,
     ) -> bool {
+        self.observe_client_stall_boundary(
+            host,
+            endpoint,
+            shape,
+            tcp_profile,
+            probe_path,
+            volume_kb,
+            R2O_VOLUME_DOMAIN_UNKNOWN,
+            0,
+            0,
+            now_secs,
+            proven,
+            kind,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_client_stall_boundary(
+        &mut self,
+        host: &str,
+        endpoint: SocketAddr,
+        shape: u8,
+        tcp_profile: u8,
+        probe_path: &str,
+        volume_kb: i32,
+        volume_domain: u8,
+        cut_bytes: u32,
+        range_bytes: u32,
+        now_secs: i64,
+        proven: bool,
+        kind: u8,
+    ) -> bool {
         let Ok(host) = crate::domain::normalize(host) else {
             return false;
         };
@@ -1001,6 +1087,18 @@ impl R2oVolumeNetworkHistory {
                     observation.volume_kb = volume_kb;
                     changed = true;
                 }
+                if observation.volume_domain != volume_domain {
+                    observation.volume_domain = volume_domain;
+                    changed = true;
+                }
+                if observation.cut_bytes != cut_bytes {
+                    observation.cut_bytes = cut_bytes;
+                    changed = true;
+                }
+                if observation.range_bytes != range_bytes {
+                    observation.range_bytes = range_bytes;
+                    changed = true;
+                }
                 if observation.evidence < now_secs {
                     observation.evidence = now_secs;
                     changed = true;
@@ -1039,6 +1137,9 @@ impl R2oVolumeNetworkHistory {
             tcp_profile,
             probe_path: probe_path.to_owned(),
             volume_kb,
+            volume_domain: if proven { volume_domain } else { 0 },
+            cut_bytes: if proven { cut_bytes } else { 0 },
+            range_bytes: if proven { range_bytes } else { 0 },
             seen: now_secs,
             evidence: if proven { now_secs } else { 0 },
             checked: 0,
@@ -1068,6 +1169,36 @@ impl R2oVolumeNetworkHistory {
             tcp_profile,
             probe_path,
             cut_kb,
+            now_secs,
+            true,
+            3,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_volume_evidence_with_boundary(
+        &mut self,
+        host: &str,
+        endpoint: SocketAddr,
+        shape: u8,
+        tcp_profile: u8,
+        probe_path: &str,
+        cut_kb: i32,
+        volume_domain: u8,
+        cut_bytes: u64,
+        range_bytes: Option<u64>,
+        now_secs: i64,
+    ) -> bool {
+        self.observe_client_stall_boundary(
+            host,
+            endpoint,
+            shape,
+            tcp_profile,
+            probe_path,
+            cut_kb,
+            volume_domain,
+            cut_bytes.min(u64::from(u32::MAX)) as u32,
+            range_bytes.unwrap_or(0).min(u64::from(u32::MAX)) as u32,
             now_secs,
             true,
             3,
@@ -1199,6 +1330,9 @@ impl R2oVolumeNetworkHistory {
             record.probe_path = probe_path;
             record.plan_text = plan_text.to_owned();
             record.volume_kb = observation.volume_kb;
+            record.volume_domain = observation.volume_domain;
+            record.cut_bytes = observation.cut_bytes;
+            record.range_bytes = observation.range_bytes;
             record.confirmed = now_secs;
             record.checked = now_secs;
             record.failures = 0;
@@ -1216,6 +1350,9 @@ impl R2oVolumeNetworkHistory {
                 plan_id: plan_id.to_owned(),
                 plan_text: plan_text.to_owned(),
                 volume_kb: observation.volume_kb,
+                volume_domain: observation.volume_domain,
+                cut_bytes: observation.cut_bytes,
+                range_bytes: observation.range_bytes,
                 confirmed: now_secs,
                 checked: now_secs,
                 failures: 0,
@@ -1271,6 +1408,7 @@ impl R2oVolumeNetworkHistory {
                     || existing.tcp_profile != source.key.client_profile as u8
                     || existing.probe_path != source.probe_path.as_ref()
                     || existing.volume_kb != source.volume_kb
+                    || existing.volume_domain != source.volume_domain
                     || existing.host != source.host.as_ref()
                     || existing.family != source.key.family
                 {
@@ -1281,6 +1419,7 @@ impl R2oVolumeNetworkHistory {
                     existing.probe_path.clear();
                     existing.probe_path.push_str(&source.probe_path);
                     existing.volume_kb = source.volume_kb;
+                    existing.volume_domain = source.volume_domain;
                     existing.host.clear();
                     existing.host.push_str(&source.host);
                     existing.family = source.key.family;
@@ -1306,6 +1445,9 @@ impl R2oVolumeNetworkHistory {
                 plan_id: source.plan_id.to_string(),
                 plan_text: source.plan_text.to_string(),
                 volume_kb: source.volume_kb,
+                volume_domain: source.volume_domain,
+                cut_bytes: 0,
+                range_bytes: 0,
                 confirmed: source.confirmed,
                 checked: 0,
                 failures: 0,

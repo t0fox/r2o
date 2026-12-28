@@ -7885,6 +7885,7 @@ mod generic_recovery_tests {
             client_hello: None,
             bootstrap: false,
             mode,
+            volume_boundary: None,
             queued_at,
             deadline: mode.deadline_from(queued_at),
         };
@@ -11426,6 +11427,9 @@ struct R2oFamilyRecoveryTask {
     /// семейный cooldown.
     bootstrap: bool,
     mode: R2oFamilyRecoveryMode,
+    /// Подтверждённая граница объёмного обрыва, которую должен пройти
+    /// каждый кандидат до того, как считаться подтверждённым.
+    volume_boundary: Option<R2oVolumeBoundary>,
     queued_at: std::time::Instant,
     deadline: std::time::Instant,
 }
@@ -11536,7 +11540,8 @@ struct R2oEarlyTcpCandidate {
     scoped: bool,
     endpoint_key: String,
     trusted: bool,
-    volume_kb: i32,
+    volume_boundary: Option<R2oVolumeBoundary>,
+    probe_path: String,
 }
 
 #[cfg(unix)]
@@ -11685,17 +11690,213 @@ fn r2o_sync_volume_network_preflight(
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum R2oVolumeBoundaryDomain {
+    Unknown,
+    HttpBody,
+    TlsWire,
+}
+
+#[cfg(unix)]
+impl R2oVolumeBoundaryDomain {
+    fn from_code(code: u8) -> Self {
+        match code {
+            r2o_controller::volume_network::R2O_VOLUME_DOMAIN_HTTP_BODY => Self::HttpBody,
+            r2o_controller::volume_network::R2O_VOLUME_DOMAIN_TLS_WIRE => Self::TlsWire,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Строгая граница подтверждённого объёмного обрыва. Проверка разделяет
+/// HTTP Body и TLS Wire, требует фактического превышения границы и учитывает
+/// ресурс, диапазон и полноту прикладного ответа. Недостаточный ответ не
+/// считается прохождением и не завершает перебор кандидатов.
+#[cfg(unix)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct R2oVolumeBoundary {
+    domain: R2oVolumeBoundaryDomain,
+    cut_bytes: u64,
+    range_bytes: Option<u64>,
+    resource_path: String,
+}
+
+#[cfg(unix)]
+impl R2oVolumeBoundary {
+    fn new(
+        domain: R2oVolumeBoundaryDomain,
+        cut_bytes: u64,
+        range_bytes: Option<u64>,
+        resource_path: &str,
+    ) -> Option<Self> {
+        (cut_bytes > 0).then(|| Self {
+            domain,
+            cut_bytes,
+            range_bytes: range_bytes.filter(|range| *range > 0),
+            resource_path: resource_path.to_owned(),
+        })
+    }
+
+    fn from_cut_kb(domain: R2oVolumeBoundaryDomain, cut_kb: i32) -> Option<Self> {
+        (cut_kb > 0).then(|| Self {
+            domain,
+            cut_bytes: u64::from(cut_kb as u32).saturating_mul(1024),
+            range_bytes: None,
+            resource_path: String::new(),
+        })
+    }
+
+    fn from_volume_network_plan(
+        plan: &r2o_controller::volume_network::R2oVolumeNetworkPlan,
+    ) -> Option<Self> {
+        let cut_bytes = if plan.cut_bytes > 0 {
+            plan.cut_bytes
+        } else if plan.volume_kb > 0 {
+            u64::from(plan.volume_kb as u32).saturating_mul(1024)
+        } else {
+            return None;
+        };
+        Self::new(
+            R2oVolumeBoundaryDomain::from_code(plan.volume_domain),
+            cut_bytes,
+            plan.range_bytes,
+            &plan.probe_path,
+        )
+    }
+
+    fn from_volume_network_record(
+        record: &r2o_controller::volume_network::R2oVolumeNetworkRecord,
+    ) -> Option<Self> {
+        let cut_bytes = if record.cut_bytes > 0 {
+            u64::from(record.cut_bytes)
+        } else if record.volume_kb > 0 {
+            u64::from(record.volume_kb as u32).saturating_mul(1024)
+        } else {
+            return None;
+        };
+        let range_bytes = (record.range_bytes > 0).then_some(u64::from(record.range_bytes));
+        Self::new(
+            R2oVolumeBoundaryDomain::from_code(record.volume_domain),
+            cut_bytes,
+            range_bytes,
+            &record.probe_path,
+        )
+    }
+
+    fn from_volume_network_observation(
+        observation: &r2o_controller::volume_network::R2oVolumeNetworkObservation,
+    ) -> Option<Self> {
+        let cut_bytes = if observation.cut_bytes > 0 {
+            u64::from(observation.cut_bytes)
+        } else if observation.volume_kb > 0 {
+            u64::from(observation.volume_kb as u32).saturating_mul(1024)
+        } else {
+            return None;
+        };
+        let range_bytes =
+            (observation.range_bytes > 0).then_some(u64::from(observation.range_bytes));
+        Self::new(
+            R2oVolumeBoundaryDomain::from_code(observation.volume_domain),
+            cut_bytes,
+            range_bytes,
+            &observation.probe_path,
+        )
+    }
+
+    /// Строгая проверка результата HTTPS-пробы. Для TLS Wire используются
+    /// только байты TLS-записи, для HTTP Body — только тело ответа в
+    /// identity-кодировке; подмена одного домена другим невозможна.
+    fn passed(&self, fetch: &r2o_controller::fetch::FetchResult, request_path: &str) -> bool {
+        use r2o_controller::r2o_volume::R2oVolumeRxEncoding;
+        if !r2o_named_https_verified(fetch)
+            || fetch.r2o_volume_observation.resource_mismatch
+            || fetch.r2o_volume_observation.local_limit
+        {
+            return false;
+        }
+        if !self.resource_path.is_empty()
+            && !request_path.is_empty()
+            && self.resource_path != request_path
+        {
+            return false;
+        }
+        let body_passed = || {
+            matches!(fetch.status, 200 | 206)
+                && fetch.r2o_volume_observation.body_encoding == R2oVolumeRxEncoding::Identity
+                && fetch.body_bytes > self.cut_bytes
+                && match self.range_bytes {
+                    Some(range) => {
+                        fetch.body_bytes >= range
+                            && (fetch.status == 200
+                                || fetch.status == 206 && fetch.body_expected == Some(range))
+                    }
+                    None => true,
+                }
+        };
+        let wire_passed = || {
+            matches!(fetch.status, 200..=299)
+                && fetch.status != 204
+                && fetch.r2o_volume_observation.rx_tls_wire_bytes > self.cut_bytes
+        };
+        match self.domain {
+            R2oVolumeBoundaryDomain::HttpBody => body_passed(),
+            R2oVolumeBoundaryDomain::TlsWire => wire_passed(),
+            R2oVolumeBoundaryDomain::Unknown => body_passed() && wire_passed(),
+        }
+    }
+}
+
+#[cfg(unix)]
 fn r2o_volume_network_boundary_passed(
     fetch: &r2o_controller::fetch::FetchResult,
     cut_kb: i32,
 ) -> bool {
-    if cut_kb <= 0 {
-        return true;
-    }
-    let needed = u64::from(cut_kb as u32).saturating_mul(1024);
-    // Ровно прежний объём обрыва ещё не доказывает прохождение границы:
-    // нужен хотя бы один байт сверх подтверждённого порога.
-    fetch.body_bytes > needed || fetch.r2o_volume_observation.rx_tls_wire_bytes > needed
+    let Some(boundary) = R2oVolumeBoundary::from_cut_kb(R2oVolumeBoundaryDomain::Unknown, cut_kb)
+    else {
+        return cut_kb <= 0;
+    };
+    boundary.passed(fetch, "")
+}
+
+/// Фактическая граница и диапазон RX-обрыва из уже подтверждённого
+/// измерения. Используется и строгим верификатором, и сетевой историей,
+/// чтобы не заменять фактическую границу округлённым значением КБ.
+#[cfg(unix)]
+fn r2o_rx_volume_boundary(
+    rx: &r2o_controller::fetch::R2oFetchVolumeRxResult,
+    domain: r2o_controller::r2o_volume::R2oVolumeRxDomain,
+) -> (u64, Option<u64>) {
+    use r2o_controller::r2o_volume::R2oVolumeRxDomain;
+    let cut = rx
+        .evidence
+        .as_ref()
+        .map_or(0, |evidence| u64::from(evidence.cut_kb) * 1024);
+    let partials = [&rx.first, &rx.second, &rx.third]
+        .into_iter()
+        .flatten()
+        .filter(|probe| {
+            r2o_controller::r2o_volume::r2o_volume_rx_partial(&probe.r2o_volume_observation)
+        });
+    let cut_bytes = match domain {
+        R2oVolumeRxDomain::HttpBody => partials.map(|probe| probe.body_bytes).max().unwrap_or(cut),
+        R2oVolumeRxDomain::TlsWire => partials
+            .map(|probe| probe.r2o_volume_observation.rx_tls_wire_bytes)
+            .max()
+            .unwrap_or(cut),
+    };
+    let expected = [&rx.first, &rx.second, &rx.third]
+        .into_iter()
+        .flatten()
+        .filter(|probe| {
+            r2o_controller::r2o_volume::r2o_volume_rx_partial(&probe.r2o_volume_observation)
+        })
+        .filter_map(|probe| probe.body_expected)
+        .max();
+    let range = rx.range_bytes.map(|range| match expected {
+        Some(expected) => expected.min(range),
+        None => range,
+    });
+    (cut_bytes.max(cut), range)
 }
 
 #[cfg(unix)]
@@ -11826,6 +12027,9 @@ fn r2o_volume_network_search_task(
     } else {
         observation.probe_path.clone()
     };
+    for candidate in &mut candidates {
+        candidate.probe_path = probe_path.clone();
+    }
     for index in 0..plans.len() {
         let (_, text) = &plans[(start + index) % plans.len()];
         let Ok(prepared) = PreparedCandidate::prepare(text, Some(observation.shape)) else {
@@ -12094,7 +12298,8 @@ fn r2o_early_tcp_candidate_with_cache(
             scoped,
             endpoint_key: endpoint_text.clone(),
             trusted,
-            volume_kb: 0,
+            volume_boundary: None,
+            probe_path: "/".into(),
         };
         if best
             .as_ref()
@@ -12118,6 +12323,12 @@ fn r2o_early_tcp_candidate_with_cache(
         false,
     )?;
     let (prepared, scoped) = plans.prepare(&plan.plan_text, plan.shape)?;
+    let volume_boundary = R2oVolumeBoundary::from_volume_network_plan(&plan);
+    let probe_path = if plan.probe_path.is_empty() {
+        "/".to_owned()
+    } else {
+        plan.probe_path.clone()
+    };
     Some(R2oEarlyTcpCandidate {
         target: r2o_controller::discovery::DiscoveryTarget {
             host: host.to_owned().into(),
@@ -12132,7 +12343,8 @@ fn r2o_early_tcp_candidate_with_cache(
         // Опыт соседней сети — только кандидат: новый адрес требует
         // собственной HTTPS-проверки, даже если план уже подтверждён рядом.
         trusted: plan.verified && plan.same_target,
-        volume_kb: plan.volume_kb,
+        volume_boundary,
+        probe_path,
     })
 }
 
@@ -12425,7 +12637,11 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         name: candidate.target.host.to_string(),
         ip: Some(server.ip()),
         port: server.port(),
-        path: "/".into(),
+        path: if candidate.probe_path.is_empty() {
+            "/".into()
+        } else {
+            candidate.probe_path.clone()
+        },
         deadline: R2O_EARLY_TCP_FETCH_BUDGET,
         tls12: control::r2o_link_shape_tcp_base(candidate.target.shape) == control::SHAPE_LEGACY,
         wire_len: None,
@@ -12529,12 +12745,16 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
         job.trial_id,
     );
     let accepted = result.as_ref().is_ok_and(|fetch| {
-        // 404 от служебного узла (например, rrN YouTube) — такой же
-        // состоявшийся TLS/HTTP-обмен, как 200. Проверка имени, полноты
-        // ответа и отсутствия блокировки остаётся в r2o_named_https_verified.
+        // Проверка имени, полноты ответа и отсутствия блокировки остаётся в
+        // r2o_named_https_verified; подтверждённая граница обрыва проверяется
+        // строго в своём домене (HTTP Body или TLS Wire).
         fetch.address == job.server
             && r2o_named_https_verified(fetch)
-            && r2o_volume_network_boundary_passed(fetch, job.candidate.volume_kb)
+            && job
+                .candidate
+                .volume_boundary
+                .as_ref()
+                .is_none_or(|boundary| boundary.passed(fetch, &job.candidate.probe_path))
     });
     let probe_cache_key = job.probe_cache_key.clone();
     if !accepted {
@@ -12996,25 +13216,100 @@ mod early_tcp_preflight_tests {
     }
 
     #[test]
+    fn volume_boundary_from_observation_keeps_domain_actual_cut_range_and_resource() {
+        use r2o_controller::r2o_volume::R2oVolumeRxDomain;
+        let now = r2o_wall_now_unix().unwrap_or(1);
+        let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence_with_boundary(
+            "observed.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/asset.css",
+            16,
+            r2o_controller::volume_network::r2o_volume_domain_code(Some(
+                R2oVolumeRxDomain::HttpBody
+            )),
+            16 * 1024 + 777,
+            Some(32 * 1024),
+            now,
+        ));
+        let observation = history.pending_observations(now).remove(0);
+        let boundary =
+            R2oVolumeBoundary::from_volume_network_observation(&observation).expect("граница");
+        assert_eq!(boundary.domain, R2oVolumeBoundaryDomain::HttpBody);
+        assert_eq!(boundary.cut_bytes, 16 * 1024 + 777);
+        assert_eq!(boundary.range_bytes, Some(32 * 1024));
+        assert_eq!(boundary.resource_path, "/asset.css");
+        let (target, candidates) =
+            r2o_volume_network_search_task(&observation, 0, None).expect("задача поиска");
+        assert_eq!(target.host, "observed.example");
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.probe_path == "/asset.css"),
+            "перебор кандидатов обязан проверять тот же ресурс, что и обрыв"
+        );
+    }
+
+    #[test]
     fn volume_network_boundary_requires_bytes_past_cut() {
+        use r2o_controller::r2o_volume::R2oVolumeRxEncoding;
         let mut fetch = super::tests::r2o_test_fetch_result();
+        fetch.peer_name_ok = Some(true);
+        fetch.r2o_volume_observation.body_encoding = R2oVolumeRxEncoding::Identity;
         fetch.body_bytes = 0;
         fetch.r2o_volume_observation.rx_tls_wire_bytes = 0;
-        assert!(!r2o_volume_network_boundary_passed(&fetch, 16));
+        let http = R2oVolumeBoundary::from_cut_kb(R2oVolumeBoundaryDomain::HttpBody, 16).unwrap();
+        let wire = R2oVolumeBoundary::from_cut_kb(R2oVolumeBoundaryDomain::TlsWire, 16).unwrap();
+        assert!(!http.passed(&fetch, "/"));
         fetch.body_bytes = 15 * 1024;
-        assert!(!r2o_volume_network_boundary_passed(&fetch, 16));
+        assert!(!http.passed(&fetch, "/"));
         fetch.body_bytes = 16 * 1024;
+        fetch.body_expected = Some(16 * 1024);
         assert!(
-            !r2o_volume_network_boundary_passed(&fetch, 16),
+            !http.passed(&fetch, "/"),
             "ровно прежний объём обрыва не доказывает прохождение границы"
         );
         fetch.body_bytes = 16 * 1024 + 1;
-        assert!(r2o_volume_network_boundary_passed(&fetch, 16));
+        fetch.body_expected = Some(16 * 1024 + 1);
+        assert!(http.passed(&fetch, "/"));
+        // Большое тело не подменяет границу TLS Wire и наоборот.
+        assert!(!wire.passed(&fetch, "/"));
         fetch.body_bytes = 0;
+        fetch.body_expected = Some(0);
         fetch.r2o_volume_observation.rx_tls_wire_bytes = 16 * 1024;
-        assert!(!r2o_volume_network_boundary_passed(&fetch, 16));
+        assert!(!wire.passed(&fetch, "/"));
         fetch.r2o_volume_observation.rx_tls_wire_bytes = 16 * 1024 + 1;
-        assert!(r2o_volume_network_boundary_passed(&fetch, 16));
+        assert!(wire.passed(&fetch, "/"));
+        assert!(!http.passed(&fetch, "/"));
+
+        // Диапазон и ресурс учитываются: недостаточный ответ не проходит.
+        let ranged = R2oVolumeBoundary::new(
+            R2oVolumeBoundaryDomain::HttpBody,
+            16 * 1024,
+            Some(32 * 1024),
+            "/asset.css",
+        )
+        .unwrap();
+        fetch.status = 206;
+        fetch.body_bytes = 20 * 1024;
+        fetch.body_expected = Some(20 * 1024);
+        assert!(!ranged.passed(&fetch, "/asset.css"));
+        fetch.body_bytes = 32 * 1024;
+        fetch.body_expected = Some(32 * 1024);
+        assert!(ranged.passed(&fetch, "/asset.css"));
+        assert!(!ranged.passed(&fetch, "/"));
+        fetch.status = 200;
+        assert!(ranged.passed(&fetch, "/asset.css"));
+        fetch.r2o_volume_observation.body_encoding = R2oVolumeRxEncoding::Gzip;
+        assert!(!ranged.passed(&fetch, "/asset.css"));
+        fetch.r2o_volume_observation.body_encoding = R2oVolumeRxEncoding::Identity;
+        fetch.status = 404;
+        fetch.body_bytes = 64;
+        fetch.body_expected = Some(64);
+        assert!(!http.passed(&fetch, "/"));
         assert!(r2o_volume_network_boundary_passed(&fetch, 0));
     }
 
@@ -13509,11 +13804,33 @@ impl R2oFamilyRecoveryWorker {
     fn queue_task(
         &mut self,
         target: r2o_controller::discovery::DiscoveryTarget,
+        candidates: Vec<R2oFamilyRecoveryCandidate>,
+        mark: Option<u32>,
+        bootstrap: bool,
+        client_hello: Option<Vec<u8>>,
+        mode: R2oFamilyRecoveryMode,
+    ) -> bool {
+        self.queue_task_with_boundary(
+            target,
+            candidates,
+            mark,
+            bootstrap,
+            client_hello,
+            mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_task_with_boundary(
+        &mut self,
+        target: r2o_controller::discovery::DiscoveryTarget,
         mut candidates: Vec<R2oFamilyRecoveryCandidate>,
         mark: Option<u32>,
         bootstrap: bool,
         client_hello: Option<Vec<u8>>,
         mode: R2oFamilyRecoveryMode,
+        volume_boundary: Option<R2oVolumeBoundary>,
     ) -> bool {
         if target.is_excluded() {
             return false;
@@ -13563,8 +13880,12 @@ impl R2oFamilyRecoveryWorker {
                 existing.measure_mark = mark;
                 existing.client_hello = client_hello;
                 existing.bootstrap = bootstrap;
+                existing.volume_boundary = volume_boundary;
                 existing.queued_at = queued_at;
             } else if priority == existing.mode.priority() {
+                if existing.volume_boundary.is_none() {
+                    existing.volume_boundary = volume_boundary;
+                }
                 // Новые совместимые кандидаты не теряются при дедупликации.
                 let mut merged = false;
                 for candidate in candidates {
@@ -13623,6 +13944,7 @@ impl R2oFamilyRecoveryWorker {
             bootstrap,
             client_hello,
             mode,
+            volume_boundary,
             queued_at,
             deadline,
         });
@@ -13807,33 +14129,12 @@ fn r2o_discovery_verifies_ranged_transfer(
         return false;
     }
 
-    let cut = u64::from(evidence.cut_kb) * 1024;
-    let partials = [&rx.first, &rx.second, &rx.third]
-        .into_iter()
-        .flatten()
-        .filter(|probe| {
-            r2o_controller::r2o_volume::r2o_volume_rx_partial(&probe.r2o_volume_observation)
-        });
+    let (cut_bytes, expected) = r2o_rx_volume_boundary(rx, evidence.domain);
     match evidence.domain {
         R2oVolumeRxDomain::HttpBody => {
-            let cut_bytes = partials
-                .clone()
-                .map(|probe| probe.body_bytes)
-                .max()
-                .unwrap_or(cut);
-            let expected = partials
-                .filter_map(|probe| probe.body_expected)
-                .max()
-                .map_or(range, |expected| expected.min(range));
-            fetch.body_bytes > cut_bytes && fetch.body_bytes >= expected
+            fetch.body_bytes > cut_bytes && fetch.body_bytes >= expected.unwrap_or(range)
         }
-        R2oVolumeRxDomain::TlsWire => {
-            let cut_bytes = partials
-                .map(|probe| probe.r2o_volume_observation.rx_tls_wire_bytes)
-                .max()
-                .unwrap_or(cut);
-            fetch.r2o_volume_observation.rx_tls_wire_bytes > cut_bytes
-        }
+        R2oVolumeRxDomain::TlsWire => fetch.r2o_volume_observation.rx_tls_wire_bytes > cut_bytes,
     }
 }
 
@@ -14525,6 +14826,7 @@ fn r2o_family_recovery_run(
     };
 
     let candidate_count = task.candidates.len();
+    let volume_boundary = task.volume_boundary.clone();
     for (index, candidate) in task.candidates.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             outcome.result = Err("проверка семейного плана отменена".to_owned());
@@ -14656,7 +14958,24 @@ fn r2o_family_recovery_run(
                 }
             }
         }
-        let decision = outcome.decision();
+        let mut decision = outcome.decision();
+        if decision == R2oFamilyRecoveryDecision::Verified
+            && let Some(boundary) = &volume_boundary
+        {
+            let passed = outcome
+                .result
+                .as_ref()
+                .is_ok_and(|fetch| boundary.passed(fetch, &candidate.probe_path));
+            if !passed {
+                // Недостаточный ответ не завершает перебор: кандидат не
+                // считается подтверждённым, следующий кандидат проверяется
+                // в том же ограниченном бюджете.
+                outcome.result =
+                    Err("ответ не прошёл подтверждённую границу объёмного обрыва".into());
+                outcome.applied = false;
+                decision = R2oFamilyRecoveryDecision::Reclassify;
+            }
+        }
         evidence.log(
             if candidate.group_plan {
                 "group"
@@ -38466,7 +38785,9 @@ impl ControlClient {
                             {
                                 let host = record.host.clone();
                                 let endpoint = record.endpoint.clone();
-                                if family.queue_task(
+                                let boundary =
+                                    R2oVolumeBoundary::from_volume_network_record(&record);
+                                if family.queue_task_with_boundary(
                                     target,
                                     vec![candidate],
                                     None,
@@ -38475,6 +38796,7 @@ impl ControlClient {
                                     R2oFamilyRecoveryMode::VolumeNetwork(
                                         r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
                                     ),
+                                    boundary,
                                 ) {
                                     next_delay = Some(std::time::Duration::from_secs(5));
                                     println!(
@@ -38505,7 +38827,10 @@ impl ControlClient {
                             ) && let Ok(endpoint) =
                                 observation.endpoint.parse::<std::net::SocketAddr>()
                             {
-                                if family.queue_task(
+                                let boundary = R2oVolumeBoundary::from_volume_network_observation(
+                                    &observation,
+                                );
+                                if family.queue_task_with_boundary(
                                     target,
                                     candidates,
                                     None,
@@ -38514,6 +38839,7 @@ impl ControlClient {
                                     R2oFamilyRecoveryMode::VolumeNetworkSearch(
                                         r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
                                     ),
+                                    boundary,
                                 ) {
                                     let changed = volume_network_history.begin_observation_search(
                                         &observation.host,
@@ -39349,7 +39675,7 @@ impl ControlClient {
                         }
                         let now_secs = r2o_wall_now_unix().unwrap_or(0).max(1);
                         let verified = outcome.decision() == R2oFamilyRecoveryDecision::Verified;
-                        let cut_kb = outcome
+                        let boundary = outcome
                             .target
                             .endpoint
                             .parse::<std::net::SocketAddr>()
@@ -39363,11 +39689,22 @@ impl ControlClient {
                                             && observation.endpoint == endpoint.to_string()
                                             && observation.shape == outcome.target.shape
                                     })
-                                    .map(|observation| observation.volume_kb)
+                                    .and_then(|observation| {
+                                        let path = if observation.probe_path.is_empty() {
+                                            "/".to_owned()
+                                        } else {
+                                            observation.probe_path.clone()
+                                        };
+                                        R2oVolumeBoundary::from_volume_network_observation(
+                                            observation,
+                                        )
+                                        .map(|boundary| (boundary, path))
+                                    })
                             });
-                        let boundary_ok = outcome.result.as_ref().ok().is_some_and(|fetch| {
-                            cut_kb.is_some_and(|cut| r2o_volume_network_boundary_passed(fetch, cut))
-                        });
+                        let boundary_ok = match (&boundary, outcome.result.as_ref().ok()) {
+                            (Some((boundary, path)), Some(fetch)) => boundary.passed(fetch, path),
+                            _ => false,
+                        };
                         let ok = verified && boundary_ok;
                         let mut updated = false;
                         if let Ok(endpoint) =
@@ -39456,18 +39793,26 @@ impl ControlClient {
                             .iter()
                             .map(|byte| format!("{byte:02x}"))
                             .collect();
-                        let cut_kb = volume_network_history
+                        let boundary = volume_network_history
                             .records
                             .iter()
                             .find(|record| {
                                 record.endpoint == outcome.target.endpoint
                                     && record.plan_id == plan_id
                             })
-                            .map_or(0, |record| record.volume_kb);
-                        let boundary_ok =
-                            outcome.result.as_ref().ok().is_some_and(|fetch| {
-                                r2o_volume_network_boundary_passed(fetch, cut_kb)
+                            .and_then(|record| {
+                                let path = if record.probe_path.is_empty() {
+                                    "/".to_owned()
+                                } else {
+                                    record.probe_path.clone()
+                                };
+                                R2oVolumeBoundary::from_volume_network_record(record)
+                                    .map(|boundary| (boundary, path))
                             });
+                        let boundary_ok = match (&boundary, outcome.result.as_ref().ok()) {
+                            (Some((boundary, path)), Some(fetch)) => boundary.passed(fetch, path),
+                            _ => false,
+                        };
                         let ok = verified && boundary_ok;
                         let updated = volume_network_history.finish_check(
                             &outcome.target.endpoint,
@@ -40390,6 +40735,11 @@ impl ControlClient {
                                 .as_deref()
                                 .unwrap_or(&outcome.input.options.path)
                                 .to_owned();
+                            let (cut_bytes, range_bytes) =
+                                r2o_rx_volume_boundary(&outcome.result, evidence.domain);
+                            let domain = r2o_controller::volume_network::r2o_volume_domain_code(
+                                Some(evidence.domain),
+                            );
                             Some((
                                 target.host.to_string(),
                                 endpoint,
@@ -40397,13 +40747,35 @@ impl ControlClient {
                                 target.tcp_profile,
                                 path,
                                 cut_kb,
+                                domain,
+                                cut_bytes,
+                                range_bytes,
                             ))
                         });
-                    if let Some((host, endpoint, shape, profile, path, cut_kb)) = volume_observation
+                    if let Some((
+                        host,
+                        endpoint,
+                        shape,
+                        profile,
+                        path,
+                        cut_kb,
+                        domain,
+                        cut_bytes,
+                        range_bytes,
+                    )) = volume_observation
                     {
                         let wall_now = r2o_wall_now_unix().unwrap_or(0).max(1);
-                        let changed = volume_network_history.observe_volume_evidence(
-                            &host, endpoint, shape, profile, &path, cut_kb, wall_now,
+                        let changed = volume_network_history.observe_volume_evidence_with_boundary(
+                            &host,
+                            endpoint,
+                            shape,
+                            profile,
+                            &path,
+                            cut_kb,
+                            domain,
+                            cut_bytes,
+                            range_bytes,
+                            wall_now,
                         );
                         if changed {
                             volume_network_dirty = true;
@@ -70507,6 +70879,7 @@ mod tests {
                 client_hello: None,
                 bootstrap: false,
                 mode: super::R2oFamilyRecoveryMode::Discovery,
+                volume_boundary: None,
                 confirm_mark: None,
                 queued_at: now - super::R2O_FAMILY_RECOVERY_BUDGET,
                 deadline: now,
@@ -70542,6 +70915,7 @@ mod tests {
                 client_hello: None,
                 bootstrap: false,
                 mode: super::R2oFamilyRecoveryMode::PlanNews(std::time::Instant::now()),
+                volume_boundary: None,
                 confirm_mark: Some(0),
                 queued_at: std::time::Instant::now(),
                 deadline: std::time::Instant::now() + super::R2O_FAMILY_RECOVERY_BUDGET,
@@ -70580,6 +70954,7 @@ mod tests {
                 mode: super::R2oFamilyRecoveryMode::HttpRecheck(
                     started + super::R2O_FAMILY_RECOVERY_BUDGET,
                 ),
+                volume_boundary: None,
                 confirm_mark: Some(0),
                 queued_at: started,
                 deadline: started + super::R2O_FAMILY_RECOVERY_BUDGET,
@@ -71372,6 +71747,7 @@ mod tests {
                 client_hello: Some(hello),
                 bootstrap: false,
                 mode: super::R2oFamilyRecoveryMode::Discovery,
+                volume_boundary: None,
                 // Локальный стенд проверяет дедлайн и не требует SO_MARK.
                 confirm_mark: Some(0),
                 queued_at: started,
@@ -72522,6 +72898,7 @@ mod tests {
                 confirm_mark: Some(0),
                 bootstrap: false,
                 mode: super::R2oFamilyRecoveryMode::Discovery,
+                volume_boundary: None,
                 queued_at: std::time::Instant::now(),
                 deadline: std::time::Instant::now() + super::R2O_FAMILY_RECOVERY_BUDGET,
                 client_hello: Some(snapshot),
