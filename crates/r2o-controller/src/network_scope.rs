@@ -35,7 +35,9 @@ pub fn r2o_network_id_for_ip(ip: IpAddr) -> u64 {
                 return *value;
             }
             let now = Instant::now();
-            let value = compute_r2o_network_id(ip).unwrap_or(0);
+            let Some(value) = compute_r2o_network_id(ip) else {
+                return 0;
+            };
             if cache.len() >= CAPACITY {
                 cache.retain(|_, (at, _)| now.duration_since(*at) < TTL);
             }
@@ -53,13 +55,11 @@ pub fn r2o_client_profile(tcp_profile: u8) -> u16 {
     u16::from(tcp_profile)
 }
 
-#[cfg(target_os = "linux")]
 fn compute_r2o_network_id(ip: IpAddr) -> Option<u64> {
     use sha2::{Digest, Sha256};
 
-    let (interface, gateway, _source) =
-        r2o_datapath::r2o_route::R2oRouteMonitor::default().r2o_local_probe_route(ip, 0x2d)?;
-    let mtu = std::fs::read_to_string(format!("/sys/class/net/{interface}/mtu"))
+    let route = crate::route_scope::r2o_route_scope_lookup(ip, 0x2d)?;
+    let mtu = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", route.interface))
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(0);
@@ -75,9 +75,9 @@ fn compute_r2o_network_id(ip: IpAddr) -> Option<u64> {
         })
         .unwrap_or_default();
     let mut hash = Sha256::new();
-    hash.update(interface.as_bytes());
+    hash.update(route.interface.as_bytes());
     hash.update([0]);
-    if let Some(gateway) = gateway {
+    if let Some(gateway) = route.gateway {
         hash.update(gateway.to_string());
     }
     hash.update([0]);

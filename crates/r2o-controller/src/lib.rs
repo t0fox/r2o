@@ -54,6 +54,7 @@ pub(crate) fn rst_pending_count() -> usize {
 }
 pub mod recv_ttl;
 pub mod response;
+pub mod route_scope;
 pub mod tcp_order;
 pub mod tcp_profile;
 pub mod tls12;

@@ -126,7 +126,7 @@ use r2o_controller::portable_atomic::R2oAtomicU64;
 #[cfg(unix)]
 use std::num::NonZeroUsize;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 static R2O_CONTROLLER_STOP: AtomicBool = AtomicBool::new(false);
@@ -11388,8 +11388,8 @@ impl R2oLateRxOutcome {
 #[cfg(unix)]
 struct R2oLateRxWorker {
     jobs: Option<SyncSender<(R2oLateRxKey, R2oLateRxInput)>>,
-    outcome_sender: SyncSender<R2oLateRxOutcome>,
-    outcomes: Receiver<R2oLateRxOutcome>,
+    outcome_sender: Option<SyncSender<R2oLateRxOutcome>>,
+    outcomes: Option<Receiver<R2oLateRxOutcome>>,
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
     cancel: Arc<AtomicBool>,
     active: HashSet<R2oLateRxKey>,
@@ -11420,7 +11420,7 @@ fn r2o_late_rx_failure_key(input: &R2oLateRxInput) -> Option<R2oLateRxKey> {
         planned: input.planned,
         wire_len: input.options.wire_len,
         mark,
-        route: r2o_local_probe_scope(target, Some(mark)).map(|scope| scope.path),
+        route: r2o_local_probe_scope_cached(target, Some(mark)).map(|scope| scope.path),
     })
 }
 
@@ -11584,7 +11584,7 @@ fn r2o_family_recovery_route(
     target: &r2o_controller::discovery::DiscoveryTarget,
     mark: Option<u32>,
 ) -> Option<[u8; 16]> {
-    r2o_local_probe_scope(target, mark).map(|scope| scope.path)
+    r2o_local_probe_scope_cached(target, mark).map(|scope| scope.path)
 }
 
 #[cfg(unix)]
@@ -11692,20 +11692,13 @@ impl PreparedCandidate {
 }
 
 #[cfg(unix)]
-static R2O_CURRENT_ROUTE_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(unix)]
 fn r2o_current_route_generation() -> u64 {
-    R2O_CURRENT_ROUTE_GENERATION.load(Ordering::Relaxed)
+    r2o_controller::route_scope::r2o_route_scope_generation()
 }
 
 #[cfg(unix)]
 fn r2o_note_route_generation(generation: u64) -> bool {
-    if generation == 0 {
-        return false;
-    }
-    let previous = R2O_CURRENT_ROUTE_GENERATION.swap(generation, Ordering::Relaxed);
-    previous != generation
+    r2o_controller::route_scope::r2o_route_scope_set_generation(generation)
 }
 
 #[cfg(unix)]
@@ -11716,6 +11709,12 @@ const R2O_EARLY_TCP_FETCH_BUDGET: std::time::Duration = std::time::Duration::fro
 const R2O_EARLY_TCP_CONFIRM_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(unix)]
 const R2O_EARLY_TCP_PENDING_LIMIT: usize = 64;
+/// Минимальная очередь одновременных сетевых ранних проб: 8 слотов
+/// удерживают не более 8 SYN/сокетов и покрывают запас по числу
+/// одновременных клиентских подключений; переполнение освобождает SYN
+/// fail-open и не пишется в кеш.
+#[cfg(unix)]
+const R2O_EARLY_TCP_PROBE_QUEUE: usize = 8;
 
 #[cfg(unix)]
 #[derive(Clone)]
@@ -11743,6 +11742,7 @@ struct R2oEarlyTcpJob {
     trial_id: [u8; 16],
     confirm_mark: Option<u32>,
     request_encoding: r2o_controller::fetch::R2oFetchEncoding,
+    deadline: std::time::Instant,
 }
 
 #[cfg(unix)]
@@ -11827,8 +11827,8 @@ fn r2o_early_tcp_probe_key(
     confirm_mark: Option<u32>,
     network_generation: u64,
 ) -> R2oEarlyTcpProbeKey {
-    let route =
-        r2o_local_probe_scope(&candidate.target, confirm_mark).map_or([0; 16], |scope| scope.path);
+    let route = r2o_local_probe_scope_cached(&candidate.target, confirm_mark)
+        .map_or([0; 16], |scope| scope.path);
     let (volume_domain, cut_bytes, range_bytes) =
         candidate
             .volume_boundary
@@ -11859,6 +11859,22 @@ fn r2o_early_tcp_probe_key(
         range_bytes,
         wire_len: r2o_discovery_volume_wire_len(&candidate.target, None),
     }
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_confirmed_rejection(
+    result: &Result<r2o_controller::fetch::FetchResult, String>,
+) -> bool {
+    result.as_ref().is_ok_and(|fetch| {
+        fetch.complete
+            && matches!(fetch.status, 200..=399)
+            && !fetch.cloudflare_challenge
+            && !fetch.r2o_volume_observation.local_limit
+            && !fetch.r2o_volume_observation.resource_mismatch
+            && fetch.reason.as_deref().is_none_or(|reason| {
+                !reason.contains("срок") && !reason.contains("бюджет") && !reason.contains("отмен")
+            })
+    })
 }
 
 #[cfg(unix)]
@@ -11909,8 +11925,8 @@ struct R2oEarlyTcpProbeDone {
 #[cfg(unix)]
 struct R2oEarlyTcpProbeWorker {
     jobs: Option<SyncSender<R2oEarlyTcpProbeRequest>>,
-    outcome_sender: SyncSender<R2oEarlyTcpProbeDone>,
-    outcomes: Receiver<R2oEarlyTcpProbeDone>,
+    outcome_sender: Option<SyncSender<R2oEarlyTcpProbeDone>>,
+    outcomes: Option<Receiver<R2oEarlyTcpProbeDone>>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
@@ -11920,11 +11936,10 @@ struct R2oEarlyTcpProbeWorker {
 #[cfg(unix)]
 impl Default for R2oEarlyTcpProbeWorker {
     fn default() -> Self {
-        let (outcome_sender, outcomes) = mpsc::sync_channel(R2O_EARLY_TCP_PENDING_LIMIT);
         Self {
             jobs: None,
-            outcome_sender,
-            outcomes,
+            outcome_sender: None,
+            outcomes: None,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             thread: None,
             wake: None,
@@ -11950,9 +11965,16 @@ impl R2oEarlyTcpProbeWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        if self.outcome_sender.is_none() {
+            let (outcome_sender, outcomes) = mpsc::sync_channel(R2O_EARLY_TCP_PROBE_QUEUE);
+            self.outcome_sender = Some(outcome_sender);
+            self.outcomes = Some(outcomes);
+        }
         let (jobs, receiver) =
-            mpsc::sync_channel::<R2oEarlyTcpProbeRequest>(R2O_EARLY_TCP_PENDING_LIMIT);
-        let outcome_sender = self.outcome_sender.clone();
+            mpsc::sync_channel::<R2oEarlyTcpProbeRequest>(R2O_EARLY_TCP_PROBE_QUEUE);
+        let Some(outcome_sender) = self.outcome_sender.clone() else {
+            return;
+        };
         let cancel = Arc::clone(&self.cancel);
         let wake = self.wake.clone();
         let thread = std::thread::spawn(move || {
@@ -11965,6 +11987,10 @@ impl R2oEarlyTcpProbeWorker {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
+                // Заполняем кеш маршрута вне основного цикла: основной цикл
+                // сверит этот же снимок перед применением результата.
+                let _ =
+                    r2o_local_probe_scope(&request.job.candidate.target, request.job.confirm_mark);
                 let now = std::time::Instant::now();
                 let result = if now >= request.deadline {
                     Err("истёк срок ранней HTTPS-проверки".into())
@@ -12009,7 +12035,7 @@ impl R2oEarlyTcpProbeWorker {
     }
 
     fn submit(&mut self, request: R2oEarlyTcpProbeRequest) -> Result<(), R2oEarlyTcpProbeRequest> {
-        if self.inflight >= R2O_EARLY_TCP_PENDING_LIMIT {
+        if self.inflight >= R2O_EARLY_TCP_PROBE_QUEUE {
             return Err(request);
         }
         self.ensure_worker();
@@ -12027,7 +12053,7 @@ impl R2oEarlyTcpProbeWorker {
     }
 
     fn try_done(&mut self) -> Option<R2oEarlyTcpProbeDone> {
-        let done = self.outcomes.try_recv().ok()?;
+        let done = self.outcomes.as_ref()?.try_recv().ok()?;
         self.inflight = self.inflight.saturating_sub(1);
         Some(done)
     }
@@ -12043,6 +12069,8 @@ impl Drop for R2oEarlyTcpProbeWorker {
         self.cancel.store(true, Ordering::Relaxed);
         // Закрытие очереди будит простаивающий поток без ожидания join.
         self.jobs.take();
+        self.outcomes.take();
+        self.outcome_sender.take();
     }
 }
 
@@ -12858,27 +12886,44 @@ fn r2o_early_tcp_release(
     client: &mut ControlClient,
     key: &[u8; control::KEY_LEN],
     installed: bool,
+    deadline: std::time::Instant,
 ) {
     let Ok(command) = control::encode_early_tcp_release(key, installed) else {
         return;
     };
-    let _ = client.exchange_command_with_timeout(
-        &command,
-        control::COMMAND_EARLY_TCP_RELEASE,
-        R2O_EARLY_TCP_CONTROL_TIMEOUT,
-    );
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        // Освобождение удержанного SYN должно уйти даже после исчерпания
+        // бюджета, но без ожидания ответа и без нового таймаута.
+        let _ = client.write_command(&command);
+    } else {
+        let _ = client.exchange_command_with_timeout(
+            &command,
+            control::COMMAND_EARLY_TCP_RELEASE,
+            remaining.min(R2O_EARLY_TCP_CONTROL_TIMEOUT),
+        );
+    }
 }
 
 #[cfg(unix)]
-fn r2o_early_tcp_drop(client: &mut ControlClient, key: &[u8; control::KEY_LEN]) {
+fn r2o_early_tcp_drop(
+    client: &mut ControlClient,
+    key: &[u8; control::KEY_LEN],
+    deadline: std::time::Instant,
+) {
     let Ok(command) = control::encode_early_tcp_drop(key) else {
         return;
     };
-    let _ = client.exchange_command_with_timeout(
-        &command,
-        control::COMMAND_EARLY_TCP_DROP,
-        R2O_EARLY_TCP_CONTROL_TIMEOUT,
-    );
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        let _ = client.write_command(&command);
+    } else {
+        let _ = client.exchange_command_with_timeout(
+            &command,
+            control::COMMAND_EARLY_TCP_DROP,
+            remaining.min(R2O_EARLY_TCP_CONTROL_TIMEOUT),
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -12966,6 +13011,7 @@ fn r2o_early_tcp_delete_probe<C: R2oCatalogTarget + ?Sized>(
     family: u8,
     port: u16,
     trial_id: [u8; 16],
+    deadline: std::time::Instant,
 ) {
     let (reply, _receiver) = std::sync::mpsc::sync_channel(1);
     let _ = client.service_http_search_command(
@@ -12976,7 +13022,7 @@ fn r2o_early_tcp_delete_probe<C: R2oCatalogTarget + ?Sized>(
             port,
             trial_id,
             collect_trial: None,
-            deadline: std::time::Instant::now() + R2O_EARLY_TCP_CONTROL_TIMEOUT,
+            deadline,
             reply,
         },
         catalog,
@@ -12997,15 +13043,16 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
     network_history: Option<&r2o_controller::volume_network::R2oVolumeNetworkHistory>,
     catalog_index: &R2oVolumeNetworkCatalogIndex,
 ) {
+    let preflight_deadline = std::time::Instant::now() + R2O_EARLY_TCP_FETCH_BUDGET;
     let (origin, server) = flow_socket_addresses(&event.key, event.client_is_low);
     if server.port() != 443 || excluded(server.ip()) {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     }
     let allow_private =
         std::env::var("R2O_EARLY_TCP_PREFLIGHT_ALLOW_PRIVATE").as_deref() == Ok("1");
     if !allow_private && !r2o_public_resource_ip(server.ip()) {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     }
     let host = std::str::from_utf8(&event.host)
@@ -13013,7 +13060,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         .filter(|host| !host.is_empty())
         .map_or_else(|| server.ip().to_string(), ToOwned::to_owned);
     if excluded_host(&host) {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     }
     let ipv4_preference = std::env::var("R2O_IPV4_PREFERENCE").as_deref() == Ok("1");
@@ -13022,21 +13069,21 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
             "ранний TCP-preflight {} {}: A-ответ есть, IPv6 SYN отброшен по предпочтению IPv4",
             host, server
         );
-        r2o_early_tcp_drop(client, &event.key);
+        r2o_early_tcp_drop(client, &event.key, preflight_deadline);
         return;
     }
     // Подтверждённый прямой HTTPS в .ru/.рф: ранний preflight не нужен.
     if r2o_is_ru_host(&host) {
         r2o_ru_skip_note_server(&host, server.ip());
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     }
     if r2o_ru_ip(server.ip()) {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     }
     if r2o_ru_direct_ip(server.ip()) {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     }
     let Some(candidate) = r2o_early_tcp_candidate_with_cache(
@@ -13047,7 +13094,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         server,
         &mut state.plans,
     ) else {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     };
     println!(
@@ -13090,6 +13137,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
                 trial_id: [0; 16],
                 confirm_mark,
                 request_encoding,
+                deadline: preflight_deadline,
             };
             r2o_early_tcp_install_client(client, catalog, catalog_path, persistence, state, &job);
         } else {
@@ -13097,7 +13145,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
                 "ранний TCP-preflight {} {}: недавняя HTTPS-проверка не удалась, пауза без повторной пробы",
                 host, server
             );
-            r2o_early_tcp_release(client, &event.key, false);
+            r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         }
         return;
     }
@@ -13123,24 +13171,24 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
             trial_id: [0; 16],
             confirm_mark,
             request_encoding,
+            deadline: preflight_deadline,
         };
         r2o_early_tcp_install_client(client, catalog, catalog_path, persistence, state, &job);
         return;
     }
     // Единый бюджет охватывает установку временной пробы, TCP-соединение,
     // TLS-рукопожатие и HTTP-обмен раннего плана.
-    let probe_deadline = std::time::Instant::now() + R2O_EARLY_TCP_FETCH_BUDGET;
     let Ok(probe) = BoundTcpProbe::open(candidate.target.family, confirm_mark) else {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     };
     let local_port = probe.local_port;
     let Ok(trial_id) = random_id() else {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     };
     let install_deadline =
-        probe_deadline.min(std::time::Instant::now() + R2O_EARLY_TCP_CONTROL_TIMEOUT);
+        preflight_deadline.min(std::time::Instant::now() + R2O_EARLY_TCP_CONTROL_TIMEOUT);
     let Some(_ack) = r2o_early_tcp_install_probe(
         client,
         catalog,
@@ -13154,10 +13202,10 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         trial_id,
         install_deadline,
     ) else {
-        r2o_early_tcp_release(client, &event.key, false);
+        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     };
-    let remaining = probe_deadline.saturating_duration_since(std::time::Instant::now());
+    let remaining = preflight_deadline.saturating_duration_since(std::time::Instant::now());
     let options = r2o_controller::fetch::FetchOptions {
         name: candidate.target.host.to_string(),
         ip: Some(server.ip()),
@@ -13189,6 +13237,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         trial_id,
         confirm_mark,
         request_encoding,
+        deadline: preflight_deadline,
     };
     if remaining.is_zero() {
         r2o_early_tcp_finish(
@@ -13207,7 +13256,7 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         probe,
         server,
         options,
-        deadline: probe_deadline,
+        deadline: preflight_deadline,
     }) {
         r2o_early_tcp_finish(
             client,
@@ -13231,7 +13280,7 @@ fn r2o_early_tcp_install_client<C: R2oCatalogTarget + ?Sized>(
     job: &R2oEarlyTcpJob,
 ) -> bool {
     let Ok(client_trial) = random_id() else {
-        r2o_early_tcp_release(client, &job.key, false);
+        r2o_early_tcp_release(client, &job.key, false, job.deadline);
         return false;
     };
     let client_shape = job.candidate.target.shape;
@@ -13246,9 +13295,9 @@ fn r2o_early_tcp_install_client<C: R2oCatalogTarget + ?Sized>(
         job.client.port(),
         &job.candidate.prepared.wire_records,
         client_trial,
-        std::time::Instant::now() + R2O_EARLY_TCP_CONTROL_TIMEOUT,
+        job.deadline,
     ) else {
-        r2o_early_tcp_release(client, &job.key, false);
+        r2o_early_tcp_release(client, &job.key, false, job.deadline);
         return false;
     };
     if state.pending.len() >= R2O_EARLY_TCP_PENDING_LIMIT {
@@ -13265,7 +13314,7 @@ fn r2o_early_tcp_install_client<C: R2oCatalogTarget + ?Sized>(
         hello: false,
         deadline: std::time::Instant::now() + R2O_EARLY_TCP_CONFIRM_TTL,
     });
-    r2o_early_tcp_release(client, &job.key, true);
+    r2o_early_tcp_release(client, &job.key, true, job.deadline);
     true
 }
 
@@ -13289,8 +13338,9 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
         job.candidate.target.family,
         job.probe_port,
         job.trial_id,
+        job.deadline,
     );
-    let current_scope = r2o_local_probe_scope(&job.candidate.target, job.confirm_mark);
+    let current_scope = r2o_local_probe_scope_cached(&job.candidate.target, job.confirm_mark);
     let current_generation = r2o_current_route_generation();
     if !r2o_early_tcp_probe_context_matches(&job.probe_cache_key, current_scope, current_generation)
     {
@@ -13298,7 +13348,7 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
             "ранний TCP-preflight {} {}: результат отброшен, контекст сети/маршрута/профиля изменился",
             job.host, job.server
         );
-        r2o_early_tcp_release(client, &job.key, false);
+        r2o_early_tcp_release(client, &job.key, false, job.deadline);
         return;
     }
     let accepted = result.as_ref().is_ok_and(|fetch| {
@@ -13331,11 +13381,7 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
         // неопределённые исходы не должны становиться отрицательным вердиктом
         // кеша. Отрицательным считается только подтверждённый ответ сервера,
         // не прошедший проверку границы/протокола без локального ограничения.
-        let confirmed_rejection = result.as_ref().is_ok_and(|fetch| {
-            !fetch.r2o_volume_observation.local_limit
-                && !fetch.r2o_volume_observation.resource_mismatch
-        });
-        if confirmed_rejection {
+        if r2o_early_tcp_confirmed_rejection(&result) {
             state.note_probe(probe_cache_key, std::time::Instant::now(), false);
         }
         if let Err(error) = result {
@@ -13344,7 +13390,7 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
                 job.host, job.server
             );
         }
-        r2o_early_tcp_release(client, &job.key, false);
+        r2o_early_tcp_release(client, &job.key, false, job.deadline);
         return;
     }
     state.note_probe(probe_cache_key, std::time::Instant::now(), true);
@@ -13815,6 +13861,97 @@ mod early_tcp_preflight_tests {
     }
 
     #[test]
+    fn early_tcp_queue_overflow_local_errors_and_budget_are_neutral_for_cache() {
+        assert_eq!(R2O_EARLY_TCP_PROBE_QUEUE, 8);
+        let neutral = Err("очередь ранней HTTPS-проверки занята".to_owned());
+        assert!(!r2o_early_tcp_confirmed_rejection(&neutral));
+        let mut local = super::tests::r2o_test_fetch_result();
+        local.r2o_volume_observation.local_limit = true;
+        assert!(!r2o_early_tcp_confirmed_rejection(&Ok(local)));
+        let mut timeout = super::tests::r2o_test_fetch_result();
+        timeout.reason = Some("срок ожидания HTTP-ответа истёк".into());
+        assert!(!r2o_early_tcp_confirmed_rejection(&Ok(timeout)));
+        let mut challenge = super::tests::r2o_test_fetch_result();
+        challenge.cloudflare_challenge = true;
+        assert!(!r2o_early_tcp_confirmed_rejection(&Ok(challenge)));
+        let mut server_error = super::tests::r2o_test_fetch_result();
+        server_error.status = 503;
+        assert!(!r2o_early_tcp_confirmed_rejection(&Ok(server_error)));
+        let protocol = super::tests::r2o_test_fetch_result();
+        assert!(r2o_early_tcp_confirmed_rejection(&Ok(protocol)));
+        // Переполнение ограниченной очереди не создаёт запись в кеше.
+        let mut worker = R2oEarlyTcpProbeWorker::default();
+        worker.inflight = R2O_EARLY_TCP_PROBE_QUEUE;
+        let request = R2oEarlyTcpProbeRequest {
+            job: R2oEarlyTcpJob {
+                key: [0; control::KEY_LEN],
+                client: "192.0.2.10:40000".parse().unwrap(),
+                server: "192.0.2.1:443".parse().unwrap(),
+                host: "overflow.example".into(),
+                candidate: R2oEarlyTcpCandidate {
+                    target: r2o_controller::discovery::DiscoveryTarget {
+                        host: "overflow.example".into(),
+                        endpoint: "192.0.2.1:443".into(),
+                        family: 4,
+                        shape: control::SHAPE_MODERN,
+                        tcp_profile: 2,
+                    },
+                    prepared: PreparedCandidate {
+                        plan_id: [1; 16],
+                        wire_records: Vec::new(),
+                        preparation_elapsed: std::time::Duration::ZERO,
+                        order_input: None,
+                    },
+                    scoped: false,
+                    endpoint_key: "192.0.2.1:443".into(),
+                    trusted: false,
+                    volume_boundary: None,
+                    probe_path: "/".into(),
+                },
+                shape: control::SHAPE_MODERN,
+                probe_key: "overflow.example".into(),
+                probe_cache_key: R2oEarlyTcpProbeKey {
+                    host: "overflow.example".into(),
+                    endpoint: "192.0.2.1:443".parse().unwrap(),
+                    shape: control::SHAPE_MODERN,
+                    tcp_profile: 2,
+                    plan_id: [1; 16],
+                    route: [0; 16],
+                    network_generation: 0,
+                    probe_path: "/".into(),
+                    volume_domain: 0,
+                    cut_bytes: 0,
+                    range_bytes: 0,
+                    wire_len: None,
+                },
+                probe_port: 0,
+                trial_id: [1; 16],
+                confirm_mark: None,
+                request_encoding: r2o_controller::fetch::R2oFetchEncoding::Identity,
+                deadline: std::time::Instant::now(),
+            },
+            probe: match BoundTcpProbe::open_unmarked(4) {
+                Ok(probe) => probe,
+                Err(_) => return,
+            },
+            server: "192.0.2.1:443".parse().unwrap(),
+            options: r2o_controller::fetch::FetchOptions {
+                name: "overflow.example".into(),
+                ip: Some("192.0.2.1".parse().unwrap()),
+                port: 443,
+                path: "/".into(),
+                deadline: std::time::Duration::from_millis(10),
+                tls12: false,
+                wire_len: None,
+                mark: None,
+            },
+            deadline: std::time::Instant::now(),
+        };
+        assert!(worker.submit(request).is_err());
+        assert!(worker.jobs.is_none() && worker.outcomes.is_none());
+    }
+
+    #[test]
     fn early_tcp_async_result_requires_same_network_route_and_profile() {
         let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
         let key = R2oEarlyTcpProbeKey {
@@ -13926,6 +14063,7 @@ mod early_tcp_preflight_tests {
             trial_id: [1; 16],
             confirm_mark: None,
             request_encoding: r2o_controller::fetch::R2oFetchEncoding::Identity,
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(60),
         };
         let Ok(probe) = BoundTcpProbe::open_unmarked(4) else {
             return;
@@ -13942,6 +14080,9 @@ mod early_tcp_preflight_tests {
             mark: None,
         };
         let mut state = R2oEarlyTcpState::default();
+        assert!(state.probe_worker.thread.is_none());
+        assert!(state.probe_worker.jobs.is_none());
+        assert!(state.probe_worker.outcomes.is_none());
         let submit_started = std::time::Instant::now();
         assert!(
             state
@@ -14359,6 +14500,42 @@ impl R2oFamilyRecoveryOutcome {
         }
         r2o_family_recovery_decision(&self.result, self.applied)
     }
+
+    /// Исходы, которые не доказывают отказ плана и не должны штрафовать
+    /// сетевую историю: очередь, локальные ограничения, отмена, бюджет,
+    /// серверные ошибки и локальный предел замера.
+    fn neutral_for_history(&self) -> bool {
+        use discovery_outcomes::ProbeFailureKind;
+        if self.queue_expired
+            || matches!(
+                self.failure,
+                Some(
+                    ProbeFailureKind::Cancelled
+                        | ProbeFailureKind::LocalLimit
+                        | ProbeFailureKind::Budget
+                        | ProbeFailureKind::Deadline
+                        | ProbeFailureKind::Timeout
+                        | ProbeFailureKind::Refused
+                        | ProbeFailureKind::Procedure
+                )
+            )
+        {
+            return true;
+        }
+        self.result.as_ref().is_ok_and(|fetch| {
+            fetch.r2o_volume_observation.local_limit
+                || fetch.r2o_volume_observation.resource_mismatch
+                || fetch.cloudflare_challenge
+                || fetch.status == 0
+                || fetch.status == 429
+                || fetch.status >= 500
+                || matches!(
+                    fetch.http_outcome,
+                    r2o_controller::fetch::R2oFetchHttpOutcome::Blocked
+                        | r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
+                )
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -14421,8 +14598,8 @@ type R2oFamilyRecoveryJobs = (
 #[cfg(unix)]
 struct R2oFamilyRecoveryWorker {
     jobs: Arc<R2oFamilyRecoveryJobs>,
-    outcome_sender: SyncSender<R2oFamilyRecoveryOutcome>,
-    outcomes: Receiver<R2oFamilyRecoveryOutcome>,
+    outcome_sender: Option<SyncSender<R2oFamilyRecoveryOutcome>>,
+    outcomes: Option<Receiver<R2oFamilyRecoveryOutcome>>,
     deferred_outcomes: VecDeque<R2oFamilyRecoveryOutcome>,
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
     trial_commands: SyncSender<HttpSearchCommand>,
@@ -14487,12 +14664,10 @@ impl R2oFamilyRecoveryWorker {
         confirm_mark: Option<u32>,
         wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     ) -> Self {
-        let (outcome_sender, outcomes) =
-            mpsc::sync_channel(R2O_FAMILY_RECOVERY_QUEUE + R2O_FAMILY_RECOVERY_WORKERS);
-        let mut worker = Self {
+        Self {
             jobs: Arc::new(Default::default()),
-            outcome_sender,
-            outcomes,
+            outcome_sender: None,
+            outcomes: None,
             deferred_outcomes: VecDeque::new(),
             measurement_gate,
             trial_commands,
@@ -14506,12 +14681,24 @@ impl R2oFamilyRecoveryWorker {
             background_active: Arc::new(AtomicUsize::new(0)),
             worker_live: Arc::new(AtomicUsize::new(0)),
             threads: Vec::new(),
-        };
-        worker.r2o_ensure_workers(1);
-        worker
+        }
+    }
+
+    fn ensure_runtime(&mut self) -> bool {
+        if self.outcome_sender.is_some() {
+            return true;
+        }
+        let (outcome_sender, outcomes) =
+            mpsc::sync_channel(R2O_FAMILY_RECOVERY_QUEUE + R2O_FAMILY_RECOVERY_WORKERS);
+        self.outcome_sender = Some(outcome_sender);
+        self.outcomes = Some(outcomes);
+        true
     }
 
     fn r2o_ensure_workers(&mut self, desired: usize) {
+        if self.outcome_sender.is_none() {
+            return;
+        }
         self.threads.retain(|thread| !thread.is_finished());
         while self.worker_live.load(Ordering::Acquire) < desired {
             self.spawn_worker();
@@ -14519,10 +14706,14 @@ impl R2oFamilyRecoveryWorker {
     }
 
     fn spawn_worker(&mut self) {
+        self.threads.retain(|thread| !thread.is_finished());
+        let Some(outcome_sender) = self.outcome_sender.clone() else {
+            return;
+        };
         let jobs = Arc::clone(&self.jobs);
         let life = R2oDiscoveryWorkerLife::new(Arc::clone(&self.worker_live));
         self.worker_live.fetch_add(1, Ordering::AcqRel);
-        let outcome_sender = self.outcome_sender.clone();
+        let outcome_sender = outcome_sender;
         let worker_cancel = Arc::clone(&self.cancel);
         let worker_gate = self.measurement_gate.clone();
         let worker_commands = DiscoveryCommandSender {
@@ -14722,6 +14913,7 @@ impl R2oFamilyRecoveryWorker {
         if candidates.is_empty() || self.cancel.load(Ordering::Relaxed) {
             return false;
         }
+        self.ensure_runtime();
         let queued_at = std::time::Instant::now();
         let deadline = mode.deadline_from(queued_at);
         let route = r2o_family_recovery_route(&target, mark);
@@ -14862,7 +15054,7 @@ impl R2oFamilyRecoveryWorker {
     fn try_outcome(&mut self) -> Option<R2oFamilyRecoveryOutcome> {
         self.deferred_outcomes
             .pop_front()
-            .or_else(|| self.outcomes.try_recv().ok())
+            .or_else(|| self.outcomes.as_ref()?.try_recv().ok())
     }
 
     fn try_ready_outcome(
@@ -14873,7 +15065,14 @@ impl R2oFamilyRecoveryWorker {
         if !catalog_confirmation_pending {
             return self.try_outcome();
         }
-        while let Ok(outcome) = self.outcomes.try_recv() {
+        let mut received = Vec::new();
+        {
+            let outcomes = self.outcomes.as_ref()?;
+            while let Ok(outcome) = outcomes.try_recv() {
+                received.push(outcome);
+            }
+        }
+        for outcome in received {
             if !outcome.queue_expired
                 && outcome.requeue.is_none()
                 && outcome.failure != Some(discovery_outcomes::ProbeFailureKind::Cancelled)
@@ -15709,6 +15908,13 @@ fn r2o_family_recovery_run(
     commands: &dyn HttpSearchCommandSink,
     cancel: &Arc<AtomicBool>,
 ) -> R2oFamilyRecoveryOutcome {
+    // Обновляем маршрут в фоновом потоке, чтобы основной цикл проверял
+    // результат по уже заполненному кешу без блокирующего rtnetlink.
+    if task.route.is_none() {
+        task.route = r2o_local_probe_scope(&task.target, task.measure_mark).map(|scope| scope.path);
+    } else {
+        let _ = r2o_local_probe_scope(&task.target, task.measure_mark);
+    }
     let mut outcome = R2oFamilyRecoveryOutcome {
         target: task.target.clone(),
         plan_id: task.candidates[0].plan_id,
@@ -16941,7 +17147,7 @@ fn r2o_outcomes_ranking(
     mark: Option<u32>,
 ) -> Option<discovery_outcomes::Ranking> {
     let outcomes = outcomes?;
-    let scope = r2o_local_probe_scope(target, mark)?;
+    let scope = r2o_local_probe_scope_cached(target, mark)?;
     let outcomes = outcomes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -16990,30 +17196,44 @@ impl R2oDiscoveryRouteChecks {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+fn r2o_probe_scope_from_route(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    destination: std::net::SocketAddr,
+    route: r2o_controller::route_scope::R2oRouteLookup,
+) -> discovery_outcomes::ProbeScope {
+    discovery_outcomes::ProbeScope {
+        path: route.path,
+        port: destination.port(),
+        family: target.family,
+        shape: target.shape,
+        profile: target.tcp_profile(),
+    }
+}
+
+/// Неблокирующее чтение маршрута для основного цикла контроллера.
+#[cfg(unix)]
+fn r2o_local_probe_scope_cached(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    mark: Option<u32>,
+) -> Option<discovery_outcomes::ProbeScope> {
+    let destination = target.endpoint.parse::<std::net::SocketAddr>().ok()?;
+    let mark = r2o_candidate_confirmation_mark(mark).unwrap_or(0x2d);
+    let route = r2o_controller::route_scope::r2o_route_scope_lookup(destination.ip(), mark)?;
+    Some(r2o_probe_scope_from_route(target, destination, route))
+}
+
+/// Синхронное чтение из ограниченного кеша; используется фоновыми
+/// рабочими потоками Discovery, а не основным циклом контроллера.
+#[cfg(unix)]
 fn r2o_local_probe_scope(
     target: &r2o_controller::discovery::DiscoveryTarget,
     mark: Option<u32>,
 ) -> Option<discovery_outcomes::ProbeScope> {
     let destination = target.endpoint.parse::<std::net::SocketAddr>().ok()?;
     let mark = r2o_candidate_confirmation_mark(mark).unwrap_or(0x2d);
-    let (interface, gateway, source) = r2o_datapath::r2o_route::R2oRouteMonitor::default()
-        .r2o_local_probe_route(destination.ip(), mark)?;
-    Some(discovery_outcomes::ProbeScope {
-        path: r2o_datapath::r2o_route::r2o_probe_route_key(mark, &interface, gateway, source),
-        port: destination.port(),
-        family: target.family,
-        shape: target.shape,
-        profile: target.tcp_profile(),
-    })
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn r2o_local_probe_scope(
-    _target: &r2o_controller::discovery::DiscoveryTarget,
-    _mark: Option<u32>,
-) -> Option<discovery_outcomes::ProbeScope> {
-    None
+    let route = r2o_controller::route_scope::r2o_route_scope_lookup_sync(destination.ip(), mark)?;
+    Some(r2o_probe_scope_from_route(target, destination, route))
 }
 
 #[cfg(unix)]
@@ -18605,18 +18825,15 @@ fn applied_tcp_endpoint_matches(
 #[cfg(unix)]
 impl R2oLateRxWorker {
     fn new(measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate) -> Self {
-        let (outcome_sender, outcomes) = mpsc::sync_channel(R2O_LATE_RX_TASK_CAPACITY);
-        let mut worker = Self {
+        Self {
             jobs: None,
-            outcome_sender,
-            outcomes,
+            outcome_sender: None,
+            outcomes: None,
             measurement_gate,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             active: HashSet::new(),
             thread: None,
-        };
-        worker.r2o_ensure_worker();
-        worker
+        }
     }
 
     fn r2o_ensure_worker(&mut self) {
@@ -18630,20 +18847,33 @@ impl R2oLateRxWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        if self.outcome_sender.is_none() {
+            let (outcome_sender, outcomes) = mpsc::sync_channel(R2O_LATE_RX_TASK_CAPACITY);
+            self.outcome_sender = Some(outcome_sender);
+            self.outcomes = Some(outcomes);
+        }
         let (jobs, job_receiver) =
             mpsc::sync_channel::<(R2oLateRxKey, R2oLateRxInput)>(R2O_LATE_RX_TASK_CAPACITY - 1);
-        let outcome_sender = self.outcome_sender.clone();
+        let Some(outcome_sender) = self.outcome_sender.clone() else {
+            return;
+        };
         let worker_cancel = Arc::clone(&self.cancel);
         let worker_gate = self.measurement_gate.clone();
         let thread = std::thread::spawn(move || {
             loop {
-                let (key, input) = match job_receiver.recv_timeout(R2O_ON_DEMAND_WORKER_IDLE) {
+                let (mut key, input) = match job_receiver.recv_timeout(R2O_ON_DEMAND_WORKER_IDLE) {
                     Ok(input) => input,
                     Err(mpsc::RecvTimeoutError::Timeout)
                     | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 if worker_cancel.load(Ordering::Relaxed) {
                     break;
+                }
+                if key.route.is_none() {
+                    key.route =
+                        r2o_local_probe_scope(&key.target, Some(key.mark)).map(|scope| scope.path);
+                } else {
+                    let _ = r2o_local_probe_scope(&key.target, Some(key.mark));
                 }
                 let result = {
                     let Some(_permit) = worker_gate.r2o_acquire_tcp(&worker_cancel) else {
@@ -18727,7 +18957,7 @@ impl R2oLateRxWorker {
     }
 
     fn try_outcome(&mut self) -> Option<R2oLateRxOutcome> {
-        let outcome = self.outcomes.try_recv().ok()?;
+        let outcome = self.outcomes.as_ref()?.try_recv().ok()?;
         self.active.remove(&outcome.key);
         Some(outcome)
     }
@@ -18738,6 +18968,8 @@ impl Drop for R2oLateRxWorker {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.jobs.take();
+        self.outcomes.take();
+        self.outcome_sender.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -39388,7 +39620,7 @@ impl ControlClient {
                                 result,
                             );
                         } else {
-                            r2o_early_tcp_release(self, &job.key, false);
+                            r2o_early_tcp_release(self, &job.key, false, job.deadline);
                         }
                     }
                 }
@@ -41035,6 +41267,14 @@ impl ControlClient {
                         if let Some(worker) = family_recovery.as_mut() {
                             worker.complete(&outcome.target);
                         }
+                        if outcome.neutral_for_history() {
+                            println!(
+                                "фоновая проверка/поиск сетевого плана {} ({}) не изменяет историю: локальный или неопределённый исход",
+                                outcome.target.host, outcome.target.endpoint
+                            );
+                            std::io::stdout().flush()?;
+                            continue;
+                        }
                         let now_secs = r2o_wall_now_unix().unwrap_or(0).max(1);
                         let verified = outcome.decision() == R2oFamilyRecoveryDecision::Verified;
                         let boundary = outcome
@@ -41151,6 +41391,14 @@ impl ControlClient {
                     if matches!(outcome.mode, R2oFamilyRecoveryMode::VolumeNetwork(_)) {
                         if let Some(worker) = family_recovery.as_mut() {
                             worker.complete(&outcome.target);
+                        }
+                        if outcome.neutral_for_history() {
+                            println!(
+                                "фоновая проверка сетевого плана {} ({}) не изменяет историю: локальный или неопределённый исход",
+                                outcome.target.host, outcome.target.endpoint
+                            );
+                            std::io::stdout().flush()?;
+                            continue;
                         }
                         let now_secs = r2o_wall_now_unix().unwrap_or(0).max(1);
                         let verified = outcome.decision() == R2oFamilyRecoveryDecision::Verified;
@@ -42089,7 +42337,8 @@ impl ControlClient {
                 if let Some(outcome) = r2o_late_rx.as_mut().and_then(R2oLateRxWorker::try_outcome) {
                     let key = &outcome.key;
                     let route = key.route.and_then(|_| {
-                        r2o_local_probe_scope(&key.target, Some(key.mark)).map(|scope| scope.path)
+                        r2o_local_probe_scope_cached(&key.target, Some(key.mark))
+                            .map(|scope| scope.path)
                     });
                     let Some(outcome) = outcome.admit_route(route) else {
                         std::io::stdout().flush()?;
@@ -44927,10 +45176,20 @@ impl ControlClient {
                                 &volume_network_catalog_index,
                             );
                         } else {
-                            r2o_early_tcp_release(self, &event.key, false);
+                            r2o_early_tcp_release(
+                                self,
+                                &event.key,
+                                false,
+                                std::time::Instant::now() + R2O_EARLY_TCP_FETCH_BUDGET,
+                            );
                         }
                     } else {
-                        r2o_early_tcp_release(self, &event.key, false);
+                        r2o_early_tcp_release(
+                            self,
+                            &event.key,
+                            false,
+                            std::time::Instant::now() + R2O_EARLY_TCP_FETCH_BUDGET,
+                        );
                     }
                     continue;
                 }
@@ -63277,6 +63536,8 @@ mod tests {
             assert!(
                 diagnostic
                     .outcome_sender
+                    .as_ref()
+                    .expect("outcome sender")
                     .send(super::R2oLateRxOutcome {
                         key: key.clone(),
                         input: make_input(),
@@ -63296,6 +63557,8 @@ mod tests {
             assert!(
                 diagnostic
                     .outcome_sender
+                    .as_ref()
+                    .expect("outcome sender")
                     .send(super::R2oLateRxOutcome {
                         key: key.clone(),
                         input: make_input(),
@@ -63364,25 +63627,9 @@ mod tests {
 
         let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
         let mut worker = super::R2oLateRxWorker::new(gate);
-        let deadline = Instant::now() + Duration::from_secs(13);
-        while worker
-            .thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
-        {
-            assert!(
-                Instant::now() < deadline,
-                "late-RX worker не завершился по idle-timeout"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            worker
-                .thread
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished)
-        );
-        let input = super::R2oLateRxInput {
+        assert!(worker.thread.is_none());
+        assert!(worker.outcomes.is_none() && worker.outcome_sender.is_none());
+        let make_input = || super::R2oLateRxInput {
             client_progress: None,
             options: r2o_controller::fetch::FetchOptions {
                 name: "idle-rx.example".into(),
@@ -63406,7 +63653,35 @@ mod tests {
             planned: false,
             alternate_path: None,
         };
-        assert!(worker.queue(input, Instant::now(), None));
+        assert!(worker.queue(make_input(), Instant::now(), None));
+        assert!(
+            worker
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished()),
+            "очередь обязана поднять late-RX worker"
+        );
+        let deadline = Instant::now() + Duration::from_secs(13);
+        while worker
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "late-RX worker не завершился по idle-timeout"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            worker
+                .thread
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        );
+        // Повторная постановка поднимает новый on-demand поток.
+        let _ = worker.try_outcome();
+        assert!(worker.queue(make_input(), Instant::now(), None));
         assert!(
             worker
                 .thread
@@ -63665,6 +63940,78 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn neutral_family_outcomes_do_not_penalize_network_history() {
+        use super::{R2oFamilyRecoveryMode as Mode, R2oFamilyRecoveryOutcome};
+        use r2o_controller::discovery::outcomes::ProbeFailureKind;
+        let target = DiscoveryTarget {
+            host: "neutral.example".into(),
+            endpoint: "198.51.100.10:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let make = || R2oFamilyRecoveryOutcome {
+            target: target.clone(),
+            plan_id: [0x11; 16],
+            result: Ok(r2o_test_fetch_result()),
+            applied: false,
+            bootstrap: false,
+            mode: Mode::VolumeNetwork(std::time::Instant::now()),
+            rtc_recheck_confirmed: false,
+            temporary_candidate: None,
+            client_input: false,
+            queue_expired: false,
+            failure: None,
+            route: None,
+            route_generation: None,
+            route_mark: None,
+            requeue: None,
+        };
+        assert!(!make().neutral_for_history());
+        for failure in [
+            ProbeFailureKind::Cancelled,
+            ProbeFailureKind::LocalLimit,
+            ProbeFailureKind::Budget,
+            ProbeFailureKind::Deadline,
+            ProbeFailureKind::Timeout,
+            ProbeFailureKind::Refused,
+            ProbeFailureKind::Procedure,
+        ] {
+            let mut outcome = make();
+            outcome.failure = Some(failure);
+            assert!(outcome.neutral_for_history(), "{failure:?}");
+        }
+        let mut expired = make();
+        expired.queue_expired = true;
+        assert!(expired.neutral_for_history());
+        let mut local = make();
+        local.result = Ok({
+            let mut fetch = r2o_test_fetch_result();
+            fetch.r2o_volume_observation.local_limit = true;
+            fetch
+        });
+        assert!(local.neutral_for_history());
+        let mut server = make();
+        server.result = Ok({
+            let mut fetch = r2o_test_fetch_result();
+            fetch.status = 503;
+            fetch
+        });
+        assert!(server.neutral_for_history());
+        let mut challenge = make();
+        challenge.result = Ok({
+            let mut fetch = r2o_test_fetch_result();
+            fetch.cloudflare_challenge = true;
+            fetch
+        });
+        assert!(challenge.neutral_for_history());
+        let mut error = make();
+        error.result = Err("соединение не установлено".into());
+        assert!(!error.neutral_for_history());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ready_family_failure_can_pass_an_unrelated_catalog_ack() {
         use super::{R2oFamilyRecoveryMode as Mode, R2oFamilyRecoveryOutcome};
         use std::time::{Duration, Instant};
@@ -63713,6 +64060,8 @@ mod tests {
             );
             worker
                 .outcome_sender
+                .as_ref()
+                .expect("outcome sender")
                 .send(R2oFamilyRecoveryOutcome {
                     route: None,
                     route_generation: None,
@@ -63804,7 +64153,11 @@ mod tests {
 
         let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
         let (commands, _receiver) = mpsc::sync_channel(1);
-        let worker = super::R2oFamilyRecoveryWorker::new(gate, commands, Some(0), None);
+        let mut worker = super::R2oFamilyRecoveryWorker::new(gate, commands, Some(0), None);
+        assert!(worker.threads.is_empty(), "исполнитель создаётся лениво");
+        assert!(worker.outcome_sender.is_none() && worker.outcomes.is_none());
+        assert!(worker.ensure_runtime());
+        worker.r2o_ensure_workers(1);
         assert_eq!(worker.threads.len(), 1);
         let deadline = Instant::now() + Duration::from_secs(13);
         while !worker.r2o_all_finished() {
@@ -76538,8 +76891,8 @@ group_block_proven: false,
                 std::sync::Mutex::new(std::collections::VecDeque::new()),
                 std::sync::Condvar::new(),
             )),
-            outcome_sender: sender,
-            outcomes,
+            outcome_sender: Some(sender),
+            outcomes: Some(outcomes),
             deferred_outcomes: std::collections::VecDeque::new(),
             measurement_gate: gate,
             trial_commands: commands,
