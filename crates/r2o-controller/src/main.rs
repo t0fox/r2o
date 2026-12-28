@@ -7747,6 +7747,8 @@ mod generic_recovery_tests {
             tcp_profile: 2,
         };
         let task = R2oFamilyRecoveryTask {
+            route: None,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             target,
             candidates: vec![R2oFamilyRecoveryCandidate {
                 prepared: None,
@@ -7983,6 +7985,8 @@ mod generic_recovery_tests {
     fn family_recovery_queue_orders_priorities_and_protects_from_starvation() {
         let now = std::time::Instant::now();
         let task = |host: &str, mode: R2oFamilyRecoveryMode, queued_at| R2oFamilyRecoveryTask {
+            route: None,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             target: DiscoveryTarget {
                 host: host.into(),
                 endpoint: "198.51.100.1:443".into(),
@@ -11538,8 +11542,36 @@ struct R2oFamilyRecoveryTask {
     /// Подтверждённая граница объёмного обрыва, которую должен пройти
     /// каждый кандидат до того, как считаться подтверждённым.
     volume_boundary: Option<R2oVolumeBoundary>,
+    /// Отпечаток маршрута на момент постановки: устаревший результат
+    /// отбрасывается, а фоновая задача отменяется при смене пути.
+    route: Option<[u8; 16]>,
+    /// Индивидуальный токен безопасной отмены задачи.
+    cancel: Arc<AtomicBool>,
     queued_at: std::time::Instant,
     deadline: std::time::Instant,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct R2oFamilyActiveCancel {
+    cancel: Arc<AtomicBool>,
+    priority: R2oFamilyRecoveryPriority,
+    route: Option<[u8; 16]>,
+    mark: Option<u32>,
+}
+
+#[cfg(unix)]
+fn r2o_family_recovery_route(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    mark: Option<u32>,
+) -> Option<[u8; 16]> {
+    r2o_local_probe_scope(target, mark).map(|scope| scope.path)
+}
+
+#[cfg(unix)]
+fn r2o_family_recovery_route_stale(outcome: &R2oFamilyRecoveryOutcome) -> bool {
+    outcome.route.is_some()
+        && outcome.route != r2o_family_recovery_route(&outcome.target, outcome.route_mark)
 }
 
 #[cfg(unix)]
@@ -11800,7 +11832,7 @@ impl Default for R2oEarlyTcpProbeWorker {
             jobs: None,
             outcome_sender,
             outcomes,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             thread: None,
             wake: None,
             inflight: 0,
@@ -13881,6 +13913,11 @@ struct R2oFamilyRecoveryOutcome {
     /// Задача истекла в очереди до выполнения первой пробы.
     queue_expired: bool,
     failure: Option<discovery_outcomes::ProbeFailureKind>,
+    route: Option<[u8; 16]>,
+    route_mark: Option<u32>,
+    /// Отменённая фоновая задача возвращается в очередь с оставшимися
+    /// кандидатами и продолжает проверку позже.
+    requeue: Option<Box<R2oFamilyRecoveryTask>>,
 }
 
 #[cfg(unix)]
@@ -13971,6 +14008,8 @@ struct R2oFamilyRecoveryWorker {
     confirm_mark: Option<u32>,
     cancel: Arc<AtomicBool>,
     active: HashMap<r2o_controller::discovery::DiscoveryTarget, VecDeque<[u8; 16]>>,
+    cancels: HashMap<r2o_controller::discovery::DiscoveryTarget, R2oFamilyActiveCancel>,
+    next_route_check: std::time::Instant,
     fast_attempted: R2oFastAttemptCache,
     background_active: Arc<AtomicUsize>,
     worker_live: Arc<AtomicUsize>,
@@ -14037,8 +14076,10 @@ impl R2oFamilyRecoveryWorker {
             trial_commands,
             wake,
             confirm_mark,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             active: HashMap::new(),
+            cancels: HashMap::new(),
+            next_route_check: std::time::Instant::now(),
             fast_attempted: R2oFastAttemptCache::new(R2O_FAST_FAMILY_CAP, R2O_FAST_FAMILY_TTL),
             background_active: Arc::new(AtomicUsize::new(0)),
             worker_live: Arc::new(AtomicUsize::new(0)),
@@ -14118,10 +14159,11 @@ impl R2oFamilyRecoveryWorker {
                     break;
                 };
                 let background = task.mode.priority() == R2oFamilyRecoveryPriority::Background;
+                let task_cancel = Arc::clone(&task.cancel);
                 let outcome = {
                     let tcp_target = r2o_discovery_transport(&task.target) == 6;
                     let _permit = worker_gate.r2o_acquire_family_recovery_priority_until(
-                        &worker_cancel,
+                        &task_cancel,
                         tcp_target,
                         task.deadline,
                         task.mode.priority() as u8,
@@ -14132,7 +14174,7 @@ impl R2oFamilyRecoveryWorker {
                         Some(r2o_family_recovery_run(
                             task,
                             &worker_commands,
-                            &worker_cancel,
+                            &task_cancel,
                         ))
                     }
                 };
@@ -14260,6 +14302,7 @@ impl R2oFamilyRecoveryWorker {
         }
         let queued_at = std::time::Instant::now();
         let deadline = mode.deadline_from(queued_at);
+        let route = r2o_family_recovery_route(&target, mark);
         let jobs = Arc::clone(&self.jobs);
         let (pending, available) = &*jobs;
         let mut pending = pending
@@ -14273,6 +14316,8 @@ impl R2oFamilyRecoveryWorker {
             // срочный запрос ужесточает общий дедлайн и может повысить режим.
             let priority = mode.priority();
             existing.deadline = existing.deadline.min(deadline);
+            existing.cancel.store(false, Ordering::Relaxed);
+            existing.route = route;
             if priority > existing.mode.priority() {
                 existing.mode = mode;
                 existing.deadline = deadline;
@@ -14282,6 +14327,7 @@ impl R2oFamilyRecoveryWorker {
                 existing.bootstrap = bootstrap;
                 existing.volume_boundary = volume_boundary;
                 existing.queued_at = queued_at;
+                existing.route = route;
             } else if priority == existing.mode.priority() {
                 if existing.volume_boundary.is_none() {
                     existing.volume_boundary = volume_boundary;
@@ -14304,10 +14350,20 @@ impl R2oFamilyRecoveryWorker {
                 if existing.client_hello.is_none() {
                     existing.client_hello = client_hello;
                 }
+                if let Some(active) = self.cancels.get_mut(&target) {
+                    active.priority = existing.mode.priority();
+                    active.route = route;
+                    active.mark = mark;
+                }
                 if merged {
                     available.notify_one();
                     return true;
                 }
+            }
+            if let Some(active) = self.cancels.get_mut(&target) {
+                active.priority = existing.mode.priority();
+                active.route = route;
+                active.mark = mark;
             }
             available.notify_one();
             return false;
@@ -14330,12 +14386,33 @@ impl R2oFamilyRecoveryWorker {
             };
             if let Some(evicted) = pending.remove(index) {
                 self.active.remove(&evicted.target);
+                self.cancels.remove(&evicted.target);
             }
         }
         if self.active.len() >= R2O_FAMILY_RECOVERY_QUEUE + R2O_FAMILY_RECOVERY_WORKERS {
             return false;
         }
+        // Появление срочной задачи мягко останавливает выполняющийся фон:
+        // он завершится после текущей пробы и продолжит с оставшихся
+        // кандидатов, не занимая слоты активных запросов.
+        if mode.priority() > R2oFamilyRecoveryPriority::Background {
+            for active in self.cancels.values() {
+                if active.priority < mode.priority() {
+                    active.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
         self.active.insert(target.clone(), VecDeque::new());
+        self.cancels.insert(
+            target.clone(),
+            R2oFamilyActiveCancel {
+                cancel: Arc::clone(&cancel),
+                priority: mode.priority(),
+                route,
+                mark,
+            },
+        );
         pending.push_back(R2oFamilyRecoveryTask {
             target,
             candidates,
@@ -14345,6 +14422,8 @@ impl R2oFamilyRecoveryWorker {
             client_hello,
             mode,
             volume_boundary,
+            route,
+            cancel,
             queued_at,
             deadline,
         });
@@ -14370,6 +14449,8 @@ impl R2oFamilyRecoveryWorker {
         }
         while let Ok(outcome) = self.outcomes.try_recv() {
             if !outcome.queue_expired
+                && outcome.requeue.is_none()
+                && outcome.failure != Some(discovery_outcomes::ProbeFailureKind::Cancelled)
                 && matches!(outcome.mode, R2oFamilyRecoveryMode::Discovery)
                 && outcome.decision() == R2oFamilyRecoveryDecision::Reclassify
                 && try_reclassify(&outcome.target)
@@ -14384,6 +14465,73 @@ impl R2oFamilyRecoveryWorker {
 
     fn complete(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
         self.active.remove(target);
+        self.cancels.remove(target);
+    }
+
+    /// Вернуть мягко отменённую фоновую задачу в очередь с оставшимися
+    /// кандидатами. Смена маршрута или истечение срока не возобновляют её.
+    fn requeue_task(&mut self, task: R2oFamilyRecoveryTask) -> bool {
+        let now = std::time::Instant::now();
+        if self.cancel.load(Ordering::Relaxed)
+            || task.deadline <= now
+            || (task.route.is_some()
+                && task.route != r2o_family_recovery_route(&task.target, task.measure_mark))
+        {
+            self.complete(&task.target);
+            return false;
+        }
+        task.cancel.store(false, Ordering::Relaxed);
+        let jobs = Arc::clone(&self.jobs);
+        let (pending, available) = &*jobs;
+        let mut pending = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pending.iter().any(|queued| queued.target == task.target) {
+            if pending.len() >= R2O_FAMILY_RECOVERY_QUEUE {
+                drop(pending);
+                self.complete(&task.target);
+                return false;
+            }
+            self.active
+                .entry(task.target.clone())
+                .or_insert_with(|| VecDeque::new());
+            self.cancels.insert(
+                task.target.clone(),
+                R2oFamilyActiveCancel {
+                    cancel: Arc::clone(&task.cancel),
+                    priority: task.mode.priority(),
+                    route: task.route,
+                    mark: task.measure_mark,
+                },
+            );
+            pending.push_back(task);
+        }
+        drop(pending);
+        available.notify_one();
+        true
+    }
+
+    /// Проверить активные задачи на смену WAN/маршрута. Проверка редкая
+    /// (не чаще раза в секунду) и ограничена числом активных задач.
+    fn cancel_stale_routes(&mut self, now: std::time::Instant) -> usize {
+        if now < self.next_route_check || self.cancels.is_empty() {
+            return 0;
+        }
+        self.next_route_check = now + std::time::Duration::from_secs(1);
+        let stale: Vec<_> = self
+            .cancels
+            .iter()
+            .filter(|(target, active)| {
+                active.route.is_some()
+                    && active.route != r2o_family_recovery_route(target, active.mark)
+            })
+            .map(|(target, active)| (target.clone(), Arc::clone(&active.cancel)))
+            .collect();
+        let count = stale.len();
+        for (_, cancel) in stale {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        count
     }
 
     fn r2o_begin_shutdown(&mut self) {
@@ -14392,6 +14540,9 @@ impl R2oFamilyRecoveryWorker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.cancel.store(true, Ordering::Relaxed);
+        for active in self.cancels.values() {
+            active.cancel.store(true, Ordering::Relaxed);
+        }
         pending.clear();
         available.notify_all();
     }
@@ -15113,8 +15264,22 @@ fn r2o_rtc_recheck_candidate(
 }
 
 #[cfg(unix)]
+fn r2o_family_recovery_cancel_outcome(
+    mut task: R2oFamilyRecoveryTask,
+    remaining: VecDeque<R2oFamilyRecoveryCandidate>,
+    mut outcome: R2oFamilyRecoveryOutcome,
+) -> R2oFamilyRecoveryOutcome {
+    task.candidates = remaining.into_iter().collect();
+    outcome.requeue = Some(Box::new(task));
+    outcome.failure = Some(discovery_outcomes::ProbeFailureKind::Cancelled);
+    outcome.result = Err("проверка семейного плана отменена".into());
+    outcome.applied = false;
+    outcome
+}
+
+#[cfg(unix)]
 fn r2o_family_recovery_run(
-    task: R2oFamilyRecoveryTask,
+    mut task: R2oFamilyRecoveryTask,
     commands: &dyn HttpSearchCommandSink,
     cancel: &Arc<AtomicBool>,
 ) -> R2oFamilyRecoveryOutcome {
@@ -15130,6 +15295,9 @@ fn r2o_family_recovery_run(
         client_input: false,
         queue_expired: false,
         failure: None,
+        route: task.route,
+        route_mark: task.measure_mark,
+        requeue: None,
     };
     let now = std::time::Instant::now();
     let deadline = task.deadline;
@@ -15240,11 +15408,15 @@ fn r2o_family_recovery_run(
 
     let candidate_count = task.candidates.len();
     let volume_boundary = task.volume_boundary.clone();
-    for (index, candidate) in task.candidates.into_iter().enumerate() {
+    let mut remaining: VecDeque<R2oFamilyRecoveryCandidate> =
+        std::mem::take(&mut task.candidates).into();
+    let mut index = 0usize;
+    while let Some(candidate) = remaining.pop_front() {
+        let current_index = index;
+        index = index.saturating_add(1);
         if cancel.load(Ordering::Relaxed) {
-            outcome.result = Err("проверка семейного плана отменена".to_owned());
-            outcome.failure = Some(discovery_outcomes::ProbeFailureKind::Cancelled);
-            return outcome;
+            remaining.push_front(candidate);
+            return r2o_family_recovery_cancel_outcome(task, remaining, outcome);
         }
         if deadline <= std::time::Instant::now() {
             outcome.result = Err("срок семейной проверки истёк".into());
@@ -15376,6 +15548,10 @@ fn r2o_family_recovery_run(
                 }
             }
         }
+        if cancel.load(Ordering::Relaxed) {
+            remaining.push_front(candidate);
+            return r2o_family_recovery_cancel_outcome(task, remaining, outcome);
+        }
         let mut decision = outcome.decision();
         if decision == R2oFamilyRecoveryDecision::Verified
             && let Some(boundary) = &volume_boundary
@@ -15423,7 +15599,8 @@ fn r2o_family_recovery_run(
             }
             if let R2oFamilyRecoveryMode::Fast { saved_probes, .. } = task.mode {
                 R2O_FAST_FAMILY_HITS.fetch_add(1, Ordering::Relaxed);
-                let saved = saved_probes.max(candidate_count.saturating_sub(index + 1) as u64);
+                let saved =
+                    saved_probes.max(candidate_count.saturating_sub(current_index + 1) as u64);
                 R2O_PROBES_SAVED_FAMILY.fetch_add(saved, Ordering::Relaxed);
                 println!(
                     "быстрый семейный план {}: first_plan_ms={} probes_saved_family={}",
@@ -17993,7 +18170,7 @@ impl R2oLateRxWorker {
             outcome_sender,
             outcomes,
             measurement_gate,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             active: HashSet::new(),
             thread: None,
         };
@@ -18212,7 +18389,7 @@ impl HttpSearchWorker {
             queue_limit_hits: R2oAtomicU64::new(0),
             queue_alloc_failures: R2oAtomicU64::new(0),
             records,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             measurement_gate,
             diagnostic_seq: Arc::new(R2oAtomicU64::new(0)),
             idle_timeout: R2O_ON_DEMAND_WORKER_IDLE,
@@ -26589,8 +26766,8 @@ impl R2oVoiceDiscoveryWorker {
             outcome_sender,
             expired,
             expired_sender,
-            cancel: Arc::new(AtomicBool::new(false)),
-            job_cancel: Arc::new(AtomicBool::new(false)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            job_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             searches,
             r2o_seen: R2oVoiceDiscoverySeen::default(),
             schedule: R2oVoiceLatestQueue::default(),
@@ -38740,6 +38917,9 @@ impl ControlClient {
                         }
                     }
                 }
+                if let Some(worker) = family_recovery.as_mut() {
+                    worker.cancel_stale_routes(now);
+                }
                 if let Some(trials) = opaque_trials.as_mut() {
                     trials.expire(now);
                 }
@@ -40345,6 +40525,37 @@ impl ControlClient {
                         })
                     })
                 {
+                    let mut outcome = outcome;
+                    if let Some(task) = outcome.requeue.take() {
+                        let requeued = family_recovery
+                            .as_mut()
+                            .is_some_and(|worker| worker.requeue_task(*task));
+                        if !requeued && let Some(worker) = family_recovery.as_mut() {
+                            worker.complete(&outcome.target);
+                        }
+                        println!(
+                            "фоновая семейная проверка {} мягко отменена и {}",
+                            outcome.target.host,
+                            if requeued {
+                                "продолжит с оставшихся кандидатов"
+                            } else {
+                                "не возобновляется"
+                            }
+                        );
+                        std::io::stdout().flush()?;
+                        continue;
+                    }
+                    if r2o_family_recovery_route_stale(&outcome) {
+                        if let Some(worker) = family_recovery.as_mut() {
+                            worker.complete(&outcome.target);
+                        }
+                        println!(
+                            "результат семейной проверки {} отброшен: маршрут изменился",
+                            outcome.target.host
+                        );
+                        std::io::stdout().flush()?;
+                        continue;
+                    }
                     if matches!(outcome.mode, R2oFamilyRecoveryMode::VolumeNetworkSearch(_)) {
                         if let Some(worker) = family_recovery.as_mut() {
                             worker.complete(&outcome.target);
@@ -59712,7 +59923,7 @@ mod tests {
         use std::{
             collections::VecDeque,
             net::Ipv4Addr,
-            sync::{Condvar, Mutex, atomic::AtomicBool, mpsc},
+            sync::{Condvar, Mutex, mpsc},
             time::Instant,
         };
 
@@ -59753,8 +59964,8 @@ mod tests {
             outcome_sender,
             expired,
             expired_sender,
-            cancel: Arc::new(AtomicBool::new(false)),
-            job_cancel: Arc::new(AtomicBool::new(false)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            job_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             searches: Arc::new(Mutex::new(R2oDiscoverySearches::default())),
             r2o_seen: Default::default(),
             schedule: R2oVoiceLatestQueue::default(),
@@ -62812,6 +63023,154 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn urgent_task_cancels_background_and_background_requeues_remaining() {
+        use super::{
+            R2oFamilyRecoveryMode as Mode, R2oFamilyRecoveryPriority as Priority,
+            R2oFamilyRecoveryTask,
+        };
+        use std::sync::atomic::Ordering;
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let target = |host: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.44:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidates = || {
+            vec![
+                super::R2oFamilyRecoveryCandidate {
+                    plan_id: [0x11; 16],
+                    prepared: None,
+                    plan_text: "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n".into(),
+                    group_plan: false,
+                    probe_path: "/".into(),
+                },
+                super::R2oFamilyRecoveryCandidate {
+                    plan_id: [0x22; 16],
+                    prepared: None,
+                    plan_text: "r2o-plan 1 11\nid 22222222222222222222222222222222\nproto tcp tls\nsplit sni_middle +1\n".into(),
+                    group_plan: false,
+                    probe_path: "/".into(),
+                },
+            ]
+        };
+        let now = std::time::Instant::now();
+        let background = target("background.example");
+        let urgent = target("urgent.example");
+        assert!(worker.queue_task(
+            background.clone(),
+            candidates(),
+            None,
+            false,
+            None,
+            Mode::PlanNews(now + super::R2O_FAMILY_RECOVERY_BUDGET),
+        ));
+        let background_cancel = {
+            let (pending, _) = &*worker.jobs;
+            let pending = pending.lock().unwrap();
+            pending[0].cancel.clone()
+        };
+        assert!(!background_cancel.load(Ordering::Relaxed));
+        assert!(worker.queue_task(
+            urgent,
+            candidates(),
+            None,
+            false,
+            None,
+            Mode::Fast {
+                deadline: now + super::R2O_FAST_FAMILY_BUDGET,
+                saved_probes: 0,
+            },
+        ));
+        assert!(
+            background_cancel.load(Ordering::Relaxed),
+            "срочная задача обязана мягко отменить выполняющийся фон"
+        );
+        assert_eq!(worker.cancels[&background].priority, Priority::Background);
+        let task: R2oFamilyRecoveryTask = {
+            let (pending, _) = &*worker.jobs;
+            let mut pending = pending.lock().unwrap();
+            let index = pending
+                .iter()
+                .position(|task| task.target == background)
+                .expect("фоновая задача в очереди");
+            pending.remove(index).expect("фоновый задача")
+        };
+        let (commands, _receiver) = std::sync::mpsc::sync_channel(1);
+        let outcome = super::r2o_family_recovery_run(task, &commands, &background_cancel);
+        assert_eq!(
+            outcome.failure,
+            Some(super::discovery_outcomes::ProbeFailureKind::Cancelled)
+        );
+        let requeued = *outcome
+            .requeue
+            .expect("отменённый фон должен возобновляться");
+        assert_eq!(requeued.candidates.len(), 2);
+        assert_eq!(requeued.target, background);
+        assert!(worker.requeue_task(requeued));
+        let (pending, _) = &*worker.jobs;
+        let pending = pending.lock().unwrap();
+        let resumed = pending
+            .iter()
+            .find(|task| task.target == background)
+            .expect("фоновая задача возвращена в очередь");
+        assert!(!resumed.cancel.load(Ordering::Relaxed));
+        assert_eq!(resumed.candidates.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_route_cancels_background_and_discards_stale_outcome() {
+        use std::sync::atomic::Ordering;
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let target = DiscoveryTarget {
+            host: "route-change.example".into(),
+            endpoint: "127.0.0.1:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        worker.cancels.insert(
+            target.clone(),
+            super::R2oFamilyActiveCancel {
+                cancel: std::sync::Arc::clone(&cancel),
+                priority: super::R2oFamilyRecoveryPriority::Background,
+                route: Some([9; 16]),
+                mark: None,
+            },
+        );
+        worker.next_route_check = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert_eq!(worker.cancel_stale_routes(std::time::Instant::now()), 1);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(worker.cancel_stale_routes(std::time::Instant::now()) == 0);
+
+        let mut stale = super::R2oFamilyRecoveryOutcome {
+            target: target.clone(),
+            plan_id: [0x11; 16],
+            result: Err("не проверялось".into()),
+            applied: false,
+            bootstrap: false,
+            mode: super::R2oFamilyRecoveryMode::PlanNews(std::time::Instant::now()),
+            rtc_recheck_confirmed: false,
+            temporary_candidate: None,
+            client_input: false,
+            queue_expired: false,
+            failure: None,
+            route: Some([9; 16]),
+            route_mark: None,
+            requeue: None,
+        };
+        assert!(super::r2o_family_recovery_route_stale(&stale));
+        stale.route = super::r2o_family_recovery_route(&target, None);
+        assert!(!super::r2o_family_recovery_route_stale(&stale));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ready_family_failure_can_pass_an_unrelated_catalog_ack() {
         use super::{R2oFamilyRecoveryMode as Mode, R2oFamilyRecoveryOutcome};
         use std::time::{Duration, Instant};
@@ -62861,6 +63220,9 @@ mod tests {
             worker
                 .outcome_sender
                 .send(R2oFamilyRecoveryOutcome {
+                    route: None,
+                    route_mark: None,
+                    requeue: None,
                     target,
                     plan_id: [0x11; 16],
                     result: if applied {
@@ -71556,6 +71918,8 @@ mod tests {
         let now = std::time::Instant::now();
         let outcome = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
+                route: None,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target: r2o_controller::discovery::DiscoveryTarget {
                     host: "recent.example".into(),
                     endpoint: "127.0.0.1:443".into(),
@@ -71592,6 +71956,8 @@ mod tests {
         let (commands, pending) = std::sync::mpsc::sync_channel(1);
         let result = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
+                route: None,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target: r2o_controller::discovery::DiscoveryTarget {
                     host: "recent.example".into(),
                     endpoint: "127.0.0.1:443".into(),
@@ -71629,6 +71995,8 @@ mod tests {
         let started = std::time::Instant::now();
         let result = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
+                route: None,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target: r2o_controller::discovery::DiscoveryTarget {
                     host: "http-recheck.example".into(),
                     endpoint: "127.0.0.1:443".into(),
@@ -72424,6 +72792,8 @@ mod tests {
         });
         let outcome = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
+                route: None,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target: DiscoveryTarget {
                     host: "localhost".into(),
                     endpoint: endpoint.to_string().into(),
@@ -73218,6 +73588,9 @@ mod tests {
             probe_path: "/main.css".into(),
         };
         let mut outcome = super::R2oFamilyRecoveryOutcome {
+            route: None,
+            route_mark: None,
+            requeue: None,
             target: target.clone(),
             plan_id: candidate.plan_id,
             result: Ok(r2o_test_fetch_result()),
@@ -73589,6 +73962,8 @@ mod tests {
         });
         let result = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
+                route: None,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target,
                 candidates: vec![candidate],
                 measure_mark: Some(0x2f),
@@ -75656,6 +76031,8 @@ group_block_proven: false,
             confirm_mark: None,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             active: std::collections::HashMap::new(),
+            cancels: std::collections::HashMap::new(),
+            next_route_check: std::time::Instant::now(),
             fast_attempted: super::R2oFastAttemptCache::new(
                 super::R2O_FAST_FAMILY_CAP,
                 super::R2O_FAST_FAMILY_TTL,
@@ -75894,6 +76271,9 @@ group_block_proven: false,
             probe_path: "/media/segment.mp4".into(),
         };
         let mut outcome = super::R2oFamilyRecoveryOutcome {
+            route: None,
+            route_mark: None,
+            requeue: None,
             target: target.clone(),
             plan_id: candidate.plan_id,
             result: Err("не проверялось".into()),
@@ -91763,7 +92143,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn подтверждённый_отказ_повторно_ставит_цель_без_учёта_старого_охлаждения() {
-        use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
+        use std::sync::{Arc, Condvar, Mutex};
 
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
@@ -91811,7 +92191,7 @@ group_block_proven: false,
             local_error: None,
             outcomes,
             network_whitelist_updates: Arc::new(Mutex::new(VecDeque::new())),
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             seen: std::collections::HashSet::from([target.clone()]),
             seen_order: VecDeque::from([target.clone()]),
             suspect_fingerprints: std::sync::Arc::new(std::sync::Mutex::new(
