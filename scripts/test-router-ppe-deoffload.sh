@@ -17,8 +17,8 @@ fastnat=$proc/sys/net/netfilter/nf_conntrack_fastnat
 journal=$R2O_RUN_DIR/fastnat.saved
 mkdir -p "$WORK/bin" "$proc/net/netfilter" "$proc/sys/net/netfilter" \
     "$proc/sys/net/ipv6/conf/all" "$proc/driver/hw_nat/foe" "$R2O_SYS_MODULE_DIR" \
-    "$R2O_MODULES_DIR/$(uname -r)"
-: > "$R2O_MODULES_DIR/$(uname -r)/xt_u32.ko"
+    "$R2O_MODULES_DIR/extra/$(uname -r)"
+: > "$R2O_MODULES_DIR/extra/$(uname -r)/xt_u32.ko"
 printf '%s\n' '2000 42 0 2 65535 0 0 0 1' '2001 43 0 2 65535 0 0 0 1' > "$proc/net/netfilter/nfnetlink_queue"
 printf '1\n' > "$fastnat"
 printf '1\n' > "$proc/sys/net/netfilter/nf_conntrack_acct"
@@ -101,8 +101,9 @@ SCRIPT
 cat > "$WORK/bin/insmod" <<'SCRIPT'
 #!/bin/sh
 set -eu
-[ "$1" = "$R2O_MODULES_DIR/$(uname -r)/xt_u32.ko" ]
+[ "$1" = "$R2O_MODULES_DIR/extra/$(uname -r)/xt_u32.ko" ]
 [ -f "$1" ]
+[ "${BAD_INSMOD:-0}" != 1 ] || exit 1
 : > "$WORK/u32-loaded"
 mkdir -p "$R2O_SYS_MODULE_DIR/xt_u32"
 SCRIPT
@@ -150,6 +151,7 @@ check_skip() {
     head -n 1 "$WORK/4nat" | cmp "$WORK/foreign-nat" -
 }
 platform up
+test -f "$WORK/u32-loaded"
 check_skip
 cp "$WORK/foreign" "$WORK/4mangle"
 "$HELPER" ensure
@@ -362,5 +364,23 @@ WITH_U32=1 FAIL_RESTORE=stun platform up
 if grep -q -- '--u32 ' "$WORK/4mangle" "$WORK/6mangle"; then exit 1; fi
 expect_status 'ipv4_rules=installed.*ipv6_rules=installed'
 platform down
+
+# Без модуля xt_u32 или при отказе insmod причина видна в журнале,
+# а правила без u32 всё равно применяются.
+out=$(platform up 2>&1)
+printf '%s\n' "$out" | grep -q 'не поддерживает -m u32'
+platform down
+rm -rf "$R2O_SYS_MODULE_DIR/xt_u32" "$WORK/u32-loaded"
+out=$(WITH_U32=1 BAD_INSMOD=1 platform up 2>&1)
+printf '%s\n' "$out" | grep -q 'xt_u32.*insmod.*завершился ошибкой'
+if grep -q -- '--u32 ' "$WORK/4mangle" "$WORK/6mangle"; then exit 1; fi
+platform down
+mv "$R2O_MODULES_DIR/extra/$(uname -r)/xt_u32.ko" "$WORK/u32.ko.saved"
+rm -rf "$R2O_SYS_MODULE_DIR/xt_u32" "$WORK/u32-loaded"
+out=$(WITH_U32=1 platform up 2>&1)
+printf '%s\n' "$out" | grep -q 'xt_u32.*не найден'
+if grep -q -- '--u32 ' "$WORK/4mangle" "$WORK/6mangle"; then exit 1; fi
+platform down
+mv "$WORK/u32.ko.saved" "$R2O_MODULES_DIR/extra/$(uname -r)/xt_u32.ko"
 
 printf '%s\n' 'Keenetic: PPE IPv4/IPv6, исключение чужих правил, FastNAT, восстановление после NDM и откат'

@@ -1295,12 +1295,19 @@ pub(super) fn install(
             } else {
                 BTreeSet::new()
             };
+            let mangle_active = table == "mangle" && (version == 4 || ipv6);
+            let u32_help = mangle_active
+                && platform.kind == Kind::Keenetic
+                && command(tool(version), &["-m", "u32", "--help"], None).is_ok();
+            if mangle_active && platform.kind == Kind::Keenetic && !u32_help {
+                eprintln!(
+                    "r2o-platform: IPv{version} {} не поддерживает -m u32 (xt_u32): поздние STUN и Discovery в очередь не идут",
+                    tool(version)
+                );
+            }
             let mut features = OptionalMatches {
                 ppe: true,
-                late_stun: table == "mangle"
-                    && (version == 4 || ipv6)
-                    && platform.kind == Kind::Keenetic
-                    && command(tool(version), &["-m", "u32", "--help"], None).is_ok(),
+                late_stun: u32_help,
             };
             let nets = if table == "mangle" && (version == 4 || ipv6) {
                 platform.user.networks(version).collect::<Vec<_>>()
@@ -1358,6 +1365,11 @@ pub(super) fn install(
                 }
                 let try_mangle =
                     |features| backend.apply(&render(&before, &make_mangle(&addresses, features)));
+                let u32_reason = platform.xt_u32_load_error();
+                let u32_detail = |error: &io::Error| match &u32_reason {
+                    Some(reason) => format!("{error}; {reason}"),
+                    None => error.to_string(),
+                };
                 if features.late_stun
                     && try_mangle(OptionalMatches {
                         late_stun: false,
@@ -1365,7 +1377,10 @@ pub(super) fn install(
                     })
                     .is_ok()
                 {
-                    eprintln!("r2o-platform: IPv{version} поздний STUN недоступен: {err}");
+                    eprintln!(
+                        "r2o-platform: IPv{version} поздний STUN недоступен: {}",
+                        u32_detail(&err)
+                    );
                 } else if optional_ppe {
                     features.ppe = false;
                     if let Err(fallback) = try_mangle(features) {
@@ -1376,7 +1391,10 @@ pub(super) fn install(
                         try_mangle(features).map_err(|fallback| {
                             error(format!("{err}; повтор без PPE и позднего STUN: {fallback}"))
                         })?;
-                        eprintln!("r2o-platform: IPv{version} поздний STUN недоступен: {err}");
+                        eprintln!(
+                            "r2o-platform: IPv{version} поздний STUN недоступен: {}",
+                            u32_detail(&err)
+                        );
                     }
                     ppe_error = Some(format!("IPv{version} PPE: {err}"));
                     eprintln!("r2o-platform: IPv{version} без подтверждённой поддержки PPE: {err}");

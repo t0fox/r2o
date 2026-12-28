@@ -236,6 +236,7 @@ struct Platform {
     ppe_ports: Option<iptables::PpePorts>,
     interval: Duration,
     ndm_dns: Mutex<keenetic::DnsExclusionsCache>,
+    xt_u32_load_error: Mutex<Option<String>>,
 }
 
 impl Kind {
@@ -374,6 +375,7 @@ impl Platform {
             ndm_dns: Mutex::new(keenetic::DnsExclusionsCache::new(Duration::from_secs(
                 ndm_dns_ttl,
             ))),
+            xt_u32_load_error: Mutex::new(None),
         })
     }
 
@@ -456,19 +458,40 @@ impl Platform {
         let sys = path("R2O_SYS_MODULE_DIR", Path::new("/sys/module"));
         let lib = path("R2O_MODULES_DIR", Path::new("/lib/modules"));
         let version = command("uname", &["-r"], None).unwrap_or_default();
+        let mut xt_u32_error = None;
         for module in modules {
             if sys.join(module).exists() || command("modprobe", &[module], None).is_ok() {
                 continue;
             }
             let file = format!("{module}.ko");
-            for candidate in [lib.join(version.trim()).join(&file), lib.join(&file)] {
-                if candidate.is_file()
-                    && command("insmod", &[&candidate.to_string_lossy()], None).is_ok()
-                {
-                    break;
+            let Some(candidate) = find_module_file(&lib, version.trim(), &file) else {
+                if module == "xt_u32" {
+                    xt_u32_error = Some(format!(
+                        "xt_u32: modprobe не подтвердил загрузку, файл {file} не найден"
+                    ));
                 }
+                continue;
+            };
+            if command("insmod", &[&candidate.to_string_lossy()], None).is_ok() {
+                continue;
+            }
+            if module == "xt_u32" {
+                xt_u32_error = Some(format!(
+                    "xt_u32: insmod {} завершился ошибкой",
+                    candidate.display()
+                ));
             }
         }
+        if let Ok(mut slot) = self.xt_u32_load_error.lock() {
+            *slot = xt_u32_error;
+        }
+    }
+
+    fn xt_u32_load_error(&self) -> Option<String> {
+        self.xt_u32_load_error
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     fn use_ipv6(&self) -> bool {
@@ -979,6 +1002,33 @@ impl Platform {
         }
         Ok(())
     }
+}
+
+/// Найти файл модуля ядра в дереве `/lib/modules`, если он лежит не в
+/// каталоге точной версии ядра или раскладка Entware использует подкаталоги.
+fn find_module_file(lib: &Path, version: &str, file: &str) -> Option<PathBuf> {
+    for candidate in [lib.join(version).join(file), lib.join(file)] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let mut pending = vec![lib.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() && entry.file_name() == file {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
 }
 
 fn limit_health_error(error: &str) -> String {

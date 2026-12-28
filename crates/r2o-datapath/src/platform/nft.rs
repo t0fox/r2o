@@ -610,6 +610,7 @@ mod tests {
             ppe_ports: None,
             interval: Duration::from_secs(60),
             ndm_dns: Mutex::new(keenetic::DnsExclusionsCache::new(Duration::from_secs(15))),
+            xt_u32_load_error: Mutex::new(None),
         };
         let dual = rules(&platform, true);
         for (signature, count) in [
