@@ -11510,7 +11510,34 @@ fn r2o_early_tcp_candidate(
             }
         }
     }
-    best.map(|(_, candidate)| candidate)
+    if let Some((_, candidate)) = best {
+        return Some(candidate);
+    }
+    let now = r2o_wall_now_unix().unwrap_or(0);
+    let plan =
+        r2o_controller::volume_network::r2o_volume_network_plan(catalog, host, endpoint, now)?;
+    let prepared = PreparedCandidate::prepare(&plan.plan_text, Some(plan.shape)).ok()?;
+    if prepared.order_input.is_some() {
+        return None;
+    }
+    let compiled = compile_plan(&plan.plan_text).ok()?;
+    let scoped = compiled.plan().scoped_tls_target().is_some();
+    if scoped && !control::is_tcp_context_shape(plan.shape) {
+        return None;
+    }
+    Some(R2oEarlyTcpCandidate {
+        target: r2o_controller::discovery::DiscoveryTarget {
+            host: host.to_owned().into(),
+            endpoint: endpoint_text.clone().into(),
+            family,
+            shape: plan.shape,
+            tcp_profile: plan.tcp_profile,
+        },
+        prepared,
+        scoped,
+        endpoint_key: endpoint_text,
+        trusted: false,
+    })
 }
 
 #[cfg(unix)]
@@ -11947,6 +11974,32 @@ mod early_tcp_preflight_tests {
         assert!(
             r2o_early_tcp_candidate(&catalog(), "origin.test", endpoint).is_none(),
             "exact-привязка не должна запускать HTTPS-пробу preflight-а"
+        );
+    }
+
+    #[test]
+    fn network_small_volume_cut_plan_is_offered_to_neighbour_endpoint() {
+        let now = r2o_wall_now_unix().unwrap_or(1);
+        let mut catalog = catalog();
+        catalog.boxes[0].plans[0].text = "r2o-plan 1 14\nid 11111111111111111111111111111111\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\nsplit sni_middle +0\norder forward\n".into();
+        catalog.boxes[0].fingerprint.method = 1;
+        catalog.boxes[0].fingerprint.signals = vec![r2o_controller::catalog::Signal {
+            kind: "rx-volume".into(),
+            volume: 16,
+            seen: 1,
+            ..Default::default()
+        }];
+        catalog.boxes[0].bindings[0].endpoint = "198.51.100.10:443".into();
+        catalog.boxes[0].bindings[0].target = "measured.example".into();
+        catalog.boxes[0].bindings[0].confirmed = now;
+        let endpoint: std::net::SocketAddr = "198.51.100.20:443".parse().unwrap();
+        let candidate = r2o_early_tcp_candidate(&catalog, "neighbour.example", endpoint)
+            .expect("соседний адрес должен получить план небольшого обрыва");
+        assert_eq!(candidate.target.host, "neighbour.example");
+        assert_eq!(candidate.prepared.plan_id, [0x11; 16]);
+        assert!(
+            !candidate.trusted,
+            "план для новой цели должен подтверждаться HTTPS-пробой"
         );
     }
 
