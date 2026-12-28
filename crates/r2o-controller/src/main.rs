@@ -12001,7 +12001,7 @@ fn r2o_early_tcp_candidate(
     r2o_early_tcp_candidate_with_history(catalog, &index, None, host, endpoint)
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn r2o_early_tcp_candidate_with_history(
     catalog: &Catalog,
     catalog_index: &R2oVolumeNetworkCatalogIndex,
