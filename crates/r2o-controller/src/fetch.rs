@@ -103,30 +103,28 @@ pub fn r2o_fetch_snapshot_wire_len(
     let r2o_deadline = Instant::now()
         .checked_add(r2o_wait)
         .ok_or_else(|| "срок ожидания снимка слишком велик".to_owned())?;
-    let r2o_greeting = loop {
-        let r2o_remaining = r2o_deadline
-            .checked_duration_since(Instant::now())
-            .filter(|duration| !duration.is_zero())
-            .ok_or_else(|| format!("не дождались приветствия браузера к {name}"))?;
-        r2o_stream
-            .set_read_timeout(Some(r2o_remaining))
-            .map_err(|error| format!("не удалось настроить ожидание снимка: {error}"))?;
-        let r2o_frame = r2o_core::control::read_frame(&mut r2o_stream).map_err(|error| {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) {
-                format!("не дождались приветствия датапата для {name}")
-            } else {
-                format!("связь с каналом снимка прервана: {error}")
-            }
-        })?;
-        if r2o_frame.kind == r2o_core::control::EVENT_PROTOCOL {
-            break r2o_core::control::decode_greeting(&r2o_frame)
-                .map_err(|error| format!("приветствие канала снимка: {error}"))?;
+    let r2o_remaining = r2o_deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| format!("не дождались приветствия браузера к {name}"))?;
+    r2o_stream
+        .set_read_timeout(Some(r2o_remaining))
+        .map_err(|error| format!("не удалось настроить ожидание снимка: {error}"))?;
+    let r2o_frame = r2o_core::control::read_frame(&mut r2o_stream).map_err(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
+            format!("не дождались приветствия датапата для {name}")
+        } else {
+            format!("связь с каналом снимка прервана: {error}")
         }
+    })?;
+    if r2o_frame.kind != r2o_core::control::EVENT_PROTOCOL {
         return Err("канал снимка не прислал приветствие датапата первым".into());
-    };
+    }
+    let r2o_greeting = r2o_core::control::decode_greeting(&r2o_frame)
+        .map_err(|error| format!("приветствие канала снимка: {error}"))?;
     if r2o_greeting.version != r2o_core::control::PROTOCOL_VERSION
         || r2o_greeting.release_id != r2o_core::control::RELEASE_ID
     {
@@ -1342,6 +1340,20 @@ pub fn r2o_fetch_connected_stream_with_optional_lab_ca(
     options: &FetchOptions,
     stream: TcpStream,
 ) -> Result<FetchResult, String> {
+    r2o_fetch_connected_stream_with_optional_lab_ca_encoding(
+        options,
+        stream,
+        R2oFetchEncoding::Identity,
+    )
+}
+
+/// То же доверительное соединение с явным выбором encoding и Range для
+/// проверки в том же контексте, в котором измерена граница обрыва.
+pub fn r2o_fetch_connected_stream_with_optional_lab_ca_encoding(
+    options: &FetchOptions,
+    stream: TcpStream,
+    encoding: R2oFetchEncoding,
+) -> Result<FetchResult, String> {
     options.validate()?;
     let address = resolve_target(options)?;
     let peer = stream
@@ -1379,7 +1391,7 @@ pub fn r2o_fetch_connected_stream_with_optional_lab_ca(
         stream,
         address,
         Instant::now(),
-        R2oFetchEncoding::Identity,
+        encoding,
         roots,
         None,
         None,

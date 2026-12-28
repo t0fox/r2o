@@ -77,8 +77,8 @@ use r2o_core::control::{
     COMMAND_SET_VOICE_ADDR, COMMAND_SET_VOICE_ADDR_PROBE, EVENT_APPLIED, EVENT_CLIENT_SHAPE,
     EVENT_HELLO, EVENT_HTTP_PORTAL, EVENT_HTTP_RESPONSE, EVENT_PROTOCOL, EVENT_R2O_JOURNAL_END,
     EVENT_R2O_JOURNAL_ENTRY, EVENT_R2O_QUIC_STALL, EVENT_R2O_QUIC_SUSPECT,
-    EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY, EVENT_R2O_TCP_EARLY_RST,
-    EVENT_R2O_TCP_EXCHANGE, EVENT_R2O_TCP_FIN_RETRY, EVENT_R2O_TCP_REPEAT,
+    EVENT_R2O_ROUTE_GENERATION, EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY,
+    EVENT_R2O_TCP_EARLY_RST, EVENT_R2O_TCP_EXCHANGE, EVENT_R2O_TCP_FIN_RETRY, EVENT_R2O_TCP_REPEAT,
     EVENT_R2O_TCP_RST_AFTER_APP, EVENT_R2O_TCP_RST_CUT, EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL,
     EVENT_R2O_TCP_SYN, EVENT_R2O_VOICE_PROOF, EVENT_R2O_VOICE_RTP_PROOF,
     EVENT_R2O_VOICE_STUN_PROOF, EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED, Frame, HelloEvent,
@@ -87,16 +87,17 @@ use r2o_core::control::{
     decode_ack, decode_applied, decode_client_shape, decode_greeting, decode_hello,
     decode_http_portal, decode_http_response, decode_legacy_client_tcp, decode_legacy_exchange,
     decode_legacy_shape, decode_legacy_suspect, decode_r2o_early_tcp, decode_r2o_quic_stall,
-    decode_r2o_quic_suspect, decode_r2o_tcp_clean_handshake, decode_r2o_tcp_early_rst,
-    decode_r2o_tcp_exchange, decode_r2o_tcp_fin_retry, decode_r2o_tcp_repeat,
-    decode_r2o_tcp_rst_after_app, decode_r2o_tcp_rst_cut_signal, decode_r2o_tcp_silence,
-    decode_r2o_tcp_stall, decode_r2o_tcp_syn, decode_r2o_voice_proof, decode_r2o_voice_suspect,
-    decode_refused, encode_arm_shape, encode_delete_addr, encode_delete_addr_probe,
-    encode_delete_name, encode_delete_name_bound, encode_delete_name_probe,
-    encode_delete_voice_addr_probe, encode_set_addr, encode_set_addr_probe, encode_set_bypass,
-    encode_set_https, encode_set_name, encode_set_name_bound, encode_set_name_family,
-    encode_set_name_probe, encode_set_suffix, encode_set_tcp_stall_budgets, encode_set_voice_addr,
-    encode_set_voice_addr_probe, encode_set_volume_network_prefixes, read_frame,
+    decode_r2o_quic_suspect, decode_r2o_route_generation, decode_r2o_tcp_clean_handshake,
+    decode_r2o_tcp_early_rst, decode_r2o_tcp_exchange, decode_r2o_tcp_fin_retry,
+    decode_r2o_tcp_repeat, decode_r2o_tcp_rst_after_app, decode_r2o_tcp_rst_cut_signal,
+    decode_r2o_tcp_silence, decode_r2o_tcp_stall, decode_r2o_tcp_syn, decode_r2o_voice_proof,
+    decode_r2o_voice_suspect, decode_refused, encode_arm_shape, encode_delete_addr,
+    encode_delete_addr_probe, encode_delete_name, encode_delete_name_bound,
+    encode_delete_name_probe, encode_delete_voice_addr_probe, encode_set_addr,
+    encode_set_addr_probe, encode_set_bypass, encode_set_https, encode_set_name,
+    encode_set_name_bound, encode_set_name_family, encode_set_name_probe, encode_set_suffix,
+    encode_set_tcp_stall_budgets, encode_set_voice_addr, encode_set_voice_addr_probe,
+    encode_set_volume_network_prefixes, read_frame,
 };
 #[cfg(unix)]
 use r2o_core::dns_config::PlainDnsEndpoint;
@@ -125,7 +126,7 @@ use r2o_controller::portable_atomic::R2oAtomicU64;
 #[cfg(unix)]
 use std::num::NonZeroUsize;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 static R2O_CONTROLLER_STOP: AtomicBool = AtomicBool::new(false);
@@ -6411,6 +6412,7 @@ fn r2o_discovery_volume_cut(
 fn r2o_discovery_cached_volume_cut(
     searches: &std::sync::Mutex<R2oDiscoveryVolumeSearchCache>,
     target: &r2o_controller::discovery::DiscoveryTarget,
+    mark: Option<u32>,
     client_hello: Option<&[u8]>,
     candidate_catalog: Option<&Catalog>,
     send_cap: &AtomicUsize,
@@ -6426,6 +6428,8 @@ fn r2o_discovery_cached_volume_cut(
         alternate_path,
         network_probe: r2o_discovery_network_whitelist_probe(candidate_catalog, false),
         white_name: white_name.to_owned(),
+        route: r2o_local_probe_scope(target, mark).map(|scope| scope.path),
+        network_generation: r2o_current_route_generation(),
     };
     searches
         .lock()
@@ -7758,6 +7762,7 @@ mod generic_recovery_tests {
         };
         let task = R2oFamilyRecoveryTask {
             route: None,
+            route_generation: None,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             target,
             candidates: vec![R2oFamilyRecoveryCandidate {
@@ -7996,6 +8001,7 @@ mod generic_recovery_tests {
         let now = std::time::Instant::now();
         let task = |host: &str, mode: R2oFamilyRecoveryMode, queued_at| R2oFamilyRecoveryTask {
             route: None,
+            route_generation: None,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             target: DiscoveryTarget {
                 host: host.into(),
@@ -11555,6 +11561,8 @@ struct R2oFamilyRecoveryTask {
     /// Отпечаток маршрута на момент постановки: устаревший результат
     /// отбрасывается, а фоновая задача отменяется при смене пути.
     route: Option<[u8; 16]>,
+    /// Поколение сети на момент постановки (None у старых/неизвестных).
+    route_generation: Option<u64>,
     /// Индивидуальный токен безопасной отмены задачи.
     cancel: Arc<AtomicBool>,
     queued_at: std::time::Instant,
@@ -11567,6 +11575,7 @@ struct R2oFamilyActiveCancel {
     cancel: Arc<AtomicBool>,
     priority: R2oFamilyRecoveryPriority,
     route: Option<[u8; 16]>,
+    route_generation: Option<u64>,
     mark: Option<u32>,
 }
 
@@ -11579,7 +11588,16 @@ fn r2o_family_recovery_route(
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
+fn r2o_route_generation_stale(saved: Option<u64>, current: u64) -> bool {
+    saved.is_some_and(|generation| generation != current)
+}
+
+#[cfg(unix)]
 fn r2o_family_recovery_route_stale(outcome: &R2oFamilyRecoveryOutcome) -> bool {
+    if r2o_route_generation_stale(outcome.route_generation, r2o_current_route_generation()) {
+        return true;
+    }
     outcome.route.is_some()
         && outcome.route != r2o_family_recovery_route(&outcome.target, outcome.route_mark)
 }
@@ -11674,6 +11692,23 @@ impl PreparedCandidate {
 }
 
 #[cfg(unix)]
+static R2O_CURRENT_ROUTE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn r2o_current_route_generation() -> u64 {
+    R2O_CURRENT_ROUTE_GENERATION.load(Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+fn r2o_note_route_generation(generation: u64) -> bool {
+    if generation == 0 {
+        return false;
+    }
+    let previous = R2O_CURRENT_ROUTE_GENERATION.swap(generation, Ordering::Relaxed);
+    previous != generation
+}
+
+#[cfg(unix)]
 const R2O_EARLY_TCP_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(unix)]
 const R2O_EARLY_TCP_FETCH_BUDGET: std::time::Duration = std::time::Duration::from_millis(900);
@@ -11706,6 +11741,8 @@ struct R2oEarlyTcpJob {
     probe_cache_key: R2oEarlyTcpProbeKey,
     probe_port: u16,
     trial_id: [u8; 16],
+    confirm_mark: Option<u32>,
+    request_encoding: r2o_controller::fetch::R2oFetchEncoding,
 }
 
 #[cfg(unix)]
@@ -11775,6 +11812,11 @@ struct R2oEarlyTcpProbeKey {
     plan_id: [u8; 16],
     route: [u8; 16],
     network_generation: u64,
+    probe_path: String,
+    volume_domain: u8,
+    cut_bytes: u64,
+    range_bytes: u64,
+    wire_len: Option<usize>,
 }
 
 #[cfg(unix)]
@@ -11787,6 +11829,22 @@ fn r2o_early_tcp_probe_key(
 ) -> R2oEarlyTcpProbeKey {
     let route =
         r2o_local_probe_scope(&candidate.target, confirm_mark).map_or([0; 16], |scope| scope.path);
+    let (volume_domain, cut_bytes, range_bytes) =
+        candidate
+            .volume_boundary
+            .as_ref()
+            .map_or((0, 0, 0), |boundary| {
+                (
+                    boundary.domain.code(),
+                    boundary.cut_bytes,
+                    boundary.range_bytes.unwrap_or(0),
+                )
+            });
+    let probe_path = if candidate.probe_path.is_empty() {
+        "/".to_owned()
+    } else {
+        candidate.probe_path.clone()
+    };
     R2oEarlyTcpProbeKey {
         host: host.to_ascii_lowercase(),
         endpoint,
@@ -11795,7 +11853,32 @@ fn r2o_early_tcp_probe_key(
         plan_id: candidate.prepared.plan_id,
         route,
         network_generation,
+        probe_path,
+        volume_domain,
+        cut_bytes,
+        range_bytes,
+        wire_len: r2o_discovery_volume_wire_len(&candidate.target, None),
     }
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_probe_context_matches(
+    key: &R2oEarlyTcpProbeKey,
+    current: Option<discovery_outcomes::ProbeScope>,
+    current_generation: u64,
+) -> bool {
+    if key.network_generation != current_generation {
+        return false;
+    }
+    let Some(current) = current else {
+        return false;
+    };
+    let family = if key.endpoint.is_ipv4() { 4 } else { 6 };
+    current.port == key.endpoint.port()
+        && current.family == family
+        && current.shape == key.shape
+        && current.profile == key.tcp_profile
+        && (key.route == [0; 16] || current.path == key.route)
 }
 
 #[cfg(unix)]
@@ -11888,6 +11971,7 @@ impl R2oEarlyTcpProbeWorker {
                 } else {
                     let remaining = request.deadline.saturating_duration_since(now);
                     let mut options = request.options;
+                    let request_encoding = request.job.request_encoding;
                     match request.probe.connect(request.server, remaining) {
                         Ok((stream, _local_ip, _local_port, _)) => {
                             options.deadline = request
@@ -11896,8 +11980,10 @@ impl R2oEarlyTcpProbeWorker {
                             if options.deadline.is_zero() {
                                 Err("истёк срок ранней HTTPS-проверки".into())
                             } else {
-                                r2o_controller::fetch::r2o_fetch_connected_stream_with_optional_lab_ca(
-                                    &options, stream,
+                                r2o_controller::fetch::r2o_fetch_connected_stream_with_optional_lab_ca_encoding(
+                                    &options,
+                                    stream,
+                                    request_encoding,
                                 )
                             }
                         }
@@ -12013,6 +12099,14 @@ impl R2oVolumeBoundaryDomain {
             _ => Self::Unknown,
         }
     }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::HttpBody => r2o_controller::volume_network::R2O_VOLUME_DOMAIN_HTTP_BODY,
+            Self::TlsWire => r2o_controller::volume_network::R2O_VOLUME_DOMAIN_TLS_WIRE,
+            Self::Unknown => r2o_controller::volume_network::R2O_VOLUME_DOMAIN_UNKNOWN,
+        }
+    }
 }
 
 /// Строгая граница подтверждённого объёмного обрыва. Проверка разделяет
@@ -12109,6 +12203,34 @@ impl R2oVolumeBoundary {
             range_bytes,
             &observation.probe_path,
         )
+    }
+
+    fn request_encoding(&self, path: &str) -> r2o_controller::fetch::R2oFetchEncoding {
+        use r2o_controller::fetch::R2oFetchEncoding;
+        match self.domain {
+            R2oVolumeBoundaryDomain::HttpBody | R2oVolumeBoundaryDomain::TlsWire => {
+                R2oFetchEncoding::Identity.with_range(self.range_bytes)
+            }
+            R2oVolumeBoundaryDomain::Unknown => {
+                if self.range_bytes.is_some() {
+                    R2oFetchEncoding::Identity.with_range(self.range_bytes)
+                } else {
+                    r2o_controller::fetch::r2o_verification_encoding(path)
+                }
+            }
+        }
+    }
+
+    fn passed_for_request(
+        &self,
+        fetch: &r2o_controller::fetch::FetchResult,
+        request_path: &str,
+        request_encoding: r2o_controller::fetch::R2oFetchEncoding,
+    ) -> bool {
+        if request_encoding.range_bytes() != self.range_bytes {
+            return false;
+        }
+        self.passed(fetch, request_path)
     }
 
     /// Строгая проверка результата HTTPS-пробы. Для TLS Wire используются
@@ -12574,6 +12696,7 @@ fn r2o_early_tcp_candidate_with_cache(
     let endpoint_text = endpoint.to_string();
     let host_lower = host.to_ascii_lowercase();
     let early = catalog_index.early_catalog();
+    let network_id = r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint_text);
     let mut best: Option<((u8, u8, u8, u8, u8, u8, u8, i32, i64), R2oEarlyTcpCandidate)> = None;
     for binding in early.siblings_for(host) {
         if binding.family != family
@@ -12582,9 +12705,20 @@ fn r2o_early_tcp_candidate_with_cache(
         {
             continue;
         }
-        let Some(target_observation) =
-            early.target_observation(&host_lower, &binding.plan_id, family)
-        else {
+        let binding_probe_path = if binding.probe_path.is_empty() {
+            "/"
+        } else {
+            binding.probe_path.as_str()
+        };
+        let client_profile = r2o_controller::network_scope::r2o_client_profile(binding.tcp_profile);
+        let Some(target_observation) = early.target_observation(
+            &host_lower,
+            &binding.plan_id,
+            family,
+            network_id,
+            client_profile,
+            binding_probe_path,
+        ) else {
             // Sibling без наблюдения именно на цели — это гадание, которое
             // тянет полноценную HTTPS-пробу на каждый новый CDN-узел.
             continue;
@@ -12626,7 +12760,7 @@ fn r2o_early_tcp_candidate_with_cache(
             endpoint_key: endpoint_text.clone(),
             trusted,
             volume_boundary: None,
-            probe_path: "/".into(),
+            probe_path: binding_probe_path.into(),
         };
         if best
             .as_ref()
@@ -12895,6 +13029,10 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
                 "ранний TCP-preflight {} {}: недавняя HTTPS-проверка этого адреса подтверждена, ставлю план без повторной пробы",
                 host, server
             );
+            let request_encoding = candidate.volume_boundary.as_ref().map_or(
+                r2o_controller::fetch::R2oFetchEncoding::Identity,
+                |boundary| boundary.request_encoding(&candidate.probe_path),
+            );
             let job = R2oEarlyTcpJob {
                 key: event.key,
                 client: origin,
@@ -12906,6 +13044,8 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
                 probe_cache_key,
                 probe_port: 0,
                 trial_id: [0; 16],
+                confirm_mark,
+                request_encoding,
             };
             r2o_early_tcp_install_client(client, catalog, catalog_path, persistence, state, &job);
         } else {
@@ -12922,6 +13062,10 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
             "ранний TCP-preflight {} {}: план подтверждён на этом имени, ставлю до ClientHello без HTTPS-пробы",
             host, server
         );
+        let request_encoding = candidate.volume_boundary.as_ref().map_or(
+            r2o_controller::fetch::R2oFetchEncoding::Identity,
+            |boundary| boundary.request_encoding(&candidate.probe_path),
+        );
         let job = R2oEarlyTcpJob {
             key: event.key,
             client: origin,
@@ -12933,6 +13077,8 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
             probe_cache_key,
             probe_port: 0,
             trial_id: [0; 16],
+            confirm_mark,
+            request_encoding,
         };
         r2o_early_tcp_install_client(client, catalog, catalog_path, persistence, state, &job);
         return;
@@ -12982,6 +13128,10 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         wire_len: None,
         mark: confirm_mark,
     };
+    let request_encoding = candidate.volume_boundary.as_ref().map_or(
+        r2o_controller::fetch::R2oFetchEncoding::Identity,
+        |boundary| boundary.request_encoding(&candidate.probe_path),
+    );
     let job = R2oEarlyTcpJob {
         key: event.key,
         client: origin,
@@ -12993,6 +13143,8 @@ fn r2o_early_tcp_start<C: R2oCatalogTarget + ?Sized>(
         probe_cache_key,
         probe_port: local_port,
         trial_id,
+        confirm_mark,
+        request_encoding,
     };
     if remaining.is_zero() {
         r2o_early_tcp_finish(
@@ -13094,21 +13246,54 @@ fn r2o_early_tcp_finish<C: R2oCatalogTarget + ?Sized>(
         job.probe_port,
         job.trial_id,
     );
+    let current_scope = r2o_local_probe_scope(&job.candidate.target, job.confirm_mark);
+    let current_generation = r2o_current_route_generation();
+    if !r2o_early_tcp_probe_context_matches(&job.probe_cache_key, current_scope, current_generation)
+    {
+        println!(
+            "ранний TCP-preflight {} {}: результат отброшен, контекст сети/маршрута/профиля изменился",
+            job.host, job.server
+        );
+        r2o_early_tcp_release(client, &job.key, false);
+        return;
+    }
     let accepted = result.as_ref().is_ok_and(|fetch| {
         // Проверка имени, полноты ответа и отсутствия блокировки остаётся в
         // r2o_named_https_verified; подтверждённая граница обрыва проверяется
-        // строго в своём домене (HTTP Body или TLS Wire).
+        // строго в своём домене (HTTP Body или TLS Wire), с тем же ресурсом и
+        // фактическим Range/encoding запроса.
         fetch.address == job.server
             && r2o_named_https_verified(fetch)
             && job
                 .candidate
                 .volume_boundary
                 .as_ref()
-                .is_none_or(|boundary| boundary.passed(fetch, &job.candidate.probe_path))
+                .is_none_or(|boundary| {
+                    boundary.passed_for_request(
+                        fetch,
+                        &job.candidate.probe_path,
+                        job.request_encoding,
+                    )
+                })
     });
-    let probe_cache_key = job.probe_cache_key.clone();
+    let mut probe_cache_key = job.probe_cache_key.clone();
+    if probe_cache_key.route == [0; 16]
+        && let Some(scope) = current_scope
+    {
+        probe_cache_key.route = scope.path;
+    }
     if !accepted {
-        state.note_probe(probe_cache_key, std::time::Instant::now(), false);
+        // Локальные ошибки, истечение бюджета, переполнение очереди и
+        // неопределённые исходы не должны становиться отрицательным вердиктом
+        // кеша. Отрицательным считается только подтверждённый ответ сервера,
+        // не прошедший проверку границы/протокола без локального ограничения.
+        let confirmed_rejection = result.as_ref().is_ok_and(|fetch| {
+            !fetch.r2o_volume_observation.local_limit
+                && !fetch.r2o_volume_observation.resource_mismatch
+        });
+        if confirmed_rejection {
+            state.note_probe(probe_cache_key, std::time::Instant::now(), false);
+        }
         if let Err(error) = result {
             println!(
                 "ранний TCP-preflight {} {}: отказ fail-open: {error}",
@@ -13470,6 +13655,11 @@ mod early_tcp_preflight_tests {
             plan_id: [0x11; 16],
             route: [0x22; 16],
             network_generation: 7,
+            probe_path: "/".into(),
+            volume_domain: 0,
+            cut_bytes: 0,
+            range_bytes: 0,
+            wire_len: None,
         };
         assert_eq!(state.probe_verdict(&key, now), None);
         state.note_probe(key.clone(), now, true);
@@ -13498,6 +13688,11 @@ mod early_tcp_preflight_tests {
                 plan_id: [0x11; 16],
                 route: [0x22; 16],
                 network_generation: 7,
+                probe_path: "/".into(),
+                volume_domain: 0,
+                cut_bytes: 0,
+                range_bytes: 0,
+                wire_len: None,
             };
             state.note_probe(key, now, false);
         }
@@ -13517,6 +13712,11 @@ mod early_tcp_preflight_tests {
             plan_id: [0x11; 16],
             route: [0x22; 16],
             network_generation: 7,
+            probe_path: "/".into(),
+            volume_domain: 0,
+            cut_bytes: 0,
+            range_bytes: 0,
+            wire_len: None,
         };
         state.note_probe(key.clone(), now, true);
         assert_eq!(state.probe_verdict(&key, now), Some(true));
@@ -13545,9 +13745,92 @@ mod early_tcp_preflight_tests {
                 endpoint: "198.51.100.11:443".parse().unwrap(),
                 ..key.clone()
             },
+            R2oEarlyTcpProbeKey {
+                probe_path: "/asset.css".into(),
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                volume_domain: 1,
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                cut_bytes: 16 * 1024,
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                range_bytes: 32 * 1024,
+                ..key.clone()
+            },
+            R2oEarlyTcpProbeKey {
+                wire_len: Some(517),
+                ..key.clone()
+            },
         ] {
             assert_eq!(state.probe_verdict(&isolated, now), None);
         }
+    }
+
+    #[test]
+    fn early_tcp_async_result_requires_same_network_route_and_profile() {
+        let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let key = R2oEarlyTcpProbeKey {
+            host: "example.test".into(),
+            endpoint,
+            shape: control::SHAPE_MODERN,
+            tcp_profile: 2,
+            plan_id: [0x11; 16],
+            route: [0x22; 16],
+            network_generation: 7,
+            probe_path: "/asset.css".into(),
+            volume_domain: 1,
+            cut_bytes: 16 * 1024,
+            range_bytes: 32 * 1024,
+            wire_len: None,
+        };
+        let scope = discovery_outcomes::ProbeScope {
+            path: [0x22; 16],
+            port: endpoint.port(),
+            family: 4,
+            shape: control::SHAPE_MODERN,
+            profile: 2,
+        };
+        assert!(r2o_early_tcp_probe_context_matches(&key, Some(scope), 7));
+        assert!(
+            !r2o_early_tcp_probe_context_matches(&key, Some(scope), 8),
+            "смена поколения сети отбрасывает асинхронный результат"
+        );
+        assert!(
+            !r2o_early_tcp_probe_context_matches(
+                &key,
+                Some(discovery_outcomes::ProbeScope {
+                    path: [0x44; 16],
+                    ..scope
+                }),
+                7
+            ),
+            "смена WAN/маршрута отбрасывает асинхронный результат"
+        );
+        assert!(
+            !r2o_early_tcp_probe_context_matches(
+                &key,
+                Some(discovery_outcomes::ProbeScope {
+                    profile: 1,
+                    ..scope
+                }),
+                7
+            ),
+            "несовместимый TCP-профиль отбрасывает асинхронный результат"
+        );
+        assert!(!r2o_early_tcp_probe_context_matches(&key, None, 7));
+        let unknown_route = R2oEarlyTcpProbeKey {
+            route: [0; 16],
+            ..key
+        };
+        assert!(r2o_early_tcp_probe_context_matches(
+            &unknown_route,
+            Some(scope),
+            7
+        ));
     }
 
     #[test]
@@ -13580,6 +13863,11 @@ mod early_tcp_preflight_tests {
             plan_id,
             route: [0; 16],
             network_generation: 0,
+            probe_path: "/".into(),
+            volume_domain: 0,
+            cut_bytes: 0,
+            range_bytes: 0,
+            wire_len: None,
         };
         let job = R2oEarlyTcpJob {
             key: [0; control::KEY_LEN],
@@ -13592,6 +13880,8 @@ mod early_tcp_preflight_tests {
             probe_cache_key,
             probe_port: 0,
             trial_id: [1; 16],
+            confirm_mark: None,
+            request_encoding: r2o_controller::fetch::R2oFetchEncoding::Identity,
         };
         let Ok(probe) = BoundTcpProbe::open_unmarked(4) else {
             return;
@@ -13925,6 +14215,7 @@ struct R2oFamilyRecoveryOutcome {
     queue_expired: bool,
     failure: Option<discovery_outcomes::ProbeFailureKind>,
     route: Option<[u8; 16]>,
+    route_generation: Option<u64>,
     route_mark: Option<u32>,
     /// Отменённая фоновая задача возвращается в очередь с оставшимися
     /// кандидатами и продолжает проверку позже.
@@ -14314,6 +14605,8 @@ impl R2oFamilyRecoveryWorker {
         let queued_at = std::time::Instant::now();
         let deadline = mode.deadline_from(queued_at);
         let route = r2o_family_recovery_route(&target, mark);
+        let generation = r2o_current_route_generation();
+        let route_generation = (generation != 0).then_some(generation);
         let jobs = Arc::clone(&self.jobs);
         let (pending, available) = &*jobs;
         let mut pending = pending
@@ -14421,6 +14714,7 @@ impl R2oFamilyRecoveryWorker {
                 cancel: Arc::clone(&cancel),
                 priority: mode.priority(),
                 route,
+                route_generation,
                 mark,
             },
         );
@@ -14434,6 +14728,7 @@ impl R2oFamilyRecoveryWorker {
             mode,
             volume_boundary,
             route,
+            route_generation,
             cancel,
             queued_at,
             deadline,
@@ -14485,6 +14780,7 @@ impl R2oFamilyRecoveryWorker {
         let now = std::time::Instant::now();
         if self.cancel.load(Ordering::Relaxed)
             || task.deadline <= now
+            || r2o_route_generation_stale(task.route_generation, r2o_current_route_generation())
             || (task.route.is_some()
                 && task.route != r2o_family_recovery_route(&task.target, task.measure_mark))
         {
@@ -14512,6 +14808,7 @@ impl R2oFamilyRecoveryWorker {
                     cancel: Arc::clone(&task.cancel),
                     priority: task.mode.priority(),
                     route: task.route,
+                    route_generation: task.route_generation,
                     mark: task.measure_mark,
                 },
             );
@@ -14529,12 +14826,14 @@ impl R2oFamilyRecoveryWorker {
             return 0;
         }
         self.next_route_check = now + std::time::Duration::from_secs(1);
+        let current_generation = r2o_current_route_generation();
         let stale: Vec<_> = self
             .cancels
             .iter()
             .filter(|(target, active)| {
-                active.route.is_some()
-                    && active.route != r2o_family_recovery_route(target, active.mark)
+                r2o_route_generation_stale(active.route_generation, current_generation)
+                    || active.route.is_some()
+                        && active.route != r2o_family_recovery_route(target, active.mark)
             })
             .map(|(target, active)| (target.clone(), Arc::clone(&active.cancel)))
             .collect();
@@ -15315,6 +15614,7 @@ fn r2o_family_recovery_run(
         queue_expired: false,
         failure: None,
         route: task.route,
+        route_generation: task.route_generation,
         route_mark: task.measure_mark,
         requeue: None,
     };
@@ -21015,6 +21315,8 @@ struct R2oDiscoveryVolumeSearchKey {
     alternate_path: Option<String>,
     network_probe: bool,
     white_name: String,
+    route: Option<[u8; 16]>,
+    network_generation: u64,
 }
 
 #[cfg(unix)]
@@ -21167,6 +21469,8 @@ impl R2oDiscoveryVolumeSearchCache {
                             alternate_path: input.alternate_path.clone(),
                             network_probe: false,
                             white_name: String::new(),
+                            route: key.route,
+                            network_generation: r2o_current_route_generation(),
                         },
                         tx: Err("исходящий объём не измерялся".into()),
                         rx,
@@ -28499,6 +28803,7 @@ impl DiscoveryWorker {
                     let own_cached_volume_cut = r2o_discovery_cached_volume_cut(
                         &runner_volume_searches,
                         &target,
+                        mark,
                         client_hello.as_deref(),
                         candidate_catalog.as_deref(),
                         &runner_send_cap,
@@ -29211,6 +29516,7 @@ group_block_proven: false,
             let cached_volume_cut = r2o_discovery_cached_volume_cut(
                 &runner_volume_searches,
                 &target,
+                mark,
                 client_hello.as_deref(),
                 candidate_catalog.as_deref(),
                 &runner_send_cap,
@@ -35425,6 +35731,8 @@ fn r2o_discovery_volume_recovery(
         alternate_path,
         network_probe: initial_network_probe,
         white_name: white_name.to_owned(),
+        route: r2o_local_probe_scope(target, mark).map(|scope| scope.path),
+        network_generation: r2o_current_route_generation(),
     };
     let task_key = r2o_discovery_task_key(target);
     let cached = searches
@@ -42081,6 +42389,11 @@ impl ControlClient {
                 if frame.kind == EVENT_PROTOCOL {
                     self.r2o_update_send_cap(&frame)?;
                     continue;
+                } else if frame.kind == EVENT_R2O_ROUTE_GENERATION {
+                    let generation = decode_r2o_route_generation(&frame)
+                        .map_err(|error| format!("событие поколения сети: {error}"))?;
+                    r2o_note_route_generation(generation);
+                    continue;
                 } else if frame.kind == control::EVENT_STATS {
                     self.r2o_update_dropped_events(&frame)?;
                     if let Some(stats) = control::NfqueueStats::decode(&frame) {
@@ -44445,6 +44758,7 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_EARLY {
                     let event = decode_r2o_early_tcp(&frame)
                         .map_err(|error| format!("событие раннего TCP-preflight: {error}"))?;
+                    r2o_note_route_generation(event.route_generation);
                     if r2o_early_tcp_enabled {
                         if let Some((_, catalog, path, _)) = &mut discovery {
                             r2o_early_tcp_start(
@@ -63173,6 +63487,7 @@ mod tests {
                 cancel: std::sync::Arc::clone(&cancel),
                 priority: super::R2oFamilyRecoveryPriority::Background,
                 route: Some([9; 16]),
+                route_generation: None,
                 mark: None,
             },
         );
@@ -63194,12 +63509,16 @@ mod tests {
             queue_expired: false,
             failure: None,
             route: Some([9; 16]),
+            route_generation: None,
             route_mark: None,
             requeue: None,
         };
         assert!(super::r2o_family_recovery_route_stale(&stale));
         stale.route = super::r2o_family_recovery_route(&target, None);
         assert!(!super::r2o_family_recovery_route_stale(&stale));
+        assert!(super::r2o_route_generation_stale(Some(7), 8));
+        assert!(!super::r2o_route_generation_stale(Some(8), 8));
+        assert!(!super::r2o_route_generation_stale(None, 8));
     }
 
     #[cfg(unix)]
@@ -63254,6 +63573,7 @@ mod tests {
                 .outcome_sender
                 .send(R2oFamilyRecoveryOutcome {
                     route: None,
+                    route_generation: None,
                     route_mark: None,
                     requeue: None,
                     target,
@@ -67949,6 +68269,8 @@ mod tests {
                     alternate_path: None,
                     network_probe: false,
                     white_name: String::new(),
+                    route: None,
+                    network_generation: 0,
                 },
                 measured_at: std::time::Instant::now(),
                 tx: Err("старый замер".into()),
@@ -71952,6 +72274,7 @@ mod tests {
         let outcome = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
                 route: None,
+                route_generation: None,
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target: r2o_controller::discovery::DiscoveryTarget {
                     host: "recent.example".into(),
@@ -71990,6 +72313,7 @@ mod tests {
         let result = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
                 route: None,
+                route_generation: None,
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target: r2o_controller::discovery::DiscoveryTarget {
                     host: "recent.example".into(),
@@ -72029,6 +72353,7 @@ mod tests {
         let result = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
                 route: None,
+                route_generation: None,
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target: r2o_controller::discovery::DiscoveryTarget {
                     host: "http-recheck.example".into(),
@@ -72826,6 +73151,7 @@ mod tests {
         let outcome = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
                 route: None,
+                route_generation: None,
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target: DiscoveryTarget {
                     host: "localhost".into(),
@@ -73622,6 +73948,7 @@ mod tests {
         };
         let mut outcome = super::R2oFamilyRecoveryOutcome {
             route: None,
+            route_generation: None,
             route_mark: None,
             requeue: None,
             target: target.clone(),
@@ -73996,6 +74323,7 @@ mod tests {
         let result = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
                 route: None,
+                route_generation: None,
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 target,
                 candidates: vec![candidate],
@@ -74541,6 +74869,8 @@ mod tests {
                         alternate_path: None,
                         network_probe: false,
                         white_name: "hcaptcha.com".into(),
+                        route: None,
+                        network_generation: 0,
                     },
                     measured_at: now,
                     tx: Ok(R2oFetchVolumeTxResult {
@@ -74649,6 +74979,8 @@ mod tests {
             alternate_path: Some("/image.webp".into()),
             network_probe: false,
             white_name: "hcaptcha.com".into(),
+            route: None,
+            network_generation: 0,
         };
         let search = super::R2oDiscoveryVolumeSearch {
             key: key.clone(),
@@ -74746,6 +75078,8 @@ mod tests {
                     alternate_path: None,
                     network_probe: false,
                     white_name: String::new(),
+                    route: None,
+                    network_generation: 0,
                 },
                 measured_at: now,
                 tx: Err("старый замер".into()),
@@ -74892,6 +75226,8 @@ mod tests {
             alternate_path: None,
             network_probe: false,
             white_name: "hcaptcha.com".into(),
+            route: None,
+            network_generation: 0,
         };
         let mut cache = super::R2oDiscoveryVolumeSearchCache::default();
         cache.insert(
@@ -74925,6 +75261,7 @@ mod tests {
         let cached_rx_cut = super::r2o_discovery_cached_volume_cut(
             &searches,
             &target,
+            None,
             None,
             None,
             &AtomicUsize::new(1492),
@@ -74963,6 +75300,8 @@ mod tests {
             alternate_path: None,
             network_probe: false,
             white_name: "hcaptcha.com".into(),
+            route: None,
+            network_generation: 0,
         };
         let mut cache = super::R2oDiscoveryVolumeSearchCache::default();
         cache.insert(
@@ -74985,6 +75324,7 @@ mod tests {
         let cached_volume_cut = super::r2o_discovery_cached_volume_cut(
             &Mutex::new(cache),
             &target,
+            None,
             None,
             None,
             &AtomicUsize::new(1492),
@@ -76305,6 +76645,7 @@ group_block_proven: false,
         };
         let mut outcome = super::R2oFamilyRecoveryOutcome {
             route: None,
+            route_generation: None,
             route_mark: None,
             requeue: None,
             target: target.clone(),
@@ -76701,6 +77042,8 @@ group_block_proven: false,
             alternate_path: None,
             network_probe: false,
             white_name: String::new(),
+            route: None,
+            network_generation: 0,
         };
         let mut cache = super::R2oDiscoveryVolumeSearchCache::default();
         for endpoint in ["192.0.2.32:443", "192.0.2.31:8443"] {
@@ -77098,6 +77441,8 @@ group_block_proven: false,
                     alternate_path: None,
                     network_probe: false,
                     white_name: "hcaptcha.com".into(),
+                    route: None,
+                    network_generation: 0,
                 },
                 measured_at: now,
                 tx: Err("fixture".into()),
@@ -83765,6 +84110,8 @@ group_block_proven: false,
                         alternate_path: None,
                         network_probe: false,
                         white_name: "example.com".into(),
+                        route: None,
+                        network_generation: 0,
                     },
                     measured_at: Instant::now(),
                     tx: Err("no TX cut".into()),
@@ -83840,6 +84187,8 @@ group_block_proven: false,
                     alternate_path: None,
                     network_probe: false,
                     white_name: "example.com".into(),
+                    route: None,
+                    network_generation: 0,
                 },
                 Instant::now(),
             );

@@ -10,12 +10,12 @@ mod app {
     use r2o_core::control::{
         ACK_BAD_ARGS, ACK_OK, Ack, AppliedEvent, COMMAND_SET_TCP_STALL_BUDGETS, EVENT_APPLIED,
         EVENT_HELLO, EVENT_HTTP_PORTAL, EVENT_HTTP_RESPONSE, EVENT_R2O_QUIC_STALL,
-        EVENT_R2O_QUIC_SUSPECT, EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY,
-        EVENT_R2O_TCP_EARLY_RST, EVENT_R2O_TCP_EXCHANGE, EVENT_R2O_TCP_FIN_RETRY,
-        EVENT_R2O_TCP_REPEAT, EVENT_R2O_TCP_RST_AFTER_APP, EVENT_R2O_TCP_RST_CUT,
-        EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_TCP_SYN, EVENT_R2O_VOICE_SUSPECT,
-        EVENT_REFUSED, EVENT_STATS, Frame, HttpPortalEvent, HttpResponseEvent, PROTOCOL_VERSION,
-        R2oTcpCleanHandshakeEvent, R2oTcpEarlyRstEvent,
+        EVENT_R2O_QUIC_SUSPECT, EVENT_R2O_ROUTE_GENERATION, EVENT_R2O_TCP_CLEAN_HANDSHAKE,
+        EVENT_R2O_TCP_EARLY, EVENT_R2O_TCP_EARLY_RST, EVENT_R2O_TCP_EXCHANGE,
+        EVENT_R2O_TCP_FIN_RETRY, EVENT_R2O_TCP_REPEAT, EVENT_R2O_TCP_RST_AFTER_APP,
+        EVENT_R2O_TCP_RST_CUT, EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_TCP_SYN,
+        EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED, EVENT_STATS, Frame, HttpPortalEvent,
+        HttpResponseEvent, PROTOCOL_VERSION, R2oTcpCleanHandshakeEvent, R2oTcpEarlyRstEvent,
         R2oTcpExchangeEvent as R2oTcpExchangeControlEvent, R2oTcpFinRetryEvent, R2oTcpRepeatEvent,
         R2oTcpRstCutSignalEvent, R2oTcpSynEvent, RELEASE_ID, RefusedEvent, decode_early_tcp_drop,
         decode_early_tcp_release, decode_set_tcp_stall_budgets,
@@ -2082,6 +2082,7 @@ mod app {
         let mut next_route_refresh = last_route_refresh + R2O_ROUTE_REFRESH_INTERVAL;
         let mut route_refresh_pending = false;
         let mut route_generation = 0u64;
+        let mut reported_route_generation = None;
         install_signal_handlers()?;
         loop {
             if let Some(path) = options.health_path.as_deref() {
@@ -2396,6 +2397,20 @@ mod app {
                 nfq_health_age = NfqLatency::new();
                 let _ = control.send_event(EVENT_STATS, &body);
                 next_ctl_stats = now + Duration::from_secs(1);
+            }
+            // Поколение сети отправляется сразу при изменении и после
+            // подключения контроллера: по нему он отбрасывает устаревшие
+            // асинхронные результаты Discovery и сбрасывает кеш маршрутов.
+            if let Some(control) = control.as_mut().filter(|control| control.is_connected()) {
+                if reported_route_generation != Some(route_generation)
+                    && control
+                        .try_send_event(EVENT_R2O_ROUTE_GENERATION, &route_generation.to_be_bytes())
+                        .unwrap_or(false)
+                {
+                    reported_route_generation = Some(route_generation);
+                }
+            } else {
+                reported_route_generation = None;
             }
             if next_stats.is_some_and(|deadline| now >= deadline) {
                 r2o_log_process_stats(&journal_origin, Instant::now());

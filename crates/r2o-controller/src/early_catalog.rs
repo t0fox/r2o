@@ -7,6 +7,7 @@
 use crate::catalog::Catalog;
 use crate::domain::registrable_domain;
 use arcstr::ArcStr;
+use compact_str::CompactString;
 use r2o_core::control::{SHAPE_ECH_TCP, SHAPE_LEGACY, SHAPE_MODERN, r2o_link_shape_tcp_base};
 use std::collections::HashMap;
 
@@ -25,6 +26,7 @@ pub struct R2oEarlyTcpSiblingBinding {
     pub verified_by: u8,
     pub successes: i32,
     pub confirmed: i64,
+    pub probe_path: CompactString,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,9 @@ pub struct R2oEarlyTcpObservation {
     pub source: u8,
     pub verified_by: u8,
     pub last_success: i64,
+    pub network_id: u64,
+    pub client_profile: u16,
+    pub probe_path: CompactString,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -108,6 +113,7 @@ impl R2oEarlyTcpCatalogIndex {
                         verified_by: binding.verified_by,
                         successes: binding.successes,
                         confirmed: binding.confirmed,
+                        probe_path: binding.probe_path.clone(),
                     },
                 ));
                 sequence += 1;
@@ -140,6 +146,9 @@ impl R2oEarlyTcpCatalogIndex {
                     source: observation.source,
                     verified_by: observation.verified_by,
                     last_success: observation.last_success,
+                    network_id: observation.key.network_id,
+                    client_profile: observation.key.client_profile,
+                    probe_path: observation.key.probe_path.clone(),
                 });
                 observations_by_name
                     .entry(name_lower)
@@ -180,14 +189,22 @@ impl R2oEarlyTcpCatalogIndex {
         host_lower: &str,
         plan_id: &str,
         family: u8,
+        network_id: u64,
+        client_profile: u16,
+        probe_path: &str,
     ) -> Option<&R2oEarlyTcpObservation> {
+        let probe_path = normalized_probe_path(probe_path);
         self.observations_for_name(host_lower)
             .filter(|observation| {
-                observation.plan_id.as_str() == plan_id
+                early_observation_scope_matches(
+                    observation,
+                    family,
+                    network_id,
+                    client_profile,
+                    probe_path,
+                ) && observation.plan_id.as_str() == plan_id
                     && observation.evidence & 1 != 0
                     && observation.evidence & (2 | 4) == 0
-                    && (observation.transport == 6 || observation.transport == 0)
-                    && (observation.family == family || observation.family == 0)
             })
             .max_by_key(|observation| {
                 (
@@ -228,6 +245,7 @@ impl R2oEarlyTcpCatalogIndex {
                                 + binding.target_lower.len()
                                 + binding.plan_id.len()
                                 + binding.plan_text.len()
+                                + binding.probe_path.len()
                         })
                         .sum::<usize>()
             })
@@ -236,7 +254,11 @@ impl R2oEarlyTcpCatalogIndex {
             + self
                 .observations
                 .iter()
-                .map(|observation| observation.name.len() + observation.plan_id.len())
+                .map(|observation| {
+                    observation.name.len()
+                        + observation.plan_id.len()
+                        + observation.probe_path.len()
+                })
                 .sum::<usize>()
             + self
                 .observations_by_name
@@ -246,6 +268,29 @@ impl R2oEarlyTcpCatalogIndex {
                 })
                 .sum::<usize>()
     }
+}
+
+fn normalized_probe_path(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
+}
+
+/// Наблюдение каталога подтверждает доверие только в совместимой области:
+/// известная сеть и профиль клиента должны совпадать (нулевые значения —
+/// совместимость старых записей), ресурс проверки — тот же.
+fn early_observation_scope_matches(
+    observation: &R2oEarlyTcpObservation,
+    family: u8,
+    network_id: u64,
+    client_profile: u16,
+    probe_path: &str,
+) -> bool {
+    (observation.transport == 6 || observation.transport == 0)
+        && (observation.family == family || observation.family == 0)
+        && (observation.network_id == 0
+            || (network_id != 0 && observation.network_id == network_id))
+        && (observation.client_profile == 0
+            || (client_profile != 0 && observation.client_profile == client_profile))
+        && normalized_probe_path(&observation.probe_path) == probe_path
 }
 
 fn early_group_shape_fits(saved: u8, observed: u8) -> bool {
@@ -361,6 +406,9 @@ mod tests {
                 "rr3---sn-test.googlevideo.com",
                 "11111111111111111111111111111111",
                 4,
+                0,
+                0,
+                "/",
             )
             .expect("наблюдение цели");
         assert_eq!(target.source, 3);
@@ -368,6 +416,65 @@ mod tests {
             index
                 .binding_observation("other.example.com", "11111111111111111111111111111111")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn target_observation_does_not_transfer_trust_between_networks_profiles_or_paths() {
+        let mut catalog = catalog();
+        {
+            let state = catalog.domain_state.as_mut().unwrap();
+            state.observations[0].key.network_id = 42;
+            state.observations[0].key.client_profile = 2;
+            state.observations[0].key.probe_path = "/asset.css".into();
+        }
+        let index = R2oEarlyTcpCatalogIndex::from_catalog(&catalog);
+        let lookup = |network, profile, path| {
+            index
+                .target_observation(
+                    "rr3---sn-test.googlevideo.com",
+                    "11111111111111111111111111111111",
+                    4,
+                    network,
+                    profile,
+                    path,
+                )
+                .is_some()
+        };
+        assert!(lookup(42, 2, "/asset.css"));
+        assert!(
+            !lookup(43, 2, "/asset.css"),
+            "другая сеть не наследует доверие"
+        );
+        assert!(
+            !lookup(0, 2, "/asset.css"),
+            "неизвестная сеть не подтверждает чужую"
+        );
+        assert!(
+            !lookup(42, 1, "/asset.css"),
+            "другой профиль не наследует доверие"
+        );
+        assert!(!lookup(42, 0, "/asset.css"));
+        assert!(!lookup(42, 2, "/"), "другой ресурс требует своей проверки");
+        {
+            let state = catalog.domain_state.as_mut().unwrap();
+            state.observations[0].key.network_id = 0;
+            state.observations[0].key.client_profile = 0;
+            state.observations[0].key.probe_path = "".into();
+        }
+        let legacy = R2oEarlyTcpCatalogIndex::from_catalog(&catalog);
+        assert!(
+            legacy
+                .target_observation(
+                    "rr3---sn-test.googlevideo.com",
+                    "11111111111111111111111111111111",
+                    4,
+                    42,
+                    2,
+                    "/",
+                )
+                .is_some(),
+            "старые наблюдения с нулевыми сетью/профилем остаются совместимыми"
         );
     }
 

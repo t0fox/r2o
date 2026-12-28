@@ -4027,6 +4027,10 @@ pub const EVENT_R2O_CLIENT_TLS: u16 = 0x0026;
 pub const EVENT_R2O_TCP_SYN: u16 = 0x0027;
 /// Экспериментальный ранний TCP-preflight: SYN удержан, имя получено из DNS.
 pub const EVENT_R2O_TCP_EARLY: u16 = 0x0029;
+/// Текущее поколение таблицы маршрутов датапата. Отправляется при смене
+/// поколения и после подключения контроллера, чтобы асинхронные результаты
+/// Discovery не применялись после смены WAN/маршрута.
+pub const EVENT_R2O_ROUTE_GENERATION: u16 = 0x002a;
 /// Освобождение удержанного ранним preflight первого SYN.
 pub const COMMAND_EARLY_TCP_RELEASE: u16 = 0x00a4;
 /// Отбросить удержанный IPv6 SYN, чтобы клиент перешёл на IPv4.
@@ -4035,6 +4039,18 @@ pub const COMMAND_EARLY_TCP_DROP: u16 = 0x00a5;
 /// Глобального разрешения для произвольных адресов нет.
 pub const COMMAND_SET_VOLUME_NETWORK: u16 = 0x00a6;
 pub const MAX_VOLUME_NETWORK_PREFIXES: usize = 64;
+
+/// Поколение таблицы маршрутов датапата: восемь байт big-endian.
+pub fn decode_r2o_route_generation(frame: &Frame) -> Result<u64, &'static str> {
+    if frame.kind != EVENT_R2O_ROUTE_GENERATION || frame.body.len() != 8 {
+        return Err("неверное событие поколения сети");
+    }
+    Ok(u64::from_be_bytes(
+        frame.body[..]
+            .try_into()
+            .map_err(|_| "неверное событие поколения сети")?,
+    ))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oEarlyTcpEvent {
@@ -4905,10 +4921,10 @@ mod tcp_syn_event_tests {
 mod early_tcp_event_tests {
     use super::{
         COMMAND_EARLY_TCP_DROP, COMMAND_EARLY_TCP_RELEASE, COMMAND_SET_VOLUME_NETWORK,
-        EVENT_R2O_TCP_EARLY, Frame, KEY_LEN, R2oEarlyTcpEvent, decode_early_tcp_drop,
-        decode_early_tcp_release, decode_r2o_early_tcp, decode_set_volume_network_prefixes,
-        encode_early_tcp_drop, encode_early_tcp_release, encode_set_volume_network_prefixes,
-        prefix_matches_address,
+        EVENT_R2O_ROUTE_GENERATION, EVENT_R2O_TCP_EARLY, EVENT_STATS, Frame, KEY_LEN,
+        R2oEarlyTcpEvent, decode_early_tcp_drop, decode_early_tcp_release, decode_r2o_early_tcp,
+        decode_r2o_route_generation, decode_set_volume_network_prefixes, encode_early_tcp_drop,
+        encode_early_tcp_release, encode_set_volume_network_prefixes, prefix_matches_address,
     };
 
     fn key() -> [u8; KEY_LEN] {
@@ -4920,6 +4936,29 @@ mod early_tcp_event_tests {
         key[35..37].copy_from_slice(&443_u16.to_be_bytes());
         key[37] = 6;
         key
+    }
+
+    #[test]
+    fn route_generation_event_is_fixed_width_and_rejects_bad_lengths() {
+        let frame = Frame {
+            kind: EVENT_R2O_ROUTE_GENERATION,
+            body: 42_u64.to_be_bytes().to_vec().into(),
+        };
+        assert_eq!(decode_r2o_route_generation(&frame), Ok(42));
+        assert!(
+            decode_r2o_route_generation(&Frame {
+                kind: EVENT_R2O_ROUTE_GENERATION,
+                body: vec![0; 7].into(),
+            })
+            .is_err()
+        );
+        assert!(
+            decode_r2o_route_generation(&Frame {
+                kind: EVENT_STATS,
+                body: vec![0; 8].into(),
+            })
+            .is_err()
+        );
     }
 
     #[test]

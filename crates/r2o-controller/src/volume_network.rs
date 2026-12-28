@@ -43,6 +43,9 @@ fn is_zero_u8(value: &u8) -> bool {
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
 pub const R2O_VOLUME_DOMAIN_UNKNOWN: u8 = 0;
 pub const R2O_VOLUME_DOMAIN_HTTP_BODY: u8 = 1;
 pub const R2O_VOLUME_DOMAIN_TLS_WIRE: u8 = 2;
@@ -95,6 +98,9 @@ pub struct R2oVolumeNetworkRecord {
     pub cut_bytes: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub range_bytes: u32,
+    /// Сеть, в которой подтверждён план; 0 — wildcard для старых состояний.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub network_id: u64,
     pub confirmed: i64,
     pub checked: i64,
     pub failures: u8,
@@ -121,6 +127,9 @@ pub struct R2oVolumeNetworkObservation {
     pub cut_bytes: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub range_bytes: u32,
+    /// Сеть, в которой наблюдался обрыв; 0 — wildcard для старых состояний.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub network_id: u64,
     pub seen: i64,
     /// Время подтверждения обрыва объёмным измерением; 0 — только оценка события.
     pub evidence: i64,
@@ -332,6 +341,12 @@ impl R2oVolumeNetworkCatalogIndex {
             + self.exact_addrs.capacity() * std::mem::size_of::<R2oVolumeNetworkExactAddr>()
             + self.early.memory_bytes()
     }
+}
+
+/// Запись/наблюдение, относящееся к другой известной сети, не переносит
+/// доверие на текущий WAN; нулевой network_id — совместимость старых state.
+fn volume_network_scope_fits(saved: u64, current: u64) -> bool {
+    saved == 0 || (current != 0 && saved == current)
 }
 
 fn volume_scope_key(endpoint_text: &str, shape: u8, tcp_profile: u8, family: u8) -> GroupKey {
@@ -613,6 +628,7 @@ fn select_plan_indexed(
             if record.failures >= 3
                 || record.confirmed <= 0
                 || now_secs.saturating_sub(record.confirmed) > R2O_VOLUME_NETWORK_TTL_SECS
+                || !volume_network_scope_fits(record.network_id, destination.network_id)
             {
                 continue;
             }
@@ -1053,6 +1069,7 @@ impl R2oVolumeNetworkHistory {
         let family = if endpoint.is_ipv4() { 4 } else { 6 };
         let endpoint_text = endpoint.to_string();
         let volume_kb = volume_kb.clamp(1, R2O_VOLUME_NETWORK_MAX_KB);
+        let network_id = r2o_network_id_for_ip(endpoint.ip());
         if self.records.iter().any(|record| {
             record.host.eq_ignore_ascii_case(&host)
                 && record.endpoint == endpoint_text
@@ -1077,6 +1094,21 @@ impl R2oVolumeNetworkHistory {
             }
             if observation.family != family {
                 observation.family = family;
+                changed = true;
+            }
+            let previous_network = observation.network_id;
+            if network_id != 0 && previous_network != network_id {
+                observation.network_id = network_id;
+                observation.checked = 0;
+                observation.failures = 0;
+                observation.searches = 0;
+                observation.cursor = 0;
+                if previous_network != 0 {
+                    observation.evidence = 0;
+                    observation.cut_bytes = 0;
+                    observation.range_bytes = 0;
+                    observation.volume_domain = R2O_VOLUME_DOMAIN_UNKNOWN;
+                }
                 changed = true;
             }
             if tcp_profile != 0 && observation.tcp_profile != tcp_profile {
@@ -1152,6 +1184,7 @@ impl R2oVolumeNetworkHistory {
             volume_domain: if proven { volume_domain } else { 0 },
             cut_bytes: if proven { cut_bytes } else { 0 },
             range_bytes: if proven { range_bytes } else { 0 },
+            network_id,
             seen: now_secs,
             evidence: if proven { now_secs } else { 0 },
             checked: 0,
@@ -1224,6 +1257,17 @@ impl R2oVolumeNetworkHistory {
             || now_secs.saturating_sub(observation.evidence) > R2O_VOLUME_NETWORK_TTL_SECS
         {
             return false;
+        }
+        if observation.network_id != 0 {
+            let Ok(endpoint) = observation.endpoint.parse::<SocketAddr>() else {
+                return false;
+            };
+            if !volume_network_scope_fits(
+                observation.network_id,
+                r2o_network_id_for_ip(endpoint.ip()),
+            ) {
+                return false;
+            }
         }
         if observation.checked <= 0 {
             return true;
@@ -1345,6 +1389,9 @@ impl R2oVolumeNetworkHistory {
             record.volume_domain = observation.volume_domain;
             record.cut_bytes = observation.cut_bytes;
             record.range_bytes = observation.range_bytes;
+            if observation.network_id != 0 {
+                record.network_id = observation.network_id;
+            }
             record.confirmed = now_secs;
             record.checked = now_secs;
             record.failures = 0;
@@ -1365,6 +1412,7 @@ impl R2oVolumeNetworkHistory {
                 volume_domain: observation.volume_domain,
                 cut_bytes: observation.cut_bytes,
                 range_bytes: observation.range_bytes,
+                network_id: observation.network_id,
                 confirmed: now_secs,
                 checked: now_secs,
                 failures: 0,
@@ -1460,6 +1508,7 @@ impl R2oVolumeNetworkHistory {
                 volume_domain: source.volume_domain,
                 cut_bytes: 0,
                 range_bytes: 0,
+                network_id: source.key.network_id,
                 confirmed: source.confirmed,
                 checked: 0,
                 failures: 0,
@@ -1518,6 +1567,14 @@ impl R2oVolumeNetworkHistory {
             || record.failures >= 3
         {
             return false;
+        }
+        if record.network_id != 0 {
+            let Ok(endpoint) = record.endpoint.parse::<SocketAddr>() else {
+                return false;
+            };
+            if !volume_network_scope_fits(record.network_id, r2o_network_id_for_ip(endpoint.ip())) {
+                return false;
+            }
         }
         if record.checked <= 0 {
             return true;
@@ -2240,6 +2297,70 @@ mod tests {
     }
 
     #[test]
+    fn volume_history_scope_does_not_transfer_between_networks() {
+        assert!(volume_network_scope_fits(0, 42));
+        assert!(volume_network_scope_fits(42, 42));
+        assert!(!volume_network_scope_fits(41, 42));
+        assert!(!volume_network_scope_fits(42, 0));
+        let now = 1_000_000;
+        let endpoint: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            "scope.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now,
+        ));
+        let plans = r2o_volume_network_plan_candidates(4, control::SHAPE_MODERN, 2, 0);
+        assert!(history.complete_observation_search(
+            "scope.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            &plans[0].0,
+            &plans[0].1,
+            now + 1,
+        ));
+        let current = r2o_network_id_for_ip(endpoint.ip());
+        if current != 0 {
+            history.records[0].network_id = current;
+            assert!(
+                select_plan_indexed(
+                    &R2oVolumeNetworkCatalogIndex::default(),
+                    Some(&history),
+                    "scope.example",
+                    endpoint,
+                    None,
+                    None,
+                    now + 10,
+                    false,
+                    None,
+                )
+                .is_some()
+            );
+            history.records[0].network_id = current.wrapping_add(1);
+            assert!(
+                select_plan_indexed(
+                    &R2oVolumeNetworkCatalogIndex::default(),
+                    Some(&history),
+                    "scope.example",
+                    endpoint,
+                    None,
+                    None,
+                    now + 10,
+                    false,
+                    None,
+                )
+                .is_none(),
+                "подтверждение из другой сети не выбирается"
+            );
+        }
+    }
+
+    #[test]
     fn legacy_zero_boundary_fields_stay_compact_in_state() {
         let record: R2oVolumeNetworkRecord = serde_json::from_str(
             r#"{"host":"old.example","endpoint":"198.51.100.1:443","volume_kb":16}"#,
@@ -2249,10 +2370,12 @@ mod tests {
             (record.volume_domain, record.cut_bytes, record.range_bytes),
             (0, 0, 0)
         );
+        assert_eq!(record.network_id, 0);
         let encoded = serde_json::to_string(&record).unwrap();
         assert!(!encoded.contains("volume_domain"));
         assert!(!encoded.contains("cut_bytes"));
         assert!(!encoded.contains("range_bytes"));
+        assert!(!encoded.contains("network_id"));
         let known = R2oVolumeNetworkRecord {
             volume_domain: 2,
             cut_bytes: 17_000,

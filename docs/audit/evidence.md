@@ -6609,6 +6609,14 @@ portid netlink, а не признак отказа.
 
 **Что не измерялось.** В этом окружении нет роутера, полевой сети и QEMU-гостей, поэтому CPU/RSS/PSS на реальном трафике, число фактических проб, ложные подтверждения, p50/p95 до первого успешного клиентского обмена, холодная матрица и приёмка Keenetic/OpenWrt не выполнялись; выводы об ускорении не заявляются. Замеры ограничены размерами бинарников, раскладкой структур, тестами границ/памяти и успешным CI.
 
+<a id="ev-disc-cache-isolation-1229"></a>
+
+### DISC-CACHE-ISOLATION · Повторная сверка контекста и изоляция доверия, 29 декабря 2026 года
+
+**Что исправлено.** `R2oEarlyTcpProbeKey` дополнен ресурсом, доменом/границей/диапазоном обрыва и длиной приветствия; ключ ранней пробы теперь различает `/` и `/asset.css`, HTTP Body и TLS Wire, разные пороги и Range. Перед применением асинхронного результата `r2o_early_tcp_finish` сверяет текущий `ProbeScope` (порт, семейство, форма, TCP-профиль, путь маршрута) и поколение сети; при несовпадении SYN освобождается fail-open, а вердикт не кешируется. Семейные задачи и результаты дополнительно хранят поколение сети, а проверка устаревания учитывает и путь, и поколение. Датапат отправляет `EVENT_R2O_ROUTE_GENERATION` при смене поколения и после подключения контроллера (8 байт big-endian), старый формат раннего события без поколения сохранён. Индекс раннего каталога фильтрует наблюдения по `network_id`, `client_profile` и ресурсу; сетевая история хранит `network_id` с `serde(default, skip_serializing_if = "is_zero_u64")` и не выбирает/не перепроверяет записи другой известной сети; старые записи с нулевыми полями совместимы. Ключ кеша объёмного поиска также включает маршрут и поколение сети.
+
+**Проверки (локально).** `cargo fmt --all -- --check`; `cargo check --offline --locked --target aarch64-unknown-linux-musl -p r2o-controller -p r2o-core -p r2o-datapath --tests` с `RUSTFLAGS=-D warnings` — успешно. Добавлены тесты `early_tcp_async_result_requires_same_network_route_and_profile`, расширен `early_tcp_probe_cache_separates_plan_route_generation_and_profile`, `target_observation_does_not_transfer_trust_between_networks_profiles_or_paths`, `volume_history_scope_does_not_transfer_between_networks`, `legacy_zero_boundary_fields_stay_compact_in_state`, `route_generation_event_is_fixed_width_and_rejects_bad_lengths`. Linux-исполнение — в CI; полевые замеры не выполнялись, выводы об ускорении не заявляются.
+
 <a id="ev-disc-cache-isolation-1228"></a>
 
 ### DISC-CACHE-ISOLATION · Изоляция кеша ранних проверок, 28 декабря 2026 года
