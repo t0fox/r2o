@@ -21806,23 +21806,31 @@ impl R2oDiscoverySearches {
         }
         // Резолв unspecified endpoint уточняет адрес той же задачи: переносим
         // запись под новый ключ, чтобы отчёты и обновления не терялись.
-        let previous = self
-            .entries
-            .iter()
-            .find(|(candidate, search)| {
-                candidate.0 == key.0
-                    && candidate.2 == key.2
-                    && candidate.3 == key.3
-                    && candidate.4 == key.4
-                    && candidate.5 == key.5
-                    && candidate.1 != key.1
-                    && search
-                        .target
-                        .endpoint
-                        .parse::<std::net::SocketAddr>()
-                        .is_ok_and(|address| address.ip().is_unspecified())
-            })
-            .map(|(candidate, _)| candidate.clone())?;
+        let mut matching = 0_usize;
+        let mut chosen = None;
+        for (candidate, search) in self.entries.iter() {
+            if candidate.0 != key.0
+                || candidate.2 != key.2
+                || candidate.3 != key.3
+                || candidate.4 != key.4
+                || candidate.5 != key.5
+                || candidate.1 == key.1
+            {
+                continue;
+            }
+            matching += 1;
+            chosen = Some(candidate.clone());
+            if search
+                .target
+                .endpoint
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|address| address.ip().is_unspecified())
+            {
+                matching = 1;
+                break;
+            }
+        }
+        let previous = if matching == 1 { chosen? } else { return None };
         let mut search = self.entries.remove(&previous)?;
         search.set_target(target);
         let report_id = search.report_id;
