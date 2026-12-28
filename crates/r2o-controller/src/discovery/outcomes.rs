@@ -427,6 +427,8 @@ struct Entry {
     failure_at: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     average_failure_ms: u16,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rejected_streak: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_strike: Option<client::Strike>,
     #[serde(
@@ -442,13 +444,33 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
+const REJECTION_PAUSE_BASE: u64 = 10 * 60;
+const REJECTION_PAUSE_MAX: u64 = MAX_AGE;
+
 impl Entry {
     fn fresh_success(&self, now: u64) -> bool {
         self.successes != 0 && fresh(self.success_at, now)
     }
 
+    /// Пауза после подтверждённого отказа растёт с числом последовательных
+    /// отказов той же цели в пределах её области применимости и ограничена
+    /// общим TTL истории.
+    fn rejection_pause(streak: u16) -> u64 {
+        let exponent = u32::from(streak.saturating_sub(1).min(16));
+        REJECTION_PAUSE_BASE
+            .saturating_mul(1_u64 << exponent)
+            .min(REJECTION_PAUSE_MAX)
+    }
+
+    fn rejection_fresh(&self, now: u64) -> bool {
+        if self.rejected_at == 0 || self.rejected_at > now {
+            return false;
+        }
+        now - self.rejected_at <= Self::rejection_pause(self.rejected_streak.max(1))
+    }
+
     fn rejected_here(&self, target: u64, now: u64) -> bool {
-        self.rejected_target == target && fresh(self.rejected_at, now)
+        self.rejected_target == target && self.rejection_fresh(now)
             || self
                 .client_strike
                 .is_some_and(|strike| strike.affects(target, now))
@@ -973,6 +995,7 @@ impl Outcomes {
                 failures: 0,
                 failure_at: 0,
                 average_failure_ms: 0,
+                rejected_streak: 0,
                 client_strike: None,
                 recipe: Slot::EMPTY,
             });
@@ -1008,7 +1031,7 @@ impl Outcomes {
                 // Успех без дескриптора сохраняет свежий рецепт. Просроченный
                 // рецепт нельзя подтвердить заново без его собственных данных.
                 entry.recipe = if (entry.rejected_target != observation.target
-                    && fresh(entry.rejected_at, now))
+                    && entry.rejection_fresh(now))
                     || entry.client_strike.is_some_and(|strike| strike.fresh(now))
                 {
                     Slot::veto(previous)
@@ -1020,7 +1043,7 @@ impl Outcomes {
                 stored_multicut = r.with_veto(false);
             } else if !previous_multicut.is_empty() && !fresh(entry.success_at, now) {
                 stored_multicut = if (entry.rejected_target != observation.target
-                    && fresh(entry.rejected_at, now))
+                    && entry.rejection_fresh(now))
                     || entry.client_strike.is_some_and(|strike| strike.fresh(now))
                 {
                     previous_multicut.with_veto(true)
@@ -1055,9 +1078,17 @@ impl Outcomes {
                 entry.success_at = now;
                 if entry.rejected_target == observation.target {
                     entry.rejected_at = 0;
+                    entry.rejected_streak = 0;
                 }
             }
             Rejected => {
+                let continuing =
+                    entry.rejected_target == observation.target && entry.rejection_fresh(now);
+                entry.rejected_streak = if continuing {
+                    entry.rejected_streak.max(1).saturating_add(1)
+                } else {
+                    1
+                };
                 entry.rejected_at = now;
                 entry.rejected_target = observation.target;
                 let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
@@ -1180,7 +1211,7 @@ impl Outcomes {
                 success_at: entry.success_at,
                 rejected_at: entry.rejected_at,
                 fresh: fresh(entry.success_at, now),
-                rejection_fresh: fresh(entry.rejected_at, now),
+                rejection_fresh: entry.rejection_fresh(now),
                 average_ms: entry.average_ms,
                 average_probes: entry.average_probes,
                 failures: entry.failures,
@@ -2356,6 +2387,7 @@ mod tests {
             failures: 1,
             failure_at: 1_000_000 - 4 * DAY,
             average_failure_ms: 1_000,
+            rejected_streak: 0,
             client_strike: None,
             recipe: Slot::EMPTY,
         };
@@ -2459,6 +2491,114 @@ mod tests {
         assert_eq!(outcomes.entries[0].failures, 0);
         assert_eq!(outcomes.entries[0].average_failure_ms, 0);
         assert_eq!(ready_rank(&outcomes, 3, 103), ready_rank(&clear, 3, 103));
+        assert_eq!(outcomes.entries[0].rejected_streak, 0);
+
+        let mut with_reject = Outcomes::default();
+        for now in 100..102 {
+            commit_ready(&mut with_reject, ResultKind::Application, 1, 1, 20, now);
+        }
+        commit_ready(&mut with_reject, ResultKind::Rejected, 2, 1, 300, 102);
+        for kind in [
+            ResultKind::Unknown,
+            ResultKind::LocalError,
+            ResultKind::Cancelled,
+            ResultKind::Handshake,
+            ResultKind::TransportAck,
+            ResultKind::ProtocolResponse,
+            ResultKind::TransportRejected,
+        ] {
+            commit_ready(&mut with_reject, kind, 2, 255, 65_000, 103);
+        }
+        let row = with_reject.entries[0];
+        assert_eq!(
+            (row.rejected_at, row.rejected_streak, row.failures),
+            (102, 1, 1),
+            "неопределённые и локальные исходы не продлевают паузу"
+        );
+    }
+
+    #[test]
+    fn repeated_rejections_extend_pause_and_success_reassesses_target() {
+        let mut outcomes = Outcomes::default();
+        for now in 100..102 {
+            commit_ready(&mut outcomes, ResultKind::Application, 1, 1, 20, now);
+        }
+        commit_ready(&mut outcomes, ResultKind::Rejected, 2, 1, 300, 102);
+        assert_eq!(outcomes.entries[0].rejected_streak, 1);
+        assert_eq!(ready_rank(&outcomes, 2, 102 + REJECTION_PAUSE_BASE), 0);
+        assert!(ready_rank(&outcomes, 2, 102 + REJECTION_PAUSE_BASE + 1) > 0);
+
+        let second = 102 + 60;
+        commit_ready(&mut outcomes, ResultKind::Rejected, 2, 1, 300, second);
+        assert_eq!(outcomes.entries[0].rejected_streak, 2);
+        let extended = second + REJECTION_PAUSE_BASE * 2;
+        assert_eq!(ready_rank(&outcomes, 2, extended), 0);
+        assert!(ready_rank(&outcomes, 2, extended + 1) > 0);
+
+        // После истечения паузы новый подтверждённый отказ начинает лестницу
+        // заново, а не наследует прежнюю длительность.
+        commit_ready(&mut outcomes, ResultKind::Rejected, 2, 1, 300, extended + 1);
+        assert_eq!(outcomes.entries[0].rejected_streak, 1);
+        assert!(outcomes.history_snapshots(extended + 2)[0].rejection_fresh);
+        assert!(
+            !outcomes.history_snapshots(extended + 1 + REJECTION_PAUSE_BASE + 1)[0].rejection_fresh
+        );
+
+        // Свежий успех именно этой цели снимает отказ и возвращает
+        // повторное предпочтение после накопленной статистики.
+        let mut recovered = Outcomes::default();
+        for now in 100..102 {
+            commit_ready(&mut recovered, ResultKind::Application, 1, 1, 20, now);
+        }
+        commit_ready(&mut recovered, ResultKind::Rejected, 2, 1, 300, 102);
+        assert_eq!(ready_rank(&recovered, 2, 103), 0);
+        commit_ready(&mut recovered, ResultKind::Application, 2, 1, 20, 104);
+        let row = recovered.entries[0];
+        assert_eq!((row.rejected_at, row.rejected_streak), (0, 0));
+        assert!(ready_rank(&recovered, 2, 104) >= REPEATED_EVIDENCE_RANK);
+        assert!(
+            ready_rank(&recovered, 2, 104 + REJECTION_PAUSE_BASE + 1) >= REPEATED_EVIDENCE_RANK
+        );
+    }
+
+    #[test]
+    fn rejection_streak_survives_snapshot_and_other_scope_is_independent() {
+        let mut outcomes = Outcomes::default();
+        for now in 100..102 {
+            commit_ready(&mut outcomes, ResultKind::Application, 1, 1, 20, now);
+        }
+        commit_ready(&mut outcomes, ResultKind::Rejected, 2, 1, 300, 102);
+        commit_ready(&mut outcomes, ResultKind::Rejected, 2, 1, 300, 103);
+        assert_eq!(outcomes.entries[0].rejected_streak, 2);
+        let bytes = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
+        let (reloaded, _) = decode_snapshot(&bytes).unwrap();
+        assert_eq!(reloaded[0].rejected_streak, 2);
+        assert_eq!(Entry::rejection_pause(2), REJECTION_PAUSE_BASE * 2);
+
+        let other_scope = ProbeScope {
+            profile: 2,
+            ..SCOPE
+        };
+        Completion::new(Observation {
+            scope: Some(other_scope),
+            target: 2,
+            evidence: Evidence::new(ResultKind::Rejected, true, true),
+            probes: 1,
+            elapsed: Duration::from_millis(300),
+            ..observation(ResultKind::Rejected)
+        })
+        .commit(&mut outcomes, 104);
+        let foreign = outcomes
+            .entries
+            .iter()
+            .find(|entry| entry.scope == other_scope)
+            .expect("отказ другого профиля хранится отдельно");
+        assert_eq!((foreign.failures, foreign.rejected_streak), (1, 1));
+        assert_eq!(ready_rank(&outcomes, 2, 104), 0);
+        assert!(
+            outcomes.ranking(other_scope, 2, 104).is_empty(),
+            "отказ без успеха в другом профиле не создаёт опыт"
+        );
     }
 
     #[test]
