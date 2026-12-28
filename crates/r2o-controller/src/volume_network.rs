@@ -37,6 +37,12 @@ pub const R2O_VOLUME_NETWORK_OBSERVATION_MAX_FAILURES: u8 = 5;
 const R2O_VOLUME_NETWORK_OBSERVATION_TOMBSTONE_SECS: i64 = 3600;
 
 const VOLUME_SIGNAL_KINDS: [&str; 3] = ["volume", "rx-volume", "rx-volume-wire"];
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 pub const R2O_VOLUME_DOMAIN_UNKNOWN: u8 = 0;
 pub const R2O_VOLUME_DOMAIN_HTTP_BODY: u8 = 1;
 pub const R2O_VOLUME_DOMAIN_TLS_WIRE: u8 = 2;
@@ -83,8 +89,11 @@ pub struct R2oVolumeNetworkRecord {
     pub plan_text: String,
     pub volume_kb: i32,
     /// 0 — неизвестно, 1 — HTTP Body, 2 — TLS Wire.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub volume_domain: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub cut_bytes: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub range_bytes: u32,
     pub confirmed: i64,
     pub checked: i64,
@@ -106,8 +115,11 @@ pub struct R2oVolumeNetworkObservation {
     pub probe_path: String,
     pub volume_kb: i32,
     /// 0 — неизвестно, 1 — HTTP Body, 2 — TLS Wire.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub volume_domain: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub cut_bytes: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub range_bytes: u32,
     pub seen: i64,
     /// Время подтверждения обрыва объёмным измерением; 0 — только оценка события.
@@ -2225,5 +2237,35 @@ mod tests {
         assert!(legacy.records.is_empty());
         assert!(legacy.observations.is_empty());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_zero_boundary_fields_stay_compact_in_state() {
+        let record: R2oVolumeNetworkRecord = serde_json::from_str(
+            r#"{"host":"old.example","endpoint":"198.51.100.1:443","volume_kb":16}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (record.volume_domain, record.cut_bytes, record.range_bytes),
+            (0, 0, 0)
+        );
+        let encoded = serde_json::to_string(&record).unwrap();
+        assert!(!encoded.contains("volume_domain"));
+        assert!(!encoded.contains("cut_bytes"));
+        assert!(!encoded.contains("range_bytes"));
+        let known = R2oVolumeNetworkRecord {
+            volume_domain: 2,
+            cut_bytes: 17_000,
+            range_bytes: 24_576,
+            ..record
+        };
+        let encoded = serde_json::to_string(&known).unwrap();
+        assert!(encoded.contains("\"volume_domain\":2"));
+        assert!(encoded.contains("\"cut_bytes\":17000"));
+        let back: R2oVolumeNetworkRecord = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            (back.volume_domain, back.cut_bytes, back.range_bytes),
+            (2, 17_000, 24_576)
+        );
     }
 }

@@ -1681,16 +1681,11 @@ fn apply_comparisons(entries: &[Entry], comparisons: &mut [PeerComparison], enco
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
         return false;
     };
-    if bytes.len() % COMPARISON_RECORD != 0
-        || bytes.len() / COMPARISON_RECORD > entries.len()
-        || bytes.len() / COMPARISON_RECORD > CAPACITY
-    {
+    let (chunks, remainder) = bytes.as_chunks::<COMPARISON_RECORD>();
+    if !remainder.is_empty() || chunks.len() > entries.len() || chunks.len() > CAPACITY {
         return false;
     }
-    for (slot, chunk) in comparisons
-        .iter_mut()
-        .zip(bytes.chunks_exact(COMPARISON_RECORD))
-    {
+    for (slot, chunk) in comparisons.iter_mut().zip(chunks) {
         *slot = PeerComparison {
             wins: chunk[0],
             losses: chunk[1],
@@ -2027,15 +2022,15 @@ fn decode_snapshot_with_multicuts(
     })
 }
 
-fn decode_snapshot_full(
-    bytes: &[u8],
-) -> serde_json::Result<(
+type DecodedSnapshot = (
     Vec<Entry>,
     Vec<MultiCutOrder>,
     Vec<PeerComparison>,
     bool,
     bool,
-)> {
+);
+
+fn decode_snapshot_full(bytes: &[u8]) -> serde_json::Result<DecodedSnapshot> {
     use serde::Deserializer;
     use serde::de::{Error, SeqAccess, Visitor};
 
@@ -2048,13 +2043,7 @@ fn decode_snapshot_full(
     struct Entries;
 
     impl<'de> Visitor<'de> for Entries {
-        type Value = (
-            Vec<Entry>,
-            Vec<MultiCutOrder>,
-            Vec<PeerComparison>,
-            bool,
-            bool,
-        );
+        type Value = DecodedSnapshot;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(formatter, "at most {CAPACITY} Discovery outcomes")
@@ -2987,19 +2976,23 @@ mod tests {
             client_strike: None,
             recipe: Slot::EMPTY,
         };
-        let mut outcomes = Outcomes::default();
-        outcomes.entries = vec![entry("plan-a", "program-a"), entry("plan-b", "program-b")];
-        outcomes.comparisons[0] = PeerComparison {
+        let mut comparisons = [PeerComparison::default(); CAPACITY];
+        comparisons[0] = PeerComparison {
             wins: 3,
             losses: 1,
             target: 7,
             compared_at: 100,
         };
-        outcomes.comparisons[1] = PeerComparison {
+        comparisons[1] = PeerComparison {
             wins: 1,
             losses: 3,
             target: 7,
             compared_at: 100,
+        };
+        let outcomes = Outcomes {
+            entries: vec![entry("plan-a", "program-a"), entry("plan-b", "program-b")],
+            comparisons,
+            ..Default::default()
         };
         let ranking = outcomes.ranking(SCOPE, 7, 100);
         let rank_a = ranking.for_plan("plan-a", "program-a");
