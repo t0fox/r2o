@@ -584,7 +584,7 @@ impl GroupKey {
     /// Форма сравнивается по базовой TCP-форме: контексты 8–13 отличаются
     /// только TCP timestamp, который уже учтён в client_profile, а ECH-
     /// контекст совместим с базовой modern-формой того же плана.
-    fn shape_fits(&self, observed: &Self) -> bool {
+    pub fn shape_fits(&self, observed: &Self) -> bool {
         use r2o_core::control::{SHAPE_ECH_TCP, SHAPE_MODERN, r2o_link_shape_tcp_base};
         let left = r2o_link_shape_tcp_base(self.shape);
         let right = r2o_link_shape_tcp_base(observed.shape);
@@ -609,7 +609,24 @@ impl GroupKey {
             || legacy_matches(observed.cluster_id_legacy, self)
     }
 
-    pub fn fits(&self, observed: &Self) -> bool {
+    /// Совместимость транспорта, семейства, формы, ECH-происхождения,
+    /// TCP-профиля клиента и сети без привязки к пути и CDN-кластеру.
+    pub fn base_scope_fits(&self, observed: &Self) -> bool {
+        self.transport == observed.transport
+            && self.family == observed.family
+            && self.shape_fits(observed)
+            && self.ech_origin == observed.ech_origin
+            && (self.network_id == 0
+                || observed.network_id == 0
+                || self.network_id == observed.network_id)
+            && (self.client_profile == 0
+                || observed.client_profile == 0
+                || self.client_profile == observed.client_profile)
+    }
+
+    /// Совместимость транспорта, семейства, формы, ECH-происхождения,
+    /// TCP-профиля клиента, пути и сети без привязки к CDN-кластеру.
+    pub fn same_local_scope(&self, observed: &Self) -> bool {
         let path_matches = if self.transport == 17 {
             true
         } else {
@@ -625,18 +642,15 @@ impl GroupKey {
             };
             left == right
         };
-        self.transport == observed.transport
-            && self.family == observed.family
-            && self.shape_fits(observed)
-            && path_matches
-            && self.ech_origin == observed.ech_origin
-            && (self.network_id == 0
-                || observed.network_id == 0
-                || self.network_id == observed.network_id)
-            && (self.client_profile == 0
-                || observed.client_profile == 0
-                || self.client_profile == observed.client_profile)
-            && self.cluster_fits(observed)
+        self.base_scope_fits(observed) && path_matches
+    }
+
+    pub fn fits(&self, observed: &Self) -> bool {
+        self.same_local_scope(observed) && self.cluster_fits(observed)
+    }
+
+    pub fn same_cluster(&self, observed: &Self) -> bool {
+        self.cluster_id != 0 && observed.cluster_id != 0 && self.cluster_fits(observed)
     }
 }
 

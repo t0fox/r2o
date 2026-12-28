@@ -488,13 +488,49 @@ impl PlanDefs {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VolumeNetworkPrefix {
+    address: IpAddr,
+    bits: u8,
+}
+
+impl VolumeNetworkPrefix {
+    fn matches(&self, address: IpAddr) -> bool {
+        match (self.address, address) {
+            (IpAddr::V4(left), IpAddr::V4(right)) => {
+                if self.bits > 32 {
+                    return false;
+                }
+                let mask = if self.bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(self.bits))
+                };
+                u32::from(left) == u32::from(right) & mask
+            }
+            (IpAddr::V6(left), IpAddr::V6(right)) => {
+                if self.bits > 128 {
+                    return false;
+                }
+                let mask = if self.bits == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(self.bits))
+                };
+                u128::from(left) == u128::from(right) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
 pub struct NamePlans {
     plans: R2oMap<NamePlanKey, InstalledPlan>,
     /// Общие неизменяемые разобранные планы по id и точным wire-байтам.
     plan_defs: PlanDefs,
     has_tcp_order: bool,
     tls_record_available: bool,
-    volume_network_preflight: bool,
+    volume_network_prefixes: Vec<VolumeNetworkPrefix>,
     dns_plans: R2oMap<NamePlanKey, DnsBoundPlan>,
     addr_plans: R2oMap<AddrPlanKey, InstalledPlan>,
     suffix_plans: R2oMap<SuffixPlanKey, InstalledPlan>,
@@ -811,7 +847,7 @@ impl NamePlans {
             plan_defs: PlanDefs::default(),
             has_tcp_order: false,
             tls_record_available: false,
-            volume_network_preflight: false,
+            volume_network_prefixes: Vec::new(),
             dns_plans: r2o_map(),
             addr_plans: r2o_map(),
             suffix_plans: r2o_map(),
@@ -1528,22 +1564,23 @@ impl NamePlans {
                 COMMAND_DEL_ADDR => self.delete_addr(body),
                 COMMAND_DEL_NAME_PROBE => self.delete_name_probe(body, trial_id),
                 COMMAND_SET_HTTPS => self.set_https(body),
-                COMMAND_SET_VOLUME_NETWORK => match body {
-                    [0] => {
-                        self.volume_network_preflight = false;
-                        (true, control::ACK_OK)
+                COMMAND_SET_VOLUME_NETWORK => {
+                    match control::decode_set_volume_network_prefixes_body(body) {
+                        Ok(prefixes) => {
+                            self.volume_network_prefixes = prefixes
+                                .into_iter()
+                                .map(|(address, bits)| VolumeNetworkPrefix { address, bits })
+                                .collect();
+                            (true, control::ACK_OK)
+                        }
+                        Err(_) => (false, control::ACK_BAD_ARGS),
                     }
-                    [1] => {
-                        self.volume_network_preflight = true;
-                        (true, control::ACK_OK)
-                    }
-                    _ => (false, control::ACK_BAD_ARGS),
-                },
+                }
                 COMMAND_CLEAR if frame.body.is_empty() => {
                     self.plans.clear();
                     self.plan_defs.clear();
                     self.has_tcp_order = false;
-                    self.volume_network_preflight = false;
+                    self.volume_network_prefixes.clear();
                     self.dns_plans.clear();
                     self.addr_plans.clear();
                     self.suffix_plans.clear();
@@ -2407,10 +2444,14 @@ impl NamePlans {
         {
             return false;
         }
-        // Контроллер включает этот режим только при наличии проверенной
-        // сетевой памяти. SYN без точной привязки удерживается ограниченно,
-        // а план для конкретного адреса назначает контроллер.
-        if self.volume_network_preflight && destination_port == 443 {
+        // Раннее удержание по сетевой памяти ограничено только известными
+        // сетями /24 и /48; произвольные адреса не удерживаются.
+        if destination_port == 443
+            && self
+                .volume_network_prefixes
+                .iter()
+                .any(|prefix| prefix.matches(address.as_ip_addr()))
+        {
             return true;
         }
         match name.filter(|name| !name.is_empty()) {
@@ -10146,19 +10187,25 @@ mod tests {
     }
 
     #[test]
-    fn volume_network_switch_enables_only_https_early_syn_and_resets() {
+    fn volume_network_switch_enables_only_listed_https_prefixes_and_resets() {
         use std::net::{IpAddr, Ipv4Addr};
 
         let address = r2o_core::addr::Address::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        let other = r2o_core::addr::Address::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
         let mut plans = NamePlans::default();
         assert!(!plans.has_early_tcp_candidate(None, address, 4, 50_000, 443));
         let enable = r2o_core::control::read_frame(&mut std::io::Cursor::new(
-            r2o_core::control::encode_set_volume_network(true).unwrap(),
+            r2o_core::control::encode_set_volume_network_prefixes(&[(
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)),
+                24,
+            )])
+            .unwrap(),
         ))
         .unwrap();
         assert!(plans.handle(&enable).ok);
         assert!(plans.has_early_tcp_candidate(None, address, 4, 50_000, 443));
         assert!(plans.has_early_tcp_candidate(Some(b"unknown.example"), address, 4, 50_000, 443));
+        assert!(!plans.has_early_tcp_candidate(None, other, 4, 50_000, 443));
         assert!(!plans.has_early_tcp_candidate(None, address, 4, 50_000, 80));
         assert!(!plans.has_early_tcp_candidate(None, address, 6, 50_000, 443));
         assert!(!plans.has_early_tcp_candidate(
@@ -10169,7 +10216,7 @@ mod tests {
             443,
         ));
         let disable = r2o_core::control::read_frame(&mut std::io::Cursor::new(
-            r2o_core::control::encode_set_volume_network(false).unwrap(),
+            r2o_core::control::encode_set_volume_network_prefixes(&[]).unwrap(),
         ))
         .unwrap();
         assert!(plans.handle(&disable).ok);

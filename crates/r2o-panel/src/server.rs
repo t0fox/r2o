@@ -3099,6 +3099,9 @@ fn snapshot(config: &Config, linked: bool, have_catalog: bool, monitor: bool) ->
     snapshot["telegram_stats"] = read_telegram_stats(&config.telegram_stats_path).into();
     snapshot["telegram_diagnostics"] = telegram_diagnostics_snapshot(config);
     snapshot["telegram_cf_proxy"] = proxy_settings.into();
+    if let Some(asn) = read_json_object(&config.state_dir.join("asn-status.json"), 4096) {
+        snapshot["asn"] = asn;
+    }
     snapshot
 }
 
@@ -7231,12 +7234,14 @@ pub fn parse_config(
         "TG_DEFAULT_DOMAINS",
         "R2O_PPE_DEOFFLOAD",
         "R2O_EARLY_TCP_PREFLIGHT",
+        "R2O_ASN_DB",
         "R2O_EXCLUDE_RU",
         "R2O_IPV4_PREFERENCE",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
         "R2O_PPE_DEOFFLOAD",
     ];
     let ignored = [
+        "R2O_ASN_DB",
         "R2O_RCI_TOKEN_FILE",
         "KEENETIC_POLICY_MODE",
         "KEENETIC_POLICY",

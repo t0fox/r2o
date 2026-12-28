@@ -111,6 +111,7 @@ export R2O_RAW_DISCOVERY
 # DNS-prewarm: первый SYN удерживается до HTTPS-проверки exact/sibling-плана.
 R2O_EARLY_TCP_PREFLIGHT=${R2O_EARLY_TCP_PREFLIGHT:-1}
 export R2O_EARLY_TCP_PREFLIGHT
+export R2O_ASN_DB
 R2O_IPV4_PREFERENCE=${R2O_IPV4_PREFERENCE:-0}
 case "$R2O_IPV4_PREFERENCE" in
     0|1) ;;

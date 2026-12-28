@@ -3,34 +3,37 @@
 //! Каталог R2O хранит планы и границу обрыва для уже измеренных целей. Если
 //! новая цель ещё не имеет своей привязки, но её адрес относится к той же
 //! сети (`/24` для IPv4, `/48` для IPv6) или к той же автономной системе из
-//! необязательной базы `ip2asn-combined.tsv`, ранняя подготовка TCP может
-//! проверить знакомый план на этом SYN до ClientHello. Подтверждённые записи
+//! необязательного локального индекса `ip2asn.bin`, ранняя подготовка TCP
+//! может предложить знакомый план на этом SYN до ClientHello. Каждый новый
+//! адрес подтверждается собственной HTTPS-пробой; подтверждённые записи
 //! хранятся в ограниченной истории и периодически перепроверяются фоном.
 
-use crate::catalog::{Binding, BoxRecord, Catalog, Plan, Signal};
-use flate2::read::GzDecoder;
+pub use crate::asn_db::r2o_volume_network_asn_refresh;
+use crate::asn_db::{R2oAsnDatabase, asn_database_snapshot};
+use crate::catalog::{
+    Binding, BoxRecord, Catalog, GroupKey, Plan, Signal, cluster_id_for_endpoint,
+    legacy_cluster_id_for_endpoint,
+};
+use crate::network_scope::{
+    r2o_client_profile, r2o_network_id_for_endpoint, r2o_network_id_for_ip,
+};
 use r2o_core::control;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
 
 pub const R2O_VOLUME_NETWORK_MAX_KB: i32 = 64;
 pub const R2O_VOLUME_NETWORK_TARGET_KB: i32 = 16;
 pub const R2O_VOLUME_NETWORK_TTL_SECS: i64 = 6 * 3600;
 pub const R2O_VOLUME_NETWORK_HISTORY_CAP: usize = 64;
 pub const R2O_VOLUME_NETWORK_OBSERVATION_CAP: usize = 64;
+pub const R2O_VOLUME_NETWORK_CATALOG_INDEX_CAP: usize = 256;
 pub const R2O_VOLUME_NETWORK_RETRY_BASE_SECS: i64 = 10 * 60;
 pub const R2O_VOLUME_NETWORK_OBSERVATION_RETRY_SECS: i64 = 30;
 pub const R2O_VOLUME_NETWORK_OBSERVATION_MAX_FAILURES: u8 = 5;
-pub const R2O_VOLUME_NETWORK_ASN_URL: &str = "https://iptoasn.com/data/ip2asn-combined.tsv.gz";
-const R2O_VOLUME_NETWORK_ASN_MAX_AGE_SECS: u64 = 7 * 86400;
-const R2O_VOLUME_NETWORK_ASN_ARCHIVE_LIMIT: u64 = 32 * 1024 * 1024;
-const R2O_VOLUME_NETWORK_ASN_TSV_LIMIT: u64 = 64 * 1024 * 1024;
 const R2O_VOLUME_NETWORK_OBSERVATION_TOMBSTONE_SECS: i64 = 3600;
 
 const VOLUME_SIGNAL_KINDS: [&str; 3] = ["volume", "rx-volume", "rx-volume-wire"];
@@ -43,9 +46,11 @@ pub struct R2oVolumeNetworkPlan {
     pub tcp_profile: u8,
     pub volume_kb: i32,
     pub matched_asn: bool,
-    /// План уже хранится в сетевой истории и проверен HTTPS-пробой,
-    /// поэтому его можно назначить новому адресу без отдельной пробы.
+    /// План уже проверен HTTPS-пробой на исходном адресе.
     pub verified: bool,
+    /// План подтверждён именно для запрошенных имени, адреса и формы.
+    /// Для нового адреса всегда false: он требует собственной проверки.
+    pub same_target: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
@@ -63,6 +68,10 @@ pub struct R2oVolumeNetworkRecord {
     pub confirmed: i64,
     pub checked: i64,
     pub failures: u8,
+    pub successes: u32,
+    pub last_success: i64,
+    /// 1 — TCP stall, 2 — RST после приложения, 3 — RX-доказательство, 4 — каталог.
+    pub kind: u8,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
@@ -82,6 +91,7 @@ pub struct R2oVolumeNetworkObservation {
     pub failures: u8,
     pub searches: u8,
     pub cursor: u16,
+    pub kind: u8,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
@@ -91,376 +101,203 @@ pub struct R2oVolumeNetworkHistory {
     pub observations: Vec<R2oVolumeNetworkObservation>,
 }
 
-struct VolumeSource {
-    host: String,
+#[derive(Clone, Debug)]
+struct R2oVolumeNetworkCatalogSource {
+    host: Arc<str>,
     endpoint: SocketAddr,
-    family: u8,
-    shape: u8,
-    tcp_profile: u8,
-    probe_path: String,
-    plan_id: String,
-    plan_text: String,
     volume_kb: i32,
     confirmed: i64,
-    failures: u8,
-    verified: bool,
+    successes: u32,
+    plan_id: Arc<str>,
+    plan_text: Arc<str>,
+    probe_path: Arc<str>,
+    key: GroupKey,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct R2oVolumeNetworkExactName {
+    name: Arc<str>,
+    family: u8,
+    port: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct R2oAsnRange4 {
-    start: u32,
-    end: u32,
-    asn: u32,
+struct R2oVolumeNetworkExactAddr {
+    address: IpAddr,
+    family: u8,
+    port: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct R2oAsnRange6 {
-    start: u128,
-    end: u128,
-    asn: u32,
+#[derive(Clone, Debug, Default)]
+pub struct R2oVolumeNetworkCatalogIndex {
+    sources: Vec<R2oVolumeNetworkCatalogSource>,
+    /// Точные именные и адресные привязки: их ранний preflight не трогает.
+    exact_names: Vec<R2oVolumeNetworkExactName>,
+    exact_addrs: Vec<R2oVolumeNetworkExactAddr>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct R2oAsnDatabase {
-    v4: Vec<R2oAsnRange4>,
-    v6: Vec<R2oAsnRange6>,
-}
-
-impl R2oAsnDatabase {
-    fn from_reader(reader: impl Read) -> Result<Self, String> {
-        let mut csv = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .delimiter(b'\t')
-            .quoting(false)
-            .from_reader(reader);
-        let mut database = Self::default();
-        for (row, record) in csv.byte_records().enumerate() {
-            let record = record.map_err(|error| format!("строка {} базы ASN: {error}", row + 1))?;
-            if record.len() < 5 || record.get(4) == Some(b"Not routed".as_slice()) {
-                continue;
-            }
-            let asn = std::str::from_utf8(record.get(2).unwrap_or_default())
-                .ok()
-                .and_then(|value| value.parse::<u32>().ok())
-                .unwrap_or(0);
-            if asn == 0 {
-                continue;
-            }
-            let start = std::str::from_utf8(record.get(0).unwrap_or_default())
-                .ok()
-                .and_then(|value| value.parse::<IpAddr>().ok());
-            let end = std::str::from_utf8(record.get(1).unwrap_or_default())
-                .ok()
-                .and_then(|value| value.parse::<IpAddr>().ok());
-            match (start, end) {
-                (Some(IpAddr::V4(start)), Some(IpAddr::V4(end))) => {
-                    let (start, end) = (u32::from(start), u32::from(end));
-                    if start <= end {
-                        database.v4.push(R2oAsnRange4 { start, end, asn });
+impl R2oVolumeNetworkCatalogIndex {
+    /// Индекс строится только при изменении каталога. Строки планов и имена
+    /// разделяются через `Arc`, поэтому поиск не копирует их на каждый SYN.
+    pub fn from_catalog(catalog: &Catalog) -> Self {
+        let mut sources = Vec::new();
+        let mut exact_names = Vec::new();
+        let mut exact_addrs = Vec::new();
+        for record in &catalog.boxes {
+            let volume_kb = volume_cut_kb(&record.fingerprint.signals);
+            for binding in &record.bindings {
+                if binding.enabled
+                    && binding.level >= 3
+                    && !binding.plan_id.is_empty()
+                    && binding_transport(binding) == 6
+                {
+                    let family = binding_family(binding);
+                    if binding.kind == "name" {
+                        exact_names.push(R2oVolumeNetworkExactName {
+                            name: Arc::from(binding.target.to_ascii_lowercase()),
+                            family,
+                            port: binding.port,
+                        });
+                    } else if binding.kind == "addr" {
+                        if let Ok(address) = binding.target.parse::<IpAddr>() {
+                            exact_addrs.push(R2oVolumeNetworkExactAddr {
+                                address,
+                                family,
+                                port: binding.port,
+                            });
+                        }
                     }
                 }
-                (Some(IpAddr::V6(start)), Some(IpAddr::V6(end))) => {
-                    let (start, end) = (u128::from(start), u128::from(end));
-                    if start <= end {
-                        database.v6.push(R2oAsnRange6 { start, end, asn });
-                    }
+                let Some(volume_kb) = volume_kb else {
+                    continue;
+                };
+                if !binding.enabled
+                    || binding.level < 3
+                    || binding_transport(binding) != 6
+                    || binding.port > 0 && binding.port != 443
+                    || binding.confirmed <= 0
+                {
+                    continue;
                 }
-                _ => {}
+                let Some(endpoint) = binding_endpoint(binding) else {
+                    continue;
+                };
+                let Some(shape) = tcp_shape(binding.shape) else {
+                    continue;
+                };
+                let Some(plan) = matching_plan(record, binding) else {
+                    continue;
+                };
+                let host: Arc<str> = if binding.kind == "name" {
+                    Arc::from(binding.target.as_str())
+                } else {
+                    Arc::from("")
+                };
+                let endpoint_text = endpoint.to_string();
+                let key = volume_scope_key(
+                    &endpoint_text,
+                    shape,
+                    binding.tcp_profile,
+                    binding_family(binding),
+                );
+                sources.push(R2oVolumeNetworkCatalogSource {
+                    host,
+                    endpoint,
+                    volume_kb,
+                    confirmed: binding.confirmed,
+                    successes: binding.successes.max(0) as u32,
+                    plan_id: Arc::from(plan.id.as_str()),
+                    plan_text: Arc::from(plan.text.as_str()),
+                    probe_path: Arc::from(binding.probe_path.as_str()),
+                    key,
+                });
             }
         }
-        database.v4.sort_unstable_by_key(|range| range.start);
-        database.v6.sort_unstable_by_key(|range| range.start);
-        if database.v4.is_empty() && database.v6.is_empty() {
-            return Err("база ASN не содержит диапазонов адресов".into());
-        }
-        Ok(database)
-    }
-
-    fn lookup(&self, address: IpAddr) -> Option<u32> {
-        match address {
-            IpAddr::V4(address) => {
-                let address = u32::from(address);
-                let index = self.v4.partition_point(|range| range.start <= address);
-                let range = self.v4.get(index.checked_sub(1)?)?;
-                (address <= range.end).then_some(range.asn)
-            }
-            IpAddr::V6(address) => {
-                let address = u128::from(address);
-                let index = self.v6.partition_point(|range| range.start <= address);
-                let range = self.v6.get(index.checked_sub(1)?)?;
-                (address <= range.end).then_some(range.asn)
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct AsnRuntime {
-    database: Option<Arc<R2oAsnDatabase>>,
-    loaded_path: Option<PathBuf>,
-    loaded_signature: Option<(u64, Option<SystemTime>)>,
-    loading: bool,
-    next_attempt: Option<Instant>,
-}
-
-static ASN_RUNTIME: OnceLock<Mutex<AsnRuntime>> = OnceLock::new();
-
-fn asn_runtime() -> &'static Mutex<AsnRuntime> {
-    ASN_RUNTIME.get_or_init(|| Mutex::new(AsnRuntime::default()))
-}
-
-fn asn_database_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("R2O_ASN_DB").filter(|value| !value.is_empty()) {
-        return PathBuf::from(path);
-    }
-    let state = std::env::var_os("STATE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("R2O_DIR")
-                .filter(|value| !value.is_empty())
-                .map(|root| PathBuf::from(root).join("state"))
-        })
-        .unwrap_or_else(|| PathBuf::from("/opt/r2o/state"));
-    state.join("ip2asn-combined.tsv")
-}
-
-fn asn_database_snapshot() -> Option<Arc<R2oAsnDatabase>> {
-    asn_runtime()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .database
-        .clone()
-}
-
-fn asn_file_signature(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let metadata = fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return None;
-    }
-    Some((metadata.len(), metadata.modified().ok()))
-}
-
-fn asn_file_stale(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return true;
-    };
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-        .is_some_and(|age| age > Duration::from_secs(R2O_VOLUME_NETWORK_ASN_MAX_AGE_SECS))
-}
-
-fn load_asn_database_file(path: &Path) -> Result<Arc<R2oAsnDatabase>, String> {
-    let file = File::open(path)
-        .map_err(|error| format!("база ASN {} не открыта: {error}", path.display()))?;
-    R2oAsnDatabase::from_reader(BufReader::new(file))
-        .map(Arc::new)
-        .map_err(|error| format!("база ASN {} не разобрана: {error}", path.display()))
-}
-
-fn r2o_decode_asn_archive_to(archive: &[u8], output: &mut impl Write) -> Result<u64, String> {
-    let mut decoder = GzDecoder::new(archive).take(R2O_VOLUME_NETWORK_ASN_TSV_LIMIT + 1);
-    let mut buffer = [0_u8; 64 * 1024];
-    let mut decoded = 0_u64;
-    loop {
-        let read = decoder
-            .read(&mut buffer)
-            .map_err(|error| format!("архив базы ASN не распакован: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        decoded = decoded.saturating_add(read as u64);
-        if decoded > R2O_VOLUME_NETWORK_ASN_TSV_LIMIT {
-            return Err("распакованная база ASN превышает предел".into());
-        }
-        output
-            .write_all(&buffer[..read])
-            .map_err(|error| format!("запись базы ASN: {error}"))?;
-    }
-    if decoded == 0 {
-        return Err("распакованная база ASN пуста".into());
-    }
-    Ok(decoded)
-}
-
-fn download_asn_database(path: &Path) -> Result<Arc<R2oAsnDatabase>, String> {
-    let url = std::env::var("R2O_ASN_DB_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| R2O_VOLUME_NETWORK_ASN_URL.to_owned());
-    download_asn_database_from_url(&url, path)
-}
-
-fn download_asn_database_from_url(url: &str, path: &Path) -> Result<Arc<R2oAsnDatabase>, String> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(90)))
-        .max_redirects(3)
-        .proxy(None)
-        .https_only(url.starts_with("https://"))
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|error| format!("загрузка базы ASN {url}: {error}"))?;
-    let archive = response
-        .body_mut()
-        .with_config()
-        .limit(R2O_VOLUME_NETWORK_ASN_ARCHIVE_LIMIT)
-        .read_to_vec()
-        .map_err(|error| format!("чтение архива базы ASN: {error}"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("каталог базы ASN {}: {error}", parent.display()))?;
-    }
-    let mut pending = path.as_os_str().to_os_string();
-    pending.push(format!(".pending.{}", std::process::id()));
-    let pending = PathBuf::from(pending);
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&pending)
-            .map_err(|error| format!("запись базы ASN {}: {error}", pending.display()))?;
-        r2o_decode_asn_archive_to(&archive, &mut file)?;
-        file.sync_all()
-            .map_err(|error| format!("запись базы ASN {}: {error}", pending.display()))?;
-        drop(file);
-        drop(archive);
-        let file = File::open(&pending)
-            .map_err(|error| format!("база ASN {} не открыта: {error}", pending.display()))?;
-        let database = R2oAsnDatabase::from_reader(BufReader::new(file))
-            .map_err(|error| format!("скачанная база ASN не разобрана: {error}"))?;
-        fs::rename(&pending, path)
-            .map_err(|error| format!("замена базы ASN {}: {error}", path.display()))?;
-        Ok(Arc::new(database))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&pending);
-    }
-    result
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum R2oAsnRefreshWork {
-    Load,
-    Download,
-    ReportMissingExplicit,
-}
-
-fn r2o_asn_refresh_work(
-    file_present: bool,
-    loaded: bool,
-    explicit: bool,
-    stale: bool,
-    retry_due: bool,
-) -> Option<R2oAsnRefreshWork> {
-    if file_present {
-        if !loaded {
-            Some(R2oAsnRefreshWork::Load)
-        } else if !explicit && stale && retry_due {
-            Some(R2oAsnRefreshWork::Download)
-        } else {
-            None
-        }
-    } else if explicit {
-        retry_due.then_some(R2oAsnRefreshWork::ReportMissingExplicit)
-    } else {
-        retry_due.then_some(R2oAsnRefreshWork::Download)
-    }
-}
-
-/// Обновить кэш базы ASN в фоне: загрузить локальный файл или скачать
-/// свежий `ip2asn-combined.tsv.gz` из iptoasn.com (PDDL) при отсутствии/устаревании.
-/// Файл `R2O_ASN_DB` считается явным и автоматически не перезаписывается.
-pub fn r2o_volume_network_asn_refresh() {
-    let path = asn_database_path();
-    let explicit = std::env::var_os("R2O_ASN_DB")
-        .filter(|value| !value.is_empty())
-        .is_some();
-    let now = Instant::now();
-    let (work, missing_explicit) = {
-        let mut runtime = asn_runtime()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if runtime.loading {
-            return;
-        }
-        let signature = asn_file_signature(&path);
-        let loaded = signature.is_some()
-            && runtime.loaded_path.as_ref() == Some(&path)
-            && runtime.loaded_signature == signature;
-        let work = r2o_asn_refresh_work(
-            signature.is_some(),
-            loaded,
-            explicit,
-            asn_file_stale(&path),
-            runtime.next_attempt.is_none_or(|retry| now >= retry),
-        );
-        match work {
-            Some(R2oAsnRefreshWork::ReportMissingExplicit) => {
-                runtime.next_attempt = Some(now + Duration::from_secs(3600));
-                (None, true)
-            }
-            Some(work) => {
-                runtime.loading = true;
-                (Some(work), false)
-            }
-            None => (None, false),
-        }
-    };
-    if missing_explicit {
-        eprintln!(
-            "r2o-controller: база ASN {} не открыта: файл отсутствует или пуст",
-            path.display()
-        );
-        return;
-    }
-    let Some(work) = work else {
-        return;
-    };
-    let download = matches!(work, R2oAsnRefreshWork::Download);
-    let spawn = std::thread::Builder::new()
-        .name("r2o-asn-db".into())
-        .spawn(move || {
-            let result = match work {
-                R2oAsnRefreshWork::Load => load_asn_database_file(&path),
-                R2oAsnRefreshWork::Download => download_asn_database(&path),
-                R2oAsnRefreshWork::ReportMissingExplicit => return,
-            };
-            let mut runtime = asn_runtime()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            runtime.loading = false;
-            match result {
-                Ok(database) => {
-                    runtime.database = Some(database);
-                    runtime.loaded_path = Some(path.clone());
-                    runtime.loaded_signature = asn_file_signature(&path);
-                    runtime.next_attempt = None;
-                }
-                Err(error) => {
-                    if let R2oAsnRefreshWork::Load = work {
-                        runtime.loaded_path = Some(path.clone());
-                        runtime.loaded_signature = asn_file_signature(&path);
-                    } else {
-                        runtime.next_attempt = Some(Instant::now() + Duration::from_secs(3600));
-                    }
-                    eprintln!("r2o-controller: {error}");
-                }
-            }
+        exact_names.sort_unstable_by(|left, right| {
+            (left.name.as_ref(), left.family, left.port).cmp(&(
+                right.name.as_ref(),
+                right.family,
+                right.port,
+            ))
         });
-    if let Err(error) = spawn {
-        let mut runtime = asn_runtime()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        runtime.loading = false;
-        if download {
-            runtime.next_attempt = Some(Instant::now() + Duration::from_secs(3600));
+        exact_names.dedup();
+        exact_addrs.sort_unstable_by_key(|entry| (entry.family, entry.address, entry.port));
+        exact_addrs.dedup();
+        if sources.len() > R2O_VOLUME_NETWORK_CATALOG_INDEX_CAP {
+            sources.sort_unstable_by_key(|source| std::cmp::Reverse(source.confirmed));
+            sources.truncate(R2O_VOLUME_NETWORK_CATALOG_INDEX_CAP);
         }
-        eprintln!("r2o-controller: не удалось запустить загрузку базы ASN: {error}");
+        Self {
+            sources,
+            exact_names,
+            exact_addrs,
+        }
+    }
+
+    pub fn has_exact_binding(&self, host: &str, endpoint: SocketAddr) -> bool {
+        let family = if endpoint.is_ipv4() { 4 } else { 6 };
+        if !self.exact_names.is_empty() && !host.is_empty() {
+            let host = host.to_ascii_lowercase();
+            let start = self
+                .exact_names
+                .partition_point(|entry| entry.name.as_ref() < host.as_str());
+            if self.exact_names[start..]
+                .iter()
+                .take_while(|entry| entry.name.as_ref() == host.as_str())
+                .any(|entry| {
+                    entry.family == family && (entry.port == 0 || entry.port == endpoint.port())
+                })
+            {
+                return true;
+            }
+        }
+        self.exact_addrs.iter().any(|entry| {
+            entry.family == family
+                && entry.address == endpoint.ip()
+                && (entry.port == 0 || entry.port == endpoint.port())
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.sources.capacity() * std::mem::size_of::<R2oVolumeNetworkCatalogSource>()
+            + self
+                .sources
+                .iter()
+                .map(|source| {
+                    source.host.len()
+                        + source.plan_id.len()
+                        + source.plan_text.len()
+                        + source.probe_path.len()
+                })
+                .sum::<usize>()
+            + self.exact_names.capacity() * std::mem::size_of::<R2oVolumeNetworkExactName>()
+            + self
+                .exact_names
+                .iter()
+                .map(|entry| entry.name.len())
+                .sum::<usize>()
+            + self.exact_addrs.capacity() * std::mem::size_of::<R2oVolumeNetworkExactAddr>()
+    }
+}
+
+fn volume_scope_key(endpoint_text: &str, shape: u8, tcp_profile: u8, family: u8) -> GroupKey {
+    GroupKey {
+        transport: 6,
+        family,
+        shape,
+        network_id: r2o_network_id_for_endpoint(endpoint_text),
+        client_profile: r2o_client_profile(tcp_profile),
+        cluster_id: cluster_id_for_endpoint(endpoint_text, "tls", shape, tcp_profile),
+        cluster_id_legacy: legacy_cluster_id_for_endpoint(endpoint_text, "tls", shape, tcp_profile),
+        ..GroupKey::default()
     }
 }
 
@@ -529,25 +366,6 @@ fn binding_endpoint(binding: &Binding) -> Option<SocketAddr> {
     binding.endpoint.parse::<SocketAddr>().ok()
 }
 
-fn has_exact_binding(catalog: &Catalog, host: &str, endpoint: SocketAddr, family: u8) -> bool {
-    catalog.boxes.iter().any(|record| {
-        record.bindings.iter().any(|binding| {
-            binding.enabled
-                && binding.level >= 3
-                && !binding.plan_id.is_empty()
-                && binding_transport(binding) == 6
-                && binding_family(binding) == family
-                && (binding.port == 0 || binding.port == endpoint.port())
-                && ((binding.kind == "name" && binding.target.eq_ignore_ascii_case(host))
-                    || (binding.kind == "addr"
-                        && binding
-                            .target
-                            .parse::<IpAddr>()
-                            .is_ok_and(|address| address == endpoint.ip())))
-        })
-    })
-}
-
 fn matching_plan<'a>(record: &'a BoxRecord, binding: &Binding) -> Option<&'a Plan> {
     record
         .plans
@@ -555,95 +373,289 @@ fn matching_plan<'a>(record: &'a BoxRecord, binding: &Binding) -> Option<&'a Pla
         .find(|plan| plan.id == binding.plan_id && plan.enabled && plan.proto == "tls")
 }
 
-fn catalog_sources(catalog: &Catalog) -> Vec<VolumeSource> {
-    let mut sources = Vec::new();
-    for record in &catalog.boxes {
-        let Some(volume_kb) = volume_cut_kb(&record.fingerprint.signals) else {
-            continue;
-        };
-        for binding in &record.bindings {
-            if !binding.enabled
-                || binding.level < 3
-                || binding_transport(binding) != 6
-                || binding.port > 0 && binding.port != 443
-                || binding.confirmed <= 0
-            {
-                continue;
-            }
-            let Some(endpoint) = binding_endpoint(binding) else {
-                continue;
-            };
-            let Some(shape) = tcp_shape(binding.shape) else {
-                continue;
-            };
-            let Some(plan) = matching_plan(record, binding) else {
-                continue;
-            };
-            let host = if binding.kind == "name" {
-                binding.target.to_string()
-            } else {
-                String::new()
-            };
-            sources.push(VolumeSource {
-                host,
-                endpoint,
-                family: binding_family(binding),
-                shape,
-                tcp_profile: binding.tcp_profile,
-                probe_path: binding.probe_path.to_string(),
-                plan_id: plan.id.to_string(),
-                plan_text: plan.text.to_string(),
-                volume_kb,
-                confirmed: binding.confirmed,
-                failures: 0,
-                verified: false,
-            });
-        }
-    }
-    sources
+struct VolumeDestination<'a> {
+    host: &'a str,
+    endpoint: SocketAddr,
+    endpoint_text: String,
+    family: u8,
+    target_shape: Option<u8>,
+    target_profile: Option<u8>,
+    network_id: u64,
+    asn: Option<u32>,
 }
 
-fn history_sources(history: Option<&R2oVolumeNetworkHistory>, now_secs: i64) -> Vec<VolumeSource> {
-    let Some(history) = history else {
-        return Vec::new();
+struct VolumeCandidateView<'a> {
+    host: &'a str,
+    endpoint: SocketAddr,
+    family: u8,
+    shape: u8,
+    tcp_profile: u8,
+    plan_id: &'a str,
+    plan_text: &'a str,
+    asn: Option<u32>,
+    volume_kb: i32,
+    confirmed: i64,
+    failures: u8,
+    successes: u32,
+    last_success: i64,
+    verified: bool,
+    kind: u8,
+    key: GroupKey,
+}
+
+type VolumeScore = (u8, u8, u8, u8, u8, u8, i64, i32, i32);
+
+#[allow(clippy::too_many_arguments)]
+fn consider_volume_candidate(
+    destination: &VolumeDestination<'_>,
+    candidate: VolumeCandidateView<'_>,
+    best: &mut Option<(VolumeScore, R2oVolumeNetworkPlan)>,
+) {
+    if candidate.family != destination.family
+        || candidate.endpoint.port() != destination.endpoint.port()
+        || candidate.confirmed <= 0
+        || candidate.plan_id.is_empty()
+        || candidate.plan_text.is_empty()
+    {
+        return;
+    }
+    let destination_shape = destination.target_shape.unwrap_or(candidate.shape);
+    let destination_profile = destination
+        .target_profile
+        .map(r2o_client_profile)
+        .unwrap_or(0);
+    let destination_key = GroupKey {
+        transport: 6,
+        family: destination.family,
+        shape: destination_shape,
+        network_id: destination.network_id,
+        client_profile: destination_profile,
+        ..GroupKey::default()
     };
-    history
-        .records
-        .iter()
-        .filter_map(|record| {
+    if !candidate.key.base_scope_fits(&destination_key) {
+        return;
+    }
+    let prefix = same_neighbourhood(destination.endpoint.ip(), candidate.endpoint.ip());
+    let cluster_match = candidate.key.cluster_id != 0
+        && candidate.key.cluster_id
+            == cluster_id_for_endpoint(
+                &destination.endpoint_text,
+                "tls",
+                candidate.shape,
+                candidate.tcp_profile,
+            );
+    let matched_asn = matches!(
+        (destination.asn, candidate.asn),
+        (Some(left), Some(right)) if left == right
+    );
+    if !prefix && !matched_asn {
+        return;
+    }
+    let exact_target = !candidate.host.is_empty()
+        && candidate.host.eq_ignore_ascii_case(destination.host)
+        && candidate.endpoint == destination.endpoint
+        && candidate.shape == destination_shape
+        && (destination.target_profile.is_none_or(|profile| {
+            profile == 0 || candidate.tcp_profile == 0 || candidate.tcp_profile == profile
+        }));
+    let domain_score =
+        if !candidate.host.is_empty() && candidate.host.eq_ignore_ascii_case(destination.host) {
+            2
+        } else if !candidate.host.is_empty()
+            && crate::discovery::cdn_node_cluster(&candidate.host)
+                == crate::discovery::cdn_node_cluster(destination.host)
+            && crate::discovery::cdn_node_cluster(destination.host).is_some()
+        {
+            1
+        } else {
+            0
+        };
+    let locality = if candidate.endpoint == destination.endpoint {
+        4
+    } else if prefix || cluster_match {
+        3
+    } else {
+        2
+    };
+    let kind_rank = match candidate.kind {
+        3 | 4 => 2,
+        2 => 1,
+        _ => 0,
+    };
+    let activity = candidate.last_success.max(candidate.confirmed);
+    let score: VolumeScore = (
+        u8::from(exact_target),
+        domain_score,
+        locality,
+        u8::from(candidate.verified),
+        kind_rank,
+        candidate.successes.min(4) as u8,
+        activity,
+        -(candidate.volume_kb.abs_diff(R2O_VOLUME_NETWORK_TARGET_KB) as i32),
+        -i32::from(candidate.failures),
+    );
+    if best
+        .as_ref()
+        .is_some_and(|(best_score, _)| *best_score >= score)
+    {
+        return;
+    }
+    *best = Some((
+        score,
+        R2oVolumeNetworkPlan {
+            plan_id: candidate.plan_id.to_owned(),
+            plan_text: candidate.plan_text.to_owned(),
+            shape: candidate.shape,
+            tcp_profile: candidate.tcp_profile,
+            volume_kb: candidate.volume_kb,
+            matched_asn,
+            verified: candidate.verified,
+            same_target: exact_target,
+        },
+    ));
+}
+
+fn select_plan_indexed(
+    index: &R2oVolumeNetworkCatalogIndex,
+    history: Option<&R2oVolumeNetworkHistory>,
+    host: &str,
+    endpoint: SocketAddr,
+    target_shape: Option<u8>,
+    target_profile: Option<u8>,
+    now_secs: i64,
+    exact_binding: bool,
+    asn_database: Option<&R2oAsnDatabase>,
+) -> Option<R2oVolumeNetworkPlan> {
+    let family = if endpoint.is_ipv4() { 4 } else { 6 };
+    if exact_binding || now_secs <= 0 {
+        return None;
+    }
+    let destination = VolumeDestination {
+        host,
+        endpoint,
+        endpoint_text: endpoint.to_string(),
+        family,
+        target_shape,
+        target_profile,
+        network_id: r2o_network_id_for_ip(endpoint.ip()),
+        asn: asn_number(asn_database, endpoint.ip()),
+    };
+    let has_tombstones =
+        history.is_some_and(|history| history.records.iter().any(|record| record.failures >= 3));
+    let mut best: Option<(VolumeScore, R2oVolumeNetworkPlan)> = None;
+    if let Some(history) = history {
+        for record in &history.records {
             if record.failures >= 3
                 || record.confirmed <= 0
-                || now_secs <= 0
                 || now_secs.saturating_sub(record.confirmed) > R2O_VOLUME_NETWORK_TTL_SECS
-                || record.plan_id.is_empty()
-                || record.plan_text.is_empty()
             {
-                return None;
+                continue;
             }
-            let endpoint = record.endpoint.parse::<SocketAddr>().ok()?;
-            let family = if endpoint.is_ipv4() { 4 } else { 6 };
-            if record.family != 0 && record.family != family {
-                return None;
+            let Ok(endpoint) = record.endpoint.parse::<SocketAddr>() else {
+                continue;
+            };
+            let Some(shape) = tcp_shape(record.shape) else {
+                continue;
+            };
+            let record_family = if record.family == 0 {
+                if endpoint.is_ipv4() { 4 } else { 6 }
+            } else {
+                record.family
+            };
+            if record_family != family {
+                continue;
             }
-            let shape = tcp_shape(record.shape)?;
-            Some(VolumeSource {
-                host: record.host.clone(),
-                endpoint,
-                family,
-                shape,
-                tcp_profile: record.tcp_profile,
-                probe_path: record.probe_path.clone(),
-                plan_id: record.plan_id.clone(),
-                plan_text: record.plan_text.clone(),
-                volume_kb: record.volume_kb,
-                confirmed: record.confirmed,
-                failures: record.failures,
-                verified: true,
+            let key = volume_scope_key(&record.endpoint, shape, record.tcp_profile, record_family);
+            consider_volume_candidate(
+                &destination,
+                VolumeCandidateView {
+                    host: &record.host,
+                    endpoint,
+                    family: record_family,
+                    shape,
+                    tcp_profile: record.tcp_profile,
+                    plan_id: &record.plan_id,
+                    plan_text: &record.plan_text,
+                    asn: asn_number(asn_database, endpoint.ip()),
+                    volume_kb: record.volume_kb,
+                    confirmed: record.confirmed,
+                    failures: record.failures,
+                    successes: record.successes,
+                    last_success: record.last_success,
+                    verified: true,
+                    kind: record.kind,
+                    key,
+                },
+                &mut best,
+            );
+        }
+    }
+    for source in &index.sources {
+        if now_secs.saturating_sub(source.confirmed) > R2O_VOLUME_NETWORK_TTL_SECS {
+            continue;
+        }
+        if has_tombstones
+            && history.is_some_and(|history| {
+                history.records.iter().any(|record| {
+                    record.failures >= 3
+                        && record.plan_id == source.plan_id.as_ref()
+                        && record.endpoint.parse::<SocketAddr>().ok() == Some(source.endpoint)
+                })
             })
-        })
-        .collect()
+        {
+            continue;
+        }
+        consider_volume_candidate(
+            &destination,
+            VolumeCandidateView {
+                host: &source.host,
+                endpoint: source.endpoint,
+                family: source.key.family,
+                shape: source.key.shape,
+                tcp_profile: source.key.client_profile as u8,
+                plan_id: &source.plan_id,
+                plan_text: &source.plan_text,
+                asn: asn_number(asn_database, source.endpoint.ip()),
+                volume_kb: source.volume_kb,
+                confirmed: source.confirmed,
+                failures: 0,
+                successes: source.successes,
+                last_success: source.confirmed,
+                verified: false,
+                kind: 4,
+                key: source.key.clone(),
+            },
+            &mut best,
+        );
+    }
+    best.map(|(_, plan)| plan)
 }
 
+pub fn r2o_volume_network_plan_with_history_index(
+    index: &R2oVolumeNetworkCatalogIndex,
+    history: Option<&R2oVolumeNetworkHistory>,
+    host: &str,
+    endpoint: SocketAddr,
+    target_shape: Option<u8>,
+    target_profile: Option<u8>,
+    now_secs: i64,
+    exact_binding: bool,
+) -> Option<R2oVolumeNetworkPlan> {
+    let database = asn_database_snapshot();
+    select_plan_indexed(
+        index,
+        history,
+        host,
+        endpoint,
+        target_shape,
+        target_profile,
+        now_secs,
+        exact_binding,
+        database.as_deref(),
+    )
+}
+
+#[cfg(test)]
 fn select_plan(
     catalog: &Catalog,
     history: Option<&R2oVolumeNetworkHistory>,
@@ -652,77 +664,19 @@ fn select_plan(
     now_secs: i64,
     asn_database: Option<&R2oAsnDatabase>,
 ) -> Option<R2oVolumeNetworkPlan> {
-    let family = if endpoint.is_ipv4() { 4 } else { 6 };
-    if has_exact_binding(catalog, host, endpoint, family) {
-        return None;
-    }
-    let destination_asn = asn_number(asn_database, endpoint.ip());
-    let suppressed: HashSet<(SocketAddr, String)> = history
-        .map(|history| {
-            history
-                .records
-                .iter()
-                .filter(|record| record.failures >= 3)
-                .filter_map(|record| {
-                    Some((
-                        record.endpoint.parse::<SocketAddr>().ok()?,
-                        record.plan_id.clone(),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut sources = history_sources(history, now_secs);
-    sources.extend(catalog_sources(catalog));
-    let mut best: Option<((u8, u8, i32, i64, i32), R2oVolumeNetworkPlan)> = None;
-    let mut seen = HashSet::new();
-    for source in sources {
-        let key = (source.endpoint, source.plan_id.clone());
-        if suppressed.contains(&key) || !seen.insert(key) {
-            continue;
-        }
-        if source.family != family
-            || source.endpoint.port() != endpoint.port()
-            || source.confirmed <= 0
-            || now_secs <= 0
-            || now_secs.saturating_sub(source.confirmed) > R2O_VOLUME_NETWORK_TTL_SECS
-        {
-            continue;
-        }
-        let stored_asn = asn_number(asn_database, source.endpoint.ip());
-        let matched_asn = matches!(
-            (destination_asn, stored_asn),
-            (Some(left), Some(right)) if left == right
-        );
-        let prefix = source.endpoint.is_ipv4() == endpoint.is_ipv4()
-            && same_neighbourhood(endpoint.ip(), source.endpoint.ip());
-        if !matched_asn && !prefix {
-            continue;
-        }
-        let score = (
-            u8::from(source.verified),
-            if matched_asn { 2 } else { 1 },
-            -(source.volume_kb.abs_diff(R2O_VOLUME_NETWORK_TARGET_KB) as i32),
-            source.confirmed,
-            -i32::from(source.failures),
-        );
-        let candidate = R2oVolumeNetworkPlan {
-            plan_id: source.plan_id,
-            plan_text: source.plan_text,
-            shape: source.shape,
-            tcp_profile: source.tcp_profile,
-            volume_kb: source.volume_kb,
-            matched_asn,
-            verified: source.verified,
-        };
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, _)| score > *best_score)
-        {
-            best = Some((score, candidate));
-        }
-    }
-    best.map(|(_, plan)| plan)
+    let index = R2oVolumeNetworkCatalogIndex::from_catalog(catalog);
+    let exact = index.has_exact_binding(host, endpoint);
+    select_plan_indexed(
+        &index,
+        history,
+        host,
+        endpoint,
+        None,
+        None,
+        now_secs,
+        exact,
+        asn_database,
+    )
 }
 
 /// Выбрать подтверждённый план небольшого объёмного обрыва для соседней сети.
@@ -732,8 +686,11 @@ pub fn r2o_volume_network_plan(
     endpoint: SocketAddr,
     now_secs: i64,
 ) -> Option<R2oVolumeNetworkPlan> {
-    let database = asn_database_snapshot();
-    select_plan(catalog, None, host, endpoint, now_secs, database.as_deref())
+    let index = R2oVolumeNetworkCatalogIndex::from_catalog(catalog);
+    let exact = index.has_exact_binding(host, endpoint);
+    r2o_volume_network_plan_with_history_index(
+        &index, None, host, endpoint, None, None, now_secs, exact,
+    )
 }
 
 pub fn r2o_volume_network_plan_with_history(
@@ -743,14 +700,10 @@ pub fn r2o_volume_network_plan_with_history(
     endpoint: SocketAddr,
     now_secs: i64,
 ) -> Option<R2oVolumeNetworkPlan> {
-    let database = asn_database_snapshot();
-    select_plan(
-        catalog,
-        history,
-        host,
-        endpoint,
-        now_secs,
-        database.as_deref(),
+    let index = R2oVolumeNetworkCatalogIndex::from_catalog(catalog);
+    let exact = index.has_exact_binding(host, endpoint);
+    r2o_volume_network_plan_with_history_index(
+        &index, history, host, endpoint, None, None, now_secs, exact,
     )
 }
 
@@ -818,6 +771,47 @@ pub fn r2o_volume_network_plan_candidates(
     out
 }
 
+/// Те же варианты плана с ограниченным кешем по семейству, форме и
+/// доступному окну отправки. Генерация включает сборку ClientHello и
+/// стабильных ID, поэтому фоновый поиск не должен повторять её на каждой
+/// итерации для одного и того же потока.
+pub fn r2o_volume_network_plan_candidates_cached(
+    family: u8,
+    shape: u8,
+    tcp_profile: u8,
+    send_cap: usize,
+) -> Arc<Vec<(String, String)>> {
+    static CACHE: OnceLock<Mutex<Vec<((u8, u8, u8, usize), Arc<Vec<(String, String)>>)>>> =
+        OnceLock::new();
+    let key = (family, shape, tcp_profile, send_cap);
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, plans)) = guard.iter().find(|(entry, _)| *entry == key) {
+            return Arc::clone(plans);
+        }
+    }
+    let plans = Arc::new(r2o_volume_network_plan_candidates(
+        family,
+        shape,
+        tcp_profile,
+        send_cap,
+    ));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, cached)) = guard.iter().find(|(entry, _)| *entry == key) {
+        return Arc::clone(cached);
+    }
+    if guard.len() >= 16 {
+        guard.remove(0);
+    }
+    guard.push((key, Arc::clone(&plans)));
+    plans
+}
+
 fn r2o_hex_plan_id(hex: &str) -> Option<[u8; 16]> {
     if hex.len() != 32 {
         return None;
@@ -830,20 +824,19 @@ fn r2o_hex_plan_id(hex: &str) -> Option<[u8; 16]> {
 }
 
 impl R2oVolumeNetworkHistory {
-    pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(mut history) = serde_json::from_slice::<Self>(&bytes) else {
-            return Self::default();
-        };
+    fn sanitized(mut history: Self) -> Self {
         history.records.retain(|record| {
             !record.endpoint.is_empty()
                 && !record.plan_id.is_empty()
                 && !record.plan_text.is_empty()
                 && record.failures <= 3
         });
-        history.records.truncate(R2O_VOLUME_NETWORK_HISTORY_CAP);
+        if history.records.len() > R2O_VOLUME_NETWORK_HISTORY_CAP {
+            history
+                .records
+                .sort_by_key(|record| std::cmp::Reverse(record.confirmed));
+            history.records.truncate(R2O_VOLUME_NETWORK_HISTORY_CAP);
+        }
         history.observations.retain(|observation| {
             !observation.host.is_empty()
                 && observation.endpoint.parse::<SocketAddr>().is_ok()
@@ -857,10 +850,30 @@ impl R2oVolumeNetworkHistory {
         history
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    pub fn load(path: &Path) -> Self {
+        let parse = |path: &Path| {
+            let bytes = fs::read(path).ok()?;
+            serde_json::from_slice::<Self>(&bytes).ok()
+        };
+        if let Some(history) = parse(path) {
+            return Self::sanitized(history);
         }
+        // Аварийное восстановление: если основной файл не записан целиком,
+        // пробуем атомарный временный файл предыдущего сохранения.
+        let pending = path.with_extension("json.pending");
+        if let Some(history) = parse(&pending) {
+            let _ = fs::rename(&pending, path);
+            return Self::sanitized(history);
+        }
+        Self::default()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
         let temp = path.with_extension("json.pending");
         let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
         let mut file = OpenOptions::new()
@@ -870,7 +883,13 @@ impl R2oVolumeNetworkHistory {
             .open(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(&temp, path)
+        drop(file);
+        fs::rename(&temp, path)?;
+        #[cfg(unix)]
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
     }
 
     /// Записать наблюдение клиентского обрыва около 16 КБ. Оценка события
@@ -886,6 +905,32 @@ impl R2oVolumeNetworkHistory {
         volume_kb: i32,
         now_secs: i64,
         proven: bool,
+    ) -> bool {
+        self.observe_client_stall_kind(
+            host,
+            endpoint,
+            shape,
+            tcp_profile,
+            probe_path,
+            volume_kb,
+            now_secs,
+            proven,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_client_stall_kind(
+        &mut self,
+        host: &str,
+        endpoint: SocketAddr,
+        shape: u8,
+        tcp_profile: u8,
+        probe_path: &str,
+        volume_kb: i32,
+        now_secs: i64,
+        proven: bool,
+        kind: u8,
     ) -> bool {
         let Ok(host) = crate::domain::normalize(host) else {
             return false;
@@ -931,6 +976,10 @@ impl R2oVolumeNetworkHistory {
             }
             if tcp_profile != 0 && observation.tcp_profile != tcp_profile {
                 observation.tcp_profile = tcp_profile;
+                changed = true;
+            }
+            if kind != 0 && observation.kind != kind {
+                observation.kind = kind;
                 changed = true;
             }
             if !probe_path.is_empty()
@@ -989,6 +1038,7 @@ impl R2oVolumeNetworkHistory {
             failures: 0,
             searches: 0,
             cursor: 0,
+            kind,
         });
         true
     }
@@ -1004,7 +1054,7 @@ impl R2oVolumeNetworkHistory {
         cut_kb: i32,
         now_secs: i64,
     ) -> bool {
-        self.observe_client_stall(
+        self.observe_client_stall_kind(
             host,
             endpoint,
             shape,
@@ -1013,6 +1063,7 @@ impl R2oVolumeNetworkHistory {
             cut_kb,
             now_secs,
             true,
+            3,
         )
     }
 
@@ -1042,6 +1093,13 @@ impl R2oVolumeNetworkHistory {
             .collect();
         due.sort_by_key(|observation| observation.checked);
         due
+    }
+
+    pub fn next_pending_observation(&self, now_secs: i64) -> Option<&R2oVolumeNetworkObservation> {
+        self.observations
+            .iter()
+            .filter(|observation| Self::observation_due(observation, now_secs))
+            .min_by_key(|observation| observation.checked)
     }
 
     pub fn begin_observation_search(
@@ -1137,6 +1195,9 @@ impl R2oVolumeNetworkHistory {
             record.confirmed = now_secs;
             record.checked = now_secs;
             record.failures = 0;
+            record.successes = record.successes.saturating_add(1);
+            record.last_success = now_secs;
+            record.kind = observation.kind;
         } else {
             self.records.push(R2oVolumeNetworkRecord {
                 host,
@@ -1151,6 +1212,9 @@ impl R2oVolumeNetworkHistory {
                 confirmed: now_secs,
                 checked: now_secs,
                 failures: 0,
+                successes: 1,
+                last_success: now_secs,
+                kind: observation.kind,
             });
         }
         if self.records.len() > R2O_VOLUME_NETWORK_HISTORY_CAP {
@@ -1175,31 +1239,48 @@ impl R2oVolumeNetworkHistory {
     }
 
     /// Добавить в историю подтверждённые небольшие обрывы из каталога.
-    pub fn merge_catalog(&mut self, catalog: &Catalog, _now_secs: i64) -> bool {
+    pub fn merge_catalog(&mut self, catalog: &Catalog, now_secs: i64) -> bool {
+        let index = R2oVolumeNetworkCatalogIndex::from_catalog(catalog);
+        self.merge_catalog_index(&index, now_secs)
+    }
+
+    /// Слить заранее построенный индекс каталога без повторного обхода каталога.
+    pub fn merge_catalog_index(
+        &mut self,
+        index: &R2oVolumeNetworkCatalogIndex,
+        _now_secs: i64,
+    ) -> bool {
         let mut changed = false;
-        for source in catalog_sources(catalog) {
+        for source in &index.sources {
             if source.host.is_empty() || source.host.parse::<IpAddr>().is_ok() {
                 continue;
             }
             let key_endpoint = source.endpoint.to_string();
-            if let Some(existing) = self
-                .records
-                .iter_mut()
-                .find(|record| record.endpoint == key_endpoint && record.plan_id == source.plan_id)
-            {
-                if existing.plan_text != source.plan_text
-                    || existing.shape != source.shape
-                    || existing.tcp_profile != source.tcp_profile
-                    || existing.probe_path != source.probe_path
+            if let Some(existing) = self.records.iter_mut().find(|record| {
+                record.endpoint == key_endpoint && record.plan_id == source.plan_id.as_ref()
+            }) {
+                if existing.plan_text != source.plan_text.as_ref()
+                    || existing.shape != source.key.shape
+                    || existing.tcp_profile != source.key.client_profile as u8
+                    || existing.probe_path != source.probe_path.as_ref()
                     || existing.volume_kb != source.volume_kb
-                    || existing.host != source.host
+                    || existing.host != source.host.as_ref()
+                    || existing.family != source.key.family
                 {
-                    existing.plan_text = source.plan_text;
-                    existing.shape = source.shape;
-                    existing.tcp_profile = source.tcp_profile;
-                    existing.probe_path = source.probe_path;
+                    existing.plan_text.clear();
+                    existing.plan_text.push_str(&source.plan_text);
+                    existing.shape = source.key.shape;
+                    existing.tcp_profile = source.key.client_profile as u8;
+                    existing.probe_path.clear();
+                    existing.probe_path.push_str(&source.probe_path);
                     existing.volume_kb = source.volume_kb;
-                    existing.host = source.host;
+                    existing.host.clear();
+                    existing.host.push_str(&source.host);
+                    existing.family = source.key.family;
+                    changed = true;
+                }
+                if existing.successes < source.successes {
+                    existing.successes = source.successes;
                     changed = true;
                 }
                 if source.confirmed > existing.confirmed {
@@ -1208,28 +1289,63 @@ impl R2oVolumeNetworkHistory {
                 }
                 continue;
             }
-            self.records.push(R2oVolumeNetworkRecord {
-                host: source.host,
+            let new_record = R2oVolumeNetworkRecord {
+                host: source.host.to_string(),
                 endpoint: key_endpoint,
-                family: source.family,
-                shape: source.shape,
-                tcp_profile: source.tcp_profile,
-                probe_path: source.probe_path,
-                plan_id: source.plan_id,
-                plan_text: source.plan_text,
+                family: source.key.family,
+                shape: source.key.shape,
+                tcp_profile: source.key.client_profile as u8,
+                probe_path: source.probe_path.to_string(),
+                plan_id: source.plan_id.to_string(),
+                plan_text: source.plan_text.to_string(),
                 volume_kb: source.volume_kb,
                 confirmed: source.confirmed,
-                // Новый источник сразу попадает в очередь фоновой проверки.
                 checked: 0,
                 failures: 0,
-            });
-            changed = true;
-        }
-        if self.records.len() > R2O_VOLUME_NETWORK_HISTORY_CAP {
-            self.records
-                .sort_by_key(|record| std::cmp::Reverse(record.confirmed));
-            self.records.truncate(R2O_VOLUME_NETWORK_HISTORY_CAP);
-            changed = true;
+                successes: source.successes,
+                last_success: source.confirmed,
+                kind: 4,
+            };
+            if self.records.len() < R2O_VOLUME_NETWORK_HISTORY_CAP {
+                self.records.push(new_record);
+                changed = true;
+                continue;
+            }
+            let Some((worst_index, _)) = self
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| record.failures < 3)
+                .min_by(|(_, left), (_, right)| {
+                    (
+                        left.confirmed,
+                        left.endpoint.as_str(),
+                        left.plan_id.as_str(),
+                    )
+                        .cmp(&(
+                            right.confirmed,
+                            right.endpoint.as_str(),
+                            right.plan_id.as_str(),
+                        ))
+                })
+            else {
+                continue;
+            };
+            let worst = &self.records[worst_index];
+            let new_key = (
+                new_record.confirmed,
+                new_record.endpoint.as_str(),
+                new_record.plan_id.as_str(),
+            );
+            let worst_key = (
+                worst.confirmed,
+                worst.endpoint.as_str(),
+                worst.plan_id.as_str(),
+            );
+            if new_key > worst_key {
+                self.records[worst_index] = new_record;
+                changed = true;
+            }
         }
         changed
     }
@@ -1266,8 +1382,65 @@ impl R2oVolumeNetworkHistory {
         due
     }
 
+    pub fn next_refresh_due(&self, now_secs: i64) -> Option<&R2oVolumeNetworkRecord> {
+        self.records
+            .iter()
+            .filter(|record| Self::record_due(record, now_secs))
+            .min_by_key(|record| record.checked)
+    }
+
     pub fn has_fresh_records(&self, now_secs: i64) -> bool {
-        !history_sources(Some(self), now_secs).is_empty()
+        now_secs > 0
+            && self.records.iter().any(|record| {
+                record.failures < 3
+                    && record.confirmed > 0
+                    && now_secs.saturating_sub(record.confirmed) <= R2O_VOLUME_NETWORK_TTL_SECS
+                    && !record.plan_id.is_empty()
+                    && !record.plan_text.is_empty()
+                    && record.endpoint.parse::<SocketAddr>().is_ok()
+                    && tcp_shape(record.shape).is_some()
+            })
+    }
+
+    /// Префиксы подтверждённых сетей для ограниченного раннего удержания SYN.
+    /// Глобального режима для произвольных адресов больше нет.
+    pub fn active_prefixes(&self, now_secs: i64) -> Vec<(IpAddr, u8)> {
+        let mut prefixes = Vec::new();
+        if now_secs <= 0 {
+            return prefixes;
+        }
+        for record in &self.records {
+            if record.failures >= 3
+                || record.confirmed <= 0
+                || now_secs.saturating_sub(record.confirmed) > R2O_VOLUME_NETWORK_TTL_SECS
+                || record.plan_id.is_empty()
+                || record.plan_text.is_empty()
+            {
+                continue;
+            }
+            let Ok(endpoint) = record.endpoint.parse::<SocketAddr>() else {
+                continue;
+            };
+            if tcp_shape(record.shape).is_none() {
+                continue;
+            }
+            let (address, bits) = match endpoint.ip() {
+                IpAddr::V4(ip) => (
+                    IpAddr::V4(std::net::Ipv4Addr::from(u32::from(ip) & 0xffff_ff00)),
+                    24,
+                ),
+                IpAddr::V6(ip) => {
+                    let octets = ip.octets();
+                    let mut prefix = [0_u8; 16];
+                    prefix[..6].copy_from_slice(&octets[..6]);
+                    (IpAddr::V6(std::net::Ipv6Addr::from(prefix)), 48)
+                }
+            };
+            if !prefixes.contains(&(address, bits)) {
+                prefixes.push((address, bits));
+            }
+        }
+        prefixes
     }
 
     pub fn finish_check(&mut self, endpoint: &str, plan_id: &str, now_secs: i64, ok: bool) -> bool {
@@ -1282,6 +1455,8 @@ impl R2oVolumeNetworkHistory {
             let record = &mut self.records[index];
             record.checked = now_secs;
             record.confirmed = now_secs;
+            record.last_success = now_secs;
+            record.successes = record.successes.saturating_add(1);
             record.failures = 0;
         } else {
             self.records[index].checked = now_secs;
@@ -1732,6 +1907,148 @@ mod tests {
     }
 
     #[test]
+    fn catalog_index_merge_caps_history_without_false_changes() {
+        let now = 1_000_000;
+        let mut catalog = Catalog::default();
+        for index in 0..70_u32 {
+            let plan_id = format!("{:032x}", index + 1);
+            let endpoint =
+                SocketAddr::from((std::net::Ipv4Addr::from(0xc633_6400_u32 + index + 1), 443));
+            let host = format!("h{index}.example");
+            catalog.boxes.push(BoxRecord {
+                id: format!("volume-{index}").into(),
+                created: now + i64::from(index),
+                updated: now + i64::from(index),
+                fingerprint: Fingerprint {
+                    method: 1,
+                    signals: vec![Signal {
+                        kind: "rx-volume".into(),
+                        volume: 16,
+                        seen: 1,
+                        ..Default::default()
+                    }],
+                },
+                plans: vec![Plan {
+                    id: plan_id.clone().into(),
+                    proto: "tls".into(),
+                    text: format!(
+                        "r2o-plan 1 14\nid {plan_id}\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\nsplit sni_middle +0\norder forward\n"
+                    )
+                    .into(),
+                    added: now,
+                    successes: 1,
+                    enabled: true,
+                }],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: host.into(),
+                    plan_id: plan_id.into(),
+                    level: 5,
+                    confirmed: now + i64::from(index),
+                    successes: 1,
+                    enabled: true,
+                    port: 443,
+                    endpoint: endpoint.to_string().into(),
+                    transport: 6,
+                    family: 4,
+                    shape: control::SHAPE_MODERN,
+                    tcp_profile: 2,
+                    ..Default::default()
+                }],
+            });
+        }
+        let index = R2oVolumeNetworkCatalogIndex::from_catalog(&catalog);
+        assert_eq!(index.len(), 70);
+        assert!(index.has_exact_binding("H0.EXAMPLE", "198.51.100.1:443".parse().unwrap()));
+        assert!(!index.has_exact_binding("H0.EXAMPLE", "198.51.100.1:8443".parse().unwrap()));
+        assert!(!index.has_exact_binding("H0.EXAMPLE", "[2001:db8::1]:443".parse().unwrap()));
+        assert!(!index.has_exact_binding("other.example", "198.51.100.1:443".parse().unwrap()));
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.merge_catalog_index(&index, now));
+        assert_eq!(history.records.len(), R2O_VOLUME_NETWORK_HISTORY_CAP);
+        assert!(!history.merge_catalog_index(&index, now + 1));
+        assert!(!history.merge_catalog(&catalog, now + 2));
+    }
+
+    #[test]
+    fn active_prefixes_are_limited_to_confirmed_networks() {
+        let now = 1_000_000;
+        let mut history = R2oVolumeNetworkHistory::default();
+        for (host, endpoint) in [
+            ("one.example", "198.51.100.10:443"),
+            ("two.example", "198.51.100.20:443"),
+            ("three.example", "198.51.101.10:443"),
+            ("six-a.example", "[2001:db8:1::10]:443"),
+            ("six-b.example", "[2001:db8:1::20]:443"),
+            ("six-c.example", "[2001:db8:2::10]:443"),
+        ] {
+            assert!(history.observe_volume_evidence(
+                host,
+                endpoint.parse().unwrap(),
+                control::SHAPE_MODERN,
+                2,
+                "/",
+                16,
+                now,
+            ));
+            let endpoint = endpoint.parse::<SocketAddr>().unwrap();
+            let plans = r2o_volume_network_plan_candidates(
+                if endpoint.is_ipv4() { 4 } else { 6 },
+                control::SHAPE_MODERN,
+                2,
+                0,
+            );
+            assert!(history.complete_observation_search(
+                host,
+                endpoint,
+                control::SHAPE_MODERN,
+                2,
+                &plans[0].0,
+                &plans[0].1,
+                now + 1,
+            ));
+        }
+        let prefixes = history.active_prefixes(now + 2);
+        assert!(prefixes.contains(&("198.51.100.0".parse().unwrap(), 24)));
+        assert!(prefixes.contains(&("198.51.101.0".parse().unwrap(), 24)));
+        assert!(prefixes.contains(&("2001:db8:1::".parse().unwrap(), 48)));
+        assert!(prefixes.contains(&("2001:db8:2::".parse().unwrap(), 48)));
+        assert_eq!(prefixes.len(), 4);
+        assert!(
+            history
+                .active_prefixes(now + 2 + R2O_VOLUME_NETWORK_TTL_SECS + 1)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn new_neighbour_plan_is_not_same_target() {
+        let now = 1_000_000;
+        let catalog = catalog(16, "198.51.100.10:443", now);
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.merge_catalog(&catalog, now));
+        let neighbour = r2o_volume_network_plan_with_history(
+            &catalog,
+            Some(&history),
+            "new.example",
+            "198.51.100.20:443".parse().unwrap(),
+            now + 1,
+        )
+        .unwrap();
+        assert!(neighbour.verified);
+        assert!(!neighbour.same_target);
+        let same = r2o_volume_network_plan_with_history(
+            &Catalog::default(),
+            Some(&history),
+            "measured.example",
+            "198.51.100.10:443".parse().unwrap(),
+            now + 1,
+        )
+        .unwrap();
+        assert!(same.same_target);
+    }
+
+    #[test]
     fn history_roundtrips_observations_and_loads_legacy_file() {
         let now = 1_000_000;
         let mut history = R2oVolumeNetworkHistory::default();
@@ -1758,119 +2075,6 @@ mod tests {
         let legacy = R2oVolumeNetworkHistory::load(&path);
         assert!(legacy.records.is_empty());
         assert!(legacy.observations.is_empty());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn asn_archive_decodes_and_parses() {
-        use flate2::write::GzEncoder;
-        let tsv = b"198.51.100.0\t198.51.100.255\t64500\tZZ\tTEST-NET LLC \"QUOTED\"\n203.0.113.0\t203.0.113.255\t0\tNone\tNot routed\n2001:db8::\t2001:db8::ffff\t64501\tZZ\tV6 \"TEST\"\n";
-        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(tsv).unwrap();
-        let archive = encoder.finish().unwrap();
-        let mut decoded = Vec::new();
-        r2o_decode_asn_archive_to(&archive, &mut decoded).unwrap();
-        assert_eq!(decoded, tsv);
-        let database = R2oAsnDatabase::from_reader(Cursor::new(&decoded)).unwrap();
-        assert_eq!(
-            asn_number(Some(&database), "198.51.100.10".parse().unwrap()),
-            Some(64500)
-        );
-        assert_eq!(
-            asn_number(Some(&database), "203.0.113.10".parse().unwrap()),
-            None
-        );
-        assert_eq!(
-            asn_number(Some(&database), "198.51.99.255".parse().unwrap()),
-            None
-        );
-        assert_eq!(
-            asn_number(Some(&database), "2001:db8::1".parse().unwrap()),
-            Some(64501)
-        );
-        assert!(r2o_decode_asn_archive_to(b"not-gzip", &mut Vec::new()).is_err());
-        let empty = GzEncoder::new(Vec::new(), flate2::Compression::default())
-            .finish()
-            .unwrap();
-        assert!(r2o_decode_asn_archive_to(&empty, &mut Vec::new()).is_err());
-        assert!(
-            R2oAsnDatabase::from_reader(Cursor::new(
-                b"203.0.113.0\t203.0.113.255\t0\tNone\tNot routed\n"
-            ))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn asn_refresh_decision_loads_downloads_and_protects_explicit_file() {
-        use R2oAsnRefreshWork::{Download, Load, ReportMissingExplicit};
-        assert_eq!(
-            r2o_asn_refresh_work(false, false, false, true, true),
-            Some(Download)
-        );
-        assert_eq!(
-            r2o_asn_refresh_work(false, false, true, true, true),
-            Some(ReportMissingExplicit)
-        );
-        assert_eq!(r2o_asn_refresh_work(false, false, true, true, false), None);
-        assert_eq!(
-            r2o_asn_refresh_work(true, false, false, true, false),
-            Some(Load)
-        );
-        assert_eq!(r2o_asn_refresh_work(true, true, false, false, true), None);
-        assert_eq!(r2o_asn_refresh_work(true, true, false, true, false), None);
-        assert_eq!(
-            r2o_asn_refresh_work(true, true, false, true, true),
-            Some(Download)
-        );
-        assert_eq!(r2o_asn_refresh_work(true, true, true, true, true), None);
-        assert_eq!(
-            r2o_asn_refresh_work(true, false, true, false, true),
-            Some(Load)
-        );
-    }
-
-    #[test]
-    fn asn_download_writes_archive_and_builds_database() {
-        use flate2::write::GzEncoder;
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let tsv = b"198.51.100.0\t198.51.100.255\t64500\tZZ\tTEST-NET\n";
-        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(tsv).unwrap();
-        let archive = encoder.finish().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = socket.read(&mut request);
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                archive.len()
-            )
-            .unwrap();
-            socket.write_all(&archive).unwrap();
-        });
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("r2o-asn-{}-{unique}.tsv", std::process::id()));
-        let database = download_asn_database_from_url(
-            &format!("http://{address}/ip2asn-combined.tsv.gz"),
-            &path,
-        )
-        .unwrap();
-        server.join().unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), tsv);
-        assert_eq!(
-            asn_number(Some(&database), "198.51.100.10".parse().unwrap()),
-            Some(64500)
-        );
         let _ = std::fs::remove_file(path);
     }
 }

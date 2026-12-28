@@ -4031,9 +4031,10 @@ pub const EVENT_R2O_TCP_EARLY: u16 = 0x0029;
 pub const COMMAND_EARLY_TCP_RELEASE: u16 = 0x00a4;
 /// Отбросить удержанный IPv6 SYN, чтобы клиент перешёл на IPv4.
 pub const COMMAND_EARLY_TCP_DROP: u16 = 0x00a5;
-/// Разрешить ранний SYN для адресов без точной привязки: контроллер сам
-/// выберет подтверждённый сетевой план по адресу назначения.
+/// Ограниченный список сетей, где ранний SYN может ждать сетевой план.
+/// Глобального разрешения для произвольных адресов нет.
 pub const COMMAND_SET_VOLUME_NETWORK: u16 = 0x00a6;
+pub const MAX_VOLUME_NETWORK_PREFIXES: usize = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oEarlyTcpEvent {
@@ -4124,15 +4125,138 @@ pub fn decode_early_tcp_release(frame: &Frame) -> Result<([u8; KEY_LEN], bool), 
     Ok((key, installed == 1))
 }
 
-pub fn encode_set_volume_network(enabled: bool) -> Result<Vec<u8>, &'static str> {
-    encode_frame(COMMAND_SET_VOLUME_NETWORK, &[u8::from(enabled)])
+fn volume_prefix_mask_v4(bits: u8) -> Result<u32, &'static str> {
+    if bits > 32 {
+        return Err("префикс IPv4 вне диапазона");
+    }
+    Ok(if bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(bits))
+    })
 }
 
-pub fn decode_set_volume_network(frame: &Frame) -> Result<bool, &'static str> {
-    match (frame.kind, frame.body.as_ref()) {
-        (COMMAND_SET_VOLUME_NETWORK, [0]) => Ok(false),
-        (COMMAND_SET_VOLUME_NETWORK, [1]) => Ok(true),
-        _ => Err("команда сетевого раннего TCP должна содержать один флаг"),
+fn volume_prefix_mask_v6(bits: u8) -> Result<u128, &'static str> {
+    if bits > 128 {
+        return Err("префикс IPv6 вне диапазона");
+    }
+    Ok(if bits == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(bits))
+    })
+}
+
+pub fn encode_set_volume_network_prefixes(
+    prefixes: &[(IpAddr, u8)],
+) -> Result<Vec<u8>, &'static str> {
+    if prefixes.len() > MAX_VOLUME_NETWORK_PREFIXES {
+        return Err("слишком много сетевых префиксов");
+    }
+    let mut body = Vec::with_capacity(2 + prefixes.len() * 18);
+    body.push(2);
+    body.push(prefixes.len() as u8);
+    for &(address, bits) in prefixes {
+        match address {
+            IpAddr::V4(ip) => {
+                let masked = u32::from(ip) & volume_prefix_mask_v4(bits)?;
+                body.push(4);
+                body.push(bits);
+                body.extend_from_slice(&masked.to_be_bytes());
+            }
+            IpAddr::V6(ip) => {
+                let masked = u128::from(ip) & volume_prefix_mask_v6(bits)?;
+                body.push(6);
+                body.push(bits);
+                body.extend_from_slice(&masked.to_be_bytes());
+            }
+        }
+    }
+    encode_frame(COMMAND_SET_VOLUME_NETWORK, &body)
+}
+
+pub fn decode_set_volume_network_prefixes_body(
+    body: &[u8],
+) -> Result<Vec<(IpAddr, u8)>, &'static str> {
+    if body == [0] {
+        return Ok(Vec::new());
+    }
+    if body.first() != Some(&2) || body.len() < 2 {
+        return Err("команда сетевого раннего TCP не содержит список сетей");
+    }
+    let count = usize::from(body[1]);
+    if count > MAX_VOLUME_NETWORK_PREFIXES {
+        return Err("слишком много сетевых префиксов");
+    }
+    let mut offset = 2;
+    let mut prefixes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let family = *body.get(offset).ok_or("неполный сетевой префикс")?;
+        let bits = *body.get(offset + 1).ok_or("неполный сетевой префикс")?;
+        offset += 2;
+        let (address, width) = match family {
+            4 => {
+                let bytes: [u8; 4] = body
+                    .get(offset..offset + 4)
+                    .ok_or("неполный сетевой префикс")?
+                    .try_into()
+                    .map_err(|_| "неполный сетевой префикс")?;
+                let mask = volume_prefix_mask_v4(bits)?;
+                let value = u32::from_be_bytes(bytes);
+                if value & !mask != 0 {
+                    return Err("сетевой префикс не канонизирован");
+                }
+                (IpAddr::V4(std::net::Ipv4Addr::from(value)), 4)
+            }
+            6 => {
+                let bytes: [u8; 16] = body
+                    .get(offset..offset + 16)
+                    .ok_or("неполный сетевой префикс")?
+                    .try_into()
+                    .map_err(|_| "неполный сетевой префикс")?;
+                let mask = volume_prefix_mask_v6(bits)?;
+                let value = u128::from_be_bytes(bytes);
+                if value & !mask != 0 {
+                    return Err("сетевой префикс не канонизирован");
+                }
+                (IpAddr::V6(std::net::Ipv6Addr::from(value)), 16)
+            }
+            _ => return Err("неизвестное семейство сетевого префикса"),
+        };
+        offset += width;
+        prefixes.push((address, bits));
+    }
+    if offset != body.len() {
+        return Err("лишние байты в списке сетевых префиксов");
+    }
+    Ok(prefixes)
+}
+
+pub fn decode_set_volume_network_prefixes(
+    frame: &Frame,
+) -> Result<Vec<(IpAddr, u8)>, &'static str> {
+    if frame.kind != COMMAND_SET_VOLUME_NETWORK {
+        return Err("неверный тип команды сетевого раннего TCP");
+    }
+    decode_set_volume_network_prefixes_body(&frame.body)
+}
+
+#[cfg(test)]
+fn prefix_matches_address(prefix: IpAddr, bits: u8, address: IpAddr) -> bool {
+    match (prefix, address) {
+        (IpAddr::V4(prefix), IpAddr::V4(address)) => {
+            let Ok(mask) = volume_prefix_mask_v4(bits) else {
+                return false;
+            };
+            u32::from(prefix) == u32::from(address) & mask
+        }
+        (IpAddr::V6(prefix), IpAddr::V6(address)) => {
+            let Ok(mask) = volume_prefix_mask_v6(bits) else {
+                return false;
+            };
+            u128::from(prefix) == u128::from(address) & mask
+        }
+        _ => false,
     }
 }
 
@@ -4765,8 +4889,9 @@ mod early_tcp_event_tests {
     use super::{
         COMMAND_EARLY_TCP_DROP, COMMAND_EARLY_TCP_RELEASE, COMMAND_SET_VOLUME_NETWORK,
         EVENT_R2O_TCP_EARLY, Frame, KEY_LEN, R2oEarlyTcpEvent, decode_early_tcp_drop,
-        decode_early_tcp_release, decode_r2o_early_tcp, decode_set_volume_network,
-        encode_early_tcp_drop, encode_early_tcp_release, encode_set_volume_network,
+        decode_early_tcp_release, decode_r2o_early_tcp, decode_set_volume_network_prefixes,
+        encode_early_tcp_drop, encode_early_tcp_release, encode_set_volume_network_prefixes,
+        prefix_matches_address,
     };
 
     fn key() -> [u8; KEY_LEN] {
@@ -4829,22 +4954,45 @@ mod early_tcp_event_tests {
     }
 
     #[test]
-    fn volume_network_switch_roundtrip_and_validation() {
-        for enabled in [false, true] {
-            let command = encode_set_volume_network(enabled).unwrap();
-            let frame = Frame {
-                kind: COMMAND_SET_VOLUME_NETWORK,
-                body: (command[6..].to_vec()).into(),
-            };
-            assert_eq!(decode_set_volume_network(&frame), Ok(enabled));
-        }
-        for body in [vec![], vec![2], vec![0, 1]] {
+    fn volume_network_prefixes_roundtrip_and_validation() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let prefixes = vec![
+            (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24),
+            (IpAddr::V6("2001:db8:1::".parse::<Ipv6Addr>().unwrap()), 48),
+        ];
+        let command = encode_set_volume_network_prefixes(&prefixes).unwrap();
+        let frame = Frame {
+            kind: COMMAND_SET_VOLUME_NETWORK,
+            body: (command[6..].to_vec()).into(),
+        };
+        assert_eq!(
+            decode_set_volume_network_prefixes(&frame),
+            Ok(prefixes.clone())
+        );
+        assert!(prefix_matches_address(
+            prefixes[0].0,
+            prefixes[0].1,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))
+        ));
+        assert!(!prefix_matches_address(
+            prefixes[0].0,
+            prefixes[0].1,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 114, 9))
+        ));
+        let clear = Frame {
+            kind: COMMAND_SET_VOLUME_NETWORK,
+            body: vec![0].into(),
+        };
+        assert_eq!(decode_set_volume_network_prefixes(&clear), Ok(Vec::new()));
+        for body in [vec![], vec![1], vec![2], vec![2, 1, 4, 24, 203, 0, 113, 1]] {
             let frame = Frame {
                 kind: COMMAND_SET_VOLUME_NETWORK,
                 body: body.into(),
             };
-            assert!(decode_set_volume_network(&frame).is_err());
+            assert!(decode_set_volume_network_prefixes(&frame).is_err());
         }
+        let too_many = vec![(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24); 65];
+        assert!(encode_set_volume_network_prefixes(&too_many).is_err());
     }
 }
 

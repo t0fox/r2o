@@ -7167,7 +7167,7 @@
     var meas = m.k.measurements || {};
     var key = JSON.stringify([snap.stages, snap.absent, snap.config_path, snap.config_exists, snap.mode, snap.state_dir,
       snap.state_dir_note, snap.queue_num, snap.unknown_keys, snap.engine_running, snap.controller_running,
-      snap.live_fresh, m.linked, m.k.catalog_at, m.k.client_unfit, meas.cores, snap.controls_enabled, snap.control_state]);
+      snap.live_fresh, m.linked, m.k.catalog_at, m.k.client_unfit, meas.cores, snap.controls_enabled, snap.control_state, snap.asn]);
     var redrawn = section(body, key, function () {
       var wrap = el(doc, "div", "diag");
 
@@ -7217,6 +7217,14 @@
       var unknown = list(snap.unknown_keys);
       if (unknown.length) fact("Непонятные ключи", unknown.join(", ") + " — эта сборка их не читает", "warn", true);
       right.appendChild(dl);
+
+      var asn = snap.asn || {};
+      fact("База ASN", asn.state === "loaded"
+        ? "IPv4 " + str(asn.v4) + ", IPv6 " + str(asn.v6) + ", " + Math.round((num(asn.bytes) || 0) / 1024) + " КБ; сетевой загрузки нет, без ASN работают /24 и /48"
+        : asn.state === "error"
+          ? "Ошибка: " + (str(asn.error) || "нет данных") + "; сетевой загрузки нет"
+          : "не загружена (необязательна); сетевой загрузки нет, без ASN работают /24 и /48",
+        asn.state === "error" ? "warn" : null);
 
       add(wrap, left, right);
       return [wrap];

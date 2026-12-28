@@ -2783,7 +2783,6 @@ dependencies = [
  "tls-parser",
  "tokio",
  "tokio-rustls",
- "ureq",
  "webpki-roots 0.26.11",
  "x509-parser",
 ]

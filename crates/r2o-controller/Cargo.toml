@@ -17,7 +17,6 @@ arrayvec = { version = "0.7.8", default-features = false }
 csv = "1.4"
 bitflags = { version = "2.13.2", default-features = false }
 flate2 = "1.1"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
 compact_str = { version = "0.10.0", default-features = false, features = ["std", "serde"] }
 fst = { version = "0.4.7", default-features = false }
 libc = "0.2"
