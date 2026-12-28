@@ -8,9 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::portable_atomic::R2oAtomicU64;
 
 pub const R2O_ROUTE_SCOPE_CACHE_CAP: usize = 256;
 pub const R2O_ROUTE_SCOPE_TTL: Duration = Duration::from_secs(30);
@@ -48,7 +50,7 @@ struct RouteCacheState {
 }
 
 static ROUTE_SCOPE_CACHE: OnceLock<Mutex<RouteCacheState>> = OnceLock::new();
-static ROUTE_SCOPE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ROUTE_SCOPE_GENERATION: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(target_os = "linux")]
 static ROUTE_MONITOR: OnceLock<Mutex<r2o_datapath::r2o_route::R2oRouteMonitor>> = OnceLock::new();
 #[cfg(target_os = "linux")]

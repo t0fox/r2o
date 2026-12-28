@@ -788,7 +788,7 @@ impl<'a> OwnFirstBatches<'a> {
         let base_first = experience.filter(|ranks| !ranks.is_empty()).and_then(|_| {
             ranked
                 .iter()
-                .min_by_key(|entry| entry.base_rank())
+                .min_by_key(|entry| (entry.base_rank(), entry.index.0.get()))
                 .map(|first| first.index.get(catalog).1.text.as_str())
         });
         let first_reordered = base_first.is_some_and(|first| {
@@ -4037,9 +4037,10 @@ mod tests {
             let batch = cursor_with_tried.next_batch();
             assert_eq!(batch[0].plan.id, "plan-0");
             assert_eq!(
-                batch[1].plan.id, "plan-4",
+                batch[1].plan.id, "plan-11",
                 "курсор применяется к полному списку до фильтрации tried"
             );
+            assert_eq!(batch[2].plan.id, "plan-4");
             assert!(batch.iter().all(|plan| plan.key != after));
         }
     }

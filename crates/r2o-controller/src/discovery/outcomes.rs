@@ -3390,7 +3390,7 @@ mod tests {
             probes: 1,
             ..a
         };
-        let late_at = 102 + super::COMPARISON_WINDOW + 1;
+        let late_at = 103 + super::COMPARISON_WINDOW + 1;
         Completion::new(late).commit(&mut outcomes, late_at);
         let index_late = outcomes
             .entries
