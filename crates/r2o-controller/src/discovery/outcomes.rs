@@ -103,11 +103,53 @@ impl FailureClassCounts {
     }
 }
 
+/// Типизированная причина ошибки пробы. Заменяет разбор строк ошибок:
+/// классификатор получает уже определённый этап/класс отказа.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailureKind {
+    Dns,
+    Connect,
+    Timeout,
+    Tls,
+    Http,
+    ProtocolRejected,
+    LocalLimit,
+    Deadline,
+    Budget,
+    Replay,
+    Refused,
+    Procedure,
+    Cancelled,
+    Other,
+}
+
+impl ProbeFailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns_error",
+            Self::Connect => "connect_error",
+            Self::Timeout => "connect_timeout",
+            Self::Tls => "tls_error",
+            Self::Http => "http_error",
+            Self::ProtocolRejected => "protocol_rejected",
+            Self::LocalLimit => "local_limit",
+            Self::Deadline => "deadline",
+            Self::Budget => "flow_budget",
+            Self::Replay => "replay_failed",
+            Self::Refused => "executor_refused",
+            Self::Procedure => "procedure_error",
+            Self::Cancelled => "cancelled",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Компактный контекст терминальной пробы для классификации причины.
 pub struct FailureContext<'a> {
     pub kind: ResultKind,
     pub fetch: Option<&'a FetchResult>,
-    pub error: Option<&'a str>,
+    pub failure: Option<ProbeFailureKind>,
     pub family: PlanFamily,
     pub transport_established: bool,
     pub local_limit: bool,
@@ -115,37 +157,6 @@ pub struct FailureContext<'a> {
     pub preparation_error: bool,
     pub layered_rx: bool,
     pub active: bool,
-}
-
-fn error_contains(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| text.contains(needle))
-}
-
-fn looks_like_timeout(text: &str) -> bool {
-    error_contains(
-        text,
-        &["срок", "истёк", "истек", "таймаут", "timeout", "timed out"],
-    )
-}
-
-fn looks_like_dns_error(text: &str) -> bool {
-    error_contains(text, &["не разрешилось", "разрешил", "DNS", "dns", "имя"])
-}
-
-fn looks_like_tls_error(text: &str) -> bool {
-    error_contains(
-        text,
-        &[
-            "TLS",
-            "tls",
-            "сертификат",
-            "рукопожат",
-            "alert",
-            "ALPN",
-            "SNI",
-            "ECH",
-        ],
-    )
 }
 
 /// Разделяет DNS, TCP, TLS, QUIC, объёмный обрыв, серверный отказ, сетевую
@@ -160,13 +171,19 @@ pub fn classify_failure(ctx: FailureContext<'_>) -> Option<FailureClass> {
         || ctx.preparation_error
         || ctx.dropped
         || ctx.kind == LocalError
+        || matches!(
+            ctx.failure,
+            Some(
+                ProbeFailureKind::LocalLimit | ProbeFailureKind::Budget | ProbeFailureKind::Refused
+            )
+        )
         || ctx
             .fetch
             .is_some_and(|fetch| fetch.r2o_volume_observation.local_limit)
     {
         return Some(FailureClass::LocalLimit);
     }
-    if ctx.kind == Application {
+    if ctx.kind == Application || ctx.failure == Some(ProbeFailureKind::Cancelled) {
         return None;
     }
     if ctx.layered_rx {
@@ -224,38 +241,54 @@ pub fn classify_failure(ctx: FailureContext<'_>) -> Option<FailureClass> {
         }
         if ctx.transport_established {
             if fetch.peer_name_ok == Some(false)
-                || fetch.reason.as_deref().is_some_and(looks_like_tls_error)
+                || matches!(
+                    ctx.failure,
+                    Some(ProbeFailureKind::Tls | ProbeFailureKind::Http)
+                )
             {
                 return Some(FailureClass::Tls);
             }
-            if fetch.reason.as_deref().is_some_and(looks_like_timeout) {
+            if matches!(
+                ctx.failure,
+                Some(ProbeFailureKind::Timeout | ProbeFailureKind::Deadline)
+            ) {
                 return Some(FailureClass::NetworkInstability);
             }
             return Some(FailureClass::Tls);
         }
-        if fetch.reason.as_deref().is_some_and(looks_like_dns_error) {
+        if ctx.failure == Some(ProbeFailureKind::Dns) {
             return Some(FailureClass::Dns);
         }
         return Some(FailureClass::Tcp);
     }
-    if let Some(error) = ctx.error {
-        if looks_like_dns_error(error) && !ctx.transport_established {
-            return Some(FailureClass::Dns);
-        }
-        if looks_like_timeout(error) {
-            return if ctx.transport_established {
-                Some(FailureClass::NetworkInstability)
-            } else {
-                Some(FailureClass::Tcp)
-            };
-        }
-        if looks_like_tls_error(error) {
-            return Some(FailureClass::Tls);
-        }
-        if ctx.transport_established {
-            return Some(FailureClass::NetworkInstability);
-        }
-        return Some(FailureClass::Tcp);
+    if let Some(failure) = ctx.failure {
+        return match failure {
+            ProbeFailureKind::Cancelled => None,
+            ProbeFailureKind::Dns => Some(FailureClass::Dns),
+            ProbeFailureKind::Tls => Some(FailureClass::Tls),
+            ProbeFailureKind::Http | ProbeFailureKind::ProtocolRejected => {
+                Some(FailureClass::ServerFailure)
+            }
+            ProbeFailureKind::Connect | ProbeFailureKind::Timeout | ProbeFailureKind::Deadline => {
+                Some(if ctx.transport_established {
+                    FailureClass::NetworkInstability
+                } else {
+                    FailureClass::Tcp
+                })
+            }
+            ProbeFailureKind::LocalLimit | ProbeFailureKind::Budget | ProbeFailureKind::Refused => {
+                Some(FailureClass::LocalLimit)
+            }
+            ProbeFailureKind::Replay | ProbeFailureKind::Procedure | ProbeFailureKind::Other => {
+                Some(if ctx.family == PlanFamily::Dns {
+                    FailureClass::Dns
+                } else if ctx.transport_established {
+                    FailureClass::NetworkInstability
+                } else {
+                    FailureClass::Tcp
+                })
+            }
+        };
     }
     match ctx.kind {
         Handshake | TransportAck => None,
@@ -2888,7 +2921,7 @@ mod tests {
         FailureContext {
             kind,
             fetch,
-            error: None,
+            failure: None,
             family,
             transport_established: fetch.is_some(),
             local_limit: false,
@@ -3019,14 +3052,32 @@ mod tests {
         tcp.complete = false;
         tcp.body_expected = None;
         tcp.body_bytes = 0;
-        tcp.reason = Some("dial tcp: connection refused".into());
         let mut ctx = failure_ctx(ResultKind::Unknown, Some(&tcp), PlanFamily::MeasuredSplit);
         ctx.transport_established = false;
+        ctx.failure = Some(ProbeFailureKind::Connect);
         assert_eq!(classify_failure(ctx), Some(FailureClass::Tcp));
 
         let mut err_ctx = failure_ctx(ResultKind::Unknown, None, PlanFamily::MeasuredSplit);
-        err_ctx.error = Some("имя example.test не разрешилось: DNS error");
+        err_ctx.failure = Some(ProbeFailureKind::Dns);
         assert_eq!(classify_failure(err_ctx), Some(FailureClass::Dns));
+        let mut timeout_ctx = failure_ctx(ResultKind::Unknown, None, PlanFamily::MeasuredSplit);
+        timeout_ctx.failure = Some(ProbeFailureKind::Timeout);
+        assert_eq!(classify_failure(timeout_ctx), Some(FailureClass::Tcp));
+        let mut tls_ctx = failure_ctx(ResultKind::Unknown, None, PlanFamily::MeasuredSplit);
+        tls_ctx.failure = Some(ProbeFailureKind::Tls);
+        assert_eq!(classify_failure(tls_ctx), Some(FailureClass::Tls));
+        let mut limit_ctx = failure_ctx(ResultKind::Unknown, None, PlanFamily::MeasuredSplit);
+        limit_ctx.failure = Some(ProbeFailureKind::Budget);
+        assert_eq!(classify_failure(limit_ctx), Some(FailureClass::LocalLimit));
+        let mut cancelled = failure_ctx(ResultKind::Unknown, None, PlanFamily::MeasuredSplit);
+        cancelled.failure = Some(ProbeFailureKind::Cancelled);
+        assert_eq!(classify_failure(cancelled), None);
+        let mut server_ctx = failure_ctx(ResultKind::Unknown, None, PlanFamily::MeasuredSplit);
+        server_ctx.failure = Some(ProbeFailureKind::ProtocolRejected);
+        assert_eq!(
+            classify_failure(server_ctx),
+            Some(FailureClass::ServerFailure)
+        );
 
         let mut dns = failure_fetch();
         dns.dns_probe = Some(crate::fetch::DnsTcpProtocol::Dot);
