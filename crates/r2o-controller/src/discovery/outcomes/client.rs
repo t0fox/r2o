@@ -5,6 +5,7 @@ use r2o_core::control::{
     SHAPE_LEGACY, SHAPE_MODERN, r2o_link_shape_tcp_base, r2o_link_shape_tcp_profile,
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 const FLOW_CAPACITY: usize = 48;
@@ -15,17 +16,16 @@ const STRIKE_TTL: u64 = 10 * 60;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub(super) struct Strike {
     pub target: u64,
-    pub at: u64,
+    // NonZeroU64 даёт Option<Strike> нишу и уменьшает строку истории на 8 байт.
+    pub at: NonZeroU64,
     #[serde(skip)]
     execution: u64,
 }
 
 impl Strike {
     pub(super) fn fresh(self, now: u64) -> bool {
-        self.at != 0
-            && now
-                .checked_sub(self.at)
-                .is_some_and(|age| age <= STRIKE_TTL)
+        now.checked_sub(self.at.get())
+            .is_some_and(|age| age <= STRIKE_TTL)
     }
 
     pub(super) fn affects(self, target: u64, now: u64) -> bool {
@@ -327,7 +327,7 @@ impl Outcomes {
         }
         self.entries[index].client_strike = Some(Strike {
             target: super::target_key(&target),
-            at: wall,
+            at: NonZeroU64::new(wall.max(1)).expect("метка времени страйка ненулевая"),
             execution: applied.execution_id,
         });
         self.client.diagnostics.suppressed_preferences = self
