@@ -773,8 +773,59 @@ fn blend_cost(average: u16, sample: u16, fraction: u8, previous_weight: i32) -> 
     (((weighted + 8) / 16) as u16, (weighted & 15) as u8)
 }
 
+/// Парное сравнение кандидатов в одинаковых условиях: та же область
+/// `ProbeScope`, та же цель и измерения рядом по времени. Хранится отдельно
+/// от компактной строки `Entry`, чтобы не увеличивать её фиксированный размер.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PeerComparison {
+    wins: u8,
+    losses: u8,
+    target: u64,
+    compared_at: u64,
+}
+
+const COMPARISON_WINDOW: u64 = 10 * 60;
+
+fn comparison_cost(ms: u16, probes: u8) -> u64 {
+    u64::from(ms) + u64::from(probes) * RANK_PROBE_COST_MS
+}
+
+fn effective_peer_stats(comparison: &PeerComparison, target: u64, now: u64) -> (u64, u64) {
+    if comparison.target != target
+        || comparison.compared_at == 0
+        || comparison.compared_at > now
+        || now - comparison.compared_at > MAX_AGE
+    {
+        return (0, 0);
+    }
+    let age_days = (now - comparison.compared_at) / DAY;
+    let shift = (age_days / 3).min(8);
+    (
+        u64::from(comparison.wins) >> shift,
+        u64::from(comparison.losses) >> shift,
+    )
+}
+
+fn comparison_time_adjustment(
+    comparison: &PeerComparison,
+    target: u64,
+    now: u64,
+) -> Option<(i64, u64)> {
+    let (wins, losses) = effective_peer_stats(comparison, target, now);
+    if wins == 0 && losses == 0 {
+        return None;
+    }
+    let net = wins as i64 - losses as i64;
+    // Ограниченная поправка к ожидаемому времени: до -35% за убедительные
+    // победы и до +50% за подтверждённые проигрыши, без ML и накопления
+    // неограниченной истории.
+    let percent = (-net * 6).clamp(-35, 50);
+    Some((percent, wins + losses))
+}
+
 pub struct Outcomes {
     entries: Vec<Entry>,
+    comparisons: [PeerComparison; CAPACITY],
     // Номера строк с параметрами по трём существующим режимам подготовки плана.
     parameter_rows: [u64; 3],
     // Многоразрезные рецепты хранятся отдельно от Copy-строки истории:
@@ -790,6 +841,7 @@ impl Default for Outcomes {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            comparisons: [PeerComparison::default(); CAPACITY],
             parameter_rows: [0; 3],
             multicuts: [MultiCutOrder::EMPTY; CAPACITY],
             multicut_rows: 0,
@@ -1114,12 +1166,19 @@ fn expected_success_time_ms(entry: &Entry, now: u64) -> Option<u64> {
     )
 }
 
-fn evidence_rank(entry: &Entry, now: u64) -> u32 {
+fn evidence_rank(entry: &Entry, comparison: &PeerComparison, target: u64, now: u64) -> u32 {
     let age = ((now - entry.success_at.max(1)) / DAY).min(7) as u32;
     let weak = 8_u32.saturating_sub(age).max(1);
-    let Some(expected_ms) = expected_success_time_ms(entry, now) else {
+    let Some(base_expected_ms) = expected_success_time_ms(entry, now) else {
         return weak;
     };
+    let expected_ms = comparison_time_adjustment(comparison, target, now).map_or(
+        base_expected_ms,
+        |(percent, _)| {
+            let adjusted = i128::from(base_expected_ms) * (100 + i128::from(percent)) / 100;
+            u64::try_from(adjusted.max(1)).unwrap_or(u64::MAX)
+        },
+    );
     if expected_ms >= RANK_EXPECTED_TIME_CEILING_MS {
         return weak;
     }
@@ -1257,6 +1316,54 @@ impl Outcomes {
         let previous_multicut = fresh_found
             .map(|index| self.multicuts[index])
             .unwrap_or(MultiCutOrder::EMPTY);
+        let stored_ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
+        let stored_probes = observation.probes.min(u8::MAX.into()) as u8;
+        let mut peer_wins = 0_u8;
+        let mut peer_losses = 0_u8;
+        let mut peer_updates: Vec<(usize, bool)> = Vec::new();
+        if matches!(result, Application | Rejected) {
+            let new_is_application = result == Application;
+            let new_cost = comparison_cost(stored_ms, stored_probes);
+            for (index, existing) in self.entries.iter().enumerate() {
+                if existing.scope != scope || found == Some(index) {
+                    continue;
+                }
+                let same_program = existing.plan == observation.plan
+                    && (existing.program == observation.program
+                        || legacy_program == Some(existing.program));
+                if same_program {
+                    continue;
+                }
+                let comparison = self.comparisons[index];
+                if comparison.target != observation.target
+                    || comparison.compared_at == 0
+                    || comparison.compared_at > now
+                    || now.saturating_sub(comparison.compared_at) > COMPARISON_WINDOW
+                {
+                    continue;
+                }
+                let existing_is_application =
+                    existing.successes != 0 && existing.success_at >= existing.rejected_at;
+                let existing_cost = comparison_cost(existing.average_ms, existing.average_probes);
+                let new_wins = match (existing_is_application, new_is_application) {
+                    (true, true) if new_cost < existing_cost => Some(true),
+                    (true, true) if new_cost > existing_cost => Some(false),
+                    (true, true) => None,
+                    (true, false) => Some(false),
+                    (false, true) => Some(true),
+                    (false, false) => None,
+                };
+                if let Some(new_wins) = new_wins {
+                    if new_wins {
+                        peer_wins = peer_wins.saturating_add(1);
+                        peer_updates.push((index, false));
+                    } else {
+                        peer_losses = peer_losses.saturating_add(1);
+                        peer_updates.push((index, true));
+                    }
+                }
+            }
+        }
         let mut entry = fresh_found
             .map(|index| self.entries[index])
             .unwrap_or(Entry {
@@ -1345,8 +1452,8 @@ impl Outcomes {
         }
         match result {
             Application => {
-                let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
-                let probes = observation.probes.min(u8::MAX.into()) as u8;
+                let ms = stored_ms;
+                let probes = stored_probes;
                 let success_was_fresh = entry.successes != 0 && fresh(entry.success_at, now);
                 entry.record_cost(ms, probes, now);
                 if !success_was_fresh && !fresh(entry.failure_at, now) {
@@ -1370,7 +1477,7 @@ impl Outcomes {
                 };
                 entry.rejected_at = now;
                 entry.rejected_target = observation.target;
-                let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
+                let ms = stored_ms;
                 if entry.failures == 0 || entry.average_failure_ms == 0 {
                     entry.average_failure_ms = ms;
                 } else {
@@ -1399,6 +1506,32 @@ impl Outcomes {
             self.entries.push(entry);
             self.entries.len() - 1
         };
+        for (peer, peer_won) in peer_updates {
+            if peer == index {
+                continue;
+            }
+            let comparison = &mut self.comparisons[peer];
+            if peer_won {
+                comparison.wins = comparison.wins.saturating_add(1);
+            } else {
+                comparison.losses = comparison.losses.saturating_add(1);
+            }
+            comparison.target = observation.target;
+            comparison.compared_at = now;
+        }
+        let mut comparison = fresh_found
+            .map(|index| self.comparisons[index])
+            .unwrap_or_default();
+        if comparison.target != observation.target {
+            comparison = PeerComparison::default();
+        }
+        if matches!(result, Application | Rejected) {
+            comparison.wins = comparison.wins.saturating_add(peer_wins);
+            comparison.losses = comparison.losses.saturating_add(peer_losses);
+            comparison.target = observation.target;
+            comparison.compared_at = now;
+        }
+        self.comparisons[index] = comparison;
         self.multicuts[index] = stored_multicut;
         if self.update_plan_parameters(index) {
             self.diagnostics.recipe.evicted = self.diagnostics.recipe.evicted.saturating_add(1);
@@ -1443,7 +1576,7 @@ impl Outcomes {
 
     pub fn ranking(&self, scope: ProbeScope, target: u64, now: u64) -> Ranking {
         let mut ranking = Ranking::default();
-        for entry in &self.entries {
+        for (index, entry) in self.entries.iter().enumerate() {
             if entry.scope != scope || !entry.fresh_success(now) {
                 continue;
             }
@@ -1452,9 +1585,12 @@ impl Outcomes {
             if entry.rejected_here(target, now) {
                 continue;
             }
-            ranking
-                .0
-                .push((entry.plan, entry.program, evidence_rank(entry, now)));
+            let comparison = self.comparisons.get(index).copied().unwrap_or_default();
+            ranking.0.push((
+                entry.plan,
+                entry.program,
+                evidence_rank(entry, &comparison, target, now),
+            ));
         }
         ranking.0.sort_unstable_by_key(|entry| entry.0);
         ranking
@@ -1516,15 +1652,66 @@ fn matches_recipe_model(recipe: PlanParameters, family: PlanFamily, tag: u16) ->
 /// Массив истории с необязательными полями первой строки. `pm` хранит теги
 /// семейств, `cf` хранит дробные части стоимости. Старые читатели видят
 /// прежний массив с целочисленными оценками.
+const COMPARISON_PREFIX: &str = "r2c1:";
+const COMPARISON_RECORD: usize = 18;
+
+fn encode_comparisons(entries: &[Entry], comparisons: &[PeerComparison]) -> Option<String> {
+    let used = entries
+        .iter()
+        .zip(comparisons)
+        .rposition(|(_, comparison)| comparison.compared_at != 0)?
+        + 1;
+    let mut bytes = Vec::with_capacity(used * COMPARISON_RECORD);
+    for comparison in &comparisons[..used] {
+        bytes.push(comparison.wins);
+        bytes.push(comparison.losses);
+        bytes.extend_from_slice(&comparison.target.to_le_bytes());
+        bytes.extend_from_slice(&comparison.compared_at.to_le_bytes());
+    }
+    let mut text = String::with_capacity(COMPARISON_PREFIX.len() + bytes.len().div_ceil(3) * 4);
+    text.push_str(COMPARISON_PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut text);
+    Some(text)
+}
+
+fn apply_comparisons(entries: &[Entry], comparisons: &mut [PeerComparison], encoded: &str) -> bool {
+    let Some(data) = encoded.strip_prefix(COMPARISON_PREFIX) else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return false;
+    };
+    if bytes.len() % COMPARISON_RECORD != 0
+        || bytes.len() / COMPARISON_RECORD > entries.len()
+        || bytes.len() / COMPARISON_RECORD > CAPACITY
+    {
+        return false;
+    }
+    for (slot, chunk) in comparisons
+        .iter_mut()
+        .zip(bytes.chunks_exact(COMPARISON_RECORD))
+    {
+        *slot = PeerComparison {
+            wins: chunk[0],
+            losses: chunk[1],
+            target: u64::from_le_bytes(chunk[2..10].try_into().unwrap()),
+            compared_at: u64::from_le_bytes(chunk[10..18].try_into().unwrap()),
+        };
+    }
+    true
+}
+
 struct Snapshot<'a> {
     entries: &'a [Entry],
     multicuts: &'a [MultiCutOrder],
     include_multicut: bool,
+    include_comparison: bool,
     models: Option<String>,
     cost_fractions: Option<String>,
     generated: Option<String>,
     measured_overlap: Option<String>,
     grease: Option<String>,
+    comparisons: Option<String>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -1533,17 +1720,28 @@ impl<'a> Snapshot<'a> {
         Self::with_multicuts(entries, &[])
     }
 
+    #[cfg(test)]
     fn with_multicuts(entries: &'a [Entry], multicuts: &'a [MultiCutOrder]) -> Self {
+        Self::with_comparisons(entries, multicuts, &[])
+    }
+
+    fn with_comparisons(
+        entries: &'a [Entry],
+        multicuts: &'a [MultiCutOrder],
+        peer_comparisons: &'a [PeerComparison],
+    ) -> Self {
         let [generated, measured_overlap, grease] = encode_generated(entries);
         Self {
             entries,
             multicuts,
             include_multicut: true,
+            include_comparison: true,
             models: encode_models(entries),
             cost_fractions: encode_cost_fractions(entries),
             generated,
             measured_overlap,
             grease,
+            comparisons: encode_comparisons(entries, peer_comparisons),
         }
     }
 
@@ -1562,6 +1760,15 @@ impl<'a> Snapshot<'a> {
         let (mut result, mut limit_reached) = write(&self);
         // При заполненном файле приоритет имеют строки истории и целые оценки.
         if limit_reached && self.cost_fractions.take().is_some() {
+            (result, limit_reached) = write(&self);
+        }
+        // Парные сравнения — восстановимые данные: при нехватке места
+        // сохраняем сначала строки истории, затем рецепты.
+        if limit_reached && self.include_comparison && self.comparisons.take().is_some() {
+            (result, limit_reached) = write(&self);
+        }
+        if limit_reached && self.include_comparison {
+            self.include_comparison = false;
             (result, limit_reached) = write(&self);
         }
         // Многоразрезные подсказки — восстановимые данные. Если даже после
@@ -1584,12 +1791,16 @@ impl Serialize for Snapshot<'_> {
                 .multicuts
                 .get(index)
                 .filter(|recipe| !recipe.is_empty() && self.include_multicut);
+            let cmp = (index == 0 && self.include_comparison)
+                .then_some(self.comparisons.as_deref())
+                .flatten();
             let metadata = index == 0
                 && (self.models.is_some()
                     || self.cost_fractions.is_some()
                     || self.generated.is_some()
                     || self.measured_overlap.is_some()
-                    || self.grease.is_some());
+                    || self.grease.is_some()
+                    || cmp.is_some());
             if metadata || r2v.is_some() {
                 sequence.serialize_element(&SnapshotEntry {
                     entry,
@@ -1602,6 +1813,7 @@ impl Serialize for Snapshot<'_> {
                         .then_some(self.measured_overlap.as_deref())
                         .flatten(),
                     gg: (index == 0).then_some(self.grease.as_deref()).flatten(),
+                    cmp,
                     r2v,
                 })?;
             } else {
@@ -1627,6 +1839,8 @@ struct SnapshotEntry<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     gg: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cmp: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     r2v: Option<&'a MultiCutOrder>,
 }
 
@@ -1642,6 +1856,8 @@ struct WireMetadata<'a> {
     mo: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
     gg: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    cmp: Option<&'a serde_json::value::RawValue>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1802,9 +2018,24 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
     decode_snapshot_with_multicuts(bytes).map(|(entries, _, invalid)| (entries, invalid))
 }
 
+#[cfg(test)]
 fn decode_snapshot_with_multicuts(
     bytes: &[u8],
 ) -> serde_json::Result<(Vec<Entry>, Vec<MultiCutOrder>, bool)> {
+    decode_snapshot_full(bytes).map(|(entries, multicuts, _, invalid_generated, _)| {
+        (entries, multicuts, invalid_generated)
+    })
+}
+
+fn decode_snapshot_full(
+    bytes: &[u8],
+) -> serde_json::Result<(
+    Vec<Entry>,
+    Vec<MultiCutOrder>,
+    Vec<PeerComparison>,
+    bool,
+    bool,
+)> {
     use serde::Deserializer;
     use serde::de::{Error, SeqAccess, Visitor};
 
@@ -1817,7 +2048,13 @@ fn decode_snapshot_with_multicuts(
     struct Entries;
 
     impl<'de> Visitor<'de> for Entries {
-        type Value = (Vec<Entry>, Vec<MultiCutOrder>, bool);
+        type Value = (
+            Vec<Entry>,
+            Vec<MultiCutOrder>,
+            Vec<PeerComparison>,
+            bool,
+            bool,
+        );
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(formatter, "at most {CAPACITY} Discovery outcomes")
@@ -1827,6 +2064,7 @@ fn decode_snapshot_with_multicuts(
             use serde_json::value::RawValue;
             let mut entries = Vec::new();
             let mut multicuts = Vec::new();
+            let mut comparisons = Vec::new();
             let mut metadata = WireMetadata::default();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                 if entries.len() == CAPACITY {
@@ -1838,9 +2076,11 @@ fn decode_snapshot_with_multicuts(
                     metadata = serde_json::from_str(raw.get()).unwrap_or_default();
                     entries.reserve_exact(CAPACITY);
                     multicuts.reserve_exact(CAPACITY);
+                    comparisons.reserve_exact(CAPACITY);
                 }
                 entries.push(entry);
                 multicuts.push(r2v.r2v);
+                comparisons.push(PeerComparison::default());
             }
             if let Some(raw) = metadata.pm
                 && let Ok(models) = serde_json::from_str::<String>(raw.get())
@@ -1863,7 +2103,20 @@ fn decode_snapshot_with_multicuts(
             {
                 apply_cost_fractions(&mut entries, &fractions);
             }
-            Ok((entries, multicuts, invalid_generated))
+            let invalid_comparison =
+                metadata
+                    .cmp
+                    .is_some_and(|raw| match serde_json::from_str::<&str>(raw.get()) {
+                        Ok(encoded) => !apply_comparisons(&entries, &mut comparisons, encoded),
+                        Err(_) => true,
+                    });
+            Ok((
+                entries,
+                multicuts,
+                comparisons,
+                invalid_generated,
+                invalid_comparison,
+            ))
         }
     }
 
@@ -1900,7 +2153,7 @@ impl Persistence {
                 if bytes.len() as u64 > MAX_FILE_BYTES {
                     return Err("снимок опыта превышает допустимый размер".into());
                 }
-                decode_snapshot_with_multicuts(&bytes)
+                decode_snapshot_full(&bytes)
                     .map(Some)
                     .map_err(|error| error.to_string())
             })(),
@@ -1908,7 +2161,13 @@ impl Persistence {
             Err(error) => Err(error.to_string()),
         };
         let load_error = match snapshot {
-            Ok(Some((mut entries, mut multicuts, invalid_generated))) => {
+            Ok(Some((
+                mut entries,
+                mut multicuts,
+                mut comparisons,
+                invalid_generated,
+                invalid_comparison,
+            ))) => {
                 // При неоднозначном запрете не восстанавливаем положительные подсказки.
                 let invalid = entries
                     .iter()
@@ -1944,8 +2203,11 @@ impl Persistence {
                 let sorted_entries: Vec<_> = order.iter().map(|&index| entries[index]).collect();
                 let sorted_multicuts: Vec<_> =
                     order.iter().map(|&index| multicuts[index]).collect();
+                let sorted_comparisons: Vec<_> =
+                    order.iter().map(|&index| comparisons[index]).collect();
                 entries = sorted_entries;
                 multicuts = sorted_multicuts;
+                comparisons = sorted_comparisons;
                 let mut kept = 0;
                 let mut ambiguous = false;
                 for i in 0..entries.len() {
@@ -1962,12 +2224,14 @@ impl Persistence {
                     } else {
                         entries.swap(kept, i);
                         multicuts.swap(kept, i);
+                        comparisons.swap(kept, i);
                         kept += 1;
                     }
                 }
                 let duplicates = entries.len() - kept;
                 entries.truncate(kept);
                 multicuts.truncate(kept);
+                comparisons.truncate(kept);
                 outcomes.diagnostics.recipe.duplicate_snapshots = u32::from(ambiguous);
                 if invalid != 0 || invalid_multicut != 0 || excess || ambiguous {
                     for e in &mut entries {
@@ -1981,8 +2245,13 @@ impl Persistence {
                     || invalid != 0
                     || invalid_multicut != 0
                     || invalid_generated
+                    || invalid_comparison
                     || excess;
                 outcomes.entries = entries;
+                outcomes.comparisons = [PeerComparison::default(); CAPACITY];
+                for (slot, comparison) in outcomes.comparisons.iter_mut().zip(comparisons) {
+                    *slot = comparison;
+                }
                 outcomes.multicuts = [MultiCutOrder::EMPTY; CAPACITY];
                 for (slot, recipe) in outcomes.multicuts.iter_mut().zip(multicuts) {
                     *slot = recipe;
@@ -2037,10 +2306,13 @@ impl Persistence {
             let previous_len = outcomes.entries.len();
             let mut kept_entries = Vec::with_capacity(previous_len);
             let mut kept_multicuts = [MultiCutOrder::EMPTY; CAPACITY];
+            let mut kept_comparisons = [PeerComparison::default(); CAPACITY];
             for (index, entry) in outcomes.entries.iter().enumerate() {
                 let recent = entry.recent();
                 if recent != 0 && wall.saturating_sub(recent) <= MAX_AGE {
-                    kept_multicuts[kept_entries.len()] = outcomes.multicuts[index];
+                    let kept = kept_entries.len();
+                    kept_multicuts[kept] = outcomes.multicuts[index];
+                    kept_comparisons[kept] = outcomes.comparisons[index];
                     kept_entries.push(*entry);
                 }
             }
@@ -2048,16 +2320,23 @@ impl Persistence {
             if removed {
                 outcomes.entries = kept_entries;
                 outcomes.multicuts = kept_multicuts;
+                outcomes.comparisons = kept_comparisons;
                 outcomes.rebuild_recipe_index();
             }
             if !removed && !outcomes.dirty {
                 return Ok(());
             }
             outcomes.dirty = false;
-            (outcomes.entries.clone(), outcomes.multicuts)
+            (
+                outcomes.entries.clone(),
+                outcomes.multicuts,
+                outcomes.comparisons,
+            )
         };
-        let (entries, multicuts) = entries;
-        let result = Snapshot::with_multicuts(&entries, &multicuts).persist(&self.path);
+        let (entries, multicuts, comparisons) = entries;
+        let result =
+            Snapshot::with_comparisons(&entries, &multicuts, &comparisons[..entries.len()])
+                .persist(&self.path);
         let mut outcomes = outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2685,6 +2964,222 @@ mod tests {
             aged_success.is_none() || aged_success > Some(stale_failure),
             "старый успех не может оцениваться лучше свежего"
         );
+    }
+
+    #[test]
+    fn comparative_evidence_in_same_conditions_changes_rank_and_ignores_other_targets() {
+        let entry = |id: &str, program: &str| Entry {
+            scope: SCOPE,
+            plan: plan_key(id),
+            program: plan_key(program),
+            successes: 4,
+            success_at: 100,
+            average_ms: 50,
+            average_probes: 1,
+            cost_fraction: 0,
+            plan_model: 0,
+            rejected_at: 0,
+            rejected_target: 0,
+            failures: 0,
+            failure_at: 0,
+            average_failure_ms: 0,
+            rejected_streak: 0,
+            client_strike: None,
+            recipe: Slot::EMPTY,
+        };
+        let mut outcomes = Outcomes::default();
+        outcomes.entries = vec![entry("plan-a", "program-a"), entry("plan-b", "program-b")];
+        outcomes.comparisons[0] = PeerComparison {
+            wins: 3,
+            losses: 1,
+            target: 7,
+            compared_at: 100,
+        };
+        outcomes.comparisons[1] = PeerComparison {
+            wins: 1,
+            losses: 3,
+            target: 7,
+            compared_at: 100,
+        };
+        let ranking = outcomes.ranking(SCOPE, 7, 100);
+        let rank_a = ranking.for_plan("plan-a", "program-a");
+        let rank_b = ranking.for_plan("plan-b", "program-b");
+        assert!(
+            rank_a > rank_b,
+            "победитель сравнений выше: {rank_a} vs {rank_b}"
+        );
+
+        // На другой цели парные сравнения не применяются: одинаковая
+        // собственная статистика даёт одинаковый ранг.
+        let other_target = outcomes.ranking(SCOPE, 8, 100);
+        assert_eq!(
+            other_target.for_plan("plan-a", "program-a"),
+            other_target.for_plan("plan-b", "program-b")
+        );
+        // Давние сравнения затухают до нуля и не штрафуют бессрочно.
+        assert_eq!(
+            effective_peer_stats(&outcomes.comparisons[0], 7, 100 + MAX_AGE + 1),
+            (0, 0)
+        );
+        assert!(comparison_time_adjustment(&outcomes.comparisons[0], 7, 100).is_some());
+        assert!(comparison_time_adjustment(&outcomes.comparisons[0], 8, 100).is_none());
+    }
+
+    #[test]
+    fn comparative_learning_records_confirmed_outcomes_and_ignores_errors() {
+        let obs_a = Observation {
+            plan: plan_key("plan-a"),
+            program: plan_key("program-a"),
+            target: 9,
+            elapsed: Duration::from_millis(20),
+            probes: 1,
+            ..observation(ResultKind::Application)
+        };
+        let obs_b = Observation {
+            plan: plan_key("plan-b"),
+            program: plan_key("program-b"),
+            target: 9,
+            elapsed: Duration::from_millis(100),
+            probes: 1,
+            ..observation(ResultKind::Application)
+        };
+        let mut outcomes = Outcomes::default();
+        Completion::new(obs_a).commit(&mut outcomes, 100);
+        Completion::new(obs_b).commit(&mut outcomes, 101);
+        let index_a = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-a"))
+            .unwrap();
+        let index_b = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-b"))
+            .unwrap();
+        assert_eq!(outcomes.comparisons[index_a].wins, 1);
+        assert_eq!(outcomes.comparisons[index_a].losses, 0);
+        assert_eq!(outcomes.comparisons[index_b].wins, 0);
+        assert_eq!(outcomes.comparisons[index_b].losses, 1);
+        let before = outcomes.comparisons;
+
+        for result in [
+            ResultKind::Handshake,
+            ResultKind::TransportAck,
+            ResultKind::ProtocolResponse,
+            ResultKind::TransportRejected,
+            ResultKind::Unknown,
+            ResultKind::LocalError,
+            ResultKind::Cancelled,
+        ] {
+            let observation = Observation {
+                plan: obs_b.plan,
+                program: obs_b.program,
+                target: 9,
+                probes: 1,
+                elapsed: Duration::from_millis(1),
+                evidence: Evidence::new(result, true, true),
+                ..obs_b
+            };
+            Completion::new(observation)
+                .with_failure_class(Some(FailureClass::ServerFailure))
+                .commit(&mut outcomes, 102);
+        }
+        assert_eq!(outcomes.comparisons, before);
+
+        let other = Observation {
+            plan: plan_key("plan-c"),
+            program: plan_key("program-c"),
+            target: 10,
+            elapsed: Duration::from_millis(5),
+            probes: 1,
+            ..obs_a
+        };
+        Completion::new(other).commit(&mut outcomes, 103);
+        let index_c = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-c"))
+            .unwrap();
+        assert_eq!(
+            outcomes.comparisons[index_c].wins + outcomes.comparisons[index_c].losses,
+            0
+        );
+        assert_eq!(outcomes.comparisons[index_a], before[index_a]);
+
+        let rejected = Observation {
+            plan: plan_key("plan-d"),
+            program: plan_key("program-d"),
+            target: 9,
+            probes: 1,
+            elapsed: Duration::from_millis(40),
+            evidence: Evidence::new(ResultKind::Rejected, true, true),
+            ..obs_a
+        };
+        Completion::new(rejected).commit(&mut outcomes, 104);
+        let index_d = outcomes
+            .entries
+            .iter()
+            .position(|entry| entry.plan == plan_key("plan-d"))
+            .unwrap();
+        assert_eq!(outcomes.comparisons[index_d].wins, 0);
+        assert_eq!(outcomes.comparisons[index_d].losses, 2);
+        assert_eq!(outcomes.comparisons[index_a].wins, before[index_a].wins + 1);
+        assert_eq!(outcomes.comparisons[index_b].wins, before[index_b].wins + 1);
+    }
+
+    #[test]
+    fn comparative_evidence_survives_snapshot_and_old_rows_without_it() {
+        let obs_a = Observation {
+            plan: plan_key("plan-a"),
+            program: plan_key("program-a"),
+            target: 7,
+            elapsed: Duration::from_millis(20),
+            probes: 1,
+            ..observation(ResultKind::Application)
+        };
+        let obs_b = Observation {
+            plan: plan_key("plan-b"),
+            program: plan_key("program-b"),
+            target: 7,
+            elapsed: Duration::from_millis(100),
+            probes: 1,
+            ..observation(ResultKind::Application)
+        };
+        let mut outcomes = Outcomes::default();
+        Completion::new(obs_a).commit(&mut outcomes, 100);
+        Completion::new(obs_b).commit(&mut outcomes, 101);
+        let entries = outcomes.entries.clone();
+        let comparisons = &outcomes.comparisons[..entries.len()];
+        let bytes = serde_json::to_vec(&Snapshot::with_comparisons(
+            &entries,
+            &outcomes.multicuts,
+            comparisons,
+        ))
+        .unwrap();
+        assert!(bytes.len() < MAX_FILE_BYTES as usize);
+        let (decoded_entries, _, decoded_comparisons, invalid_generated, invalid_comparison) =
+            decode_snapshot_full(&bytes).unwrap();
+        assert_eq!(decoded_entries.len(), entries.len());
+        assert!(!invalid_generated);
+        assert!(!invalid_comparison);
+        assert_eq!(&decoded_comparisons[..entries.len()], comparisons);
+
+        let old = serde_json::to_vec(&Snapshot::new(&entries)).unwrap();
+        let (_, _, old_comparisons, _, invalid) = decode_snapshot_full(&old).unwrap();
+        assert!(!invalid);
+        assert!(
+            old_comparisons
+                .iter()
+                .all(|comparison| *comparison == PeerComparison::default())
+        );
+
+        let mut damaged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        damaged[0]["cmp"] = serde_json::Value::String("r2c1:!!!".into());
+        let damaged = serde_json::to_vec(&damaged).unwrap();
+        let (_, _, _, invalid_generated, invalid_comparison) =
+            decode_snapshot_full(&damaged).unwrap();
+        assert!(!invalid_generated);
+        assert!(invalid_comparison);
     }
 
     #[test]

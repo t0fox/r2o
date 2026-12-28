@@ -377,7 +377,11 @@ impl Outcomes {
                     blocked_count += 1;
                 }
                 if !recipe.vetoed() && e.fresh_success(now) {
-                    let rank = (evidence_rank(e, now), e.success_at, key);
+                    let rank = (
+                        evidence_rank(e, &self.comparisons[index], target, now),
+                        e.success_at,
+                        key,
+                    );
                     if let Some(index) = eligible[..eligible_count]
                         .iter()
                         .position(|slot| slot.is_some_and(|(existing, _)| existing.2 == key))
@@ -492,7 +496,11 @@ impl Outcomes {
                     blocked_count += 1;
                 }
                 if !e.recipe.is_veto() && e.fresh_success(now) {
-                    let rank = (evidence_rank(e, now), e.success_at, r.id());
+                    let rank = (
+                        evidence_rank(e, &self.comparisons[index], target, now),
+                        e.success_at,
+                        r.id(),
+                    );
                     if let Some(index) = eligible[..eligible_count]
                         .iter()
                         .position(|slot| slot.is_some_and(|(existing, _)| existing.2 == rank.2))
