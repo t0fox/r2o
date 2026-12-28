@@ -12373,6 +12373,7 @@ impl R2oVolumeBoundary {
     /// Строгая проверка результата HTTPS-пробы. Для TLS Wire используются
     /// только байты TLS-записи, для HTTP Body — только тело ответа в
     /// identity-кодировке; подмена одного домена другим невозможна.
+    #[cfg(all(test, unix))]
     fn passed(&self, fetch: &r2o_controller::fetch::FetchResult, request_path: &str) -> bool {
         self.passed_inner(fetch, request_path)
     }
