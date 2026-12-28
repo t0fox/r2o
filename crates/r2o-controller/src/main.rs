@@ -11587,12 +11587,18 @@ fn r2o_family_recovery_pick_index(
     background_busy: bool,
 ) -> Option<usize> {
     // Просроченные задачи снимаются первыми: они быстро завершаются ошибкой
-    // срока и освобождают слот, не занимая очередь.
-    if let Some((index, _)) = pending
+    // срока и освобождают слот, не занимая очередь. Второй фоновой задаче
+    // они не отдаются, пока уже выполняется другой фон.
+    if let Some((index, _, _)) = pending
         .iter()
         .enumerate()
-        .filter(|(_, task)| task.deadline <= now)
+        .filter(|(_, task)| {
+            task.deadline <= now
+                && !(background_busy
+                    && task.mode.priority() == R2oFamilyRecoveryPriority::Background)
+        })
         .min_by_key(|(index, task)| (task.deadline, *index))
+        .map(|(index, task)| (index, task.deadline, task.mode.priority()))
     {
         return Some(index);
     }
@@ -63948,6 +63954,9 @@ mod tests {
         let task = super::r2o_discovery_task_key(&target);
         let endpoint = super::r2o_discovery_failure_key(&target);
         let mut diagnostic = super::R2oLateRxWorker::new(R2oMeasurementGate::new(64));
+        let (outcome_sender, outcomes) = std::sync::mpsc::sync_channel(8);
+        diagnostic.outcome_sender = Some(outcome_sender);
+        diagnostic.outcomes = Some(outcomes);
         let route_a = Some([1; 16]);
         let route_b = Some([2; 16]);
         for (requested_route, current_route, accepted) in [
@@ -64792,6 +64801,7 @@ mod tests {
         let (commands, _receiver) = std::sync::mpsc::sync_channel(1);
         let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
         let mut worker = super::R2oFamilyRecoveryWorker::new(gate, commands, None, None);
+        assert!(worker.ensure_runtime());
         for (target, applied) in [
             (publishing.clone(), false),
             (verified.clone(), true),
@@ -76112,8 +76122,9 @@ mod tests {
                         alternate_path: None,
                         network_probe: false,
                         white_name: "hcaptcha.com".into(),
-                        route: None,
-                        network_generation: 0,
+                        route: super::r2o_local_probe_scope(&target, Some(0))
+                            .map(|scope| scope.path),
+                        network_generation: super::r2o_current_route_generation(),
                     },
                     measured_at: now,
                     tx: Ok(R2oFetchVolumeTxResult {
@@ -76469,8 +76480,8 @@ mod tests {
             alternate_path: None,
             network_probe: false,
             white_name: "hcaptcha.com".into(),
-            route: None,
-            network_generation: 0,
+            route: super::r2o_local_probe_scope(&target, None).map(|scope| scope.path),
+            network_generation: super::r2o_current_route_generation(),
         };
         let mut cache = super::R2oDiscoveryVolumeSearchCache::default();
         cache.insert(
@@ -76543,8 +76554,8 @@ mod tests {
             alternate_path: None,
             network_probe: false,
             white_name: "hcaptcha.com".into(),
-            route: None,
-            network_generation: 0,
+            route: super::r2o_local_probe_scope(&target, None).map(|scope| scope.path),
+            network_generation: super::r2o_current_route_generation(),
         };
         let mut cache = super::R2oDiscoveryVolumeSearchCache::default();
         cache.insert(
