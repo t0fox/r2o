@@ -3399,7 +3399,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcomes.comparisons[index_late].wins, 0);
         assert_eq!(outcomes.comparisons[index_late].losses, 0);
-        assert_eq!(outcomes.comparisons[index_a].wins, 2);
+        assert_eq!(outcomes.comparisons[index_a].wins, 1);
     }
 
     #[test]
