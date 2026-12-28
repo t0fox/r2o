@@ -61,7 +61,7 @@ fn remove(path: &Path) -> Result<()> {
     })
 }
 
-fn atomic(path: &Path, contents: &str) -> Result<()> {
+fn atomic_with_sync(path: &Path, contents: &str, sync: bool) -> Result<()> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".pending");
     let temp = PathBuf::from(temp);
@@ -72,7 +72,18 @@ fn atomic(path: &Path, contents: &str) -> Result<()> {
         .mode(0o600)
         .open(&temp)?;
     file.write_all(contents.as_bytes())?;
+    if sync {
+        file.sync_all()?;
+    }
     fs::rename(temp, path)
+}
+
+fn atomic(path: &Path, contents: &str) -> Result<()> {
+    atomic_with_sync(path, contents, false)
+}
+
+fn atomic_synced(path: &Path, contents: &str) -> Result<()> {
+    atomic_with_sync(path, contents, true)
 }
 
 pub fn write_health(path: &Path, health: &serde_json::Value) -> Result<()> {

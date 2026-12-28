@@ -269,6 +269,34 @@ cmp "$WORK/foreign" "$WORK/4mangle"
 cmp "$WORK/foreign" "$WORK/6mangle"
 cmp "$WORK/foreign-nat" "$WORK/4nat"
 
+# Пустой или повреждённый журнал FastNAT не блокирует остановку и старт после перезагрузки.
+for corrupt in empty whitespace garbage; do
+    printf '1\n' > "$fastnat"
+    case "$corrupt" in
+        empty) : > "$journal" ;;
+        whitespace) printf ' \n' > "$journal" ;;
+        garbage) printf 'not-a-number\n' > "$journal" ;;
+    esac
+    platform down
+    test ! -e "$journal"
+    test "$(cat "$fastnat")" = 1
+done
+# Пустой sysctl восстанавливается по журналу и подтверждается чтением.
+printf '1\n' > "$journal"
+: > "$fastnat"
+platform down
+test "$(cat "$fastnat")" = 1
+test ! -e "$journal"
+# Повреждённый журнал при запуске заменяется первым снимком FastNAT.
+printf '1\n' > "$fastnat"
+: > "$journal"
+platform up
+test "$(cat "$fastnat")" = 0
+test "$(cat "$journal")" = 1
+platform down
+test "$(cat "$fastnat")" = 1
+test ! -e "$journal"
+
 # Поддержка семейств независима. Отключение PPE не снимает защиту FastNAT.
 rm "$proc/net/ip6_tables_targets"
 platform up

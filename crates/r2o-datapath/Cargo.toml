@@ -22,6 +22,7 @@ xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"
 [dev-dependencies]
 etherparse = "0.21.0"
 proptest = "1.12.0"
+tempfile = "3.27.0"
 
 [lib]
 name = "r2o_datapath"

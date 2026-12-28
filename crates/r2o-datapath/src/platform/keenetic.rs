@@ -8,55 +8,99 @@ const FASTNAT_SAVED: &str = "fastnat.saved";
 const NDM_DNS_CACHE: &str = "ndm-dns-proxy.cache";
 const NDM_DNS_CACHE_MAX: usize = 65_536;
 
+fn fastnat_at(proc: &Path) -> Result<Option<u32>> {
+    let Some(value) = optional(&proc.join(FASTNAT))? else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    number(value).map(Some)
+}
+
+fn saved_fastnat_at(run: &Path) -> Result<Option<u32>> {
+    let journal = run.join(FASTNAT_SAVED);
+    let Some(saved) = optional(&journal)? else {
+        return Ok(None);
+    };
+    let saved = saved.trim();
+    if saved.is_empty() {
+        remove(&journal)?;
+        eprintln!("r2o-platform: FastNAT: пустой {FASTNAT_SAVED}, журнал сброшен");
+        return Ok(None);
+    }
+    match number::<u32>(saved) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) => {
+            // Повреждённый журнал не должен блокировать остановку и следующий
+            // запуск службы после перезагрузки: исходное значение уже неизвестно.
+            remove(&journal)?;
+            eprintln!("r2o-platform: FastNAT: повреждён {FASTNAT_SAVED}, журнал сброшен");
+            Ok(None)
+        }
+    }
+}
+
 pub(super) fn fastnat(platform: &Platform) -> Result<Option<u32>> {
-    optional(&platform.proc.join(FASTNAT))?
-        .map(|value| number(value.trim()))
-        .transpose()
+    fastnat_at(&platform.proc)
 }
 
 // R2O fastnat_off: транзитный SNAT должен оставаться видимым через conntrack.
-pub(super) fn suspend_fastnat(platform: &Platform) -> Result<()> {
-    let journal = platform.run.join(FASTNAT_SAVED);
-    let saved = optional(&journal)?;
-    let Some(current) = fastnat(platform)? else {
+fn suspend_fastnat_at(proc: &Path, run: &Path) -> Result<()> {
+    let journal = run.join(FASTNAT_SAVED);
+    let saved = saved_fastnat_at(run)?;
+    let Some(current) = fastnat_at(proc)? else {
         return if saved.is_some() {
             Err(error("FastNAT недоступен, исходное значение сохранено"))
         } else {
             Ok(())
         };
     };
-    if let Some(saved) = saved {
-        number::<u32>(saved.trim())?;
-    } else {
-        atomic(&journal, &format!("{current}\n"))?;
+    if saved.is_none() {
+        atomic_synced(&journal, &format!("{current}\n"))?;
     }
     if current == 0 {
         return Ok(());
     }
-    fs::write(platform.proc.join(FASTNAT), "0\n")?;
-    if fastnat(platform)? != Some(0) {
+    fs::write(proc.join(FASTNAT), "0\n")?;
+    if fastnat_at(proc)? != Some(0) {
         return Err(error("ядро не подтвердило приостановку FastNAT"));
     }
     Ok(())
 }
 
-pub(super) fn restore_fastnat(platform: &Platform) -> Result<()> {
-    let journal = platform.run.join(FASTNAT_SAVED);
-    let Some(previous) = optional(&journal)? else {
+pub(super) fn suspend_fastnat(platform: &Platform) -> Result<()> {
+    suspend_fastnat_at(&platform.proc, &platform.run)
+}
+
+fn restore_fastnat_at(proc: &Path, run: &Path) -> Result<()> {
+    let Some(previous) = saved_fastnat_at(run)? else {
         return Ok(());
     };
-    let previous: u32 = number(previous.trim())?;
-    let current = fastnat(platform)?.ok_or_else(|| error("FastNAT недоступен"))?;
-    if current != previous {
-        if current != 0 {
+    let sysctl = proc.join(FASTNAT);
+    let current = match fastnat_at(proc)? {
+        Some(current) => Some(current),
+        // Пустой sysctl не даёт прочитать текущее значение, но сохранённое
+        // можно записать и подтвердить обратным чтением.
+        None if sysctl.is_file() => None,
+        // Без sysctl исходное значение не подтвердить: журнал остаётся для повтора.
+        None => return Err(error("FastNAT недоступен, журнал сохранён")),
+    };
+    if current != Some(previous) {
+        if current.is_some_and(|value| value != 0) {
             return Err(error("FastNAT изменён вне R2O, журнал сохранён"));
         }
-        fs::write(platform.proc.join(FASTNAT), format!("{previous}\n"))?;
+        fs::write(&sysctl, format!("{previous}\n"))?;
     }
-    if fastnat(platform)? != Some(previous) {
+    if fastnat_at(proc)? != Some(previous) {
         return Err(error("ядро не подтвердило восстановление FastNAT"));
     }
-    remove(&journal)
+    remove(&run.join(FASTNAT_SAVED))
+}
+
+pub(super) fn restore_fastnat(platform: &Platform) -> Result<()> {
+    restore_fastnat_at(&platform.proc, &platform.run)
 }
 
 pub(super) fn offload_status(platform: &Platform, ipv6: bool) -> String {
@@ -784,6 +828,140 @@ fn merge_exclusions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fastnat_case() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("proc");
+        let run = dir.path().join("run");
+        fs::create_dir_all(proc.join("sys/net/netfilter")).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        (dir, proc, run)
+    }
+
+    #[test]
+    fn fastnat_sysfs_empty_or_missing_is_unavailable() {
+        let (_dir, proc, _run) = fastnat_case();
+        let file = proc.join(FASTNAT);
+        assert_eq!(fastnat_at(&proc).unwrap(), None);
+        fs::write(&file, "\n").unwrap();
+        assert_eq!(fastnat_at(&proc).unwrap(), None);
+        fs::write(&file, " 1 \n").unwrap();
+        assert_eq!(fastnat_at(&proc).unwrap(), Some(1));
+        fs::write(&file, "other\n").unwrap();
+        assert!(fastnat_at(&proc).is_err());
+    }
+
+    #[test]
+    fn restore_fastnat_discards_empty_and_corrupt_journal() {
+        let (_dir, proc, run) = fastnat_case();
+        let file = proc.join(FASTNAT);
+        let journal = run.join(FASTNAT_SAVED);
+        fs::write(&file, "1\n").unwrap();
+        for content in ["", " \n\t", "not-a-number\n", "1 2\n", "-1\n"] {
+            fs::write(&journal, content).unwrap();
+            restore_fastnat_at(&proc, &run).unwrap();
+            assert!(!journal.exists(), "journal for {content:?} was kept");
+            assert_eq!(fs::read_to_string(&file).unwrap(), "1\n");
+        }
+    }
+
+    #[test]
+    fn restore_fastnat_repairs_empty_sysfs_from_journal() {
+        let (_dir, proc, run) = fastnat_case();
+        let file = proc.join(FASTNAT);
+        let journal = run.join(FASTNAT_SAVED);
+        fs::write(&journal, "1\n").unwrap();
+        fs::write(&file, "\n").unwrap();
+        restore_fastnat_at(&proc, &run).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "1\n");
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn restore_fastnat_keeps_journal_when_sysfs_missing() {
+        let (_dir, proc, run) = fastnat_case();
+        let journal = run.join(FASTNAT_SAVED);
+        fs::write(&journal, "1\n").unwrap();
+        assert!(restore_fastnat_at(&proc, &run).is_err());
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn restore_fastnat_restores_saved_value_and_removes_journal() {
+        let (_dir, proc, run) = fastnat_case();
+        let file = proc.join(FASTNAT);
+        let journal = run.join(FASTNAT_SAVED);
+        fs::write(&file, "0\n").unwrap();
+        fs::write(&journal, "1\n").unwrap();
+        restore_fastnat_at(&proc, &run).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "1\n");
+        assert!(!journal.exists());
+
+        fs::write(&file, "1\n").unwrap();
+        fs::write(&journal, "1\n").unwrap();
+        restore_fastnat_at(&proc, &run).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "1\n");
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn restore_fastnat_keeps_journal_on_external_change() {
+        let (_dir, proc, run) = fastnat_case();
+        let file = proc.join(FASTNAT);
+        let journal = run.join(FASTNAT_SAVED);
+        fs::write(&file, "2\n").unwrap();
+        fs::write(&journal, "1\n").unwrap();
+        assert!(restore_fastnat_at(&proc, &run).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "2\n");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn suspend_fastnat_replaces_empty_or_corrupt_journal() {
+        let (_dir, proc, run) = fastnat_case();
+        let file = proc.join(FASTNAT);
+        let journal = run.join(FASTNAT_SAVED);
+        for content in ["", " \n", "broken\n"] {
+            fs::write(&file, "1\n").unwrap();
+            fs::write(&journal, content).unwrap();
+            suspend_fastnat_at(&proc, &run).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), "0\n");
+            assert_eq!(fs::read_to_string(&journal).unwrap(), "1\n");
+        }
+    }
+
+    #[test]
+    fn suspend_fastnat_preserves_first_snapshot() {
+        let (_dir, proc, run) = fastnat_case();
+        let file = proc.join(FASTNAT);
+        let journal = run.join(FASTNAT_SAVED);
+        fs::write(&file, "0\n").unwrap();
+        fs::write(&journal, "1\n").unwrap();
+        suspend_fastnat_at(&proc, &run).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "0\n");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "1\n");
+
+        fs::write(&file, "1\n").unwrap();
+        suspend_fastnat_at(&proc, &run).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "0\n");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn suspend_fastnat_handles_unavailable_sysfs() {
+        let (_dir, proc, run) = fastnat_case();
+        let journal = run.join(FASTNAT_SAVED);
+        suspend_fastnat_at(&proc, &run).unwrap();
+        assert!(!journal.exists());
+
+        fs::write(&journal, "1\n").unwrap();
+        assert!(suspend_fastnat_at(&proc, &run).is_err());
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "1\n");
+
+        fs::write(&journal, "").unwrap();
+        suspend_fastnat_at(&proc, &run).unwrap();
+        assert!(!journal.exists());
+    }
 
     #[test]
     fn rci_dns_status_keeps_proxy_config_and_secure_servers_without_cli() {
