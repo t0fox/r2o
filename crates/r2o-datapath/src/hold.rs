@@ -387,6 +387,19 @@ impl HoldTable {
     }
 
     /// Забрать диагностику TLS/HTTP-заголовков, которые истекли до сборки.
+    /// Пакет исключён политикой маршрутизации: прежнее HTTP-наблюдение
+    /// этого кортежа снимается, чтобы немаркированный ответ не запустил
+    /// портал, повтор или событие обрыва.
+    pub fn r2o_exclude_http_route(&mut self, packet: &[u8]) {
+        let Some((_, _, key, source, destination)) = parse_tcp(packet) else {
+            return;
+        };
+        if source.port != 80 && destination.port != 80 {
+            return;
+        }
+        self.http_requests.retain(|flow| flow.key != key);
+    }
+
     pub fn r2o_take_incomplete_diagnostics(&mut self) -> Vec<R2oIncompleteCaptureDiagnostic> {
         self.incomplete_diagnostics.drain(..).collect()
     }
@@ -4486,6 +4499,135 @@ mod tests {
             vec![vec![1, 2], vec![3, 4], vec![5, 6]]
         );
         assert_eq!(hold.r2o_take_owned_releases(), vec![vec![3, 4]]);
+    }
+
+    #[test]
+    fn excluded_http_route_retires_only_its_observation_and_keeps_other_flow() {
+        fn client_packet(
+            sequence: u32,
+            flags: u8,
+            payload: &[u8],
+            port: u16,
+            ipv6: bool,
+        ) -> Vec<u8> {
+            let mut packet = if ipv6 {
+                http_packet6(sequence, flags, payload)
+            } else {
+                http_packet(sequence, flags, payload)
+            };
+            let offset = if ipv6 { 40 } else { 20 };
+            packet[offset..offset + 2].copy_from_slice(&port.to_be_bytes());
+            packet
+        }
+        fn server_packet(
+            sequence: u32,
+            acknowledgment: u32,
+            flags: u8,
+            payload: &[u8],
+            port: u16,
+            ipv6: bool,
+        ) -> Vec<u8> {
+            let mut packet = if ipv6 {
+                http_response_packet6(sequence, acknowledgment, flags, payload)
+            } else {
+                http_response_packet(sequence, acknowledgment, flags, payload)
+            };
+            let offset = if ipv6 { 40 } else { 20 };
+            packet[offset + 2..offset + 4].copy_from_slice(&port.to_be_bytes());
+            packet
+        }
+
+        let request = b"GET /path?q=1 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        let portal = b"HTTP/1.1 302 Found\r\nLocation: http://lawfilter.example/blocked\r\nContent-Length: 0\r\n\r\n";
+        let options = HoldOptions {
+            observe_http: true,
+            ..HoldOptions::default()
+        };
+        for ipv6 in [false, true] {
+            let start = Instant::now();
+            let mut hold = HoldTable::default();
+            let mut ends = Vec::new();
+            for (index, port) in [50_000_u16, 50_001].into_iter().enumerate() {
+                let index = index as u32;
+                let client_seq = 2000 + index * 1000;
+                let server_seq = 9000 + index * 1000;
+                let base_id = 0x10 + index * 4;
+                let _ = hold.feed_observing(
+                    base_id,
+                    &client_packet(client_seq, 0x02, &[], port, ipv6),
+                    start,
+                    options,
+                );
+                let _ = hold.feed_observing(
+                    base_id + 1,
+                    &server_packet(server_seq, client_seq + 1, 0x12, &[], port, ipv6),
+                    start + Duration::from_millis(10),
+                    options,
+                );
+                let _ = hold.feed_observing(
+                    base_id + 2,
+                    &client_packet(client_seq + 1, 0x18, request, port, ipv6),
+                    start + Duration::from_millis(11),
+                    options,
+                );
+                ends.push((client_seq + 1 + request.len() as u32, server_seq + 1, port));
+            }
+            assert_eq!(hold.r2o_http80_stats().requests, 2);
+
+            let (end, _, port) = ends[0];
+            let excluded_retry = client_packet(2001, 0x18, request, port, ipv6);
+            hold.r2o_exclude_http_route(&excluded_retry);
+            assert_eq!(hold.http_requests.len(), 1);
+            assert_eq!(hold.r2o_http80_stats().requests, 2);
+            let reply = hold.feed_observing(
+                20,
+                &server_packet(9001, end, 0x18, portal, port, ipv6),
+                start + Duration::from_millis(12),
+                options,
+            );
+            assert_eq!(
+                reply.outcome,
+                HoldOutcome::Pass,
+                "unmarked reply of an excluded flow must not launch a portal or retry"
+            );
+
+            let (end, server_next, port) = ends[1];
+            let allowed = hold.feed_observing(
+                21,
+                &server_packet(server_next, end, 0x18, portal, port, ipv6),
+                start + Duration::from_millis(12),
+                options,
+            );
+            let HoldOutcome::HttpResponse {
+                event,
+                portal: Some(_),
+                ..
+            } = allowed.outcome
+            else {
+                panic!("the other HTTP flow must keep its observation");
+            };
+            assert_eq!(event.code, 3);
+
+            let _ = hold.feed_observing(
+                22,
+                &client_packet(5000, 0x02, &[], port, ipv6),
+                start + Duration::from_secs(1),
+                options,
+            );
+            let _ = hold.feed_observing(
+                23,
+                &server_packet(9001, 5001, 0x12, &[], port, ipv6),
+                start + Duration::from_secs(1) + Duration::from_millis(10),
+                options,
+            );
+            let _ = hold.feed_observing(
+                24,
+                &client_packet(5001, 0x18, request, port, ipv6),
+                start + Duration::from_secs(1) + Duration::from_millis(11),
+                options,
+            );
+            assert_eq!(hold.r2o_http80_stats().requests, 3);
+        }
     }
 }
 

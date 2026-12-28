@@ -3191,6 +3191,12 @@ mod app {
                         if keenetic_runtime {
                             route_scope.record(reason, packet.output_device);
                         }
+                        if !controller_probe
+                            && !packet.truncated
+                            && let Some(bytes) = packet.payload
+                        {
+                            holding.r2o_exclude_http_route(bytes);
+                        }
                         send_verdicts(
                             &mut socket,
                             std::slice::from_ref(&packet_id),
