@@ -12113,6 +12113,9 @@ impl R2oEarlyTcpProbeWorker {
         self.thread = Some(thread);
     }
 
+    // Err намеренно возвращает исходный запрос по значению, чтобы вызывающий
+    // освободил SYN и ресурсы без бокса и лишней аллокации на редком отказе.
+    #[allow(clippy::result_large_err)]
     fn submit(&mut self, request: R2oEarlyTcpProbeRequest) -> Result<(), R2oEarlyTcpProbeRequest> {
         if self.inflight >= R2O_EARLY_TCP_PROBE_QUEUE {
             return Err(request);
@@ -12703,6 +12706,7 @@ impl R2oEarlyTcpState {
         self.probe_worker.set_wake(wake);
     }
 
+    #[allow(clippy::result_large_err)]
     fn submit_probe(
         &mut self,
         request: R2oEarlyTcpProbeRequest,
@@ -15342,9 +15346,7 @@ impl R2oFamilyRecoveryWorker {
         {
             return false;
         }
-        self.active
-            .entry(task.target.clone())
-            .or_insert_with(|| VecDeque::new());
+        self.active.entry(task.target.clone()).or_default();
         self.cancels.insert(
             task.target.clone(),
             R2oFamilyActiveCancel {
@@ -15432,14 +15434,10 @@ impl R2oFamilyRecoveryWorker {
                 upgrade.route_generation = task.route_generation;
             }
             r2o_family_merge_candidates(&mut upgrade.candidates, task.candidates);
-            self.active
-                .entry(upgrade.target.clone())
-                .or_insert_with(|| VecDeque::new());
+            self.active.entry(upgrade.target.clone()).or_default();
             self.enqueue_preserved_task(upgrade)
         } else {
-            self.active
-                .entry(task.target.clone())
-                .or_insert_with(|| VecDeque::new());
+            self.active.entry(task.target.clone()).or_default();
             self.enqueue_preserved_task(task)
         };
         if !queued {
