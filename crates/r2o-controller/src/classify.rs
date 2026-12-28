@@ -2472,6 +2472,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                 finish(&mut result, &options, start);
                 return result;
             }
+            if stopped(&options) {
+                finish_cancelled(&mut result, &options, start);
+                return result;
+            }
             let response = probe_response_cancellable(
                 &target.host,
                 target.port,
@@ -2539,6 +2543,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
         },
         progress,
     );
+    if stopped(&options) {
+        finish_cancelled(&mut result, &options, start);
+        return result;
+    }
     if let Some(error) = &one.error {
         result.reason = format!("ошибка замера разреза: {}", error.message());
         finish(&mut result, &options, start);
@@ -2561,6 +2569,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                 },
                 progress,
             );
+            if stopped(&options) {
+                finish_cancelled(&mut result, &options, start);
+                return result;
+            }
             if !options.full_detect_semantics {
                 if measured.errors > 0 {
                     result.verdict = Verdict::Flaky;
@@ -2607,6 +2619,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
             }
         }
         if !control_ok {
+            if stopped(&options) {
+                finish_cancelled(&mut result, &options, start);
+                return result;
+            }
             let index = add_observation(&mut result, "neutral-ack", &[], Duration::ZERO);
             let mut observed = true;
             progress("neutral-ack", result.probes, 0, 0);
@@ -2652,6 +2668,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                     result.trace[index].pass,
                     result.trace[index].fail,
                 );
+            }
+            if stopped(&options) {
+                finish_cancelled(&mut result, &options, start);
+                return result;
             }
             let neutral_ack_passed = observed && result.trace[index].pass > 0;
             let ack = &result.trace[index];
@@ -2729,6 +2749,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
             }
         }
 
+        if stopped(&options) {
+            finish_cancelled(&mut result, &options, start);
+            return result;
+        }
         let raw_available = !options.no_raw && backend.raw_supported();
         result.raw_usable = raw_available;
         if result.raw_usable {
@@ -2837,6 +2861,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
         },
         progress,
     );
+    if stopped(&options) {
+        finish_cancelled(&mut result, &options, start);
+        return result;
+    }
     if let Some(error) = &long.error {
         result.reason = format!("ошибка замера разреза: {}", error.message());
         finish(&mut result, &options, start);
@@ -2860,6 +2888,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
         },
         progress,
     );
+    if stopped(&options) {
+        finish_cancelled(&mut result, &options, start);
+        return result;
+    }
     if let Some(error) = &last.error {
         result.reason = format!("ошибка замера разреза: {}", error.message());
         finish(&mut result, &options, start);
@@ -2891,6 +2923,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
             },
             progress,
         );
+        if stopped(&options) {
+            finish_cancelled(&mut result, &options, start);
+            return result;
+        }
         if let Some(error) = &measured.error {
             result.reason = format!("ошибка замера разреза: {}", error.message());
             finish(&mut result, &options, start);
@@ -4201,6 +4237,144 @@ mod raw_connect_fallback_tests {
         assert_eq!(result.probes, 2);
         assert_eq!(backend.targets.len(), 1);
         assert_eq!(backend.controls.len(), 1);
+    }
+
+    struct BoundaryBackend {
+        cancel: Arc<AtomicBool>,
+        cancel_at: usize,
+        outcomes: VecDeque<ProbeOutcome>,
+        probes: usize,
+        acks: usize,
+    }
+
+    impl ProbeBackend for BoundaryBackend {
+        fn probe(&mut self, _request: ProbeRequest<'_>) -> Result<bool, ProbeError> {
+            self.probes += 1;
+            if self.probes == self.cancel_at {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(self.outcomes.pop_front().unwrap_or(ProbeOutcome::Rejected)
+                == ProbeOutcome::Accepted)
+        }
+
+        fn neutral_ack(
+            &mut self,
+            _target: &ProbeTarget,
+            _timeout: Duration,
+            _mark: Option<u32>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<bool, ProbeError> {
+            self.acks += 1;
+            Ok(false)
+        }
+    }
+
+    fn boundary_options(
+        cancel: &Arc<AtomicBool>,
+        full_detect_semantics: bool,
+        control: Option<Trigger>,
+    ) -> ClassifyOptions {
+        ClassifyOptions {
+            repeats: 1,
+            allow_loopback: true,
+            full_detect_semantics,
+            confirm_clear: false,
+            cancel: Some(Arc::clone(cancel)),
+            control,
+            ..ClassifyOptions::default()
+        }
+    }
+
+    fn boundary_trigger() -> Trigger {
+        Trigger {
+            name: "fixture".into(),
+            payload: b"ABCD".to_vec(),
+            accept: super::Accept::Any,
+        }
+    }
+
+    #[test]
+    fn cancellation_during_split_stops_before_control_and_neutral_ack() {
+        for full_detect_semantics in [false, true] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut backend = BoundaryBackend {
+                cancel: Arc::clone(&cancel),
+                cancel_at: 2,
+                outcomes: VecDeque::new(),
+                probes: 0,
+                acks: 0,
+            };
+            let control = Trigger {
+                name: "control".into(),
+                payload: b"EFGH".to_vec(),
+                accept: super::Accept::Any,
+            };
+            let options = boundary_options(&cancel, full_detect_semantics, Some(control));
+            let result = super::run_with_backend(
+                "127.0.0.1:443",
+                &boundary_trigger(),
+                options,
+                &mut backend,
+            );
+            assert_eq!(backend.probes, 2);
+            assert_eq!(backend.acks, 0);
+            assert!(result.stopped);
+            assert_eq!(result.verdict, Verdict::Inconclusive);
+            assert_eq!(result.reason, super::R2O_CLASSIFY_CANCELLED_REASON);
+            assert!(result.trace.iter().all(|obs| obs.probe != "control"));
+            assert!(result.trace.iter().all(|obs| obs.probe != "neutral-ack"));
+        }
+    }
+
+    #[test]
+    fn cancellation_during_control_stops_before_neutral_ack() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut backend = BoundaryBackend {
+            cancel: Arc::clone(&cancel),
+            cancel_at: 3,
+            outcomes: VecDeque::new(),
+            probes: 0,
+            acks: 0,
+        };
+        let control = Trigger {
+            name: "control".into(),
+            payload: b"EFGH".to_vec(),
+            accept: super::Accept::Any,
+        };
+        let options = boundary_options(&cancel, true, Some(control));
+        let result =
+            super::run_with_backend("127.0.0.1:443", &boundary_trigger(), options, &mut backend);
+        assert_eq!(backend.probes, 3);
+        assert_eq!(backend.acks, 0);
+        assert!(result.stopped);
+        assert_eq!(result.verdict, Verdict::Inconclusive);
+        assert_eq!(result.reason, super::R2O_CLASSIFY_CANCELLED_REASON);
+        assert!(result.trace.iter().all(|obs| obs.probe != "neutral-ack"));
+    }
+
+    #[test]
+    fn cancellation_during_long_split_stops_before_next_question() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut backend = BoundaryBackend {
+            cancel: Arc::clone(&cancel),
+            cancel_at: 3,
+            outcomes: VecDeque::from([
+                ProbeOutcome::Rejected,
+                ProbeOutcome::Accepted,
+                ProbeOutcome::Accepted,
+            ]),
+            probes: 0,
+            acks: 0,
+        };
+        let options = boundary_options(&cancel, false, None);
+        let result =
+            super::run_with_backend("127.0.0.1:443", &boundary_trigger(), options, &mut backend);
+        assert_eq!(backend.probes, 3);
+        assert_eq!(result.trace.len(), 3);
+        assert_eq!(result.trace[2].probe, "split-long");
+        assert!(result.stopped);
+        assert_eq!(result.verdict, Verdict::Inconclusive);
+        assert_eq!(result.reason, super::R2O_CLASSIFY_CANCELLED_REASON);
     }
 }
 

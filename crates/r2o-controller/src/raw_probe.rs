@@ -86,6 +86,10 @@ pub fn sweep_poisons(
     result: &mut ClassifyResult,
     progress: &mut dyn FnMut(&str, usize, usize, usize),
 ) -> Result<Option<PoisonHit>, ProbeError> {
+    if is_cancelled(options) || result.probes >= options.probe_limit {
+        result.stopped = true;
+        return Ok(None);
+    }
     let remote = resolve_target(target)?;
     let family = if remote.is_ipv4() { 4 } else { 6 };
     let offer_ts = raw_offer_timestamps(options.client_tcp_has_timestamps);
@@ -188,6 +192,10 @@ pub fn sweep_poisons(
             }
         }
         add_observation(result, observation.clone());
+        if is_cancelled(options) || result.probes >= options.probe_limit {
+            result.stopped = true;
+            return Ok(None);
+        }
         let passed = observation.pass > 0;
         store_raw_selftest(family, offer_ts, passed);
         if !passed {
@@ -223,7 +231,7 @@ pub fn sweep_poisons(
     {
         if is_cancelled(options) || result.probes >= options.probe_limit {
             result.stopped = true;
-            break;
+            return Ok(None);
         }
         let Some(mut poison) = property_probe_poison(&property, offer_ts, &props) else {
             continue;
@@ -274,9 +282,11 @@ pub fn sweep_poisons(
             error: None,
         };
         let mut local_error = false;
+        let mut interrupted = false;
         for _ in 0..options.repeats {
             if is_cancelled(options) || result.probes >= options.probe_limit {
                 result.stopped = true;
+                interrupted = true;
                 break;
             }
             result.probes += 1;
@@ -329,6 +339,12 @@ pub fn sweep_poisons(
                 break;
             }
         }
+        if interrupted {
+            if observation.pass + observation.fail > 0 {
+                add_observation(result, observation);
+            }
+            return Ok(None);
+        }
         if !local_error {
             answered.push(poison.clone());
             apply_property(
@@ -360,6 +376,10 @@ pub fn sweep_poisons(
             note_props_miss(&mut props, &poison);
         }
         add_observation(result, observation.clone());
+        if is_cancelled(options) || result.probes >= options.probe_limit {
+            result.stopped = true;
+            return Ok(None);
+        }
         if should_recheck(cached_selftest, raw_ok, raw_errors) {
             if !raw_recheck(remote, options, result, progress)? {
                 result.props = props0.clone();
@@ -380,7 +400,7 @@ pub fn sweep_poisons(
     {
         if is_cancelled(options) || result.probes >= options.probe_limit {
             result.stopped = true;
-            break;
+            return Ok(None);
         }
         if !raw_profile_allows(&poison, offer_ts) {
             continue;
@@ -397,9 +417,11 @@ pub fn sweep_poisons(
             error: None,
         };
         let mut local_error = false;
+        let mut interrupted = false;
         for _ in 0..options.repeats {
             if is_cancelled(options) || result.probes >= options.probe_limit {
                 result.stopped = true;
+                interrupted = true;
                 break;
             }
             result.probes += 1;
@@ -452,6 +474,12 @@ pub fn sweep_poisons(
                 observation.fail,
             );
         }
+        if interrupted {
+            if observation.pass + observation.fail > 0 {
+                add_observation(result, observation);
+            }
+            return Ok(None);
+        }
         if !local_error && observation.pass == options.repeats {
             match executable_poison_hit(&poison, trigger, decoy) {
                 Ok(hit) => {
@@ -471,6 +499,10 @@ pub fn sweep_poisons(
             }
         }
         add_observation(result, observation.clone());
+        if is_cancelled(options) || result.probes >= options.probe_limit {
+            result.stopped = true;
+            return Ok(None);
+        }
         if should_recheck(cached_selftest, raw_ok, raw_errors) {
             if !raw_recheck(remote, options, result, progress)? {
                 result.props = props0.clone();
@@ -492,7 +524,7 @@ pub fn sweep_poisons(
     {
         if is_cancelled(options) || result.probes >= options.probe_limit {
             result.stopped = true;
-            break;
+            return Ok(None);
         }
         if !poison_supports_family(poison, family)
             || !raw_profile_allows(poison, offer_ts)
@@ -515,9 +547,11 @@ pub fn sweep_poisons(
             error: None,
         };
         let mut local_error = false;
+        let mut interrupted = false;
         for _ in 0..options.repeats {
             if is_cancelled(options) || result.probes >= options.probe_limit {
                 result.stopped = true;
+                interrupted = true;
                 break;
             }
             result.probes += 1;
@@ -570,6 +604,12 @@ pub fn sweep_poisons(
                 observation.fail,
             );
         }
+        if interrupted {
+            if observation.pass + observation.fail > 0 {
+                add_observation(result, observation);
+            }
+            return Ok(None);
+        }
         if !local_error && observation.pass == options.repeats {
             match make_poison_hit(poison, trigger, decoy) {
                 Ok(Some(hit)) => {
@@ -591,6 +631,10 @@ pub fn sweep_poisons(
             note_props_miss(&mut props, poison);
         }
         add_observation(result, observation.clone());
+        if is_cancelled(options) || result.probes >= options.probe_limit {
+            result.stopped = true;
+            return Ok(None);
+        }
         if should_recheck(cached_selftest, raw_ok, raw_errors) {
             if !raw_recheck(remote, options, result, progress)? {
                 result.props = props0.clone();
