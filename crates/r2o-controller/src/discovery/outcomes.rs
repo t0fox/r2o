@@ -25,7 +25,7 @@ const DAY: u64 = 24 * 60 * 60;
 const MAX_AGE: u64 = 7 * DAY;
 const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 // Верхняя граница оценки затрат помещается в 17 бит вместе с надбавками.
-pub(super) const REPEATED_EVIDENCE_RANK: u32 = 1 << 17;
+pub const REPEATED_EVIDENCE_RANK: u32 = 1 << 17;
 
 /// Форма TLS 1.3 GREASE только в истории, без изменений форм на проводе.
 pub const GREASE_HISTORY_SHAPE: u8 = 254;

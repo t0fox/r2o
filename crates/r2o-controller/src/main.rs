@@ -7206,9 +7206,12 @@ fn r2o_plan_id_text(id: &[u8; 16]) -> String {
 }
 
 /// Сортировка кандидатов: выше более убедительный локальный опыт
-/// `Outcomes::ranking`. При равном ранге (в том числе без опыта) групповой
-/// план идёт раньше, затем сохраняется порядок наблюдений (`source`,
-/// `verified_by`, `last_success`, `cost_ms`, `probes`).
+/// `Outcomes::ranking`. Групповой план может быть вытеснен только
+/// подтверждённым повторным опытом (ранг не ниже
+/// `REPEATED_EVIDENCE_RANK`), а не одиночным слабым сигналом; при равном
+/// ранге (в том числе без опыта) групповой план идёт раньше, затем
+/// сохраняется порядок наблюдений (`source`, `verified_by`, `last_success`,
+/// `cost_ms`, `probes`).
 #[cfg(unix)]
 fn r2o_sort_recovery_candidates(
     candidates: &mut [R2oFamilyRecoveryCandidate],
@@ -7219,7 +7222,12 @@ fn r2o_sort_recovery_candidates(
     };
     candidates.sort_by_key(|candidate| {
         let rank = ranking.for_plan(&r2o_plan_id_text(&candidate.plan_id), &candidate.plan_text);
-        (std::cmp::Reverse(rank), !candidate.group_plan)
+        let effective = if candidate.group_plan {
+            rank.max(discovery_outcomes::REPEATED_EVIDENCE_RANK)
+        } else {
+            rank
+        };
+        (std::cmp::Reverse(effective), !candidate.group_plan)
     });
 }
 
@@ -7628,7 +7636,7 @@ mod generic_recovery_tests {
         let low_id = "11111111111111111111111111111111";
         let low_text = format!("r2o-plan 1 11\nid {low_id}\nproto tcp tls\nsplit sni_middle +1\n");
         let mut outcomes = Outcomes::default();
-        Completion::new(Observation {
+        let observation = || Observation {
             scope: Some(scope),
             plan: discovery_outcomes::plan_key(high_id),
             program: discovery_outcomes::program_key(&high_text),
@@ -7636,9 +7644,9 @@ mod generic_recovery_tests {
             evidence: Evidence::new(ResultKind::Application, true, true),
             probes: 1,
             elapsed: Duration::from_millis(5),
-        })
-        .commit(&mut outcomes, 100);
-        let ranking = outcomes.ranking(scope, target_key, 101);
+        };
+        Completion::new(observation()).commit(&mut outcomes, 100);
+        let weak_ranking = outcomes.ranking(scope, target_key, 101);
         let mut candidates = vec![
             R2oFamilyRecoveryCandidate {
                 plan_id: [0x11; 16],
@@ -7650,7 +7658,7 @@ mod generic_recovery_tests {
             R2oFamilyRecoveryCandidate {
                 plan_id: [0x22; 16],
                 prepared: None,
-                plan_text: high_text,
+                plan_text: high_text.clone(),
                 group_plan: false,
                 probe_path: "/".into(),
             },
@@ -7662,10 +7670,25 @@ mod generic_recovery_tests {
                 probe_path: "/".into(),
             },
         ];
+        r2o_sort_recovery_candidates(&mut candidates, Some(&weak_ranking));
+        assert!(
+            candidates[0].group_plan,
+            "одиночный локальный успех ниже порога повторного опыта не вытесняет групповой план"
+        );
+        assert_eq!(candidates[1].plan_id, [0x22; 16]);
+        assert_eq!(candidates[2].plan_id, [0x11; 16]);
+
+        // Второе подтверждённое измерение даёт повторный ранг и позволяет
+        // локальному плану обогнать групповой.
+        Completion::new(observation()).commit(&mut outcomes, 101);
+        let ranking = outcomes.ranking(scope, target_key, 102);
+        assert!(
+            ranking.for_plan(high_id, &high_text) >= discovery_outcomes::REPEATED_EVIDENCE_RANK
+        );
         r2o_sort_recovery_candidates(&mut candidates, Some(&ranking));
         assert_eq!(
             candidates[0].plan_id, [0x22; 16],
-            "подтверждённый локальный опыт обгоняет безусловный групповой план"
+            "подтверждённый повторный локальный опыт обгоняет групповой план"
         );
         assert!(!candidates[0].group_plan);
         assert!(candidates[1].group_plan);
