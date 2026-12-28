@@ -840,6 +840,8 @@ fn r2o_forget_live_worker(state: &mut R2oGateState, id: u64) {
 struct R2oMeasurementWaiter {
     id: u64,
     kind: R2oMeasurementWaiterKind,
+    /// Большее значение обслуживается раньше среди waiters одного вида.
+    priority: u8,
     tcp_target: bool,
     ipv6: bool,
     quic_tcp_turn: u64,
@@ -854,9 +856,20 @@ fn r2o_queue_measurement_waiter(
     tcp_target: bool,
     worker: Option<(R2oWorkerType, bool)>,
 ) -> u64 {
+    r2o_queue_measurement_waiter_with_priority(state, kind, tcp_target, worker, 0)
+}
+
+fn r2o_queue_measurement_waiter_with_priority(
+    state: &mut R2oGateState,
+    kind: R2oMeasurementWaiterKind,
+    tcp_target: bool,
+    worker: Option<(R2oWorkerType, bool)>,
+    priority: u8,
+) -> u64 {
     let waiter = R2oMeasurementWaiter {
         id: state.next_waiter,
         kind,
+        priority,
         tcp_target: tcp_target || kind == R2oMeasurementWaiterKind::Tcp,
         ipv6: worker.is_some_and(|(_, ipv6)| ipv6),
         quic_tcp_turn: state.tcp_admission_sequence,
@@ -891,9 +904,17 @@ fn r2o_next_measurement_position(state: &R2oGateState) -> Option<usize> {
         // допуска, даже если ещё не создан поток, запрашивающий слот.
         return tcp.or((!pending_tcp).then_some(position));
     }
-    waiters
-        .iter()
-        .position(|waiter| waiter.kind == R2oMeasurementWaiterKind::FamilyRecovery)
+    let mut best_family: Option<(u8, usize)> = None;
+    for (position, waiter) in waiters.iter().enumerate() {
+        if waiter.kind != R2oMeasurementWaiterKind::FamilyRecovery {
+            continue;
+        }
+        if best_family.is_none_or(|(priority, _)| waiter.priority > priority) {
+            best_family = Some((waiter.priority, position));
+        }
+    }
+    best_family
+        .map(|(_, position)| position)
         .or_else(|| (!waiters.is_empty()).then_some(0))
 }
 
@@ -1443,13 +1464,37 @@ impl R2oMeasurementGate {
         tcp_target: bool,
         deadline: Instant,
     ) -> Option<R2oMeasurementPermit> {
-        self.r2o_acquire_with_kind_until(
-            cancel,
-            R2oMeasurementWaiterKind::FamilyRecovery,
-            tcp_target,
-            R2oWorkerType::Verify,
-            Some(deadline),
-        )
+        self.r2o_acquire_family_recovery_priority_until(cancel, tcp_target, deadline, 0)
+    }
+
+    /// Как `r2o_acquire_family_recovery_until`, но с приоритетом ожидающей
+    /// семейной задачи: активные запросы и быстрые проверки получают слот
+    /// раньше полного Discovery и фоновых проверок.
+    pub fn r2o_acquire_family_recovery_priority_until(
+        &self,
+        cancel: &AtomicBool,
+        tcp_target: bool,
+        deadline: Instant,
+        priority: u8,
+    ) -> Option<R2oMeasurementPermit> {
+        let waiter = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            r2o_queue_measurement_waiter_with_priority(
+                &mut state,
+                R2oMeasurementWaiterKind::FamilyRecovery,
+                tcp_target,
+                Some((
+                    R2oWorkerType::Verify,
+                    self.dual_stack_family.unwrap_or(false),
+                )),
+                priority,
+            )
+        };
+        self.r2o_wait_for_measurement_turn(waiter, cancel, Some(deadline))
     }
 
     pub fn r2o_acquire_discovery(&self, cancel: &AtomicBool) -> Option<R2oMeasurementPermit> {
@@ -1946,6 +1991,7 @@ mod tests {
         R2oMeasurementWaiterKind, R2oMemoryStats, R2oResourceReading,
         r2o_measurement_deadline_expired, r2o_measurement_worker_cap, r2o_next_measurement_waiter,
         r2o_parse_cpu_stat, r2o_parse_meminfo, r2o_queue_measurement_waiter,
+        r2o_queue_measurement_waiter_with_priority,
     };
     use std::sync::{
         Arc,
@@ -3465,6 +3511,38 @@ mod tests {
         assert_eq!(r2o_next_measurement_waiter(&state), Some(quic));
         state.waiters.retain(|waiter| waiter.id != quic);
         assert_eq!(r2o_next_measurement_waiter(&state), Some(other));
+    }
+
+    #[test]
+    fn queued_turn_prefers_fast_family_waiter_over_background() {
+        let gate = R2oMeasurementGate::new(1);
+        let mut state = gate.shared.state.lock().unwrap();
+        let background = r2o_queue_measurement_waiter_with_priority(
+            &mut state,
+            R2oMeasurementWaiterKind::FamilyRecovery,
+            true,
+            None,
+            0,
+        );
+        let full = r2o_queue_measurement_waiter_with_priority(
+            &mut state,
+            R2oMeasurementWaiterKind::FamilyRecovery,
+            true,
+            None,
+            1,
+        );
+        let fast = r2o_queue_measurement_waiter_with_priority(
+            &mut state,
+            R2oMeasurementWaiterKind::FamilyRecovery,
+            true,
+            None,
+            2,
+        );
+        assert_eq!(r2o_next_measurement_waiter(&state), Some(fast));
+        state.waiters.retain(|waiter| waiter.id != fast);
+        assert_eq!(r2o_next_measurement_waiter(&state), Some(full));
+        state.waiters.retain(|waiter| waiter.id != full);
+        assert_eq!(r2o_next_measurement_waiter(&state), Some(background));
     }
 
     #[test]
