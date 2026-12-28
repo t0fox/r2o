@@ -170,6 +170,25 @@ impl Catalog {
         hash.finish()
     }
 
+    /// Стабильная идентичность снимка для возобновляемого Discovery:
+    /// содержимое коробок, доменного состояния и сетевого whitelist, не
+    /// зависящая от адреса аллокации.
+    pub fn discovery_identity(&self) -> u64 {
+        let mut hash = R2oFingerprint::new();
+        hash.u64(self.boxes_fingerprint());
+        hash.u64(self.domain_state_fingerprint());
+        if let Some(network) = &self.network_whitelist {
+            hash.bool(true);
+            hash.bytes(network.name.as_bytes());
+            hash.bool(network.searched);
+            hash.bool(network.tx_only);
+            hash.opt_i64(network.confirmed_at);
+        } else {
+            hash.bool(false);
+        }
+        hash.finish()
+    }
+
     /// Отпечаток доменных групп и наблюдений для кэша live-групп.
     pub fn domain_state_fingerprint(&self) -> u64 {
         let mut hash = R2oFingerprint::new();

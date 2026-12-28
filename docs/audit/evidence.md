@@ -6675,6 +6675,14 @@ portid netlink, а не признак отказа.
 
 **Проверки.** Новые тесты `tests::urgent_task_cancels_background_and_background_requeues_remaining` (срочная задача отменяет фон, фон возвращает оба кандидата и возобновляется в очереди) и `tests::changed_route_cancels_background_and_discards_stale_outcome` (смена маршрута отменяет активную задачу, повторная проверка в пределах секунды не дублируется, устаревший результат распознаётся, совпадающий маршрут — нет); существующие тесты приоритетов/дедлайнов семейной очереди и `queue_expired` обновлены под новые поля. Выполнены `cargo fmt --all -- --check` и кросс-проверка `cargo check --offline --locked --target aarch64-unknown-linux-musl -p r2o-controller --tests` с `RUSTFLAGS=-D warnings`; Linux-исполнение, смена реального WAN и полевые замеры — в CI и на целевом Linux-хосте. Выводы об ускорении не заявляются.
 
+<a id="ev-disc-resume-1229"></a>
+
+### DISC-RESUMABLE-DISCOVERY · Курсор, фильтрация и остаточный бюджет, 29 декабря 2026 года
+
+**Что исправлено.** В `OwnFirstBatches::with_video_resume` поворот по `resume_after` выполняется после сортировки по ранжированию и до исключения `tried`/`seen`: ранее ключ курсора уже удалялся фильтром, и продолжение сдвигалось к началу. `R2oDiscoveryResumeContext` использует `Catalog::discovery_identity` (хеш содержимого коробок, доменного состояния и whitelist) вместо адреса `Arc`; `resume_begin` больше не продлевает TTL, `resume_note`/`resume_consume` игнорируют просроченную запись; позиция и `resume_after` двигаются только по новым фактически проверенным кандидатам. Учёт проб добавлен для базовой проверки, классификатора, вопросов о свойствах и всех кандидатов (включая кандидатов без каталожного id); при нулевом остатке бюджетный исход возвращается сразу, а проверка раннего плана использует остаточный `search_probe_cap`, а не полный лимит.
+
+**Проверки (локально).** `cargo fmt --all -- --check`; кросс-проверка `cargo check --offline --locked --target aarch64-unknown-linux-musl -p r2o-controller -p r2o-core -p r2o-datapath --tests` с `RUSTFLAGS=-D warnings` — успешно. Расширены тесты `resumable_discovery_keeps_context_tried_position_budget_and_ttl` и `discovery::tests::own_first_batches_match_reference_plans` (курсор при уже проверенном ключе), добавлен `resumable_discovery_ttl_is_not_extended_by_reads_and_expired_is_not_resurrected`. Linux-исполнение — в CI; полевые замеры не выполнялись, выводы об ускорении не заявляются.
+
 <a id="ev-disc-resumable-discovery-1228"></a>
 
 ### DISC-RESUMABLE-DISCOVERY · Возобновляемый Discovery, 28 декабря 2026 года

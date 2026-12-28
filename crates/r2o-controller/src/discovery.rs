@@ -751,36 +751,24 @@ impl<'a> OwnFirstBatches<'a> {
         };
         let mut programs = HashSet::new();
         if !tried.is_empty() || !seen.is_empty() {
-            ranked.retain(|entry| {
+            for entry in &ranked {
                 let text = &entry.index.get(catalog).1.text;
                 let key = crate::r2o_fallback::tried_key(text);
                 if tried.contains(&key) || seen.contains(&key) {
                     programs.extend(fixed_split_program(text));
-                    false
-                } else {
-                    true
                 }
-            });
+            }
         }
-        let base_first = experience.filter(|ranks| !ranks.is_empty()).and_then(|_| {
-            ranked
-                .iter()
-                .min_by_key(|entry| entry.base_rank())
-                .map(|first| first.index.get(catalog).1.text.as_str())
-        });
         ranked.sort_by_key(RankedOwnPlan::rank);
-        let first_reordered =
-            base_first.is_some_and(|first| ranked[0].index.get(catalog).1.text != first);
         if let Some((key, previous)) = resume_after {
-            // Сохраняйте точную привязку даже после остановки передачи. Измененный каталог без
-            // курсора просто получает обычный порядок.
+            // Курсор применяется к полному упорядоченному списку до
+            // исключения tried/seen, иначе ключ курсора уже удалён из ranked
+            // и продолжение сдвигается к началу.
             let fixed = ranked.partition_point(|entry| entry.lead);
             let rest = &mut ranked[fixed..];
             if let Some(index) = rest.iter().position(|entry| {
                 crate::r2o_fallback::tried_key(&entry.index.get(catalog).1.text) == key
             }) {
-                // Только свежие планы кластеров не встают в очередь. Повторение одного и того же
-                // снимка все равно должно проходить мимо уже опробованных одноранговых узлов.
                 let mut fresh = 0;
                 if rest[index].tier != 0 && cluster_confirmed > previous {
                     let peers = rest.partition_point(|entry| entry.tier == 0);
@@ -791,6 +779,23 @@ impl<'a> OwnFirstBatches<'a> {
                 rest[fresh..].rotate_left(index + 1 - fresh);
             }
         }
+        if !tried.is_empty() || !seen.is_empty() {
+            ranked.retain(|entry| {
+                let key = crate::r2o_fallback::tried_key(&entry.index.get(catalog).1.text);
+                !tried.contains(&key) && !seen.contains(&key)
+            });
+        }
+        let base_first = experience.filter(|ranks| !ranks.is_empty()).and_then(|_| {
+            ranked
+                .iter()
+                .min_by_key(|entry| entry.base_rank())
+                .map(|first| first.index.get(catalog).1.text.as_str())
+        });
+        let first_reordered = base_first.is_some_and(|first| {
+            ranked
+                .first()
+                .is_some_and(|entry| entry.index.get(catalog).1.text != first)
+        });
         let mut ranked = ranked.into_iter();
         let ready: VecDeque<_> = ranked
             .by_ref()
@@ -4015,6 +4020,27 @@ mod tests {
             assert_eq!(cursor, Some((after, 20)));
             let mut stale = resume(Some((tried_key("removed"), 10)));
             assert_eq!(stale.next_batch()[1].plan.id, "plan-1");
+
+            // Курсор продолжает обход после уже проверенного ключа: фильтр
+            // tried применяется после поворота, а не до него.
+            let tried = [after];
+            let mut cursor_with_tried = super::OwnFirstBatches::with_video_resume(
+                &catalog,
+                &target,
+                false,
+                Some("plan-0"),
+                &tried,
+                &[],
+                None,
+                Some((after, 10)),
+            );
+            let batch = cursor_with_tried.next_batch();
+            assert_eq!(batch[0].plan.id, "plan-0");
+            assert_eq!(
+                batch[1].plan.id, "plan-4",
+                "курсор применяется к полному списку до фильтрации tried"
+            );
+            assert!(batch.iter().all(|plan| plan.key != after));
         }
     }
 

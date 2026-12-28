@@ -7750,6 +7750,59 @@ mod generic_recovery_tests {
     }
 
     #[test]
+    fn resumable_discovery_ttl_is_not_extended_by_reads_and_expired_is_not_resurrected() {
+        use super::{
+            R2O_DISCOVERY_RESUME_BUDGET, R2O_DISCOVERY_RESUME_TTL, R2oDiscoveryResumeContext,
+            R2oDiscoverySearches,
+        };
+        let target = DiscoveryTarget {
+            host: "ttl.example".into(),
+            endpoint: "198.51.100.41:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            catalog_identity: 99,
+            send_cap: 1492,
+            client_hello_digest: 42,
+        };
+        let mut searches = R2oDiscoverySearches::default();
+        let now = std::time::Instant::now();
+        let _ = searches.resume_begin(context.clone(), now);
+        searches.resume_note(&target, 11, 4, now);
+        // Чтение до истечения TTL не продлевает срок.
+        let before_expiry = searches.resume_begin(
+            context.clone(),
+            now + R2O_DISCOVERY_RESUME_TTL - Duration::from_millis(1),
+        );
+        assert_eq!(before_expiry.tried, vec![11]);
+        // Просроченная запись не воскресает от запоздалого resume_note.
+        let stale_at = now + R2O_DISCOVERY_RESUME_TTL + Duration::from_secs(5);
+        searches.resume_note(&target, 22, 5, stale_at);
+        let fresh = searches.resume_begin(context, stale_at + Duration::from_secs(1));
+        assert!(fresh.tried.is_empty());
+        assert_eq!(fresh.remaining_probes, R2O_DISCOVERY_RESUME_BUDGET);
+        searches.resume_consume(&target, 7, stale_at + Duration::from_secs(2));
+        let consumed = searches.resume_begin(
+            R2oDiscoveryResumeContext {
+                target,
+                route: Some([7; 16]),
+                catalog_identity: 99,
+                send_cap: 1492,
+                client_hello_digest: 42,
+            },
+            stale_at + Duration::from_secs(3),
+        );
+        assert_eq!(
+            consumed.remaining_probes,
+            R2O_DISCOVERY_RESUME_BUDGET.saturating_sub(7)
+        );
+    }
+
+    #[test]
     fn family_recovery_queue_expiry_does_not_request_classifier() {
         use super::R2oFamilyRecoveryMode;
         let now = std::time::Instant::now();
@@ -22845,7 +22898,7 @@ const R2O_DISCOVERY_RESUME_BUDGET: u16 = R2O_DISCOVERY_PROBE_CAP as u16;
 struct R2oDiscoveryResumeContext {
     target: r2o_controller::discovery::DiscoveryTarget,
     route: Option<[u8; 16]>,
-    catalog_identity: usize,
+    catalog_identity: u64,
     send_cap: usize,
     client_hello_digest: u64,
 }
@@ -22894,8 +22947,9 @@ impl R2oDiscoverySearches {
             .iter_mut()
             .find(|entry| entry.context == context)
         {
-            entry.updated_at = now;
-            entry.expires_at = now + R2O_DISCOVERY_RESUME_TTL;
+            // Чтение возобновляемого контекста не продлевает TTL: иначе
+            // повторные обращения к исчерпанному поиску никогда бы не
+            // освобождали запись. TTL продлевает только реальная проба.
             return R2oDiscoveryResumeView {
                 tried: entry.tried.iter().copied().collect(),
                 resume_after: entry.resume_after,
@@ -22940,7 +22994,7 @@ impl R2oDiscoverySearches {
             .resume
             .iter_mut()
             .rev()
-            .find(|entry| entry.context.target == *target)
+            .find(|entry| entry.context.target == *target && entry.expires_at > now)
         else {
             return;
         };
@@ -22949,10 +23003,34 @@ impl R2oDiscoverySearches {
                 entry.tried.pop_front();
             }
             entry.tried.push_back(key);
+            entry.position = entry.position.saturating_add(1);
         }
+        // Курсор продвигается по фактически проверенному кандидату, а не
+        // по простому факту его появления в списке.
         entry.resume_after = Some(key);
-        entry.position = entry.position.saturating_add(1);
         entry.remaining_probes = entry.remaining_probes.saturating_sub(probes.max(1));
+        entry.updated_at = now;
+        entry.expires_at = now + R2O_DISCOVERY_RESUME_TTL;
+    }
+
+    fn resume_consume(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        probes: u16,
+        now: std::time::Instant,
+    ) {
+        if probes == 0 {
+            return;
+        }
+        let Some(entry) = self
+            .resume
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.context.target == *target && entry.expires_at > now)
+        else {
+            return;
+        };
+        entry.remaining_probes = entry.remaining_probes.saturating_sub(probes);
         entry.updated_at = now;
         entry.expires_at = now + R2O_DISCOVERY_RESUME_TTL;
     }
@@ -28681,6 +28759,15 @@ impl DiscoveryWorker {
                 if probes == 0 {
                     return None;
                 }
+                runner_searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .resume_note(
+                        &target,
+                        r2o_controller::r2o_fallback::tried_key(text),
+                        probes.min(u16::MAX as usize) as u16,
+                        std::time::Instant::now(),
+                    );
                 let active = !cancel.load(Ordering::Relaxed)
                     && r2o_discovery_trial_time_available(
                         runner_started.elapsed(),
@@ -28800,6 +28887,15 @@ impl DiscoveryWorker {
                     if probes == 0 {
                         return None;
                     }
+                    runner_searches
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .resume_note(
+                            &target,
+                            r2o_controller::r2o_fallback::tried_key(text),
+                            probes.min(u16::MAX as usize) as u16,
+                            std::time::Instant::now(),
+                        );
                     let active = !cancel.load(Ordering::Relaxed)
                         && r2o_discovery_trial_time_available(
                             runner_started.elapsed(),
@@ -28914,8 +29010,8 @@ impl DiscoveryWorker {
                 target: target.clone(),
                 route: probe_scope.map(|scope| scope.path),
                 catalog_identity: candidate_catalog
-                    .as_ref()
-                    .map_or(0, |catalog| Arc::as_ptr(catalog) as usize),
+                    .as_deref()
+                    .map_or(0, r2o_controller::catalog::Catalog::discovery_identity),
                 send_cap: runner_send_cap.load(Ordering::Relaxed),
                 client_hello_digest: r2o_resume_client_hello_digest(client_hello.as_deref()),
             };
@@ -28967,6 +29063,13 @@ impl DiscoveryWorker {
                     0
                 })
                 .saturating_sub(resume_consumed);
+            if search_probe_cap == 0 {
+                let mut exhausted = r2o_own_first_exhausted_outcome(target.clone());
+                exhausted.detail =
+                    "исчерпан общий бюджет проб Discovery для сохранённого контекста".into();
+                exhausted.retry_after = Some(R2O_DISCOVERY_INCOMPLETE_RETRY);
+                return exhausted;
+            }
             let geneva_midpoint = if !trigger_planned
                 && matches!(target.family, 4 | 6)
                 && control::r2o_link_shape_tcp_base(target.shape) == SHAPE_LEGACY
@@ -29118,6 +29221,14 @@ impl DiscoveryWorker {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .settle_ask(&target, base.probes);
+                runner_searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .resume_consume(
+                        &target,
+                        base.probes.min(u16::MAX as usize) as u16,
+                        std::time::Instant::now(),
+                    );
                 seed_whole = base.seed_whole;
                 if let Some(scope) = previous_scope
                     && !base_timeout
@@ -29270,15 +29381,6 @@ impl DiscoveryWorker {
                             );
                             if attempts > 0 {
                                 last_attempted = Some(candidate.key);
-                                runner_searches
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .resume_note(
-                                        &target,
-                                        candidate.key,
-                                        attempts.min(u16::MAX as usize) as u16,
-                                        std::time::Instant::now(),
-                                    );
                                 if video_tls
                                     && !catalog_progress
                                     && saved_policy.active()
@@ -29493,8 +29595,7 @@ group_block_proven: false,
                     if let Some((candidate, source, queue_arm)) = early_plan
                         && !cancel.load(Ordering::Relaxed)
                         && r2o_discovery_trial_time_available(runner_started.elapsed(), lifetime)
-                        && R2O_DISCOVERY_PROBE_CAP
-                            .saturating_sub(base_probes.saturating_add(own_probes))
+                        && search_probe_cap.saturating_sub(base_probes.saturating_add(own_probes))
                             >= 2
                     {
                         runner_searches
@@ -29562,17 +29663,6 @@ group_block_proven: false,
                             true,
                         );
                         own_probes = own_probes.saturating_add(attempts);
-                        if attempts > 0 {
-                            runner_searches
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .resume_note(
-                                    &target,
-                                    r2o_controller::r2o_fallback::tried_key(&candidate),
-                                    attempts.min(u16::MAX as usize) as u16,
-                                    std::time::Instant::now(),
-                                );
-                        }
                         let early_result = queue_arm.map(|_| {
                             r2o_discovery_attempt_result(
                                 &result,
@@ -29711,6 +29801,14 @@ group_block_proven: false,
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .settle_ask(&target, classifier_probes);
+            runner_searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resume_consume(
+                    &target,
+                    classifier_probes.min(u16::MAX as usize) as u16,
+                    std::time::Instant::now(),
+                );
             if classifier_stopped {
                 return outcome;
             }
@@ -29749,7 +29847,8 @@ group_block_proven: false,
                     );
                 let remaining =
                     r2o_discovery_remaining_probes(&full_counts, search_probe_cap, ordinary_tls);
-                if let Some(props) = r2o_run_discovery_props_questions(
+                let props_probes_before = full_counts.candidates;
+                let props_plan = r2o_run_discovery_props_questions(
                     &target,
                     &props_trigger,
                     &control.payload,
@@ -29761,7 +29860,19 @@ group_block_proven: false,
                     runner_deadline,
                     &mut full_counts,
                     remaining,
-                ) {
+                );
+                let props_spent = full_counts.candidates.saturating_sub(props_probes_before);
+                if props_spent != 0 {
+                    runner_searches
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .resume_consume(
+                            &target,
+                            props_spent.min(u16::MAX as usize) as u16,
+                            std::time::Instant::now(),
+                        );
+                }
+                if let Some(props) = props_plan {
                     let Ok(plans) = compose_plan_texts(
                         &props,
                         &props_trigger,
@@ -29841,6 +29952,16 @@ group_block_proven: false,
                                 None,
                                 true,
                             );
+                        } else if attempts > 0 {
+                            runner_searches
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .resume_note(
+                                    &target,
+                                    r2o_controller::r2o_fallback::tried_key(plan),
+                                    attempts.min(u16::MAX as usize) as u16,
+                                    std::time::Instant::now(),
+                                );
                         }
                         if r2o_family_recovery_decision(&result, applied)
                             == R2oFamilyRecoveryDecision::Verified
@@ -30005,6 +30126,16 @@ group_block_proven: false,
                             None,
                             true,
                         );
+                    } else if attempts > 0 {
+                        runner_searches
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .resume_note(
+                                &target,
+                                r2o_controller::r2o_fallback::tried_key(&candidate.text),
+                                attempts.min(u16::MAX as usize) as u16,
+                                std::time::Instant::now(),
+                            );
                     }
                     let verified = r2o_family_recovery_decision(&result, applied)
                         == R2oFamilyRecoveryDecision::Verified;
@@ -30328,6 +30459,16 @@ group_block_proven: false,
                     primary_recipe,
                     true,
                 );
+            } else if candidate_attempts > 0 {
+                runner_searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .resume_note(
+                        &target,
+                        r2o_controller::r2o_fallback::tried_key(plan_text),
+                        candidate_attempts.min(u16::MAX as usize) as u16,
+                        std::time::Instant::now(),
+                    );
             }
             let mut probes_used = probe_counts.candidates;
             let primary_verified = r2o_family_recovery_decision(&result, applied)
@@ -31080,6 +31221,16 @@ group_block_proven: false,
                             recipe,
                             true,
                         );
+                    } else if attempts > 0 {
+                        runner_searches
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .resume_note(
+                                &target,
+                                r2o_controller::r2o_fallback::tried_key(&candidate),
+                                attempts.min(u16::MAX as usize) as u16,
+                                std::time::Instant::now(),
+                            );
                     }
                     let verified = r2o_family_recovery_decision(&result, applied)
                         == R2oFamilyRecoveryDecision::Verified;
