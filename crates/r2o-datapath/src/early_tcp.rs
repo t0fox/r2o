@@ -23,6 +23,8 @@ const DNS_QUERY_SLOTS: usize = 128;
 const DNS_NAME_SLOTS: usize = 512;
 const DNS_QUERY_TTL: Duration = Duration::from_secs(10);
 const DNS_NAME_MAX_TTL: Duration = Duration::from_secs(600);
+const CLIENT_MAC_SLOTS: usize = 64;
+const CLIENT_MAC_TTL: Duration = Duration::from_secs(10);
 
 /// Дешёвая проверка до полного разбора: только DNS-порты. Вызывается для
 /// каждого пакета, поэтому не должна выделять память и ходить по цепочке
@@ -125,6 +127,7 @@ struct HeldSyn {
 #[derive(Clone, Debug)]
 struct DnsQuery {
     client: IpAddr,
+    mac: Option<[u8; 6]>,
     id: u16,
     name: Vec<u8>,
     query: Vec<u8>,
@@ -134,8 +137,16 @@ struct DnsQuery {
 #[derive(Clone, Debug)]
 struct DnsName {
     client: IpAddr,
+    mac: Option<[u8; 6]>,
     address: IpAddr,
     name: Vec<u8>,
+    expires: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct ClientMac {
+    client: IpAddr,
+    mac: [u8; 6],
     expires: Instant,
 }
 
@@ -158,11 +169,13 @@ pub struct EarlyTcpTable {
     held: Vec<HeldSyn>,
     dns_queries: Vec<DnsQuery>,
     dns_names: Vec<DnsName>,
+    client_macs: Vec<ClientMac>,
     stats: EarlyTcpStats,
     next_deadline: Option<Instant>,
     held_release: CapacityRelease,
     dns_queries_release: CapacityRelease,
     dns_names_release: CapacityRelease,
+    client_macs_release: CapacityRelease,
 }
 
 impl Default for EarlyTcpTable {
@@ -177,11 +190,13 @@ impl EarlyTcpTable {
             held: Vec::with_capacity(EARLY_SYN_SLOTS),
             dns_queries: Vec::with_capacity(DNS_QUERY_SLOTS),
             dns_names: Vec::with_capacity(DNS_NAME_SLOTS),
+            client_macs: Vec::with_capacity(CLIENT_MAC_SLOTS),
             stats: EarlyTcpStats::default(),
             next_deadline: None,
             held_release: CapacityRelease::default(),
             dns_queries_release: CapacityRelease::default(),
             dns_names_release: CapacityRelease::default(),
+            client_macs_release: CapacityRelease::default(),
         }
     }
 
@@ -224,11 +239,19 @@ impl EarlyTcpTable {
             CapacityPolicy::CACHE,
             budget,
         );
+        maintain_vec(
+            &mut self.client_macs,
+            &mut self.client_macs_release,
+            now,
+            CapacityPolicy::CACHE,
+            budget,
+        );
     }
 
     /// Сопоставляет простой ответ DNS A/AAAA с клиентом, который его задал. Только полные и
-    /// проверенные ответы обновляют кеш.
-    pub fn observe_dns(&mut self, packet: &[u8], now: Instant) {
+    /// проверенные ответы обновляют кеш. Адрес канального уровня из NFQUEUE
+    /// связывает ответ, полученный по другому семейству адресов, с устройством LAN.
+    pub fn observe_dns(&mut self, packet: &[u8], now: Instant, mac: Option<[u8; 6]>) {
         if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some()
             && packet.len() >= 28
             && packet[0] >> 4 == 4
@@ -288,6 +311,17 @@ impl EarlyTcpTable {
                 return;
             };
             let client = view.src.as_ip_addr();
+            if let Some(mac) = mac {
+                self.remember_client_mac(client, mac, now);
+            }
+            let previous_mac = self
+                .dns_queries
+                .iter()
+                .find(|query| query.client == client && query.id == id && query.expires > now)
+                .and_then(|query| query.mac);
+            let query_mac = mac
+                .or(previous_mac)
+                .or_else(|| self.client_mac(client, now));
             self.dns_queries
                 .retain(|query| query.expires > now && !(query.client == client && query.id == id));
             if self.dns_queries.len() >= DNS_QUERY_SLOTS {
@@ -301,6 +335,7 @@ impl EarlyTcpTable {
             self.stats.dns_queries = self.stats.dns_queries.saturating_add(1);
             self.dns_queries.push(DnsQuery {
                 client,
+                mac: query_mac,
                 id,
                 name: name_bytes,
                 query: query_prefix.to_vec(),
@@ -314,13 +349,13 @@ impl EarlyTcpTable {
         // в NFQUEUE (клиент ходит в dnsmasq на самом роутере), имени из
         // кэша запросов нет — разбираем вопрос из ответа. Это тот же
         // DNS-ответ локального прокси, без второго источника имён.
-        let (name, query_prefix) = if let Some(query) = self
+        let (name, query_prefix, query_mac) = if let Some(query) = self
             .dns_queries
             .iter()
             .find(|query| query.client == client && query.id == id && query.expires > now)
             .cloned()
         {
-            (query.name, query.query)
+            (query.name, query.query, query.mac)
         } else {
             let mut probe = payload.to_vec();
             if probe.len() < 3 {
@@ -332,7 +367,7 @@ impl EarlyTcpTable {
             };
             let mut name = name.into_bytes();
             name.make_ascii_lowercase();
-            (name, prefix.to_vec())
+            (name, prefix.to_vec(), None)
         };
         let Ok(answers) =
             parse_address_reply_with_ttl(payload, &query_prefix, &String::from_utf8_lossy(&name))
@@ -347,6 +382,36 @@ impl EarlyTcpTable {
             );
         }
         self.stats.dns_answers = self.stats.dns_answers.saturating_add(1);
+        let answer_mac = query_mac.or_else(|| self.client_mac(client, now));
+        let qtype = query_prefix
+            .len()
+            .checked_sub(4)
+            .and_then(|at| query_prefix.get(at..at + 2))
+            .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+        let answer_ipv4 = match qtype {
+            Some(1) => Some(true),
+            Some(28) => Some(false),
+            _ => None,
+        }
+        .or_else(|| {
+            answers
+                .iter()
+                .find(|(_, ttl)| *ttl > 0)
+                .map(|(address, _)| address.is_ipv4())
+        });
+        let keep: Vec<IpAddr> = answers
+            .iter()
+            .filter(|(_, ttl)| *ttl > 0)
+            .map(|(address, _)| *address)
+            .collect();
+        if let Some(ipv4) = answer_ipv4 {
+            self.dns_names.retain(|known| {
+                !(known.client == client
+                    && known.name.eq_ignore_ascii_case(&name)
+                    && known.address.is_ipv4() == ipv4
+                    && !keep.contains(&known.address))
+            });
+        }
         for (address, ttl) in answers {
             let ttl = Duration::from_secs(u64::from(ttl)).min(DNS_NAME_MAX_TTL);
             if ttl.is_zero() {
@@ -365,11 +430,35 @@ impl EarlyTcpTable {
             self.stats.dns_names = self.stats.dns_names.saturating_add(1);
             self.dns_names.push(DnsName {
                 client,
+                mac: answer_mac,
                 address,
                 name: name.clone(),
                 expires: now + ttl,
             });
         }
+    }
+
+    fn remember_client_mac(&mut self, client: IpAddr, mac: [u8; 6], now: Instant) {
+        self.client_macs
+            .retain(|entry| entry.expires > now && entry.client != client);
+        if self.client_macs.len() >= CLIENT_MAC_SLOTS {
+            self.client_macs.remove(0);
+        }
+        if self.client_macs.try_reserve(1).is_err() {
+            return;
+        }
+        self.client_macs.push(ClientMac {
+            client,
+            mac,
+            expires: now + CLIENT_MAC_TTL,
+        });
+    }
+
+    fn client_mac(&self, client: IpAddr, now: Instant) -> Option<[u8; 6]> {
+        self.client_macs
+            .iter()
+            .find(|entry| entry.expires > now && entry.client == client)
+            .map(|entry| entry.mac)
     }
 
     fn dns_has_ipv4_answer(&self, host: &[u8], now: Instant) -> bool {
@@ -390,6 +479,41 @@ impl EarlyTcpTable {
             .unwrap_or_default()
     }
 
+    /// Имя для SYN: сначала точная пара клиент+адрес, затем тот же MAC
+    /// устройства LAN для ответа, полученного через DNS другого семейства.
+    fn dns_name_for_syn(
+        &self,
+        client: IpAddr,
+        mac: Option<[u8; 6]>,
+        address: IpAddr,
+        now: Instant,
+    ) -> Vec<u8> {
+        let exact = self.dns_name(client, address, now);
+        if !exact.is_empty() {
+            return exact;
+        }
+        let Some(mac) = mac else {
+            return Vec::new();
+        };
+        let mut chosen: Option<(&[u8], Instant)> = None;
+        for name in self
+            .dns_names
+            .iter()
+            .filter(|name| name.expires > now && name.mac == Some(mac) && name.address == address)
+        {
+            match chosen {
+                Some((known, expires)) if known.eq_ignore_ascii_case(&name.name) => {
+                    if name.expires > expires {
+                        chosen = Some((&name.name, name.expires));
+                    }
+                }
+                Some(_) => return Vec::new(),
+                None => chosen = Some((&name.name, name.expires)),
+            }
+        }
+        chosen.map(|(name, _)| name.to_vec()).unwrap_or_default()
+    }
+
     /// Подайте один пакет NFQUEUE. `eligible` вызывается только в случае первого SYN, который
     /// удалось удержать; он не должен изменять пакет или таблицу плана.
     pub fn feed(
@@ -398,6 +522,7 @@ impl EarlyTcpTable {
         packet: &[u8],
         now: Instant,
         hold_enabled: bool,
+        mac: Option<[u8; 6]>,
         mut eligible: impl FnMut(&R2oEarlyTcpEvent) -> bool,
     ) -> EarlyFeed {
         let mut released = if self.next_deadline.is_some_and(|deadline| now >= deadline) {
@@ -405,7 +530,7 @@ impl EarlyTcpTable {
         } else {
             Vec::new()
         };
-        self.observe_dns(packet, now);
+        self.observe_dns(packet, now, mac);
         if !tcp_443_hint(packet) {
             return EarlyFeed::pass(released);
         }
@@ -438,7 +563,8 @@ impl EarlyTcpTable {
                 }
                 return EarlyFeed::pass(released);
             }
-            let host = self.dns_name(view.src.as_ip_addr(), view.dst.as_ip_addr(), now);
+            let host =
+                self.dns_name_for_syn(view.src.as_ip_addr(), mac, view.dst.as_ip_addr(), now);
             if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some() {
                 eprintln!(
                     "r2o-datapath: early SYN {}:{} -> {}:{} host={:?}",
@@ -528,7 +654,8 @@ impl EarlyTcpTable {
             {
                 return EarlyFeed::pass(released);
             }
-            let host = self.dns_name(view.src.as_ip_addr(), view.dst.as_ip_addr(), now);
+            let host =
+                self.dns_name_for_syn(view.src.as_ip_addr(), mac, view.dst.as_ip_addr(), now);
             let event = R2oEarlyTcpEvent {
                 key: key.wire_key(),
                 client_is_low,
@@ -612,6 +739,7 @@ impl EarlyTcpTable {
         self.refresh_deadline();
         self.dns_queries.retain(|query| query.expires > now);
         self.dns_names.retain(|name| name.expires > now);
+        self.client_macs.retain(|entry| entry.expires > now);
         released
     }
 
@@ -621,6 +749,7 @@ impl EarlyTcpTable {
         self.next_deadline = None;
         self.dns_queries.clear();
         self.dns_names.clear();
+        self.client_macs.clear();
         released
     }
 }
@@ -676,11 +805,11 @@ mod tests {
             has_ipv4_answer: false,
             host: Vec::new(),
         };
-        let feed = table.feed(11, &packet, now, true, |_| true);
+        let feed = table.feed(11, &packet, now, true, None, |_| true);
         assert_eq!(feed.verdict, Some(EarlyVerdict::Hold));
         assert_eq!(feed.event.unwrap(), event);
         assert!(feed.released.is_empty());
-        let duplicate = table.feed(12, &packet, now, true, |_| true);
+        let duplicate = table.feed(12, &packet, now, true, None, |_| true);
         assert_eq!(duplicate.verdict, Some(EarlyVerdict::Drop));
         assert_eq!(table.release(&key), vec![11]);
         assert!(table.release(&key).is_empty());
@@ -695,7 +824,7 @@ mod tests {
         let mut table = EarlyTcpTable::new();
         let packet = syn([192, 0, 2, 10], 40_001, [198, 51, 100, 21], 443);
         assert_eq!(
-            table.feed(21, &packet, now, true, |_| true).verdict,
+            table.feed(21, &packet, now, true, None, |_| true).verdict,
             Some(EarlyVerdict::Hold)
         );
         assert_eq!(
@@ -707,7 +836,7 @@ mod tests {
 
         assert_eq!(
             table
-                .feed(22, &packet, now + EARLY_SYN_HOLD, true, |_| true)
+                .feed(22, &packet, now + EARLY_SYN_HOLD, true, None, |_| true)
                 .verdict,
             Some(EarlyVerdict::Hold)
         );
@@ -728,7 +857,7 @@ mod tests {
         let now = Instant::now();
         let mut table = EarlyTcpTable::new();
         let packet = syn([192, 0, 2, 10], 40_003, [198, 51, 100, 23], 443);
-        let feed = table.feed(41, &packet, now, true, |_| true);
+        let feed = table.feed(41, &packet, now, true, None, |_| true);
         let key = feed.event.expect("held event").key;
         assert_eq!(table.next_deadline(), Some(now + EARLY_SYN_HOLD));
         assert_eq!(table.release(&key), vec![41]);
@@ -741,11 +870,11 @@ mod tests {
         let mut table = EarlyTcpTable::new();
         let packet = syn([192, 0, 2, 10], 40_002, [198, 51, 100, 22], 443);
         assert_eq!(
-            table.feed(31, &packet, now, true, |_| false).verdict,
+            table.feed(31, &packet, now, true, None, |_| false).verdict,
             Some(EarlyVerdict::Pass)
         );
         assert_eq!(
-            table.feed(32, &packet, now, false, |_| true).verdict,
+            table.feed(32, &packet, now, false, None, |_| true).verdict,
             Some(EarlyVerdict::Pass)
         );
         assert_eq!(table.pending(), 0);
@@ -757,6 +886,7 @@ mod tests {
         let mut table = EarlyTcpTable::new();
         table.dns_names.push(DnsName {
             client: IpAddr::V4([192, 0, 2, 10].into()),
+            mac: None,
             address: IpAddr::V4([198, 51, 100, 20].into()),
             name: b"example.test".to_vec(),
             expires: now + std::time::Duration::from_secs(60),
@@ -789,7 +919,7 @@ mod tests {
         query_packet[22..24].copy_from_slice(&53_u16.to_be_bytes());
         query_packet[24..26].copy_from_slice(&((8 + query.len()) as u16).to_be_bytes());
         query_packet[28..].copy_from_slice(&query);
-        table.observe_dns(&query_packet, now);
+        table.observe_dns(&query_packet, now, None);
         assert_eq!(
             table.dns_name(
                 IpAddr::V4([192, 0, 2, 10].into()),
@@ -815,7 +945,7 @@ mod tests {
         answer_packet[22..24].copy_from_slice(&40_000_u16.to_be_bytes());
         answer_packet[24..26].copy_from_slice(&((8 + answer.len()) as u16).to_be_bytes());
         answer_packet[28..].copy_from_slice(&answer);
-        table.observe_dns(&answer_packet, now);
+        table.observe_dns(&answer_packet, now, None);
         assert_eq!(
             table.dns_name(
                 IpAddr::V4([192, 0, 2, 10].into()),
@@ -858,7 +988,7 @@ mod tests {
         packet[22..24].copy_from_slice(&40_000_u16.to_be_bytes());
         packet[24..26].copy_from_slice(&((8 + answer.len()) as u16).to_be_bytes());
         packet[28..].copy_from_slice(&answer);
-        table.observe_dns(&packet, now);
+        table.observe_dns(&packet, now, None);
         assert_eq!(
             table.dns_name(
                 IpAddr::V4([192, 0, 2, 10].into()),
@@ -866,6 +996,302 @@ mod tests {
                 now
             ),
             b"example.test"
+        );
+    }
+
+    fn dns_payload(
+        id: u16,
+        response: bool,
+        name: &str,
+        qtype: u16,
+        answers: &[(IpAddr, u32)],
+    ) -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.extend_from_slice(if response {
+            &[0x81, 0x80]
+        } else {
+            &[0x01, 0x00]
+        });
+        wire.extend_from_slice(&[0, 1]);
+        wire.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        for label in name.split('.') {
+            wire.push(label.len() as u8);
+            wire.extend_from_slice(label.as_bytes());
+        }
+        wire.push(0);
+        wire.extend_from_slice(&qtype.to_be_bytes());
+        wire.extend_from_slice(&[0, 1]);
+        for (address, ttl) in answers {
+            wire.extend_from_slice(&[0xc0, 0x0c]);
+            wire.extend_from_slice(&qtype.to_be_bytes());
+            wire.extend_from_slice(&[0, 1]);
+            wire.extend_from_slice(&ttl.to_be_bytes());
+            match address {
+                IpAddr::V4(ip) => {
+                    wire.extend_from_slice(&4_u16.to_be_bytes());
+                    wire.extend_from_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    wire.extend_from_slice(&16_u16.to_be_bytes());
+                    wire.extend_from_slice(&ip.octets());
+                }
+            }
+        }
+        wire
+    }
+
+    fn udp4_dns(
+        source: [u8; 4],
+        destination: [u8; 4],
+        source_port: u16,
+        destination_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut packet = vec![0; 28 + payload.len()];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&((28 + payload.len()) as u16).to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(payload);
+        packet
+    }
+
+    fn udp6_dns(
+        source: [u8; 16],
+        destination: [u8; 16],
+        source_port: u16,
+        destination_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut packet = vec![0; 48 + payload.len()];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet[6] = 17;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source);
+        packet[24..40].copy_from_slice(&destination);
+        packet[40..42].copy_from_slice(&source_port.to_be_bytes());
+        packet[42..44].copy_from_slice(&destination_port.to_be_bytes());
+        packet[44..46].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet[48..].copy_from_slice(payload);
+        packet
+    }
+
+    fn syn6(
+        source: [u8; 16],
+        source_port: u16,
+        destination: [u8; 16],
+        destination_port: u16,
+    ) -> Vec<u8> {
+        let mut packet = vec![0; 60];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&20_u16.to_be_bytes());
+        packet[6] = 6;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source);
+        packet[24..40].copy_from_slice(&destination);
+        packet[40..42].copy_from_slice(&source_port.to_be_bytes());
+        packet[42..44].copy_from_slice(&destination_port.to_be_bytes());
+        packet[44..48].copy_from_slice(&7_u32.to_be_bytes());
+        packet[52] = 0x50;
+        packet[53] = 0x02;
+        packet[54..56].copy_from_slice(&65_535_u16.to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn a_over_ipv6_uses_lan_mac_for_ipv4_syn_without_extending_ttl() {
+        let mut table = EarlyTcpTable::new();
+        let now = Instant::now();
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let other = [0x02, 0x11, 0x22, 0x33, 0x44, 0x66];
+        let client6 = "fd00::10".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let resolver6 = "fd00::53".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let query = dns_payload(0x2201, false, "example.test", 1, &[]);
+        table.observe_dns(
+            &udp6_dns(client6, resolver6, 40_000, 53, &query),
+            now,
+            Some(mac),
+        );
+        let answer = dns_payload(
+            0x2201,
+            true,
+            "example.test",
+            1,
+            &[("198.51.100.20".parse().unwrap(), 5)],
+        );
+        table.observe_dns(
+            &udp6_dns(resolver6, client6, 53, 40_000, &answer),
+            now + Duration::from_millis(20),
+            None,
+        );
+        let client4 = IpAddr::V4([192, 0, 2, 10].into());
+        let address4 = IpAddr::V4([198, 51, 100, 20].into());
+        assert_eq!(
+            table.dns_name_for_syn(client4, Some(mac), address4, now + Duration::from_secs(1)),
+            b"example.test"
+        );
+        assert!(
+            table
+                .dns_name_for_syn(client4, Some(other), address4, now + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            table
+                .dns_name_for_syn(client4, None, address4, now + Duration::from_secs(1))
+                .is_empty()
+        );
+
+        let syn_packet = syn([192, 0, 2, 10], 40_010, [198, 51, 100, 20], 443);
+        let held = table.feed(
+            51,
+            &syn_packet,
+            now + Duration::from_secs(1),
+            true,
+            Some(mac),
+            |event| !event.host.is_empty(),
+        );
+        assert_eq!(held.verdict, Some(EarlyVerdict::Hold));
+        assert_eq!(held.event.unwrap().host, b"example.test");
+        assert_eq!(
+            table.dns_name_for_syn(client4, Some(mac), address4, now + Duration::from_secs(5)),
+            b"example.test"
+        );
+        assert!(
+            table
+                .dns_name_for_syn(client4, Some(mac), address4, now + Duration::from_secs(6))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn aaaa_over_ipv4_uses_lan_mac_for_ipv6_syn() {
+        let mut table = EarlyTcpTable::new();
+        let now = Instant::now();
+        let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let query = dns_payload(0x2202, false, "v6.example.test", 28, &[]);
+        table.observe_dns(
+            &udp4_dns([192, 0, 2, 10], [192, 0, 2, 53], 40_001, 53, &query),
+            now,
+            Some(mac),
+        );
+        let address: IpAddr = "2001:db8::20".parse().unwrap();
+        let answer = dns_payload(0x2202, true, "v6.example.test", 28, &[(address, 60)]);
+        table.observe_dns(
+            &udp4_dns([192, 0, 2, 53], [192, 0, 2, 10], 53, 40_001, &answer),
+            now + Duration::from_millis(20),
+            None,
+        );
+        let source = "2001:db8::99"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        let destination = "2001:db8::20"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        let packet = syn6(source, 40_002, destination, 443);
+        let held = table.feed(
+            52,
+            &packet,
+            now + Duration::from_secs(1),
+            true,
+            Some(mac),
+            |event| !event.host.is_empty(),
+        );
+        assert_eq!(held.verdict, Some(EarlyVerdict::Hold));
+        assert_eq!(held.event.unwrap().host, b"v6.example.test");
+    }
+
+    #[test]
+    fn dns_withdrawal_and_ambiguous_mac_names_are_not_bound() {
+        let mut table = EarlyTcpTable::new();
+        let now = Instant::now();
+        let mac = [0x02, 0x01, 0x02, 0x03, 0x04, 0x05];
+        let client6 = "fd00::10".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let resolver6 = "fd00::53".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let client4 = IpAddr::V4([192, 0, 2, 10].into());
+        let first = IpAddr::V4([198, 51, 100, 20].into());
+        let second = IpAddr::V4([198, 51, 100, 21].into());
+        let query = dns_payload(0x2203, false, "rotate.example.test", 1, &[]);
+        table.observe_dns(
+            &udp6_dns(client6, resolver6, 40_003, 53, &query),
+            now,
+            Some(mac),
+        );
+        let answer = dns_payload(
+            0x2203,
+            true,
+            "rotate.example.test",
+            1,
+            &[(first, 60), (second, 60)],
+        );
+        table.observe_dns(
+            &udp6_dns(resolver6, client6, 53, 40_003, &answer),
+            now + Duration::from_millis(20),
+            None,
+        );
+        assert_eq!(
+            table.dns_name_for_syn(client4, Some(mac), first, now + Duration::from_secs(1)),
+            b"rotate.example.test"
+        );
+        assert_eq!(
+            table.dns_name_for_syn(client4, Some(mac), second, now + Duration::from_secs(1)),
+            b"rotate.example.test"
+        );
+
+        let replacement = dns_payload(0x2204, true, "rotate.example.test", 1, &[(second, 30)]);
+        table.observe_dns(
+            &udp6_dns(resolver6, client6, 53, 40_004, &replacement),
+            now + Duration::from_secs(2),
+            None,
+        );
+        assert!(
+            table
+                .dns_name_for_syn(client4, Some(mac), first, now + Duration::from_secs(3))
+                .is_empty()
+        );
+        assert_eq!(
+            table.dns_name_for_syn(client4, Some(mac), second, now + Duration::from_secs(3)),
+            b"rotate.example.test"
+        );
+        let withdrawn = dns_payload(0x2204, true, "rotate.example.test", 1, &[(second, 0)]);
+        table.observe_dns(
+            &udp6_dns(resolver6, client6, 53, 40_004, &withdrawn),
+            now + Duration::from_secs(4),
+            None,
+        );
+        assert!(
+            table
+                .dns_name_for_syn(client4, Some(mac), second, now + Duration::from_secs(5))
+                .is_empty()
+        );
+
+        let shared = IpAddr::V4([198, 51, 100, 30].into());
+        for (id, name) in [(0x2205, "one.example.test"), (0x2206, "two.example.test")] {
+            let query = dns_payload(id, false, name, 1, &[]);
+            table.observe_dns(
+                &udp6_dns(client6, resolver6, 40_005, 53, &query),
+                now + Duration::from_secs(10),
+                Some(mac),
+            );
+            let answer = dns_payload(id, true, name, 1, &[(shared, 60)]);
+            table.observe_dns(
+                &udp6_dns(resolver6, client6, 53, 40_005, &answer),
+                now + Duration::from_secs(10) + Duration::from_millis(20),
+                None,
+            );
+        }
+        assert!(
+            table
+                .dns_name_for_syn(client4, Some(mac), shared, now + Duration::from_secs(11))
+                .is_empty()
         );
     }
 }

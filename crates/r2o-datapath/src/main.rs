@@ -3153,7 +3153,7 @@ mod app {
                         && !packet.truncated
                         && let Some(bytes) = packet.payload
                     {
-                        early_tcp.observe_dns(bytes, now);
+                        early_tcp.observe_dns(bytes, now, packet.hardware_address);
                     }
                     let outbound = matches!(
                         queue_hook,
@@ -3598,23 +3598,33 @@ mod app {
                             && !rpdb_observe_only
                             && !tcp_sessions.r2o_is_damaged_packet(bytes)
                         {
-                            let feed = early_tcp.feed(packet_id, bytes, now, true, |event| {
-                                let Some(view) = r2o_core::packet::PacketView::parse(bytes) else {
-                                    return false;
-                                };
-                                let Some(tcp) = view.tcp_segment(bytes) else {
-                                    return false;
-                                };
-                                let name =
-                                    (!event.host.is_empty()).then_some(event.host.as_slice());
-                                name_plans.has_early_tcp_candidate(
-                                    name,
-                                    view.dst,
-                                    view.family,
-                                    tcp.source_port,
-                                    tcp.destination_port,
-                                ) || (ipv4_preference && event.has_ipv4_answer && view.family == 6)
-                            });
+                            let feed = early_tcp.feed(
+                                packet_id,
+                                bytes,
+                                now,
+                                true,
+                                packet.hardware_address,
+                                |event| {
+                                    let Some(view) = r2o_core::packet::PacketView::parse(bytes)
+                                    else {
+                                        return false;
+                                    };
+                                    let Some(tcp) = view.tcp_segment(bytes) else {
+                                        return false;
+                                    };
+                                    let name =
+                                        (!event.host.is_empty()).then_some(event.host.as_slice());
+                                    name_plans.has_early_tcp_candidate(
+                                        name,
+                                        view.dst,
+                                        view.family,
+                                        tcp.source_port,
+                                        tcp.destination_port,
+                                    ) || (ipv4_preference
+                                        && event.has_ipv4_answer
+                                        && view.family == 6)
+                                },
+                            );
                             release_accepting(&mut socket, &feed.released);
                             let verdict = feed.verdict.unwrap_or(EarlyVerdict::Pass);
                             if let Some(event) = feed.event {

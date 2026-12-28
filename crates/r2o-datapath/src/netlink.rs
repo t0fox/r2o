@@ -17,6 +17,7 @@ pub const NFQA_MARK: u16 = 3;
 pub const NFQA_TIMESTAMP: u16 = 4;
 pub const NFQA_IFINDEX_INDEV: u16 = 5;
 pub const NFQA_IFINDEX_OUTDEV: u16 = 6;
+pub const NFQA_HWADDR: u16 = 9;
 pub const NFQA_PAYLOAD: u16 = 10;
 pub const NFQA_CAP_LEN: u16 = 13;
 pub const NFQA_SKB_INFO: u16 = 14;
@@ -124,6 +125,7 @@ pub struct QueuePacket<'a> {
     pub cap_len: Option<u32>,
     pub skb_info: Option<u32>,
     pub payload: Option<&'a [u8]>,
+    pub hardware_address: Option<[u8; 6]>,
     pub input_device: Option<u32>,
     pub output_device: Option<u32>,
     pub timestamp_ns: Option<u64>,
@@ -178,6 +180,12 @@ impl<'a> QueuePacket<'a> {
                 }
                 NFQA_IFINDEX_OUTDEV if value.len() >= 4 => {
                     packet.output_device = Some(u32::from_be_bytes(value[..4].try_into().ok()?));
+                }
+                NFQA_HWADDR if value.len() >= 12 => {
+                    let length = u16::from_be_bytes(value[..2].try_into().ok()?);
+                    if length == 6 {
+                        packet.hardware_address = Some(value[4..10].try_into().ok()?);
+                    }
                 }
                 _ => {}
             }
@@ -498,6 +506,10 @@ mod tests {
         add_test_attr(&mut body, NFQA_MARK, &0x1234_u32.to_be_bytes(), true);
         add_test_attr(&mut body, NFQA_UID, &411_u32.to_be_bytes(), true);
         add_test_attr(&mut body, NFQA_IFINDEX_OUTDEV, &7_u32.to_be_bytes(), true);
+        let mut hardware = [0; 12];
+        hardware[..2].copy_from_slice(&6_u16.to_be_bytes());
+        hardware[4..10].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        add_test_attr(&mut body, NFQA_HWADDR, &hardware, true);
         let mut timestamp = [0; 16];
         timestamp[4..8].copy_from_slice(&1_700_000_000_u32.to_be_bytes());
         timestamp[12..16].copy_from_slice(&123_456_u32.to_be_bytes());
@@ -517,6 +529,10 @@ mod tests {
         assert_eq!(parsed.mark, Some(0x1234));
         assert_eq!(parsed.socket_uid, Some(411));
         assert_eq!(parsed.output_device, Some(7));
+        assert_eq!(
+            parsed.hardware_address,
+            Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])
+        );
         assert_eq!(parsed.timestamp_ns, Some(1_700_000_000_123_456_000));
         assert_eq!(parsed.payload, Some(&[0xa5; 91][..]));
     }
