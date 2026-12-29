@@ -16481,8 +16481,14 @@ impl R2oFamilyRecoveryWorker {
                     }
                 };
                 if background {
+                    // Снимаем признак занятого фонового слота и будим ожидающего
+                    // воркера под тем же mutex очереди, чтобы не потерять wakeup.
+                    let (pending, available) = &*jobs;
+                    let _pending = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     background_active.fetch_sub(1, Ordering::AcqRel);
-                    jobs.1.notify_one();
+                    available.notify_one();
                 }
                 let Some(outcome) = outcome else {
                     break;
@@ -17371,6 +17377,13 @@ impl R2oFamilyRecoveryWorker {
     }
 
     fn r2o_set_background_throttle(&mut self, throttled: bool, now: std::time::Instant) -> usize {
+        // Состояние паузы и уведомление Condvar меняются под тем же mutex,
+        // который удерживает воркер между проверкой флага и входом в wait.
+        // Иначе можно потерять пробуждение и уснуть с устаревшим состоянием.
+        let (pending, available) = &*self.jobs;
+        let mut pending = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = self.background_throttle_tick;
         if !throttled && previous.is_none() {
             return 0;
@@ -17378,10 +17391,6 @@ impl R2oFamilyRecoveryWorker {
         let entering_pause = throttled && previous.is_none();
         let mut extended = 0_usize;
         if let Some(previous) = previous {
-            let (pending, available) = &*self.jobs;
-            let mut pending = pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for task in pending.iter_mut() {
                 if !r2o_family_recovery_resource_paused(task.mode) {
                     continue;
@@ -17394,15 +17403,15 @@ impl R2oFamilyRecoveryWorker {
                     extended = extended.saturating_add(1);
                 }
             }
-            let has_paused_pending = pending
-                .iter()
-                .any(|task| r2o_family_recovery_resource_paused(task.mode));
-            drop(pending);
             if throttled {
                 self.background_throttle_tick = Some(now);
+                self.background_paused.store(true, Ordering::Release);
             } else {
                 self.background_throttle_tick = None;
                 self.background_paused.store(false, Ordering::Release);
+                let has_paused_pending = pending
+                    .iter()
+                    .any(|task| r2o_family_recovery_resource_paused(task.mode));
                 if has_paused_pending {
                     available.notify_all();
                 }
@@ -17412,10 +17421,6 @@ impl R2oFamilyRecoveryWorker {
             self.background_paused.store(true, Ordering::Release);
         }
         if throttled {
-            let (pending, available) = &*self.jobs;
-            let pending = pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (target, active) in &self.cancels {
                 if active.priority == R2oFamilyRecoveryPriority::Background
                     && !pending.iter().any(|task| &task.target == target)
@@ -68361,6 +68366,52 @@ mod tests {
             Duration::from_secs(1),
             "проверка давления не чаще интервала измерения ресурсов"
         );
+    }
+
+    #[test]
+    fn background_pause_changes_state_and_notifies_under_jobs_mutex() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let jobs = std::sync::Arc::clone(&worker.jobs);
+        let paused = std::sync::Arc::clone(&worker.background_paused);
+        let started = Instant::now();
+
+        {
+            let guard = jobs.0.lock().unwrap();
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(|| worker.r2o_set_background_throttle(true, started));
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!handle.is_finished(), "вход в паузу ждёт mutex очереди");
+                assert!(
+                    !paused.load(Ordering::Acquire),
+                    "флаг паузы не меняется в обход mutex"
+                );
+                drop(guard);
+                handle.join().unwrap();
+            });
+        }
+        assert!(paused.load(Ordering::Acquire));
+        assert_eq!(worker.background_throttle_tick, Some(started));
+
+        let resume_at = started + Duration::from_secs(2);
+        {
+            let guard = jobs.0.lock().unwrap();
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(|| worker.r2o_set_background_throttle(false, resume_at));
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!handle.is_finished(), "выход из паузы ждёт mutex очереди");
+                assert!(
+                    paused.load(Ordering::Acquire),
+                    "флаг паузы не сбрасывается в обход mutex"
+                );
+                drop(guard);
+                handle.join().unwrap();
+            });
+        }
+        assert!(!paused.load(Ordering::Acquire));
+        assert_eq!(worker.background_throttle_tick, None);
     }
 
     #[cfg(unix)]
