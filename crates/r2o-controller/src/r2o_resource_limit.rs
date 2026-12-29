@@ -936,6 +936,19 @@ pub struct R2oMeasurementGate {
     dual_stack_family: Option<bool>,
 }
 
+impl R2oMeasurementSnapshot {
+    /// Перегрузка CPU, памяти или NFQUEUE: фоновые семейные проверки
+    /// приостанавливаются, чтобы не отнимать слоты у активных клиентов и
+    /// не усугублять переполнение очереди пакетов.
+    pub fn background_recovery_throttled(&self) -> bool {
+        self.limiter_mask
+            & (R2O_MEASUREMENT_LIMIT_CPU
+                | R2O_MEASUREMENT_LIMIT_MEMORY
+                | R2O_MEASUREMENT_LIMIT_NFQUEUE)
+            != 0
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oMeasurementSnapshot {
     pub active: usize,
@@ -2006,6 +2019,31 @@ mod tests {
             total,
             iowait: 0,
         }
+    }
+
+    #[test]
+    fn background_recovery_throttles_on_cpu_memory_and_nfqueue_pressure() {
+        let gate = R2oMeasurementGate::new(2);
+        let mut snapshot = gate.r2o_live_snapshot();
+        assert!(!snapshot.background_recovery_throttled());
+        for bit in [
+            super::R2O_MEASUREMENT_LIMIT_CPU,
+            super::R2O_MEASUREMENT_LIMIT_MEMORY,
+            super::R2O_MEASUREMENT_LIMIT_NFQUEUE,
+        ] {
+            snapshot.limiter_mask = bit;
+            assert!(
+                snapshot.background_recovery_throttled(),
+                "limiter mask {bit:#x} must pause background recovery"
+            );
+        }
+        snapshot.limiter_mask = super::R2O_MEASUREMENT_LIMIT_SLOTS
+            | super::R2O_MEASUREMENT_LIMIT_CONNTRACK
+            | super::R2O_MEASUREMENT_LIMIT_IRQ;
+        assert!(
+            !snapshot.background_recovery_throttled(),
+            "other limiter reasons do not throttle background recovery"
+        );
     }
 
     #[test]

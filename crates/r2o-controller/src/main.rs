@@ -8180,51 +8180,88 @@ mod generic_recovery_tests {
             now,
         ));
         assert_eq!(
-            r2o_family_recovery_pick_index(&pending, now, false),
+            r2o_family_recovery_pick_index(&pending, now, false, false),
             Some(2)
         );
         // Пока выполняется фоновая задача, вторая фоновая не стартует,
         // но быстрая и полная проверки доступны.
-        assert_eq!(r2o_family_recovery_pick_index(&pending, now, true), Some(2));
-        pending.remove(2);
-        assert_eq!(r2o_family_recovery_pick_index(&pending, now, true), Some(1));
-        pending.remove(1);
-        assert_eq!(r2o_family_recovery_pick_index(&pending, now, true), None);
         assert_eq!(
-            r2o_family_recovery_pick_index(&pending, now, false),
+            r2o_family_recovery_pick_index(&pending, now, true, false),
+            Some(2)
+        );
+        pending.remove(2);
+        assert_eq!(
+            r2o_family_recovery_pick_index(&pending, now, true, false),
+            Some(1)
+        );
+        pending.remove(1);
+        assert_eq!(
+            r2o_family_recovery_pick_index(&pending, now, true, false),
+            None
+        );
+        assert_eq!(
+            r2o_family_recovery_pick_index(&pending, now, false, false),
             Some(0)
         );
-        // После 10 секунд ожидания фоновая задача поднимается над свежей
-        // полной проверкой, но не вытесняет свежую быструю.
-        let later = now + std::time::Duration::from_secs(11);
+        // Реальный дедлайн фоновой задачи равен 15 с. Через 5 с ожидания
+        // фон уже обгоняет полный Discovery, но свежую быструю проверку
+        // (2,5 с на ступень, 4 ступени до 10 с) пока не вытесняет.
+        let mid = now + std::time::Duration::from_secs(5);
+        let middle = now + std::time::Duration::from_secs(11);
         let mut aged = VecDeque::new();
         aged.push_back(task(
             "aged-background.example",
-            R2oFamilyRecoveryMode::PlanNews(later + std::time::Duration::from_secs(15)),
+            R2oFamilyRecoveryMode::PlanNews(now + std::time::Duration::from_secs(15)),
             now,
         ));
         aged.push_back(task(
             "fresh-full.example",
             R2oFamilyRecoveryMode::Discovery,
-            later,
+            mid,
         ));
-        assert_eq!(r2o_family_recovery_pick_index(&aged, later, false), Some(0));
-        aged.push_back(task(
+        assert_eq!(
+            r2o_family_recovery_pick_index(&aged, mid, false, false),
+            Some(0)
+        );
+        let fast_mid = task(
             "fresh-fast.example",
             R2oFamilyRecoveryMode::Fast {
-                deadline: later + R2O_FAST_FAMILY_BUDGET,
+                deadline: mid + R2O_FAST_FAMILY_BUDGET,
                 saved_probes: 1,
             },
-            later,
-        ));
-        assert_eq!(r2o_family_recovery_pick_index(&aged, later, false), Some(2));
+            mid,
+        );
+        aged.push_back(fast_mid);
+        assert_eq!(
+            r2o_family_recovery_pick_index(&aged, mid, false, false),
+            Some(2)
+        );
+        // К 10 с остаётся ровно стоимость одной пробы (5 с), поэтому
+        // состарившийся фон обгоняет и свежие активные/быстрые запросы.
+        assert_eq!(
+            r2o_family_recovery_pick_index(&aged, middle, false, false),
+            Some(0)
+        );
+        assert_eq!(
+            r2o_family_recovery_pick_index(&aged, middle, false, true),
+            Some(2),
+            "при перегрузке фон приостановлен в пользу срочных задач"
+        );
         // Просроченная задача снимается первой даже при занятой фоновой.
         let expired = VecDeque::from([task(
             "expired-background.example",
             R2oFamilyRecoveryMode::PlanNews(now),
             now,
         )]);
-        assert_eq!(r2o_family_recovery_pick_index(&expired, now, true), Some(0));
+        assert_eq!(
+            r2o_family_recovery_pick_index(&expired, now, true, false),
+            Some(0)
+        );
+        assert_eq!(
+            r2o_family_recovery_pick_index(&expired, now, false, true),
+            None,
+            "приостановленный фон не снимается с очереди по истечении срока"
+        );
     }
 
     #[test]
@@ -11648,37 +11685,57 @@ impl R2oFamilyRecoveryMode {
     }
 }
 
+/// Ступени старения ограничены реальным сроком фоновой задачи: к моменту,
+/// когда до дедлайна остаётся стоимость одной пробы (`R2O_VERIFY_STEP_TIMEOUT`),
+/// фон уже должен обгонять свежие активные запросы, иначе задача истечёт,
+/// так и не получив слот. Без этого 15-секундный бюджет несовместим с
+/// прежним 20-секундным порогом старения.
+#[cfg(unix)]
+fn r2o_family_recovery_aging_boost(age: std::time::Duration) -> u8 {
+    let span =
+        R2O_FAMILY_RECOVERY_BUDGET.saturating_sub(r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT);
+    let span_ms = span.as_millis().max(1);
+    let age_ms = age.as_millis();
+    ((age_ms.saturating_mul(4) / span_ms).min(4)) as u8
+}
+
 #[cfg(unix)]
 fn r2o_family_recovery_pick_index(
     pending: &VecDeque<R2oFamilyRecoveryTask>,
     now: std::time::Instant,
     background_busy: bool,
+    background_paused: bool,
 ) -> Option<usize> {
     // Просроченные задачи снимаются первыми: они быстро завершаются ошибкой
-    // срока и освобождают слот, не занимая очередь.
+    // срока и освобождают слот, не занимая очередь. Приостановленный фон не
+    // выбирается даже после истечения срока: его дедлайн продлён на время
+    // перегрузки, чтобы сохранить оставшихся кандидатов.
     if let Some((index, _)) = pending
         .iter()
         .enumerate()
-        .filter(|(_, task)| task.deadline <= now)
+        .filter(|(_, task)| {
+            task.deadline <= now
+                && !(background_paused
+                    && task.mode.priority() == R2oFamilyRecoveryPriority::Background)
+        })
         .min_by_key(|(index, task)| (task.deadline, *index))
     {
         return Some(index);
     }
     let mut best: Option<(u8, u8, std::time::Instant, usize)> = None;
     for (index, task) in pending.iter().enumerate() {
-        if background_busy && task.mode.priority() == R2oFamilyRecoveryPriority::Background {
+        if task.mode.priority() == R2oFamilyRecoveryPriority::Background
+            && (background_busy || background_paused)
+        {
             continue;
         }
-        // Ограниченное старение поднимает ожидающую задачу каждые 5 с вплоть
-        // до приоритета выше свежего ActiveClient (через 20 с), поэтому
-        // непрерывный поток клиентских задач не может голодить фон. При
+        // Старение ускоряется по мере приближения к сроку задачи (2,5 с на
+        // ступень при бюджете 15 с и цене шага 5 с): через 10 с фон получает
+        // эффективный приоритет выше ActiveClient и успевает выполнить пробу
+        // до дедлайна, не голодая под непрерывным потоком клиентов. При
         // равных эффективных значениях выше базовая ступень, затем более
         // ранний дедлайн.
-        let age_ms = now
-            .saturating_duration_since(task.queued_at)
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        let aging = (age_ms / 5_000).min(4) as u8;
+        let aging = r2o_family_recovery_aging_boost(now.saturating_duration_since(task.queued_at));
         let base = task.mode.priority() as u8;
         let effective = base.saturating_add(aging);
         if best.is_none_or(|(best_effective, best_base, best_deadline, _)| {
@@ -14765,8 +14822,11 @@ struct R2oFamilyRecoveryWorker {
     /// ставится этот запрос с сохранённым минимальным дедлайном.
     upgrades: HashMap<r2o_controller::discovery::DiscoveryTarget, R2oFamilyRecoveryTask>,
     next_route_check: std::time::Instant,
+    next_pressure_check: std::time::Instant,
     fast_attempted: R2oFastAttemptCache,
     background_active: Arc<AtomicUsize>,
+    background_paused: Arc<AtomicBool>,
+    background_throttle_tick: Option<std::time::Instant>,
     worker_live: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -14872,8 +14932,11 @@ impl R2oFamilyRecoveryWorker {
             cancels: HashMap::new(),
             upgrades: HashMap::new(),
             next_route_check: std::time::Instant::now(),
+            next_pressure_check: std::time::Instant::now(),
             fast_attempted: R2oFastAttemptCache::new(R2O_FAST_FAMILY_CAP, R2O_FAST_FAMILY_TTL),
             background_active: Arc::new(AtomicUsize::new(0)),
+            background_paused: Arc::new(AtomicBool::new(false)),
+            background_throttle_tick: None,
             worker_live: Arc::new(AtomicUsize::new(0)),
             threads: Vec::new(),
         }
@@ -14916,6 +14979,7 @@ impl R2oFamilyRecoveryWorker {
             wake: self.wake.clone(),
         };
         let background_active = Arc::clone(&self.background_active);
+        let background_paused = Arc::clone(&self.background_paused);
         let thread = std::thread::spawn(move || {
             loop {
                 let task = {
@@ -14940,9 +15004,13 @@ impl R2oFamilyRecoveryWorker {
                         }
                         let now = std::time::Instant::now();
                         let background_busy = background_active.load(Ordering::Acquire) != 0;
-                        if let Some(index) =
-                            r2o_family_recovery_pick_index(&pending, now, background_busy)
-                        {
+                        let background_paused = background_paused.load(Ordering::Acquire);
+                        if let Some(index) = r2o_family_recovery_pick_index(
+                            &pending,
+                            now,
+                            background_busy,
+                            background_paused,
+                        ) {
                             let task = pending
                                 .remove(index)
                                 .expect("выбранная задача остаётся в очереди");
@@ -14969,21 +15037,25 @@ impl R2oFamilyRecoveryWorker {
                 let background = task.mode.priority() == R2oFamilyRecoveryPriority::Background;
                 let task_cancel = Arc::clone(&task.cancel);
                 let outcome = {
-                    let tcp_target = r2o_discovery_transport(&task.target) == 6;
-                    let _permit = worker_gate.r2o_acquire_family_recovery_priority_until(
-                        &task_cancel,
-                        tcp_target,
-                        task.deadline,
-                        task.mode.priority() as u8,
-                    );
-                    if worker_cancel.load(Ordering::Relaxed) {
-                        None
+                    if background && background_paused.load(Ordering::Acquire) {
+                        Some(r2o_family_recovery_paused_task(task))
                     } else {
-                        Some(r2o_family_recovery_run(
-                            task,
-                            &worker_commands,
+                        let tcp_target = r2o_discovery_transport(&task.target) == 6;
+                        let _permit = worker_gate.r2o_acquire_family_recovery_priority_until(
                             &task_cancel,
-                        ))
+                            tcp_target,
+                            task.deadline,
+                            task.mode.priority() as u8,
+                        );
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            None
+                        } else {
+                            Some(r2o_family_recovery_run(
+                                task,
+                                &worker_commands,
+                                &task_cancel,
+                            ))
+                        }
                     }
                 };
                 if background {
@@ -15288,7 +15360,10 @@ impl R2oFamilyRecoveryWorker {
         // кандидатов, не занимая слоты активных запросов.
         if mode.priority() > R2oFamilyRecoveryPriority::Background {
             for active in self.cancels.values() {
-                if active.priority < mode.priority() {
+                // Срочный запрос вытесняет только фон. Полноценный Discovery
+                // другой цели не отменяется: он завершит свою пробу и
+                // освободит слот штатно.
+                if active.priority == R2oFamilyRecoveryPriority::Background {
                     active.cancel.store(true, Ordering::Relaxed);
                 }
             }
@@ -15545,6 +15620,81 @@ impl R2oFamilyRecoveryWorker {
             cancel.store(true, Ordering::Relaxed);
         }
         count
+    }
+
+    /// Снизить фоновую активность при перегрузке CPU/RAM/NFQUEUE, не теряя
+    /// прогресс: ожидающие фоновые задачи не выбираются, их дедлайны
+    /// продлеваются на время паузы, а уже выполняющаяся фоновая проба мягко
+    /// отменяется и возвращается в очередь с оставшимися кандидатами.
+    fn r2o_update_background_pressure(
+        &mut self,
+        gate: &r2o_controller::r2o_resource_limit::R2oMeasurementGate,
+        now: std::time::Instant,
+    ) -> usize {
+        if now < self.next_pressure_check {
+            return 0;
+        }
+        self.next_pressure_check = now + std::time::Duration::from_millis(250);
+        let throttled = gate.r2o_live_snapshot().background_recovery_throttled();
+        self.r2o_set_background_throttle(throttled, now)
+    }
+
+    fn r2o_set_background_throttle(&mut self, throttled: bool, now: std::time::Instant) -> usize {
+        let previous = self.background_throttle_tick;
+        if !throttled && previous.is_none() {
+            return 0;
+        }
+        let mut extended = 0_usize;
+        if let Some(previous) = previous {
+            let (pending, available) = &*self.jobs;
+            let mut pending = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for task in pending.iter_mut() {
+                if task.mode.priority() != R2oFamilyRecoveryPriority::Background {
+                    continue;
+                }
+                let start = previous.max(task.queued_at);
+                let paused = now.saturating_duration_since(start);
+                if !paused.is_zero() {
+                    task.deadline = task.deadline.checked_add(paused).unwrap_or(task.deadline);
+                    extended = extended.saturating_add(1);
+                }
+            }
+            drop(pending);
+            if throttled {
+                self.background_throttle_tick = Some(now);
+            } else {
+                self.background_throttle_tick = None;
+                self.background_paused.store(false, Ordering::Release);
+                available.notify_all();
+            }
+            if extended != 0 {
+                available.notify_all();
+            }
+        } else {
+            self.background_throttle_tick = Some(now);
+            self.background_paused.store(true, Ordering::Release);
+        }
+        if throttled {
+            let pending_targets: std::collections::HashSet<_> = {
+                let (pending, _) = &*self.jobs;
+                pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .map(|task| task.target.clone())
+                    .collect()
+            };
+            for (target, active) in &self.cancels {
+                if active.priority == R2oFamilyRecoveryPriority::Background
+                    && !pending_targets.contains(target)
+                {
+                    active.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        extended
     }
 
     fn r2o_begin_shutdown(&mut self) {
@@ -16270,6 +16420,28 @@ fn r2o_rtc_recheck_candidate(
             && (control.transport_failure.is_none()
                 || fetch.rtc_transport == r2o_controller::fetch::R2oRtcTransport::TwoPongs)
     })
+}
+
+#[cfg(unix)]
+fn r2o_family_recovery_paused_task(task: R2oFamilyRecoveryTask) -> R2oFamilyRecoveryOutcome {
+    let plan_id = task.candidates.first().map_or([0; 16], |c| c.plan_id);
+    R2oFamilyRecoveryOutcome {
+        target: task.target.clone(),
+        plan_id,
+        result: Err("фоновая проверка приостановлена при перегрузке".into()),
+        applied: false,
+        bootstrap: task.bootstrap,
+        mode: task.mode,
+        rtc_recheck_confirmed: false,
+        temporary_candidate: None,
+        client_input: false,
+        queue_expired: false,
+        failure: Some(discovery_outcomes::ProbeFailureKind::Cancelled),
+        route: task.route,
+        route_generation: task.route_generation,
+        route_mark: task.measure_mark,
+        requeue: Some(Box::new(task)),
+    }
 }
 
 #[cfg(unix)]
@@ -40267,6 +40439,7 @@ impl ControlClient {
                 }
                 if let Some(worker) = family_recovery.as_mut() {
                     worker.cancel_stale_routes(now);
+                    worker.r2o_update_background_pressure(&measurement_gate, now);
                 }
                 if let Some(trials) = opaque_trials.as_mut() {
                     trials.expire(now);
@@ -64800,28 +64973,247 @@ mod tests {
             queued_at,
             deadline: mode.deadline_from(queued_at),
         };
-        let mut pending = VecDeque::new();
-        pending.push_back(task(
-            "background.example",
-            Mode::PlanNews(now + Duration::from_secs(15)),
-            now - Duration::from_secs(21),
-        ));
-        for index in 0..4 {
-            pending.push_back(task(
-                &format!("client-{index}.example"),
-                Mode::RtcRecheck(now + Duration::from_secs(15)),
-                now,
-            ));
+        let budget = super::R2O_FAMILY_RECOVERY_BUDGET;
+        let probe_cost = r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT;
+        assert_eq!(budget, Duration::from_secs(15));
+        assert_eq!(probe_cost, Duration::from_secs(5));
+        for (seconds, expected) in [(0, 0), (2, 0), (3, 1), (5, 2), (8, 3), (10, 4), (15, 4)] {
+            assert_eq!(
+                super::r2o_family_recovery_aging_boost(Duration::from_secs(seconds)),
+                expected,
+                "age={seconds}s"
+            );
         }
         assert_eq!(
-            super::r2o_family_recovery_pick_index(&pending, now, false),
+            super::r2o_family_recovery_aging_boost(budget - probe_cost),
+            4,
+            "к сроку, когда остаётся стоимость одной пробы, фон обязан обгонять активных"
+        );
+        let pending_at = |age: Duration| {
+            let mut pending = VecDeque::new();
+            let queued = now - age;
+            pending.push_back(task(
+                "background.example",
+                Mode::PlanNews(queued + budget),
+                queued,
+            ));
+            for index in 0..4 {
+                pending.push_back(task(
+                    &format!("client-{index}.example"),
+                    Mode::RtcRecheck(now + budget),
+                    now,
+                ));
+            }
+            pending
+        };
+        let young = pending_at(Duration::from_secs(7));
+        assert_eq!(
+            super::r2o_family_recovery_pick_index(&young, now, false, false),
+            Some(1),
+            "до окна старения свежий активный клиент сохраняет приоритет"
+        );
+        assert_eq!(
+            young[0].deadline,
+            now + Duration::from_secs(8),
+            "реальный дедлайн фоновой задачи не продлён искусственно"
+        );
+        let aged = pending_at(budget - probe_cost);
+        assert_eq!(
+            aged[0].deadline,
+            now + probe_cost,
+            "к старению остаётся ровно одна проба"
+        );
+        assert_eq!(
+            super::r2o_family_recovery_pick_index(&aged, now, false, false),
             Some(0),
             "состарившийся фон обгоняет непрерывный поток активных клиентов"
         );
         assert_eq!(
-            super::r2o_family_recovery_pick_index(&pending, now, true),
+            super::r2o_family_recovery_pick_index(&aged, now, true, false),
             Some(1),
             "второй фоновый поток не запускается, пока работает первый"
+        );
+        assert_eq!(
+            super::r2o_family_recovery_pick_index(&aged, now, false, true),
+            Some(1),
+            "при перегрузке приостановленный фон не выбирается"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn urgent_task_does_not_cancel_full_discovery_of_another_target() {
+        use super::R2oFamilyRecoveryMode as Mode;
+        use std::sync::atomic::Ordering;
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let target = |host: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidates = || {
+            vec![super::R2oFamilyRecoveryCandidate {
+                prepared: None,
+                plan_id: [0x11; 16],
+                plan_text: "r2o-plan 1 11\nproto tcp tls\nsplit sni_middle +0\n".into(),
+                group_plan: false,
+                probe_path: "/".into(),
+            }]
+        };
+        let now = std::time::Instant::now();
+        let full = target("full.example");
+        let background = target("background.example");
+        let fast = target("fast.example");
+        assert!(worker.queue_task(
+            full.clone(),
+            candidates(),
+            None,
+            false,
+            None,
+            Mode::Discovery,
+        ));
+        assert!(worker.queue_task(
+            background.clone(),
+            candidates(),
+            None,
+            false,
+            None,
+            Mode::PlanNews(now + super::R2O_FAMILY_RECOVERY_BUDGET),
+        ));
+        let full_cancel = std::sync::Arc::clone(&worker.cancels[&full].cancel);
+        let background_cancel = std::sync::Arc::clone(&worker.cancels[&background].cancel);
+        assert!(worker.queue_task(
+            fast,
+            candidates(),
+            None,
+            false,
+            None,
+            Mode::Fast {
+                deadline: now + super::R2O_FAST_FAMILY_BUDGET,
+                saved_probes: 0,
+            },
+        ));
+        assert!(
+            background_cancel.load(Ordering::Relaxed),
+            "срочная задача останавливает только фон"
+        );
+        assert!(
+            !full_cancel.load(Ordering::Relaxed),
+            "полноценный Discovery другой цели не должен отменяться"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_throttle_pauses_deadlines_and_preserves_candidates() {
+        use super::R2oFamilyRecoveryMode as Mode;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let target = DiscoveryTarget {
+            host: "throttled.example".into(),
+            endpoint: "198.51.100.81:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = |plan_id: [u8; 16]| super::R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id,
+            plan_text: format!(
+                "r2o-plan 1 11\nid {}\nproto tcp tls\nsplit sni_middle +0\n",
+                super::r2o_plan_id_text(&plan_id)
+            ),
+            group_plan: false,
+            probe_path: "/".into(),
+        };
+        let now = Instant::now();
+        assert!(worker.queue_task(
+            target.clone(),
+            vec![candidate([0x11; 16]), candidate([0x22; 16])],
+            None,
+            false,
+            None,
+            Mode::PlanNews(now + super::R2O_FAMILY_RECOVERY_BUDGET),
+        ));
+        let pending_cancel = {
+            let (pending, _) = &*worker.jobs;
+            let pending = pending.lock().unwrap();
+            std::sync::Arc::clone(&pending[0].cancel)
+        };
+        let running_target = DiscoveryTarget {
+            host: "running-background.example".into(),
+            endpoint: "198.51.100.82:443".into(),
+            ..target.clone()
+        };
+        let running_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        worker.cancels.insert(
+            running_target,
+            super::R2oFamilyActiveCancel {
+                cancel: std::sync::Arc::clone(&running_cancel),
+                priority: super::R2oFamilyRecoveryPriority::Background,
+                route: None,
+                route_generation: None,
+                mark: None,
+            },
+        );
+        assert_eq!(worker.r2o_set_background_throttle(true, now), 0);
+        assert!(worker.background_paused.load(Ordering::Acquire));
+        assert!(
+            !pending_cancel.load(Ordering::Relaxed),
+            "ожидающая фоновая задача не отменяется, а приостанавливается"
+        );
+        assert!(
+            running_cancel.load(Ordering::Relaxed),
+            "выполняющаяся фоновая проба мягко останавливается"
+        );
+        let original_deadline = {
+            let (pending, _) = &*worker.jobs;
+            let pending = pending.lock().unwrap();
+            assert_eq!(
+                super::r2o_family_recovery_pick_index(&pending, now, false, true),
+                None
+            );
+            pending[0].deadline
+        };
+        assert_eq!(
+            worker.r2o_set_background_throttle(true, now + Duration::from_secs(4)),
+            1
+        );
+        assert_eq!(
+            worker.r2o_set_background_throttle(true, now + Duration::from_secs(5)),
+            1
+        );
+        assert_eq!(
+            worker.r2o_set_background_throttle(false, now + Duration::from_secs(6)),
+            1
+        );
+        assert!(!worker.background_paused.load(Ordering::Acquire));
+        let (pending, _) = &*worker.jobs;
+        let pending = pending.lock().unwrap();
+        assert_eq!(
+            pending[0].deadline,
+            original_deadline + Duration::from_secs(6),
+            "бюджет фоновой задачи продлён ровно на время перегрузки"
+        );
+        assert_eq!(
+            pending[0].candidates.len(),
+            2,
+            "оставшиеся кандидаты сохранены для продолжения"
+        );
+        assert_eq!(
+            super::r2o_family_recovery_pick_index(
+                &pending,
+                now + Duration::from_secs(6),
+                false,
+                false
+            ),
+            Some(0),
+            "после снятия перегрузки фон возобновляется"
         );
     }
 
@@ -77870,11 +78262,14 @@ group_block_proven: false,
             cancels: std::collections::HashMap::new(),
             upgrades: std::collections::HashMap::new(),
             next_route_check: std::time::Instant::now(),
+            next_pressure_check: std::time::Instant::now(),
             fast_attempted: super::R2oFastAttemptCache::new(
                 super::R2O_FAST_FAMILY_CAP,
                 super::R2O_FAST_FAMILY_TTL,
             ),
             background_active: std::sync::Arc::new(AtomicUsize::new(0)),
+            background_paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            background_throttle_tick: None,
             worker_live: std::sync::Arc::new(AtomicUsize::new(super::R2O_FAMILY_RECOVERY_WORKERS)),
             threads: Vec::new(),
         }
