@@ -354,8 +354,17 @@ for box in catalog["boxes"]:
             sys.exit(0)
 sys.exit("В каталоге нет подтверждённого плана Geneva")
 PY
-  client recovered
-  verified recovered
+  if ! client recovered || ! verified recovered; then
+    echo '--- recovered.log'
+    cat "$lab/recovered.log" 2>/dev/null || true
+    echo '--- catalog.json'
+    cat "$lab/catalog.json" 2>/dev/null || true
+    echo '--- controller.log'
+    tail -120 "$lab/controller.log" 2>/dev/null || true
+    echo '--- datapath.log'
+    tail -80 "$lab/datapath.log" 2>/dev/null || true
+    exit 1
+  fi
   echo 'После сохранения плана HTTPS прошёл'
   if [ -n "$lan" ]; then
     printf 'LAN_TLS_DISCOVERY_PASS elapsed_seconds=%s\n' "$((SECONDS - discovery_started))"
