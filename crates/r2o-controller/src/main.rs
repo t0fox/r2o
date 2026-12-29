@@ -14955,14 +14955,13 @@ mod early_tcp_preflight_tests {
         // Ошибка открытия локального сокета (инъекция отказа SO_MARK):
         // кандидат не считается проверенным, курсор не двигается.
         const PLAN: &str = "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n";
-        let (_, plan_id) = r2o_controller::discovery::plan_ident(PLAN).expect("валидный план");
+        let prepared = super::PreparedCandidate::new(PLAN).expect("валидный план");
+        let mut socket_candidate = candidate(PLAN, prepared.plan_id, 4);
+        socket_candidate.prepared = Some(prepared);
         let (commands, pending) = std::sync::mpsc::sync_channel(4);
         super::r2o_force_mark_failure(true);
         let outcome = super::r2o_family_recovery_run(
-            task(
-                target("volume-local-socket.example"),
-                candidate(PLAN, plan_id, 4),
-            ),
+            task(target("volume-local-socket.example"), socket_candidate),
             &commands,
             &Arc::new(AtomicBool::new(false)),
         );
