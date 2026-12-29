@@ -66886,7 +66886,7 @@ mod tests {
     #[test]
     fn resource_pause_preserves_full_discovery_budget_and_age() {
         use super::{R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let mut worker = r2o_test_family_worker_without_threads();
         let target = DiscoveryTarget {
@@ -66903,7 +66903,6 @@ mod tests {
             group_plan: false,
             probe_path: "/".into(),
         };
-        let now = Instant::now();
         assert!(worker.queue_task(
             target.clone(),
             vec![candidate],
