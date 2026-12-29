@@ -141,6 +141,12 @@ pub struct R2oVolumeNetworkObservation {
     pub failures: u8,
     pub searches: u8,
     pub cursor: u16,
+    /// Длина списка генератора и маска уже проверенных в текущем цикле
+    /// исходных индексов (не более 64 вариантов; генератор даёт до 10).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub generated_len: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generated_probed: u64,
     pub kind: u8,
 }
 
@@ -1278,6 +1284,8 @@ impl R2oVolumeNetworkHistory {
                 observation.failures = 0;
                 observation.searches = 0;
                 observation.cursor = 0;
+                observation.generated_len = 0;
+                observation.generated_probed = 0;
                 if previous_network != 0 || network_id == R2O_NETWORK_ID_UNKNOWN {
                     observation.evidence = 0;
                     observation.cut_bytes = 0;
@@ -1329,6 +1337,8 @@ impl R2oVolumeNetworkHistory {
                     observation.failures = 0;
                     observation.checked = 0;
                     observation.cursor = 0;
+                    observation.generated_len = 0;
+                    observation.generated_probed = 0;
                     changed = true;
                 }
             } else if observation.evidence == 0 && observation.volume_kb != volume_kb {
@@ -1366,6 +1376,8 @@ impl R2oVolumeNetworkHistory {
             failures: 0,
             searches: 0,
             cursor: 0,
+            generated_len: 0,
+            generated_probed: 0,
             kind,
         });
         true
@@ -1517,15 +1529,15 @@ impl R2oVolumeNetworkHistory {
     }
 
     /// Отметить неудачный поиск после фактически выполненных проб. Курсор
-    /// сдвигается только на число проверенных кандидатов; если проб не было,
-    /// вызывающий использует [`Self::skip_observation_search`].
-    pub fn fail_observation_search_after(
+    /// двигается отдельно — только по исходным индексам реально проверенных
+    /// сгенерированных вариантов; если проб не было, вызывающий использует
+    /// [`Self::skip_observation_search`].
+    pub fn fail_observation_search(
         &mut self,
         host: &str,
         endpoint: SocketAddr,
         shape: u8,
         now_secs: i64,
-        probed_candidates: usize,
     ) -> bool {
         let endpoint_text = endpoint.to_string();
         let network_id = r2o_network_id_for_ip(endpoint.ip());
@@ -1542,22 +1554,70 @@ impl R2oVolumeNetworkHistory {
             .failures
             .saturating_add(1)
             .min(R2O_VOLUME_NETWORK_OBSERVATION_MAX_FAILURES);
-        // Курсор следующего поиска сдвигается только после фактически
-        // выполненной проверки, а не в момент постановки задачи в очередь.
-        observation.cursor = observation
-            .cursor
-            .wrapping_add(probed_candidates.min(u16::MAX as usize) as u16);
         true
     }
 
-    pub fn fail_observation_search(
+    /// Сохранить прогресс по фактически проверенным сгенерированным
+    /// вариантам. Следующий поиск начнётся с исходного индекса после
+    /// последнего проверенного, поэтому отмена, перепланирование и
+    /// возобновление не пропускают и не повторяют варианты.
+    pub fn note_observation_search_progress(
         &mut self,
         host: &str,
         endpoint: SocketAddr,
         shape: u8,
-        now_secs: i64,
+        probed_generated: &[u16],
+        generator_len: u16,
     ) -> bool {
-        self.fail_observation_search_after(host, endpoint, shape, now_secs, 1)
+        let Some(last) = probed_generated.last().copied() else {
+            return false;
+        };
+        if generator_len == 0 {
+            return false;
+        }
+        let endpoint_text = endpoint.to_string();
+        let network_id = r2o_network_id_for_ip(endpoint.ip());
+        let Some(observation) = self.observations.iter_mut().find(|observation| {
+            observation.host.eq_ignore_ascii_case(host)
+                && observation.endpoint == endpoint_text
+                && observation.shape == shape
+                && volume_network_scope_fits(observation.network_id, network_id)
+        }) else {
+            return false;
+        };
+        let len = generator_len.min(64) as u8;
+        let mut changed = false;
+        if observation.generated_len != len {
+            observation.generated_len = len;
+            observation.generated_probed = 0;
+            changed = true;
+        }
+        let mut mask = observation.generated_probed;
+        for &index in probed_generated {
+            if index < u16::from(len) {
+                let bit = 1_u64 << index;
+                if mask & bit == 0 {
+                    mask |= bit;
+                    changed = true;
+                }
+            }
+        }
+        let full = len == 64 && mask == u64::MAX
+            || len < 64 && mask & ((1_u64 << len) - 1) == (1_u64 << len) - 1;
+        if full {
+            mask = 0;
+            changed = true;
+        }
+        if observation.generated_probed != mask {
+            observation.generated_probed = mask;
+            changed = true;
+        }
+        let next = last.wrapping_add(1);
+        if observation.cursor != next {
+            observation.cursor = next;
+            changed = true;
+        }
+        changed
     }
 
     /// Отложить наблюдение, для которого не удалось построить задачу без
@@ -2197,26 +2257,68 @@ mod tests {
             "отсутствие задачи без пробы не сдвигает курсор"
         );
         assert_eq!(history.observations[0].failures, 1);
-        assert!(history.fail_observation_search_after(
+        // Проверка только каталожного кандидата и неуспех без сгенерированных
+        // индексов не двигают курсор генератора.
+        assert!(history.fail_observation_search(
             "cursor.example",
             endpoint,
             control::SHAPE_MODERN,
             now + 3,
-            3,
         ));
-        assert_eq!(
-            history.observations[0].cursor, 3,
-            "курсор сдвигается на число фактически проверенных кандидатов"
-        );
+        assert_eq!(history.observations[0].cursor, 0);
         assert_eq!(history.observations[0].failures, 2);
-        assert!(history.fail_observation_search_after(
+        // Исходные индексы генератора: после проверки 7 и 8 следующий старт — 9,
+        // независимо от числа каталожных кандидатов перед ними.
+        assert!(history.note_observation_search_progress(
             "cursor.example",
             endpoint,
             control::SHAPE_MODERN,
-            now + 4,
-            0,
+            &[7, 8],
+            10,
         ));
-        assert_eq!(history.observations[0].cursor, 3);
+        assert_eq!(
+            history.observations[0].cursor, 9,
+            "курсор становится следующим исходным индексом генератора"
+        );
+        assert_eq!(history.observations[0].generated_probed, 0b1100_0000);
+        assert!(!history.note_observation_search_progress(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            &[],
+            10,
+        ));
+        assert!(!history.note_observation_search_progress(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            &[8],
+            10,
+        ));
+        assert_eq!(history.observations[0].cursor, 9);
+        assert!(history.note_observation_search_progress(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            &[9, 0, 1, 2, 3, 4, 5, 6],
+            10,
+        ));
+        assert_eq!(
+            history.observations[0].cursor, 7,
+            "после полного цикла курсор и маска готовы к новому кругу"
+        );
+        assert_eq!(history.observations[0].generated_probed, 0);
+        assert!(history.note_observation_search_progress(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            &[u16::MAX],
+            10,
+        ));
+        assert_eq!(
+            history.observations[0].cursor, 0,
+            "перенос через границу u16 сохраняет циклический порядок"
+        );
         r2o_network_scope_set_test_override(None);
     }
 
@@ -2316,8 +2418,8 @@ mod tests {
             now + 2,
         ));
         assert_eq!(
-            history.observations[0].cursor, 1,
-            "фактически выполненная неуспешная проверка сдвигает курсор"
+            history.observations[0].cursor, 0,
+            "неуспех без сгенерированных индексов не двигает курсор"
         );
         assert!(history.pending_observations(now + 61).is_empty());
         assert_eq!(history.pending_observations(now + 62).len(), 1);

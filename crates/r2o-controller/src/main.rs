@@ -7407,6 +7407,9 @@ fn matching_domain_recovery_candidates(
                     plan_text: saved_plan.text.to_string(),
                     group_plan,
                     probe_path: group_path(group.key.transport, &group.key.probe_path).into(),
+                    origin: R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 });
                 break;
             }
@@ -7495,6 +7498,9 @@ fn matching_saved_bootstrap_candidates(
         plan_text: plan.text.to_string(),
         group_plan: false,
         probe_path: "/".into(),
+        origin: R2oFamilyCandidateOrigin::Catalog,
+        generator_index: None,
+        generator_len: 0,
     })
     .into_iter()
     .collect()
@@ -7619,6 +7625,9 @@ fn matching_generic_recovery_candidates(
         plan_text: plan.text.to_string(),
         group_plan: false,
         probe_path: "/".into(),
+        origin: R2oFamilyCandidateOrigin::Catalog,
+        generator_index: None,
+        generator_len: 0,
     })
     .into_iter()
     .collect()
@@ -7730,6 +7739,9 @@ mod generic_recovery_tests {
                 plan_text: low_text,
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             },
             R2oFamilyRecoveryCandidate {
                 plan_id: [0x22; 16],
@@ -7737,6 +7749,9 @@ mod generic_recovery_tests {
                 plan_text: high_text.clone(),
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             },
             R2oFamilyRecoveryCandidate {
                 plan_id: [0x33; 16],
@@ -7744,6 +7759,9 @@ mod generic_recovery_tests {
                 plan_text: "group".into(),
                 group_plan: true,
                 probe_path: "/".into(),
+                origin: R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             },
         ];
         r2o_sort_recovery_candidates(&mut candidates, Some(&weak_ranking));
@@ -7991,6 +8009,9 @@ mod generic_recovery_tests {
                 plan_text: "r2o-plan 1 11\nproto tcp tls\nsplit sni_middle +0\n".into(),
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             }],
             measure_mark: None,
             confirm_mark: None,
@@ -8703,6 +8724,9 @@ fn select_sibling_recovery_candidates(
                     plan_text: saved_plan.text.to_string(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 },
             ));
         }
@@ -8749,6 +8773,9 @@ fn select_sibling_recovery_candidates(
                 plan_text: text,
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             });
         }
     }
@@ -12365,6 +12392,30 @@ fn r2o_family_admission_required(
 }
 
 #[cfg(unix)]
+fn r2o_volume_search_record_progress(
+    history: &mut R2oVolumeNetworkHistory,
+    outcome: &R2oFamilyRecoveryOutcome,
+) -> bool {
+    if !matches!(outcome.mode, R2oFamilyRecoveryMode::VolumeNetworkSearch(_)) {
+        return false;
+    }
+    let count = usize::from(outcome.probed_generated_count).min(R2O_FAMILY_RECOVERY_CANDIDATES_CAP);
+    if count == 0 {
+        return false;
+    }
+    let Ok(endpoint) = outcome.target.endpoint.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    history.note_observation_search_progress(
+        &outcome.target.host,
+        endpoint,
+        outcome.target.shape,
+        &outcome.probed_generated[..count],
+        outcome.generated_len,
+    )
+}
+
+#[cfg(unix)]
 fn r2o_family_recovery_expired_outcome(
     task: R2oFamilyRecoveryTask,
     detail: &str,
@@ -12389,7 +12440,10 @@ fn r2o_family_recovery_expired_outcome(
         route_generation: task.route_generation,
         route_mark: task.measure_mark,
         requeue: None,
-        attempted_generated: 0,
+        attempted_candidates: 0,
+        probed_generated: [0; R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+        probed_generated_count: 0,
+        generated_len: 0,
     }
 }
 
@@ -12492,12 +12546,29 @@ impl GroupProofWindow {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum R2oFamilyCandidateOrigin {
+    /// Кандидат из каталога, группового или родственного подбора.
+    #[default]
+    Catalog,
+    /// Сгенерированный безымянный сетевой вариант; индекс относится к
+    /// исходному списку генератора до фильтрации и ограничения партии.
+    VolumeGenerated,
+    /// Ранее подтверждённый сетевой план, проверяемый фоновой задачей.
+    VolumeRecord,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Default)]
 struct R2oFamilyRecoveryCandidate {
     prepared: Option<PreparedCandidate>,
     plan_id: [u8; 16],
     plan_text: String,
     group_plan: bool,
     probe_path: String,
+    origin: R2oFamilyCandidateOrigin,
+    generator_index: Option<u16>,
+    generator_len: u16,
 }
 
 #[cfg(unix)]
@@ -13405,6 +13476,11 @@ fn r2o_volume_network_search_task(
     } else {
         usize::from(observation.cursor) % plans.len()
     };
+    let probed_generated = if usize::from(observation.generated_len) == plans.len() {
+        observation.generated_probed
+    } else {
+        0
+    };
     let probe_path = if observation.probe_path.is_empty() {
         "/".to_owned()
     } else {
@@ -13414,7 +13490,13 @@ fn r2o_volume_network_search_task(
         candidate.probe_path = probe_path.clone();
     }
     for index in 0..plans.len() {
-        let (_, text) = &plans[(start + index) % plans.len()];
+        let generator_index = (start + index) % plans.len();
+        if generator_index < 64 && (probed_generated >> generator_index) & 1 != 0 {
+            // Вариант уже фактически проверен в текущем цикле: отмена и
+            // перепланирование не должны запускать его повторно.
+            continue;
+        }
+        let (_, text) = &plans[generator_index];
         let Ok(prepared) = PreparedCandidate::prepare(text, Some(observation.shape)) else {
             continue;
         };
@@ -13431,6 +13513,9 @@ fn r2o_volume_network_search_task(
             plan_text: text.clone(),
             group_plan: false,
             probe_path: probe_path.clone(),
+            origin: R2oFamilyCandidateOrigin::VolumeGenerated,
+            generator_index: Some(generator_index as u16),
+            generator_len: plans.len() as u16,
         });
         if candidates.len() >= 24 {
             break;
@@ -13494,6 +13579,9 @@ fn r2o_volume_network_check_task(
         } else {
             record.probe_path.clone()
         },
+        origin: R2oFamilyCandidateOrigin::VolumeRecord,
+        generator_index: None,
+        generator_len: 0,
     };
     Some((target, candidate))
 }
@@ -14432,6 +14520,11 @@ mod early_tcp_preflight_tests {
         assert!(!candidate.group_plan);
         assert_eq!(candidate.plan_id, [0x11; 16]);
         assert!(candidate.prepared.is_some());
+        assert_eq!(
+            candidate.origin,
+            super::R2oFamilyCandidateOrigin::VolumeRecord
+        );
+        assert_eq!(candidate.generator_index, None);
     }
 
     #[test]
@@ -14466,6 +14559,126 @@ mod early_tcp_preflight_tests {
                 .iter()
                 .all(|candidate| candidate.prepared.is_some())
         );
+        for (index, candidate) in candidates.iter().enumerate() {
+            assert_eq!(
+                candidate.origin,
+                super::R2oFamilyCandidateOrigin::VolumeGenerated
+            );
+            assert_eq!(candidate.generator_index, Some(index as u16));
+            assert_eq!(candidate.generator_len, candidates.len() as u16);
+        }
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[test]
+    fn volume_search_progress_uses_source_indices_and_survives_cancel_and_replan() {
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
+        let now = r2o_wall_now_unix().unwrap_or(1);
+        let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            "progress.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/asset.css",
+            16,
+            now,
+        ));
+        assert!(history.begin_observation_search(
+            "progress.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            now + 1,
+        ));
+        let observation = history.observations[0].clone();
+        let (target, candidates) =
+            r2o_volume_network_search_task(&observation, 1492, None).expect("поиск");
+        let generated: Vec<u16> = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.origin == super::R2oFamilyCandidateOrigin::VolumeGenerated
+            })
+            .map(|candidate| candidate.generator_index.expect("исходный индекс"))
+            .collect();
+        assert_eq!(generated, (0..10).collect::<Vec<_>>());
+        let outcome = |probed: &[u16]| {
+            let mut probed_generated = [0_u16; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP];
+            for (slot, index) in probed_generated.iter_mut().zip(probed) {
+                *slot = *index;
+            }
+            super::R2oFamilyRecoveryOutcome {
+                target: target.clone(),
+                plan_id: [0; 16],
+                result: Err("отменено".into()),
+                applied: false,
+                bootstrap: false,
+                mode: super::R2oFamilyRecoveryMode::VolumeNetworkSearch(std::time::Instant::now()),
+                rtc_recheck_confirmed: false,
+                temporary_candidate: None,
+                client_input: false,
+                queue_expired: false,
+                failure: Some(super::discovery_outcomes::ProbeFailureKind::Cancelled),
+                route: None,
+                route_generation: None,
+                route_mark: None,
+                attempted_candidates: probed.len() as u16,
+                probed_generated,
+                probed_generated_count: probed.len() as u8,
+                generated_len: 10,
+                requeue: None,
+            }
+        };
+        // Отмена после трёх фактически проверенных сгенерированных вариантов.
+        assert!(super::r2o_volume_search_record_progress(
+            &mut history,
+            &outcome(&[0, 1, 2]),
+        ));
+        assert_eq!(history.observations[0].cursor, 3);
+        assert_eq!(history.observations[0].generated_probed, 0b0000_0000_0111);
+        let replan = |history: &R2oVolumeNetworkHistory| {
+            let (_, candidates) =
+                r2o_volume_network_search_task(&history.observations[0], 1492, None)
+                    .expect("поиск после перепланирования");
+            candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.origin == super::R2oFamilyCandidateOrigin::VolumeGenerated
+                })
+                .map(|candidate| candidate.generator_index.expect("исходный индекс"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            replan(&history),
+            (3..10).collect::<Vec<_>>(),
+            "перепланирование продолжает с индекса 3 без пропусков и повторов"
+        );
+        // Возобновление после отмены: проверены 3 и 4, затем отмена без новых
+        // проб не должна сдвигать прогресс.
+        assert!(super::r2o_volume_search_record_progress(
+            &mut history,
+            &outcome(&[3, 4]),
+        ));
+        assert_eq!(history.observations[0].cursor, 5);
+        assert!(!super::r2o_volume_search_record_progress(
+            &mut history,
+            &outcome(&[]),
+        ));
+        assert_eq!(history.observations[0].cursor, 5);
+        assert_eq!(replan(&history), (5..10).collect::<Vec<_>>());
+        // После полного цикла маска сбрасывается, а курсор остаётся на начале
+        // нового круга: все варианты снова доступны для следующей попытки.
+        assert!(super::r2o_volume_search_record_progress(
+            &mut history,
+            &outcome(&[5, 6, 7, 8, 9]),
+        ));
+        assert_eq!(history.observations[0].cursor, 10);
+        assert_eq!(history.observations[0].generated_probed, 0);
+        let next_cycle = replan(&history);
+        assert_eq!(next_cycle.len(), 10);
+        assert_eq!(next_cycle[0], 0);
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
@@ -15384,9 +15597,14 @@ struct R2oFamilyRecoveryOutcome {
     route: Option<[u8; 16]>,
     route_generation: Option<u64>,
     route_mark: Option<u32>,
-    /// Сколько сгенерированных кандидатов было фактически проверено в этой
-    /// задаче: на это число сдвигается курсор объёмного поиска.
-    attempted_generated: u16,
+    /// Сколько кандидатов было фактически проверено в этой задаче; нужно для
+    /// оценки средней стоимости пробы.
+    attempted_candidates: u16,
+    /// Исходные индексы фактически проверенных сгенерированных вариантов.
+    probed_generated: [u16; R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+    probed_generated_count: u8,
+    /// Длина списка генератора, к которому относятся исходные индексы.
+    generated_len: u16,
     /// Отменённая фоновая задача возвращается в очередь с оставшимися
     /// кандидатами и продолжает проверку позже.
     requeue: Option<Box<R2oFamilyRecoveryTask>>,
@@ -16038,7 +16256,7 @@ impl R2oFamilyRecoveryWorker {
                                 && outcome.requeue.is_none()
                             {
                                 let elapsed = started.elapsed();
-                                let attempts = u32::from(outcome.attempted_generated.max(1));
+                                let attempts = u32::from(outcome.attempted_candidates.max(1));
                                 let sample = elapsed.checked_div(attempts).unwrap_or(elapsed);
                                 let timed_out = matches!(
                                     outcome.failure,
@@ -17694,7 +17912,10 @@ fn r2o_family_recovery_deferred_task(
         route_generation: task.route_generation,
         route_mark: task.measure_mark,
         requeue: Some(Box::new(task)),
-        attempted_generated: 0,
+        attempted_candidates: 0,
+        probed_generated: [0; R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+        probed_generated_count: 0,
+        generated_len: 0,
     }
 }
 
@@ -17766,7 +17987,10 @@ fn r2o_family_recovery_run(
         route_generation: task.route_generation,
         route_mark: task.measure_mark,
         requeue: None,
-        attempted_generated: 0,
+        attempted_candidates: 0,
+        probed_generated: [0; R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+        probed_generated_count: 0,
+        generated_len: 0,
     };
     let now = std::time::Instant::now();
     let deadline = task.deadline;
@@ -17989,7 +18213,15 @@ fn r2o_family_recovery_run(
         outcome.applied = trial.1;
         outcome.failure = evidence.failure;
         if !candidate.group_plan {
-            outcome.attempted_generated = outcome.attempted_generated.saturating_add(1);
+            outcome.attempted_candidates = outcome.attempted_candidates.saturating_add(1);
+        }
+        if candidate.origin == R2oFamilyCandidateOrigin::VolumeGenerated
+            && let Some(generator_index) = candidate.generator_index
+            && usize::from(outcome.probed_generated_count) < R2O_FAMILY_RECOVERY_CANDIDATES_CAP
+        {
+            outcome.probed_generated[usize::from(outcome.probed_generated_count)] = generator_index;
+            outcome.probed_generated_count += 1;
+            outcome.generated_len = candidate.generator_len;
         }
         if let Some((mark, baseline, wire_len, probe)) = rtc_before
             && outcome.applied
@@ -37019,6 +37251,9 @@ group_block_proven: false,
                     plan_text: candidate.text.to_string(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 })
             })
             .collect();
@@ -37114,6 +37349,9 @@ group_block_proven: false,
                     plan_text: candidate.text.to_string(),
                     group_plan: false,
                     probe_path: path.clone(),
+                    origin: R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 })
             })
             .collect::<Vec<_>>();
@@ -43530,6 +43768,11 @@ impl ControlClient {
                     })
                 {
                     let mut outcome = outcome;
+                    let requeue_progress = outcome.requeue.is_some()
+                        && r2o_volume_search_record_progress(&mut volume_network_history, &outcome);
+                    if requeue_progress {
+                        volume_network_dirty = true;
+                    }
                     if let Some(task) = outcome.requeue.take() {
                         let requeued = family_recovery
                             .as_mut()
@@ -43560,6 +43803,10 @@ impl ControlClient {
                     if matches!(outcome.mode, R2oFamilyRecoveryMode::VolumeNetworkSearch(_)) {
                         if let Some(worker) = family_recovery.as_mut() {
                             worker.complete(&outcome.target);
+                        }
+                        if r2o_volume_search_record_progress(&mut volume_network_history, &outcome)
+                        {
+                            volume_network_dirty = true;
                         }
                         if outcome.neutral_for_history() {
                             println!(
@@ -43659,12 +43906,11 @@ impl ControlClient {
                                 }
                             }
                             if !ok || !updated {
-                                updated = volume_network_history.fail_observation_search_after(
+                                updated = volume_network_history.fail_observation_search(
                                     &outcome.target.host,
                                     endpoint,
                                     outcome.target.shape,
                                     now_secs,
-                                    usize::from(outcome.attempted_generated),
                                 );
                             }
                         }
@@ -66343,6 +66589,9 @@ mod tests {
                 plan_text: plan_text.into(),
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: super::R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             }]
         };
         assert!(worker.queue(target("slow.test"), candidates(), None, false, None));
@@ -66380,6 +66629,9 @@ mod tests {
                 plan_text: "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\ninput tls-sni\nsplit sni_middle +0\n".into(),
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: super::R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             }]
         };
         let now = std::time::Instant::now();
@@ -66442,6 +66694,9 @@ mod tests {
                     plan_text: "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n".into(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 },
                 super::R2oFamilyRecoveryCandidate {
                     plan_id: [0x22; 16],
@@ -66449,6 +66704,9 @@ mod tests {
                     plan_text: "r2o-plan 1 11\nid 22222222222222222222222222222222\nproto tcp tls\nsplit sni_middle +1\n".into(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 },
             ]
         };
@@ -66592,6 +66850,9 @@ mod tests {
                     plan_text: first_plan,
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 },
                 R2oFamilyRecoveryCandidate {
                     prepared: None,
@@ -66599,6 +66860,9 @@ mod tests {
                     plan_text: second_plan,
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 },
             ],
             measure_mark: None,
@@ -66657,6 +66921,9 @@ mod tests {
                     plan_text: "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n".into(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 },
                 R2oFamilyRecoveryCandidate {
                     prepared: None,
@@ -66664,6 +66931,9 @@ mod tests {
                     plan_text: "r2o-plan 1 11\nid 22222222222222222222222222222222\nproto tcp tls\nsplit sni_middle +1\n".into(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 },
             ]
         };
@@ -66719,7 +66989,10 @@ mod tests {
                 route_generation: None,
                 route_mark: None,
                 requeue: None,
-                attempted_generated: 0,
+                attempted_candidates: 0,
+                probed_generated: [0; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+                probed_generated_count: 0,
+                generated_len: 0,
             },
         );
         let requeue = *cancelled.requeue.expect("фоновая задача возвращается");
@@ -66771,6 +67044,9 @@ mod tests {
             plan_text: text,
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let now = Instant::now();
         let mut entries = R2oFastDeferredCache::new(2, R2O_FAST_FAMILY_TTL, 64 * 1024);
@@ -66878,6 +67154,9 @@ mod tests {
             ),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let now = std::time::Instant::now();
         assert!(worker.queue_fast(
@@ -66973,6 +67252,9 @@ mod tests {
             ),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let now = std::time::Instant::now();
         let duplicate = target("fast-duplicate.example");
@@ -67094,6 +67376,9 @@ mod tests {
             ),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let now = Instant::now();
         worker
@@ -67222,6 +67507,9 @@ mod tests {
             plan_text: "r2o-plan 1 11\nid 61616161616161616161616161616161\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         assert!(
             worker.queue_task(
@@ -67325,6 +67613,9 @@ mod tests {
             ),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         // Оценка 750 мс больше остатка 600 мс, но воркеры свободны — это
         // контрольная проба, а не отказ навсегда.
@@ -67396,6 +67687,9 @@ mod tests {
             plan_text: "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         assert!(worker.queue_task(
             target.clone(),
@@ -67498,6 +67792,9 @@ mod tests {
                 plan_text: "r2o-plan".into(),
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: super::R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             }],
             measure_mark: None,
             confirm_mark: None,
@@ -67602,6 +67899,9 @@ mod tests {
                 plan_text: "r2o-plan".into(),
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: super::R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             }],
             measure_mark: None,
             confirm_mark: None,
@@ -67756,6 +68056,9 @@ mod tests {
                 plan_text: "r2o-plan 1 11\nproto tcp tls\nsplit sni_middle +0\n".into(),
                 group_plan: false,
                 probe_path: "/".into(),
+                origin: super::R2oFamilyCandidateOrigin::Catalog,
+                generator_index: None,
+                generator_len: 0,
             }]
         };
         let now = std::time::Instant::now();
@@ -67825,6 +68128,9 @@ mod tests {
             ),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let now = Instant::now();
         assert!(worker.queue_task(
@@ -67977,7 +68283,10 @@ mod tests {
             route_generation: None,
             route_mark: None,
             requeue: None,
-            attempted_generated: 0,
+            attempted_candidates: 0,
+            probed_generated: [0; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+            probed_generated_count: 0,
+            generated_len: 0,
         };
         assert!(super::r2o_family_recovery_route_stale(&stale));
         stale.route = super::r2o_family_recovery_route(&target, None);
@@ -68015,7 +68324,10 @@ mod tests {
             route_generation: None,
             route_mark: None,
             requeue: None,
-            attempted_generated: 0,
+            attempted_candidates: 0,
+            probed_generated: [0; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+            probed_generated_count: 0,
+            generated_len: 0,
         };
         assert!(!make().neutral_for_history());
         for failure in [
@@ -68133,7 +68445,10 @@ mod tests {
                     client_input: false,
                     queue_expired: false,
                     failure: None,
-                    attempted_generated: 0,
+                    attempted_candidates: 0,
+                    probed_generated: [0; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+                    probed_generated_count: 0,
+                    generated_len: 0,
                 })
                 .unwrap();
         }
@@ -76853,6 +77168,9 @@ mod tests {
                     plan_text: "не должен компилироваться".into(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 }],
                 measure_mark: None,
                 client_hello: None,
@@ -76893,6 +77211,9 @@ mod tests {
                     plan_text: "не должен компилироваться".into(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 }],
                 measure_mark: Some(0),
                 client_hello: None,
@@ -76934,6 +77255,9 @@ mod tests {
                     plan_text: "не должен компилироваться".into(),
                     group_plan: false,
                     probe_path: "/asset.js".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 }],
                 measure_mark: Some(0),
                 client_hello: None,
@@ -77548,6 +77872,9 @@ mod tests {
             plan_id: [0x42; 16],
             plan_text: "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false, probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let mut evidence = super::TrialEvidence::default();
         let (result, applied) = super::r2o_family_recovery_sibling_trial(
@@ -77734,6 +78061,9 @@ mod tests {
                     plan_text: PLAN.into(),
                     group_plan: false,
                     probe_path: "/".into(),
+                    origin: super::R2oFamilyCandidateOrigin::Catalog,
+                    generator_index: None,
+                    generator_len: 0,
                 }],
                 measure_mark: None,
                 client_hello: Some(hello),
@@ -78031,6 +78361,9 @@ mod tests {
             plan_text: "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let (commands, receiver) = std::sync::mpsc::sync_channel(1);
         let controller = std::thread::spawn(move || {
@@ -78533,6 +78866,9 @@ mod tests {
             plan_text: "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false,
             probe_path: "/main.css".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let mut outcome = super::R2oFamilyRecoveryOutcome {
             route: None,
@@ -78550,7 +78886,10 @@ mod tests {
             client_input: false,
             queue_expired: false,
             failure: None,
-            attempted_generated: 0,
+            attempted_candidates: 0,
+            probed_generated: [0; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+            probed_generated_count: 0,
+            generated_len: 0,
         };
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut client = ControlClient {
@@ -78825,6 +79164,9 @@ mod tests {
             plan_text: "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let snapshot = r2o_test_tls_ech_client_hello();
         let worker = r2o_test_discovery_worker_without_threads();
@@ -81271,6 +81613,9 @@ group_block_proven: false,
             plan_text: "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false,
             probe_path: "/media/segment.mp4".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let mut outcome = super::R2oFamilyRecoveryOutcome {
             route: None,
@@ -81288,7 +81633,10 @@ group_block_proven: false,
             client_input: false,
             queue_expired: false,
             failure: None,
-            attempted_generated: 0,
+            attempted_candidates: 0,
+            probed_generated: [0; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+            probed_generated_count: 0,
+            generated_len: 0,
         };
         let mut full = r2o_test_fetch_result();
         full.peer_name_ok = Some(true);
@@ -86662,6 +87010,9 @@ group_block_proven: false,
             plan_text: "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false,
             probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
         };
         let mut evidence = super::TrialEvidence::default();
         let (result, applied) = super::r2o_family_recovery_sibling_trial(
