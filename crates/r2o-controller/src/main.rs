@@ -8278,6 +8278,21 @@ mod generic_recovery_tests {
         );
         // К 10 с остаётся ровно стоимость одной пробы (5 с), поэтому
         // состарившийся фон обгоняет и свежие активные/быстрые запросы.
+        // Свежие задачи должны быть поставлены не раньше middle, иначе
+        // быстрая задача снимается как просроченная раньше сравнения.
+        aged[1] = task(
+            "fresh-full.example",
+            R2oFamilyRecoveryMode::Discovery,
+            middle,
+        );
+        aged[2] = task(
+            "fresh-fast.example",
+            R2oFamilyRecoveryMode::Fast {
+                deadline: middle + R2O_FAST_FAMILY_BUDGET,
+                saved_probes: 1,
+            },
+            middle,
+        );
         assert_eq!(
             r2o_family_recovery_pick_index(&aged, middle, false, false),
             Some(0)
@@ -13893,6 +13908,9 @@ mod early_tcp_preflight_tests {
 
     #[test]
     fn network_small_volume_cut_plan_is_offered_to_neighbour_endpoint() {
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
         let now = r2o_wall_now_unix().unwrap_or(1);
         let mut catalog = catalog();
         catalog.boxes[0].plans[0].text = "r2o-plan 1 14\nid 11111111111111111111111111111111\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\nsplit sni_middle +0\norder forward\n".into();
@@ -13915,10 +13933,14 @@ mod early_tcp_preflight_tests {
             !candidate.trusted,
             "план для новой цели должен подтверждаться HTTPS-пробой"
         );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[test]
     fn verified_network_history_is_trusted_for_arbitrary_endpoint_and_checks_in_background() {
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
         let now = r2o_wall_now_unix().unwrap_or(1);
         let mut catalog = catalog();
         catalog.boxes[0].fingerprint.method = 1;
@@ -13965,6 +13987,9 @@ mod early_tcp_preflight_tests {
 
     #[test]
     fn client_volume_observation_builds_ech_background_search_without_catalog() {
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
         let now = r2o_wall_now_unix().unwrap_or(1);
         let mut history = R2oVolumeNetworkHistory::default();
         assert!(history.observe_volume_evidence(
@@ -13992,10 +14017,14 @@ mod early_tcp_preflight_tests {
                 .iter()
                 .all(|candidate| candidate.prepared.is_some())
         );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[test]
     fn volume_network_search_rotates_candidates_and_checks_ech_record() {
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
         let now = r2o_wall_now_unix().unwrap_or(1);
         let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
         let mut history = R2oVolumeNetworkHistory::default();
@@ -14069,6 +14098,9 @@ mod early_tcp_preflight_tests {
 
     #[test]
     fn volume_network_search_rejects_unsuitable_observations() {
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
         let now = r2o_wall_now_unix().unwrap_or(1);
         let mut history = R2oVolumeNetworkHistory::default();
         assert!(history.observe_volume_evidence(
@@ -14555,6 +14587,9 @@ mod early_tcp_preflight_tests {
     #[test]
     fn volume_boundary_from_observation_keeps_domain_actual_cut_range_and_resource() {
         use r2o_controller::r2o_volume::R2oVolumeRxDomain;
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
         let now = r2o_wall_now_unix().unwrap_or(1);
         let endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
         let mut history = R2oVolumeNetworkHistory::default();
@@ -65026,26 +65061,18 @@ mod tests {
             None,
             super::R2oFamilyRecoveryMode::PlanNews(now + std::time::Duration::from_secs(15)),
         ));
-        let fast_deadline = now + super::R2O_FAST_FAMILY_BUDGET;
         assert!(
-            worker.queue_task(
-                target.clone(),
-                candidates(),
-                None,
-                false,
-                None,
-                super::R2oFamilyRecoveryMode::Fast {
-                    deadline: fast_deadline,
-                    saved_probes: 0,
-                },
-            ),
+            worker.queue_fast(target.clone(), candidates(), None, None, 0),
             "повышение приоритета уже ожидающей задачи принято"
         );
         {
             let (pending, _) = &*worker.jobs;
             let pending = pending.lock().unwrap();
             assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].deadline, fast_deadline);
+            assert!(
+                pending[0].deadline
+                    <= now + super::R2O_FAST_FAMILY_BUDGET + std::time::Duration::from_millis(100)
+            );
             assert_eq!(
                 pending[0].mode.priority(),
                 super::R2oFamilyRecoveryPriority::Fast
@@ -65809,10 +65836,13 @@ mod tests {
             None,
             Mode::PlanNews(now + super::R2O_FAMILY_RECOVERY_BUDGET),
         ));
-        let pending_cancel = {
+        let (pending_cancel, throttle_start) = {
             let (pending, _) = &*worker.jobs;
             let pending = pending.lock().unwrap();
-            std::sync::Arc::clone(&pending[0].cancel)
+            (
+                std::sync::Arc::clone(&pending[0].cancel),
+                pending[0].queued_at,
+            )
         };
         let running_target = DiscoveryTarget {
             host: "running-background.example".into(),
@@ -65830,7 +65860,7 @@ mod tests {
                 mark: None,
             },
         );
-        assert_eq!(worker.r2o_set_background_throttle(true, now), 0);
+        assert_eq!(worker.r2o_set_background_throttle(true, throttle_start), 0);
         assert!(worker.background_paused.load(Ordering::Acquire));
         assert!(
             !pending_cancel.load(Ordering::Relaxed),
@@ -65844,21 +65874,21 @@ mod tests {
             let (pending, _) = &*worker.jobs;
             let pending = pending.lock().unwrap();
             assert_eq!(
-                super::r2o_family_recovery_pick_index(&pending, now, false, true),
+                super::r2o_family_recovery_pick_index(&pending, throttle_start, false, true),
                 None
             );
             pending[0].deadline
         };
         assert_eq!(
-            worker.r2o_set_background_throttle(true, now + Duration::from_secs(4)),
+            worker.r2o_set_background_throttle(true, throttle_start + Duration::from_secs(4)),
             1
         );
         assert_eq!(
-            worker.r2o_set_background_throttle(true, now + Duration::from_secs(5)),
+            worker.r2o_set_background_throttle(true, throttle_start + Duration::from_secs(5)),
             1
         );
         assert_eq!(
-            worker.r2o_set_background_throttle(false, now + Duration::from_secs(6)),
+            worker.r2o_set_background_throttle(false, throttle_start + Duration::from_secs(6)),
             1
         );
         assert!(!worker.background_paused.load(Ordering::Acquire));
@@ -65877,7 +65907,7 @@ mod tests {
         assert_eq!(
             super::r2o_family_recovery_pick_index(
                 &pending,
-                now + Duration::from_secs(6),
+                throttle_start + Duration::from_secs(6),
                 false,
                 false
             ),
@@ -73050,6 +73080,7 @@ mod tests {
         replay_proof.complete = false;
         replay_proof.application_verified = false;
         replay_proof.handshake_verified = true;
+        replay_proof.r2o_volume_observation = Default::default();
         assert_eq!(
             r2o_family_recovery_decision(&Ok(replay_proof.clone()), false),
             R2oFamilyRecoveryDecision::Reclassify,
@@ -76084,6 +76115,7 @@ mod tests {
             application_verified: false,
             handshake_verified: true,
             http_outcome: r2o_controller::fetch::R2oFetchHttpOutcome::Neutral,
+            r2o_volume_observation: Default::default(),
             ..r2o_test_fetch_result()
         }
     }
@@ -79034,6 +79066,7 @@ group_block_proven: false,
         fetch.chunked = false;
         fetch.gzip = false;
         fetch.reason = Some(reason.into());
+        fetch.r2o_volume_observation = Default::default();
         fetch
     }
 
@@ -95656,6 +95689,17 @@ mod control_deferred_write_tests {
         }
     }
 
+    fn test_flow_key() -> [u8; control::KEY_LEN] {
+        let mut key = [0; control::KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&[192, 0, 2, 1]);
+        key[17..21].copy_from_slice(&[198, 51, 100, 2]);
+        key[33..35].copy_from_slice(&45_000_u16.to_be_bytes());
+        key[35..37].copy_from_slice(&443_u16.to_be_bytes());
+        key[37] = 6;
+        key
+    }
+
     fn small_send_buffer(socket: &std::os::unix::net::UnixStream) {
         let size: libc::c_int = 4096;
         let result = unsafe {
@@ -95819,7 +95863,7 @@ mod control_deferred_write_tests {
             wire_len: None,
         };
         let job = R2oEarlyTcpJob {
-            key: [1; control::KEY_LEN],
+            key: test_flow_key(),
             client: "192.0.2.10:40000".parse().unwrap(),
             server: endpoint,
             host: "early.example".into(),
@@ -95831,7 +95875,7 @@ mod control_deferred_write_tests {
             trial_id: [0; 16],
             confirm_mark: None,
             request_encoding: r2o_controller::fetch::R2oFetchEncoding::Identity,
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Instant::now() - Duration::from_millis(1),
         };
         let pending = R2oEarlyTcpPendingInstall {
             trial_id: [9; 16],
@@ -95887,7 +95931,7 @@ mod control_deferred_write_tests {
             wire_len: None,
         };
         let job = R2oEarlyTcpJob {
-            key: [1; control::KEY_LEN],
+            key: test_flow_key(),
             client: "192.0.2.10:40000".parse().unwrap(),
             server: endpoint,
             host: "early.example".into(),
@@ -95899,7 +95943,7 @@ mod control_deferred_write_tests {
             trial_id: [0; 16],
             confirm_mark: None,
             request_encoding: r2o_controller::fetch::R2oFetchEncoding::Identity,
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Instant::now() - Duration::from_millis(1),
         };
         let trial_id = [9; 16];
         let pending = R2oEarlyTcpPendingInstall {

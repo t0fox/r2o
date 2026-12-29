@@ -236,10 +236,33 @@ mod cache {
     }
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static R2O_NETWORK_SCOPE_TEST_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Тестовый override сетевого идентификатора для бинарных unit-тестов,
+/// которые не должны зависеть от WAN хоста. В release-сборке отсутствует.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn r2o_network_scope_set_test_override(value: Option<u64>) {
+    R2O_NETWORK_SCOPE_TEST_OVERRIDE.with(|cell| cell.set(value));
+}
+
+#[cfg(debug_assertions)]
+fn r2o_network_scope_test_override() -> Option<u64> {
+    R2O_NETWORK_SCOPE_TEST_OVERRIDE.with(std::cell::Cell::get)
+}
+
 /// Номер сети для IP. Кэш ограничен 32 записями и TTL 30 секунд, сбрасывается
 /// при смене поколения сети вместе с кешем маршрутов. Чтение не блокирует
 /// основной цикл: промах прогревается ленивым on-demand потоком.
 pub fn r2o_network_id_for_ip(ip: IpAddr) -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(value) = r2o_network_scope_test_override() {
+        return value;
+    }
     #[cfg(target_os = "linux")]
     {
         cache::lookup(ip)
