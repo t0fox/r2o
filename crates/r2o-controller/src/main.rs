@@ -8000,6 +8000,7 @@ mod generic_recovery_tests {
             volume_boundary: None,
             queued_at: now - std::time::Duration::from_secs(300),
             deadline: now - std::time::Duration::from_millis(1),
+            control_probe: false,
         };
         let (commands, _receiver) = mpsc::sync_channel::<HttpSearchCommand>(1);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -8243,6 +8244,7 @@ mod generic_recovery_tests {
             volume_boundary: None,
             queued_at,
             deadline: mode.deadline_from(queued_at),
+            control_probe: false,
         };
         let mut pending = VecDeque::new();
         pending.push_back(task(
@@ -12086,34 +12088,151 @@ fn r2o_family_recovery_pick_index(
 }
 
 #[cfg(unix)]
+const R2O_FAMILY_PROBE_EMA_HALF_LIFE: std::time::Duration = R2O_FAMILY_RECOVERY_BUDGET;
+#[cfg(unix)]
+const R2O_FAMILY_PROBE_FAST_CONTROL_INTERVAL: std::time::Duration = R2O_FAST_FAMILY_BUDGET;
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct R2oFamilyProbeSample {
+    value: std::time::Duration,
+    observed_at: std::time::Instant,
+}
+
+#[cfg(unix)]
 #[derive(Default)]
 struct R2oFamilyProbeStats {
-    ema: [Option<std::time::Duration>; 4],
+    ema: [Option<R2oFamilyProbeSample>; 4],
+    last_control: [Option<std::time::Instant>; 4],
 }
 
 #[cfg(unix)]
 impl R2oFamilyProbeStats {
-    fn observe(&mut self, priority: R2oFamilyRecoveryPriority, sample: std::time::Duration) {
+    fn default_estimate(priority: R2oFamilyRecoveryPriority) -> std::time::Duration {
+        match priority {
+            R2oFamilyRecoveryPriority::Fast => R2O_FAST_FAMILY_BUDGET / 4,
+            _ => r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+        }
+    }
+
+    /// Верхняя граница оценки: проба не может гарантированно занять весь
+    /// бюджет, иначе первое же измерение на границе срока навсегда закрывает
+    /// допуск следующих задач того же класса.
+    fn estimate_limit(priority: R2oFamilyRecoveryPriority) -> std::time::Duration {
+        match priority {
+            R2oFamilyRecoveryPriority::Fast => R2O_FAST_FAMILY_BUDGET.saturating_mul(3) / 4,
+            _ => R2O_FAMILY_RECOVERY_BUDGET
+                .saturating_sub(r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT),
+        }
+    }
+
+    fn control_interval(priority: R2oFamilyRecoveryPriority) -> std::time::Duration {
+        match priority {
+            R2oFamilyRecoveryPriority::Fast => R2O_FAMILY_PROBE_FAST_CONTROL_INTERVAL,
+            _ => r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+        }
+    }
+
+    fn decayed_value(
+        priority: R2oFamilyRecoveryPriority,
+        sample: R2oFamilyProbeSample,
+        now: std::time::Instant,
+    ) -> std::time::Duration {
+        let baseline = Self::default_estimate(priority);
+        if sample.value <= baseline {
+            return sample.value;
+        }
+        let elapsed = now.saturating_duration_since(sample.observed_at);
+        let half_life_ns = R2O_FAMILY_PROBE_EMA_HALF_LIFE.as_nanos().max(1);
+        let half_lives = elapsed.as_nanos() / half_life_ns;
+        if half_lives >= 16 {
+            return baseline;
+        }
+        let excess = sample.value - baseline;
+        baseline + excess / (1_u32 << half_lives as u32)
+    }
+
+    fn observe_at(
+        &mut self,
+        priority: R2oFamilyRecoveryPriority,
+        sample: std::time::Duration,
+        timed_out: bool,
+        control: bool,
+        now: std::time::Instant,
+    ) {
+        let baseline = Self::default_estimate(priority);
+        let limit = Self::estimate_limit(priority);
+        // Тайм-аут не должен раздувать оценку: он ограничен типичной
+        // стартовой стоимостью, а обычная проба — долей бюджета приоритета.
+        let cap = if timed_out { baseline } else { limit };
         let sample = sample.clamp(
             std::time::Duration::from_millis(1),
-            R2O_FAMILY_RECOVERY_BUDGET,
+            cap.max(std::time::Duration::from_millis(1)),
         );
         let slot = &mut self.ema[priority as usize];
-        *slot = Some(match *slot {
-            Some(previous) => previous
+        if control && !timed_out {
+            *slot = Some(R2oFamilyProbeSample {
+                value: sample.min(limit),
+                observed_at: now,
+            });
+            return;
+        }
+        let previous = slot
+            .map(|previous| Self::decayed_value(priority, previous, now))
+            .unwrap_or(baseline);
+        let value = if slot.is_some() {
+            previous
                 .saturating_mul(3)
                 .saturating_add(sample)
                 .checked_div(4)
-                .unwrap_or(sample),
-            None => sample,
+                .unwrap_or(sample)
+        } else {
+            sample
+        };
+        *slot = Some(R2oFamilyProbeSample {
+            value: value.min(limit),
+            observed_at: now,
         });
     }
 
+    fn observe(&mut self, priority: R2oFamilyRecoveryPriority, sample: std::time::Duration) {
+        self.observe_at(priority, sample, false, false, std::time::Instant::now());
+    }
+
+    fn estimate_at(
+        &self,
+        priority: R2oFamilyRecoveryPriority,
+        now: std::time::Instant,
+    ) -> std::time::Duration {
+        self.ema[priority as usize]
+            .map(|sample| Self::decayed_value(priority, sample, now))
+            .unwrap_or_else(|| Self::default_estimate(priority))
+            .min(Self::estimate_limit(priority))
+    }
+
     fn estimate(&self, priority: R2oFamilyRecoveryPriority) -> std::time::Duration {
-        self.ema[priority as usize].unwrap_or_else(|| match priority {
-            R2oFamilyRecoveryPriority::Fast => R2O_FAST_FAMILY_BUDGET / 4,
-            _ => r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
-        })
+        self.estimate_at(priority, std::time::Instant::now())
+    }
+
+    /// Контрольная проба разрешает измерить фактическую стоимость заново,
+    /// когда оценка уже не помещается в остаток бюджета, но воркеры свободны.
+    fn allow_control_probe(
+        &mut self,
+        priority: R2oFamilyRecoveryPriority,
+        now: std::time::Instant,
+        resources_free: bool,
+    ) -> bool {
+        if !resources_free {
+            return false;
+        }
+        let slot = &mut self.last_control[priority as usize];
+        if slot.is_some_and(|last| {
+            now.saturating_duration_since(last) < Self::control_interval(priority)
+        }) {
+            return false;
+        }
+        *slot = Some(now);
+        true
     }
 }
 
@@ -12181,6 +12300,9 @@ struct R2oFamilyRecoveryTask {
     cancel: Arc<AtomicBool>,
     queued_at: std::time::Instant,
     deadline: std::time::Instant,
+    /// Задача допущена как контрольная проба при исчерпанной оценке и
+    /// свободных воркерах; проверка остаточного бюджета по оценке её не снимает.
+    control_probe: bool,
 }
 
 #[cfg(unix)]
@@ -15655,9 +15777,9 @@ impl R2oFamilyRecoveryWorker {
                             let estimate = probe_stats
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .estimate(priority);
+                                .estimate_at(priority, now);
                             let mut remaining = task.deadline.saturating_duration_since(now);
-                            if remaining <= estimate {
+                            if remaining <= estimate && !task.control_probe {
                                 if matches!(task.mode, R2oFamilyRecoveryMode::Discovery) {
                                     // Полноценный Discovery не теряет бюджет, пока ждал
                                     // свободный воркер: пауза ожидания возвращается к сроку.
@@ -15724,6 +15846,7 @@ impl R2oFamilyRecoveryWorker {
                 };
                 let background = task.mode.priority() == R2oFamilyRecoveryPriority::Background;
                 let task_priority = task.mode.priority();
+                let task_control = task.control_probe;
                 let effective_priority =
                     r2o_family_recovery_effective_priority(&task, std::time::Instant::now());
                 let task_cancel = Arc::clone(&task.cancel);
@@ -15787,10 +15910,24 @@ impl R2oFamilyRecoveryWorker {
                                 let elapsed = started.elapsed();
                                 let attempts = u32::from(outcome.attempted_generated.max(1));
                                 let sample = elapsed.checked_div(attempts).unwrap_or(elapsed);
+                                let timed_out = matches!(
+                                    outcome.failure,
+                                    Some(
+                                        discovery_outcomes::ProbeFailureKind::Deadline
+                                            | discovery_outcomes::ProbeFailureKind::Timeout
+                                            | discovery_outcomes::ProbeFailureKind::Budget
+                                    )
+                                );
                                 probe_stats
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .observe(task_priority, sample);
+                                    .observe_at(
+                                        task_priority,
+                                        sample,
+                                        timed_out,
+                                        task_control,
+                                        std::time::Instant::now(),
+                                    );
                             }
                             Some(outcome)
                         }
@@ -15979,14 +16116,22 @@ impl R2oFamilyRecoveryWorker {
         if remaining.is_zero() {
             return false;
         }
-        let estimate = self
-            .probe_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .estimate(priority);
-        if remaining <= estimate && !matches!(mode, R2oFamilyRecoveryMode::Discovery) {
-            return false;
-        }
+        let resources_free = self.active.is_empty() && self.upgrades.is_empty();
+        let (estimate, control_probe) = {
+            let mut stats = self
+                .probe_stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let estimate = stats.estimate_at(priority, queued_at);
+            let mut control_probe = false;
+            if remaining <= estimate && !matches!(mode, R2oFamilyRecoveryMode::Discovery) {
+                if !stats.allow_control_probe(priority, queued_at, resources_free) {
+                    return false;
+                }
+                control_probe = true;
+            }
+            (estimate, control_probe)
+        };
         let fast_mode = matches!(mode, R2oFamilyRecoveryMode::Fast { .. });
         // Быстрая проверка всегда делает ровно одну пробу. Остальные
         // кандидаты сохраняются для следующего полноценного поиска.
@@ -16029,6 +16174,7 @@ impl R2oFamilyRecoveryWorker {
                 existing.cancel = cancel;
                 existing.queued_at = queued_at;
                 existing.deadline = deadline;
+                existing.control_probe = control_probe;
                 self.cancels.insert(
                     target.clone(),
                     R2oFamilyActiveCancel {
@@ -16229,6 +16375,7 @@ impl R2oFamilyRecoveryWorker {
                         cancel: Arc::new(AtomicBool::new(false)),
                         queued_at,
                         deadline,
+                        control_probe,
                     },
                 );
             }
@@ -16244,7 +16391,8 @@ impl R2oFamilyRecoveryWorker {
             .len()
             .saturating_sub(pending.len())
             .min(R2O_FAMILY_RECOVERY_WORKERS);
-        if !matches!(mode, R2oFamilyRecoveryMode::Discovery)
+        if !control_probe
+            && !matches!(mode, R2oFamilyRecoveryMode::Discovery)
             && priority != R2oFamilyRecoveryPriority::ActiveClient
             && remaining <= r2o_family_admission_required(estimate, pending.len(), running)
         {
@@ -16316,6 +16464,7 @@ impl R2oFamilyRecoveryWorker {
             cancel,
             queued_at,
             deadline,
+            control_probe,
         });
         let desired = self.active.len().min(R2O_FAMILY_RECOVERY_WORKERS);
         drop(pending);
@@ -16361,8 +16510,9 @@ impl R2oFamilyRecoveryWorker {
         None
     }
 
-    fn enqueue_preserved_task(&mut self, task: R2oFamilyRecoveryTask) -> bool {
+    fn enqueue_preserved_task(&mut self, mut task: R2oFamilyRecoveryTask) -> bool {
         let now = std::time::Instant::now();
+        task.control_probe = false;
         if self.cancel.load(Ordering::Relaxed)
             || task.target.is_excluded()
             || task.deadline <= now
@@ -16442,6 +16592,7 @@ impl R2oFamilyRecoveryWorker {
     /// кандидатами. Смена маршрута или истечение срока не возобновляют её.
     fn requeue_task(&mut self, mut task: R2oFamilyRecoveryTask) -> bool {
         let now = std::time::Instant::now();
+        task.control_probe = false;
         if self.cancel.load(Ordering::Relaxed)
             || task.deadline <= now
             || r2o_family_task_route_stale(
@@ -66322,6 +66473,7 @@ mod tests {
             volume_boundary: None,
             queued_at: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(2),
+            control_probe: false,
         };
         let outcome = super::r2o_family_recovery_run(task, &commands, &cancel);
         server.join().unwrap();
@@ -66892,6 +67044,204 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn slow_fast_probe_does_not_self_block_and_control_probe_restores_admission() {
+        use super::{
+            R2O_FAMILY_PROBE_EMA_HALF_LIFE, R2O_FAST_FAMILY_BUDGET, R2oFamilyProbeStats,
+            R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode,
+            R2oFamilyRecoveryPriority as Priority,
+        };
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let mut stats = R2oFamilyProbeStats::default();
+        stats.observe_at(
+            Priority::Fast,
+            Duration::from_millis(1001),
+            false,
+            false,
+            base,
+        );
+        let fast_estimate = stats.estimate_at(Priority::Fast, base);
+        assert!(
+            fast_estimate < R2O_FAST_FAMILY_BUDGET,
+            "первая проба 1001 мс не должна закрывать бюджет Fast: {fast_estimate:?}"
+        );
+        assert!(
+            R2O_FAST_FAMILY_BUDGET > fast_estimate,
+            "следующая быстрая проверка должна проходить адаптивный допуск"
+        );
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        *worker.probe_stats.lock().unwrap() = stats;
+        let target = DiscoveryTarget {
+            host: "after-slow-fast.example".into(),
+            endpoint: "198.51.100.91:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [0x61; 16],
+            plan_text: "r2o-plan 1 11\nid 61616161616161616161616161616161\nproto tcp tls\nsplit sni_middle +0\n".into(),
+            group_plan: false,
+            probe_path: "/".into(),
+        };
+        assert!(
+            worker.queue_task(
+                target,
+                vec![candidate],
+                None,
+                false,
+                None,
+                Mode::Fast {
+                    deadline: Instant::now() + R2O_FAST_FAMILY_BUDGET,
+                    saved_probes: 0,
+                },
+            ),
+            "после медленной первой пробы следующая быстрая задача не блокируется"
+        );
+
+        // Тайм-аут ограничивает вклад в оценку типичной стартовой стоимостью,
+        // а устаревшая EMA со временем затухает к базовой.
+        let mut background = R2oFamilyProbeStats::default();
+        background.observe_at(
+            Priority::Background,
+            Duration::from_secs(15),
+            true,
+            false,
+            base,
+        );
+        let timeout_estimate = background.estimate_at(Priority::Background, base);
+        assert!(
+            timeout_estimate <= r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+            "тайм-аут не должен раздувать оценку: {timeout_estimate:?}"
+        );
+        background.observe_at(
+            Priority::Background,
+            Duration::from_secs(12),
+            false,
+            false,
+            base,
+        );
+        let stale = background.estimate_at(Priority::Background, base);
+        let decayed =
+            background.estimate_at(Priority::Background, base + R2O_FAMILY_PROBE_EMA_HALF_LIFE);
+        assert!(
+            stale > decayed,
+            "устаревшая EMA должна затухать: {stale:?} -> {decayed:?}"
+        );
+        assert!(
+            decayed >= r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+            "затухание не опускает оценку ниже базовой"
+        );
+
+        // Контрольная проба: при исчерпанной оценке и свободных воркерах
+        // допускается одна проба, повторная — только после интервала.
+        let mut control = R2oFamilyProbeStats::default();
+        assert!(control.allow_control_probe(Priority::Fast, base, true));
+        assert!(!control.allow_control_probe(
+            Priority::Fast,
+            base + Duration::from_millis(500),
+            true
+        ));
+        assert!(control.allow_control_probe(Priority::Fast, base + R2O_FAST_FAMILY_BUDGET, true));
+        assert!(!control.allow_control_probe(
+            Priority::Fast,
+            base + R2O_FAST_FAMILY_BUDGET * 2,
+            false
+        ));
+        control.observe_at(
+            Priority::Fast,
+            Duration::from_millis(80),
+            false,
+            true,
+            base + R2O_FAST_FAMILY_BUDGET * 3,
+        );
+        assert_eq!(
+            control.estimate_at(Priority::Fast, base + R2O_FAST_FAMILY_BUDGET * 3),
+            Duration::from_millis(80),
+            "успешная контрольная проба пересчитывает оценку"
+        );
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let now = Instant::now();
+        worker.probe_stats.lock().unwrap().observe_at(
+            Priority::Fast,
+            Duration::from_millis(900),
+            false,
+            false,
+            now,
+        );
+        let target = |host: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.92:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = |id: u8| R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [id; 16],
+            plan_text: format!(
+                "r2o-plan 1 11\nid {}\nproto tcp tls\nsplit sni_middle +0\n",
+                super::r2o_plan_id_text(&[id; 16])
+            ),
+            group_plan: false,
+            probe_path: "/".into(),
+        };
+        // Оценка 750 мс больше остатка 600 мс, но воркеры свободны — это
+        // контрольная проба, а не отказ навсегда.
+        assert!(worker.queue_task(
+            target("control-free.example"),
+            vec![candidate(0x62)],
+            None,
+            false,
+            None,
+            Mode::Fast {
+                deadline: Instant::now() + Duration::from_millis(600),
+                saved_probes: 0,
+            },
+        ));
+        {
+            let (pending, _) = &*worker.jobs;
+            let pending = pending.lock().unwrap();
+            assert!(pending[0].control_probe);
+        }
+        let mut worker = r2o_test_family_worker_without_threads();
+        worker.probe_stats.lock().unwrap().observe_at(
+            Priority::Fast,
+            Duration::from_millis(900),
+            false,
+            false,
+            now,
+        );
+        assert!(worker.queue_task(
+            target("busy-background.example"),
+            vec![candidate(0x63)],
+            None,
+            false,
+            None,
+            Mode::PlanNews(Instant::now() + Duration::from_secs(15)),
+        ));
+        assert!(
+            !worker.queue_task(
+                target("control-busy.example"),
+                vec![candidate(0x64)],
+                None,
+                false,
+                None,
+                Mode::Fast {
+                    deadline: Instant::now() + Duration::from_millis(600),
+                    saved_probes: 0,
+                },
+            ),
+            "при занятой очереди контрольная проба не обходит адаптивный допуск"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn resource_pause_preserves_full_discovery_budget_and_age() {
         use super::{R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode};
         use std::time::Duration;
@@ -67012,6 +67362,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             queued_at,
             deadline: mode.deadline_from(queued_at),
+            control_probe: false,
         };
         let budget = super::R2O_FAMILY_RECOVERY_BUDGET;
         let probe_cost = r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT;
@@ -76190,6 +76541,7 @@ mod tests {
                 confirm_mark: None,
                 queued_at: now - super::R2O_FAMILY_RECOVERY_BUDGET,
                 deadline: now,
+                control_probe: false,
             },
             &commands,
             &Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -76229,6 +76581,7 @@ mod tests {
                 confirm_mark: Some(0),
                 queued_at: std::time::Instant::now(),
                 deadline: std::time::Instant::now() + super::R2O_FAMILY_RECOVERY_BUDGET,
+                control_probe: false,
             },
             &commands,
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -76271,6 +76624,7 @@ mod tests {
                 confirm_mark: Some(0),
                 queued_at: started,
                 deadline: started + super::R2O_FAMILY_RECOVERY_BUDGET,
+                control_probe: false,
             },
             &commands,
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -77069,6 +77423,7 @@ mod tests {
                 confirm_mark: Some(0),
                 queued_at: started,
                 deadline,
+                control_probe: false,
             },
             &commands,
             &Arc::new(AtomicBool::new(false)),
@@ -78250,6 +78605,7 @@ mod tests {
                 queued_at: std::time::Instant::now(),
                 deadline: std::time::Instant::now() + super::R2O_FAMILY_RECOVERY_BUDGET,
                 client_hello: Some(snapshot),
+                control_probe: false,
             },
             &commands,
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
