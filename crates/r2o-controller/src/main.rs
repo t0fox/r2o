@@ -12097,6 +12097,46 @@ fn r2o_family_recovery_resource_paused(mode: R2oFamilyRecoveryMode) -> bool {
 }
 
 #[cfg(unix)]
+fn r2o_family_recovery_task_available(
+    task: &R2oFamilyRecoveryTask,
+    background_busy: bool,
+    background_paused: bool,
+) -> bool {
+    !(background_paused && r2o_family_recovery_resource_paused(task.mode))
+        && !(background_busy && task.mode.priority() == R2oFamilyRecoveryPriority::Background)
+}
+
+/// Ближайший срок только той работы, которую воркер действительно может
+/// взять сейчас. `None` означает полную паузу или ожидание освобождения
+/// фонового слота: в этом состоянии нужно ждать уведомления, а не крутить
+/// `wait_timeout(0)` на уже истёкших сроках приостановленных задач.
+#[cfg(unix)]
+fn r2o_family_recovery_wait_duration(
+    pending: &VecDeque<R2oFamilyRecoveryTask>,
+    now: std::time::Instant,
+    background_busy: bool,
+    background_paused: bool,
+) -> Option<std::time::Duration> {
+    let mut wait: Option<std::time::Duration> = None;
+    for task in pending {
+        if !r2o_family_recovery_task_available(task, background_busy, background_paused) {
+            continue;
+        }
+        if task.deadline <= now {
+            // Доступные просроченные задачи выбираются выше в pick_index;
+            // сюда они попадать не должны, но нулевой таймаут недопустим.
+            continue;
+        }
+        let duration = task
+            .deadline
+            .saturating_duration_since(now)
+            .min(R2O_ON_DEMAND_WORKER_IDLE);
+        wait = Some(wait.map_or(duration, |current| current.min(duration)));
+    }
+    wait
+}
+
+#[cfg(unix)]
 fn r2o_family_recovery_pick_index(
     pending: &VecDeque<R2oFamilyRecoveryTask>,
     now: std::time::Instant,
@@ -12122,10 +12162,7 @@ fn r2o_family_recovery_pick_index(
     let mut best: Option<(u8, u8, std::time::Instant, usize)> = None;
     for (index, task) in pending.iter().enumerate() {
         let priority = task.mode.priority();
-        if priority == R2oFamilyRecoveryPriority::Background && background_busy {
-            continue;
-        }
-        if background_paused && r2o_family_recovery_resource_paused(task.mode) {
+        if !r2o_family_recovery_task_available(task, background_busy, background_paused) {
             continue;
         }
         // Старение ускоряется по мере приближения к сроку задачи с учётом
@@ -12150,6 +12187,10 @@ fn r2o_family_recovery_pick_index(
 const R2O_FAMILY_PROBE_EMA_HALF_LIFE: std::time::Duration = R2O_FAMILY_RECOVERY_BUDGET;
 #[cfg(unix)]
 const R2O_FAMILY_PROBE_FAST_CONTROL_INTERVAL: std::time::Duration = R2O_FAST_FAMILY_BUDGET;
+/// Период проверки давления совпадает с интервалом выборки ограничителя:
+/// частые пробуждения не дают новых измерений CPU/памяти/NFQUEUE.
+#[cfg(unix)]
+const R2O_FAMILY_PRESSURE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(unix)]
 #[derive(Clone, Copy)]
@@ -15896,21 +15937,26 @@ impl R2oFamilyRecoveryWorker {
                             );
                             break Some(Ok((task, effective_priority)));
                         }
-                        // Очередь содержит только приостановленную или фоновую
-                        // задачу, пока другой worker её выполняет. Ждём
-                        // освобождения, новой задачи или ближайшего срока.
-                        let wait = pending.iter().map(|task| task.deadline).min().map_or(
-                            R2O_ON_DEMAND_WORKER_IDLE,
-                            |deadline| {
-                                deadline
-                                    .saturating_duration_since(now)
-                                    .min(R2O_ON_DEMAND_WORKER_IDLE)
-                            },
+                        // Ждём только ближайший срок доступной работы. При
+                        // полной паузе или ожидании фонового слота сроков нет:
+                        // спим до уведомления об изменении состояния, не крутя
+                        // wait_timeout(0) по просроченным приостановленным задачам.
+                        let wait = r2o_family_recovery_wait_duration(
+                            &pending,
+                            now,
+                            background_busy,
+                            background_paused,
                         );
-                        let (guard, _) = available
-                            .wait_timeout(pending, wait)
-                            .unwrap_or_else(|error| error.into_inner());
-                        pending = guard;
+                        pending = if let Some(wait) = wait {
+                            available
+                                .wait_timeout(pending, wait)
+                                .unwrap_or_else(|error| error.into_inner())
+                                .0
+                        } else {
+                            available
+                                .wait(pending)
+                                .unwrap_or_else(|error| error.into_inner())
+                        };
                         if pending.is_empty() && worker_cancel.load(Ordering::Relaxed) {
                             break None;
                         }
@@ -16834,7 +16880,7 @@ impl R2oFamilyRecoveryWorker {
         if now < self.next_pressure_check {
             return 0;
         }
-        self.next_pressure_check = now + std::time::Duration::from_millis(250);
+        self.next_pressure_check = now + R2O_FAMILY_PRESSURE_CHECK_INTERVAL;
         let throttled = gate.r2o_live_snapshot().background_recovery_throttled();
         self.r2o_set_background_throttle(throttled, now)
     }
@@ -16844,6 +16890,7 @@ impl R2oFamilyRecoveryWorker {
         if !throttled && previous.is_none() {
             return 0;
         }
+        let entering_pause = throttled && previous.is_none();
         let mut extended = 0_usize;
         if let Some(previous) = previous {
             let (pending, available) = &*self.jobs;
@@ -16880,7 +16927,7 @@ impl R2oFamilyRecoveryWorker {
             self.background_paused.store(true, Ordering::Release);
         }
         if throttled {
-            let (pending, _) = &*self.jobs;
+            let (pending, available) = &*self.jobs;
             let pending = pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -16890,6 +16937,11 @@ impl R2oFamilyRecoveryWorker {
                 {
                     active.cancel.store(true, Ordering::Relaxed);
                 }
+            }
+            if entering_pause {
+                // Будим воркеры один раз на входе в паузу, чтобы они перешли
+                // с таймаута срока на ожидание уведомления без лишних wakeup.
+                available.notify_all();
             }
         }
         extended
@@ -67418,6 +67470,112 @@ mod tests {
             ),
             Some(0),
             "после снятия перегрузки полноценный Discovery возобновляется"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paused_family_work_waits_for_state_change_instead_of_zero_timeout() {
+        use super::{
+            R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode, R2oFamilyRecoveryTask,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let budget = super::R2O_FAMILY_RECOVERY_BUDGET;
+        let task = |host: &str, mode: Mode, queued_at: Instant| R2oFamilyRecoveryTask {
+            target: DiscoveryTarget {
+                host: host.into(),
+                endpoint: "198.51.100.73:443".into(),
+                family: 4,
+                shape: SHAPE_MODERN,
+                tcp_profile: 0,
+            },
+            candidates: vec![R2oFamilyRecoveryCandidate {
+                prepared: None,
+                plan_id: [0x11; 16],
+                plan_text: "r2o-plan".into(),
+                group_plan: false,
+                probe_path: "/".into(),
+            }],
+            measure_mark: None,
+            confirm_mark: None,
+            client_hello: None,
+            bootstrap: false,
+            mode,
+            volume_boundary: None,
+            route: None,
+            route_generation: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            queued_at,
+            deadline: mode.deadline_from(queued_at),
+            control_probe: false,
+        };
+        // Приостановленная задача уже просрочена, но выбирать её нельзя:
+        // wait_timeout(0) крутил бы воркер в busy-loop.
+        let paused = VecDeque::from([task(
+            "paused-expired.example",
+            Mode::PlanNews(now - Duration::from_millis(1)),
+            now - budget,
+        )]);
+        assert_eq!(
+            super::r2o_family_recovery_wait_duration(&paused, now, false, true),
+            None,
+            "при полной паузе воркер ждёт уведомления, а не нулевой таймаут"
+        );
+        assert_eq!(
+            super::r2o_family_recovery_pick_index(
+                &paused,
+                now,
+                false,
+                true,
+                &[
+                    r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                    r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                    super::R2O_FAST_FAMILY_BUDGET / 4,
+                    r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                ]
+            ),
+            None
+        );
+
+        // Пока идёт фоновая проба, вторая фоновая задача тоже недоступна:
+        // её срок не должен будить воркер, если нет другой доступной работы.
+        let background = VecDeque::from([task(
+            "background-while-busy.example",
+            Mode::PlanNews(now + budget),
+            now,
+        )]);
+        assert_eq!(
+            super::r2o_family_recovery_wait_duration(&background, now, true, false),
+            None,
+            "срок недоступной фоновой задачи не создаёт бесполезный wakeup"
+        );
+
+        // Доступная срочная работа учитывается по своему сроку, а не по
+        // просроченному сроку приостановленной задачи рядом с ней.
+        let mixed = VecDeque::from([
+            task(
+                "paused-expired.example",
+                Mode::PlanNews(now - Duration::from_millis(1)),
+                now - budget,
+            ),
+            task(
+                "active.example",
+                Mode::RtcRecheck(now + Duration::from_secs(3)),
+                now,
+            ),
+        ]);
+        assert_eq!(
+            super::r2o_family_recovery_wait_duration(&mixed, now, false, true),
+            Some(Duration::from_secs(3)),
+            "учитывается только срок доступной активной работы"
+        );
+        assert_eq!(
+            super::R2O_FAMILY_PRESSURE_CHECK_INTERVAL,
+            Duration::from_secs(1),
+            "проверка давления не чаще интервала измерения ресурсов"
         );
     }
 
