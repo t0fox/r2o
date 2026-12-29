@@ -8,7 +8,8 @@ pub mod recipe_use;
 use arcstr::ArcStr;
 use r2o_core::control::{
     HelloEvent, HttpPortalEvent, HttpResponseEvent, SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS,
-    SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_MODERN, SHAPE_QUIC, r2o_link_shape_tcp_base,
+    SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_LEGACY_NO_TS, SHAPE_LEGACY_TS, SHAPE_MODERN,
+    SHAPE_MODERN_NO_TS, SHAPE_MODERN_TS, SHAPE_QUIC, r2o_link_shape_tcp_base,
     r2o_link_shape_tcp_profile,
 };
 use r2o_core::plan::Plan as RuntimePlan;
@@ -1990,7 +1991,12 @@ pub(crate) fn r2o_clear_binding_matches(
             binding_family
         }) == family
         && (tr != 6 || binding_tcp_profile == target_tcp_profile)
-        && (binding_shape == 0 || measured_shape == 0 || binding_shape == measured_shape)
+        && (binding_shape == 0
+            || measured_shape == 0
+            || binding_shape == measured_shape
+            || (tr == 6
+                && r2o_binding_wire_shape(binding_shape, tr, binding_tcp_profile)
+                    == r2o_binding_wire_shape(measured_shape, tr, target_tcp_profile)))
 }
 
 /// C `binding_wire_shape` (`core/sched.c:3849-3854`): форма привязки для
@@ -2033,6 +2039,10 @@ pub fn update_direct_clear_bindings(
             target.shape,
             SHAPE_MODERN
                 | SHAPE_LEGACY
+                | SHAPE_MODERN_NO_TS
+                | SHAPE_LEGACY_NO_TS
+                | SHAPE_MODERN_TS
+                | SHAPE_LEGACY_TS
                 | SHAPE_ECH_TCP
                 | SHAPE_ECH_NO_TS
                 | SHAPE_ECH_TS
@@ -2042,6 +2052,10 @@ pub fn update_direct_clear_bindings(
         return update;
     }
     let target_transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
+    // Привязка хранит форму провода (контекст 8–13 с TCP-профилем), а цель
+    // события приходит базовой формой 1/2/6 и отдельным tcp_profile.
+    let measured_shape =
+        r2o_binding_wire_shape(target.shape, target_transport, target.tcp_profile());
 
     for box_record in &mut catalog.boxes {
         let mut changed = false;
@@ -2062,7 +2076,7 @@ pub fn update_direct_clear_bindings(
                 target_transport,
                 target.family,
                 target.tcp_profile(),
-                target.shape,
+                measured_shape,
             );
             if !matches_target || !target.matches_binding_port(binding) {
                 index += 1;
@@ -6188,6 +6202,61 @@ mod tests {
             update.delete_shapes().collect::<Vec<_>>(),
             vec![SHAPE_MODERN_TS]
         );
+    }
+
+    #[test]
+    fn direct_clear_matches_context_binding_of_same_tcp_profile() {
+        use super::{DiscoveryTarget, update_direct_clear_bindings};
+        use crate::catalog::{Binding, BoxRecord, Catalog};
+        use r2o_core::control::{
+            SHAPE_LEGACY, SHAPE_LEGACY_NO_TS, TCP_PROFILE_NO_TS, TCP_PROFILE_TS,
+        };
+
+        let target = DiscoveryTarget {
+            tcp_profile: TCP_PROFILE_NO_TS,
+            host: "context.example".into(),
+            endpoint: "198.51.100.83:443".into(),
+            family: 4,
+            shape: SHAPE_LEGACY,
+        };
+        let binding = Binding {
+            kind: "name".into(),
+            target: target.host.clone(),
+            level: 3,
+            enabled: true,
+            transport: 6,
+            family: 4,
+            shape: SHAPE_LEGACY_NO_TS,
+            tcp_profile: TCP_PROFILE_NO_TS,
+            ..Binding::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                bindings: vec![binding.clone()],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let update =
+            update_direct_clear_bindings(&mut catalog, &target, 100, std::time::Instant::now());
+        assert_eq!(update.marked, 1);
+        assert_eq!(
+            update.delete_shapes().collect::<Vec<_>>(),
+            vec![SHAPE_LEGACY_NO_TS]
+        );
+
+        let mut other = target.clone();
+        other.tcp_profile = TCP_PROFILE_TS;
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                bindings: vec![binding],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let update =
+            update_direct_clear_bindings(&mut catalog, &other, 100, std::time::Instant::now());
+        assert_eq!(update.marked, 0, "другой TCP-профиль не снимает привязку");
     }
 
     #[test]

@@ -1880,6 +1880,7 @@ impl NamePlans {
                 .and_then(|bytes| bytes.try_into().ok())
                 .map(u16::from_be_bytes)?;
             if r2o_core::stun::is_binding_request(payload)
+                && !controller_probe
                 && let Some(plan) = self.find_endpoint(view.dst, SHAPE_VOICE, destination_port)
                 && !plan.r2o_is_discord_discovery_only()
             {
@@ -1888,6 +1889,9 @@ impl NamePlans {
             if r2o_core::stun::is_discord_voice_request(payload, destination_port) {
                 if let Some(r2o_plan) = self.voice_address_binding(packet) {
                     return Some(r2o_plan);
+                }
+                if controller_probe {
+                    return None;
                 }
                 let plan = self
                     .find_exact(b"@discord-voice", view.family, SHAPE_VOICE)
@@ -1914,11 +1918,20 @@ impl NamePlans {
                 if let Some(r2o_plan) = self.voice_address_binding(packet) {
                     return Some(r2o_plan);
                 }
+                if controller_probe {
+                    return None;
+                }
                 let plan = self.find_addr(view.dst, SHAPE_VOICE);
                 if plan.is_none() {
                     self.note_shape_miss(None, view.dst, view.family, SHAPE_VOICE);
                 }
                 return plan;
+            }
+            // Зонды контроллера не должны обслуживаться постоянными планами
+            // каталога: иначе «прямой» замер получит уже сохранённый обход.
+            // Временные пробы (SET_*_PROBE) проверены выше.
+            if controller_probe {
+                return None;
             }
             let source_port = packet
                 .get(view.l4_offset..view.l4_offset + 2)
@@ -2008,7 +2021,7 @@ impl NamePlans {
                 return None;
             }
             let host = canonical_name_cow(host_bytes)?;
-            if self.name_is_bypassed_host(&host, view.family, SHAPE_HTTP, 6) {
+            if !controller_probe && self.name_is_bypassed_host(&host, view.family, SHAPE_HTTP, 6) {
                 return None;
             }
             if tcp.destination_port == 80
@@ -2017,6 +2030,9 @@ impl NamePlans {
             {
                 Self::touch_probe(probe, self.next_plan_clock());
                 return Some(probe.selected(SHAPE_HTTP));
+            }
+            if controller_probe {
+                return None;
             }
             return self.find_exact_host(&host, view.family, SHAPE_HTTP);
         }
@@ -2047,7 +2063,8 @@ impl NamePlans {
         // автоматических планов точного имени, суффикса, пробы и адреса.
         // Статический/ручной план вне этого множества остаётся fallback
         // главного цикла datapath и не отключается.
-        if let Some(host) = sni.and_then(canonical_name_cow)
+        if !controller_probe
+            && let Some(host) = sni.and_then(canonical_name_cow)
             && self.name_is_bypassed_for_shape(&host, view.family, shape, 6)
         {
             return None;
@@ -2077,6 +2094,9 @@ impl NamePlans {
                 allow_syn_probe,
             ) {
                 return Some(plan);
+            }
+            if controller_probe {
+                return None;
             }
             if let Some(endpoint) = scoped_dns_endpoint
                 && tls
@@ -2111,8 +2131,10 @@ impl NamePlans {
         // C `find_target` с формой ANY: точная портовая проба без сверки
         // формы, затем записи ANY/GRANDFATHER и адресная совместимость.
         if shape == 0 {
-            let plan = self.find_target(Some(sni), Some(view.dst), view.family, 0, probe_port);
-            if let Some(plan) = plan {
+            if !controller_probe
+                && let Some(plan) =
+                    self.find_target(Some(sni), Some(view.dst), view.family, 0, probe_port)
+            {
                 return Some(plan);
             }
             // Именованного плана нет: первый ClientHello защищает временная
@@ -2127,7 +2149,9 @@ impl NamePlans {
             ) {
                 return Some(plan);
             }
-            self.note_shape_miss_prepared(sni_host.as_deref(), view.dst, view.family, 0);
+            if !controller_probe {
+                self.note_shape_miss_prepared(sni_host.as_deref(), view.dst, view.family, 0);
+            }
             return None;
         }
         let primary_probe_host = match &sni_host {
@@ -2155,6 +2179,19 @@ impl NamePlans {
         if let Some((probe_shape, probe)) = probe {
             Self::touch_probe(probe, self.next_plan_clock());
             return Some(probe.selected(probe_shape));
+        }
+        // Зонды контроллера получают только временные пробы (выше) и не
+        // должны обслуживаться постоянными планами каталога: иначе прямой
+        // замер или проверка другого кандидата получат сохранённый обход.
+        if controller_probe {
+            return self.find_tcp_endpoint_probe(
+                view.dst,
+                view.family,
+                shape,
+                tcp.source_port,
+                tcp.destination_port,
+                allow_syn_probe,
+            );
         }
         if let Some(endpoint) = scoped_dns_endpoint
             && let Some(plan) = self.find_dns_tcp_plan(endpoint, sni, shape)
@@ -5008,11 +5045,13 @@ impl NamePlans {
         })
     }
 
-    /// Проверить `SET_BYPASS` с учётом базовой формы, TCP-контекста 8–13 и
-    /// пары ECH↔TLS 1.3. `SET_BYPASS` — подтверждённый прямой проход:
-    /// автоматический план имени/суффикса/адреса не должен его перекрывать.
-    /// Ручные/статические правила datapath остаются отдельным fallback в
-    /// главном цикле и этим множеством не отключаются.
+    /// Проверить `SET_BYPASS` с учётом точной формы и TCP-профиля (контексты
+    /// 8–13) и пары ECH↔обычный TLS 1.3 того же профиля. `SET_BYPASS` —
+    /// подтверждённый прямой проход: автоматический план имени/суффикса/адреса
+    /// не должен его перекрывать. Базовая форма 1/2/6 без профиля не
+    /// переносится на контекст 8–13 другого TCP-профиля (этап 5). Ручные и
+    /// статические правила datapath остаются отдельным fallback главного цикла
+    /// и этим множеством не отключаются.
     fn name_is_bypassed_for_shape(&self, name: &str, family: u8, shape: u8, transport: u8) -> bool {
         if self.domain_bypasses.is_empty() {
             return false;
@@ -5023,8 +5062,7 @@ impl NamePlans {
                 .any(|&candidate| self.name_is_bypassed_host(name, family, candidate, transport));
         }
         let check = |candidate: u8| self.name_is_bypassed_host(name, family, candidate, transport);
-        let base = r2o_link_shape_tcp_base(shape);
-        if check(shape) || check(base) {
+        if check(shape) {
             return true;
         }
         let paired = match shape {
@@ -5036,7 +5074,7 @@ impl NamePlans {
             SHAPE_MODERN_TS => Some(SHAPE_ECH_TS),
             _ => None,
         };
-        paired.is_some_and(|paired| check(paired) || check(r2o_link_shape_tcp_base(paired)))
+        paired.is_some_and(&check)
     }
 
     fn name_is_bypassed_tls_any(&self, name: &str, family: u8) -> bool {
@@ -13087,7 +13125,12 @@ mod tests {
         }
         assert!(
             plans
-                .handle(&bypass_frame("direct.example", 6, SHAPE_MODERN, 4))
+                .handle(&bypass_frame(
+                    "direct.example",
+                    6,
+                    r2o_core::control::SHAPE_MODERN_NO_TS,
+                    4
+                ))
                 .ok
         );
         // Точный именной план больше не выбирается, и ранний SYN не удерживается.
@@ -13119,7 +13162,37 @@ mod tests {
             "чужой TCP-профиль не наследует прямой проход"
         );
 
-        // ECH-поток защищён базовым MODERN bypass той же формы TLS 1.3.
+        // Базовая форма без профиля не переносится на контекст 8–13:
+        // bypass MODERN не снимает план MODERN_NO_TS и наоборот.
+        assert!(
+            plans
+                .handle(&set_name_shape(
+                    "base-profile.example",
+                    SHAPE_MODERN,
+                    [0x54; 16]
+                ))
+                .ok
+        );
+        assert_eq!(
+            plans
+                .select(&tcp_tls_packet("base-profile.example"))
+                .map(|plan| plan.id),
+            Some([0x54; 16])
+        );
+        assert!(
+            plans
+                .handle(&bypass_frame("base-profile.example", 6, SHAPE_MODERN, 4))
+                .ok
+        );
+        assert_eq!(
+            plans
+                .select(&tcp_tls_packet("base-profile.example"))
+                .map(|plan| plan.id),
+            Some([0x54; 16]),
+            "базовый bypass без профиля не снимает план с известного профиля"
+        );
+
+        // ECH-поток защищён bypass обычного TLS 1.3 того же TCP-профиля.
         assert!(
             plans
                 .select(&tcp_tls_packet_with_ech("ech.example", true))
@@ -13127,7 +13200,12 @@ mod tests {
         );
         assert!(
             plans
-                .handle(&bypass_frame("ech.example", 6, SHAPE_MODERN, 4))
+                .handle(&bypass_frame(
+                    "ech.example",
+                    6,
+                    r2o_core::control::SHAPE_MODERN_NO_TS,
+                    4
+                ))
                 .ok
         );
         assert!(
@@ -13148,6 +13226,48 @@ mod tests {
         assert!(plans.name_is_bypassed_for_shape("quic.example", 4, 0, 17));
         assert!(!plans.name_is_bypassed_for_shape("other.example", 4, 0, 6));
         assert!(!plans.name_is_bypassed_for_shape("other.example", 4, 0, 17));
+    }
+
+    #[test]
+    fn controller_probe_ignores_catalog_name_plan_but_uses_name_probe() {
+        let mut plans = NamePlans::default();
+        assert!(
+            plans
+                .handle(&set_name_shape(
+                    "controller.example",
+                    SHAPE_MODERN,
+                    [0x61; 16]
+                ))
+                .ok
+        );
+        let packet = tcp_tls_packet("controller.example");
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
+        assert!(
+            plans
+                .select_with_quic_host_at_hook_probe(&packet, None, None, true)
+                .is_none(),
+            "прямой зонд контроллера не должен получать постоянный план каталога"
+        );
+        let records = tls_plan_records([0x62; 16]);
+        let command = r2o_core::control::encode_set_name_probe(
+            "controller.example",
+            SHAPE_MODERN,
+            4,
+            50_000,
+            &records,
+            [0x63; 16],
+        )
+        .unwrap();
+        let frame = r2o_core::control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
+        assert!(plans.handle(&frame).ok);
+        assert_eq!(
+            plans
+                .select_with_quic_host_at_hook_probe(&packet, None, None, true)
+                .map(|plan| plan.id),
+            Some([0x62; 16]),
+            "вооружённая проба контроллера по-прежнему применяется"
+        );
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x62; 16]));
     }
 
     #[test]

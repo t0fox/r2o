@@ -5636,10 +5636,16 @@ fn catalog_commands_with_send_cap(
             if !direct_clear && !failed_group_plan && !operator_reject {
                 continue;
             }
+            let profile = u8::try_from(observation.key.client_profile).unwrap_or(0);
+            let bypass_shape = r2o_controller::discovery::r2o_binding_wire_shape(
+                observation.key.shape,
+                observation.key.transport,
+                profile,
+            );
             let wire_key = (
                 observation.name.to_string(),
                 observation.key.transport,
-                observation.key.shape,
+                bypass_shape,
                 observation.key.family,
             );
             if !seen_bypasses.insert(wire_key) {
@@ -5648,7 +5654,7 @@ fn catalog_commands_with_send_cap(
             let command = encode_set_bypass(
                 &observation.name,
                 observation.key.transport,
-                observation.key.shape,
+                bypass_shape,
                 observation.key.family,
             )
             .map_err(|error| format!("SET_BYPASS для {}: {error}", observation.name))?;
@@ -48556,11 +48562,17 @@ impl ControlClient {
                                                 }
                                             }
                                         }
+                                        let bypass_shape =
+                                            r2o_controller::discovery::r2o_binding_wire_shape(
+                                                target.shape,
+                                                6,
+                                                target.tcp_profile(),
+                                            );
                                         if update.restored_plan.is_none()
                                             && let Ok(command) = control::encode_set_bypass(
                                                 &target.host,
                                                 6,
-                                                target.shape,
+                                                bypass_shape,
                                                 target.family,
                                             )
                                             && let Ok(command) =
@@ -54633,8 +54645,13 @@ impl ControlClient {
         target: &r2o_controller::discovery::DiscoveryTarget,
         group: &r2o_controller::catalog::DomainGroup,
     ) -> Result<(), Box<dyn Error>> {
+        let shape = r2o_controller::discovery::r2o_binding_wire_shape(
+            target.shape,
+            6,
+            target.tcp_profile(),
+        );
         let command = control_frame_with_area_id(
-            &encode_set_bypass(&target.host, 6, target.shape, target.family)?,
+            &encode_set_bypass(&target.host, 6, shape, target.family)?,
             random_id()?,
         )?;
         self.send_command(&command, control::COMMAND_SET_BYPASS)?;
@@ -54686,8 +54703,12 @@ impl ControlClient {
             return;
         }
         let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
-        let Ok(command) =
-            control::encode_set_bypass(&target.host, transport, target.shape, target.family)
+        let shape = r2o_controller::discovery::r2o_binding_wire_shape(
+            target.shape,
+            transport,
+            target.tcp_profile(),
+        );
+        let Ok(command) = control::encode_set_bypass(&target.host, transport, shape, target.family)
         else {
             return;
         };
@@ -70716,6 +70737,51 @@ mod tests {
             "операторский запрет обязан отправлять SET_BYPASS даже при активной exact-привязке"
         );
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_clear_bypass_uses_wire_tcp_profile_shape() {
+        let mut catalog = Catalog {
+            domain_state: Some(r2o_controller::catalog::DomainState {
+                observations: vec![r2o_controller::catalog::DomainObservation {
+                    name: "bypass-shape.example".into(),
+                    plan_id: "".into(),
+                    key: r2o_controller::catalog::GroupKey {
+                        transport: 6,
+                        family: 4,
+                        shape: SHAPE_LEGACY,
+                        client_profile: u16::from(r2o_core::control::TCP_PROFILE_NO_TS),
+                        ..Default::default()
+                    },
+                    evidence: super::DOMAIN_DIRECT_CLEAR,
+                    at: 100,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 100)
+            .expect("каталог с DIRECT_CLEAR должен компилироваться");
+        let mut shape = None;
+        for (_, bytes) in &compiled.commands {
+            let frame = read_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap();
+            if frame.kind != r2o_core::control::COMMAND_SET_BYPASS {
+                continue;
+            }
+            let name_len = usize::from(frame.body[0]);
+            if frame.body.len() >= name_len + 4
+                && &frame.body[1..1 + name_len] == b"bypass-shape.example"
+            {
+                shape = Some(frame.body[2 + name_len]);
+            }
+        }
+        assert_eq!(
+            shape,
+            Some(r2o_core::control::SHAPE_LEGACY_NO_TS),
+            "SET_BYPASS обязан нести контекст профиля, а не базовую форму"
+        );
     }
 
     #[test]
@@ -87114,8 +87180,13 @@ group_block_proven: false,
         assert!(changed);
         assert_eq!(delete.kind, r2o_core::control::COMMAND_DEL_NAME);
         assert_eq!(bypass.kind, r2o_core::control::COMMAND_SET_BYPASS);
-        let raw = super::control::encode_set_bypass(&target.host, 6, target.shape, target.family)
-            .unwrap();
+        let wire_shape = r2o_controller::discovery::r2o_binding_wire_shape(
+            target.shape,
+            6,
+            target.tcp_profile(),
+        );
+        let raw =
+            super::control::encode_set_bypass(&target.host, 6, wire_shape, target.family).unwrap();
         let expected = read_frame(&mut std::io::Cursor::new(
             super::control_frame_with_area_id(&raw, [0; 16]).unwrap(),
         ))
