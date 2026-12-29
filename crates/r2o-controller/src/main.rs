@@ -39409,11 +39409,11 @@ fn wait_for_control_or_worker_events(
                 let mut byte = [0u8; 64];
                 while wake.recv(&mut byte).is_ok() {}
             }
-            if socket_ready {
-                return Ok(true);
-            }
             if wake_ready || extra_ready {
                 return Ok(false);
+            }
+            if socket_ready {
+                return Ok(true);
             }
             if descriptors[0].revents & libc::POLLOUT != 0 && writable {
                 return Ok(false);
