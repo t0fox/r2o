@@ -125,7 +125,18 @@ mod cache {
     pub(super) fn lookup(ip: IpAddr) -> u64 {
         #[cfg(test)]
         {
-            super::compute_r2o_network_id(ip).unwrap_or(R2O_NETWORK_ID_UNKNOWN)
+            // Проверяем настоящий ограниченный кеш, чтобы тесты могли
+            // воспроизвести переход UNKNOWN → известная сеть без override.
+            // Для остальных адресов сохраняется детерминированный ответ.
+            let generation = crate::route_scope::r2o_route_scope_generation();
+            let now = Instant::now();
+            let value = cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(ip, now, generation);
+            value.unwrap_or_else(|| {
+                super::compute_r2o_network_id(ip).unwrap_or(R2O_NETWORK_ID_UNKNOWN)
+            })
         }
         #[cfg(not(test))]
         {
@@ -163,6 +174,28 @@ mod cache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .invalidate();
         }
+    }
+
+    static WAKE: OnceLock<Mutex<Option<std::sync::Arc<std::os::unix::net::UnixDatagram>>>> =
+        OnceLock::new();
+
+    pub(super) fn set_wake(wake: Option<std::sync::Arc<std::os::unix::net::UnixDatagram>>) {
+        let slot = WAKE.get_or_init(|| Mutex::new(None));
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = wake;
+    }
+
+    #[cfg(not(test))]
+    fn notify_wake() {
+        let Some(wake) = WAKE.get().and_then(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }) else {
+            return;
+        };
+        let _ = wake.send(&[1]);
     }
 
     #[cfg(not(test))]
@@ -221,6 +254,10 @@ mod cache {
                 continue;
             }
             state.store(ip, value, now, generation);
+            drop(state);
+            // Будим основной цикл, чтобы отложенные наблюдения применились
+            // сразу после определения сети, без периодического опроса.
+            notify_wake();
             return;
         }
         cache()
@@ -233,6 +270,15 @@ mod cache {
     #[cfg(test)]
     pub(in crate::network_scope) fn test_cache() -> &'static Mutex<NetworkIdCache> {
         cache()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn seed_test(ip: IpAddr, value: u64) {
+        let generation = crate::route_scope::r2o_route_scope_generation();
+        cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .store(ip, value, Instant::now(), generation);
     }
 }
 
@@ -253,6 +299,24 @@ pub fn r2o_network_scope_set_test_override(value: Option<u64>) {
 #[cfg(debug_assertions)]
 fn r2o_network_scope_test_override() -> Option<u64> {
     R2O_NETWORK_SCOPE_TEST_OVERRIDE.with(std::cell::Cell::get)
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+pub fn r2o_network_scope_set_wake(wake: Option<std::sync::Arc<std::os::unix::net::UnixDatagram>>) {
+    cache::set_wake(wake);
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn r2o_network_scope_set_wake(_wake: Option<std::sync::Arc<std::os::unix::net::UnixDatagram>>) {
+}
+
+/// Заполнить настоящий кеш сети для проверки холодного перехода
+/// UNKNOWN → известная сеть без тестового override. Доступно только в
+/// отладочных сборках, как и остальные тестовые хуки.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[doc(hidden)]
+pub fn r2o_network_scope_test_seed_cache(ip: IpAddr, value: u64) {
+    cache::seed_test(ip, value);
 }
 
 /// Номер сети для IP. Кэш ограничен 32 записями и TTL 30 секунд, сбрасывается

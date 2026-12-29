@@ -6080,17 +6080,19 @@ fn r2o_domain_learn(
     catalog: &mut Catalog,
     mut observation: r2o_controller::catalog::DomainObservation,
     endpoint: &str,
+    now_secs: i64,
 ) -> Result<bool, r2o_controller::catalog::CatalogError> {
     let state = catalog
         .domain_state
         .get_or_insert_with(r2o_controller::catalog::DomainState::default);
-    state.resolve_pending_network();
+    state.resolve_pending_network_at(now_secs);
     let network_id = r2o_controller::network_scope::r2o_network_id_for_endpoint(endpoint);
     if network_id == 0 || network_id == r2o_controller::network_scope::R2O_NETWORK_ID_UNKNOWN {
-        state.defer_network_observation(
+        state.defer_network_observation_at(
             observation,
             endpoint,
             r2o_controller::route_scope::r2o_route_scope_generation(),
+            now_secs,
         );
         return Ok(true);
     }
@@ -6155,7 +6157,7 @@ fn r2o_group_record(
         probes: 0,
         last_success: if evidence & (1 | 2) != 0 { now } else { 0 },
     };
-    r2o_domain_learn(catalog, observation, &target.endpoint)
+    r2o_domain_learn(catalog, observation, &target.endpoint, now)
         .map_err(|error| format!("catalog domain observation: {error}"))?;
     Ok(true)
 }
@@ -40734,7 +40736,7 @@ fn r2o_exclude_failed_group_with_policy(
         probes: 0,
         last_success: 0,
     };
-    r2o_domain_learn(catalog, observation, &target.endpoint).ok()?;
+    r2o_domain_learn(catalog, observation, &target.endpoint, now).ok()?;
     Some(
         group.unwrap_or_else(|| r2o_controller::catalog::DomainGroup {
             suffix,
@@ -41733,6 +41735,8 @@ impl ControlClient {
         } else {
             (None, None)
         };
+        #[cfg(unix)]
+        r2o_controller::network_scope::r2o_network_scope_set_wake(discovery_notify.clone());
         if let Some(worker) = http_search.as_mut() {
             worker.set_wake(discovery_notify.clone());
         }
@@ -42069,11 +42073,14 @@ impl ControlClient {
                     break Ok(());
                 }
                 let now = std::time::Instant::now();
-                if volume_network_history.has_pending_network()
-                    && volume_network_history.resolve_pending_network()
-                {
-                    volume_network_dirty = true;
-                    volume_network_next_sync = std::time::Instant::now();
+                let mut pending_wall_now: Option<i64> = None;
+                if volume_network_history.has_pending_network() {
+                    let wall_now =
+                        *pending_wall_now.get_or_insert_with(|| r2o_wall_now_unix().unwrap_or(0));
+                    if volume_network_history.resolve_pending_network_at(wall_now) {
+                        volume_network_dirty = true;
+                        volume_network_next_sync = std::time::Instant::now();
+                    }
                 }
                 let catalog_pending = if let Some((_, catalog, _, _)) = discovery.as_mut() {
                     catalog
@@ -42090,18 +42097,20 @@ impl ControlClient {
                     })
                 };
                 if catalog_pending {
+                    let wall_now =
+                        *pending_wall_now.get_or_insert_with(|| r2o_wall_now_unix().unwrap_or(0));
                     let resolved = if let Some((_, catalog, _, _)) = discovery.as_mut() {
                         catalog
                             .r2o_catalog_mut()
                             .domain_state
                             .as_mut()
-                            .is_some_and(|state| state.resolve_pending_network())
+                            .is_some_and(|state| state.resolve_pending_network_at(wall_now))
                     } else if let Some((catalog, _)) = early_tcp_catalog.as_mut() {
                         catalog
                             .r2o_catalog_mut()
                             .domain_state
                             .as_mut()
-                            .is_some_and(|state| state.resolve_pending_network())
+                            .is_some_and(|state| state.resolve_pending_network_at(wall_now))
                     } else {
                         false
                     };
@@ -61044,7 +61053,7 @@ mod tests {
             family: 4,
             shape: SHAPE_MODERN,
         };
-        let outcome = || {
+        let outcome = |target: &r2o_controller::discovery::DiscoveryTarget| {
             super::DiscoveryOutcome {
             target: target.clone(),
             plan_text: Some(
@@ -61088,7 +61097,7 @@ mod tests {
         std::fs::create_dir(rejected_path.parent().unwrap()).unwrap();
         let error = client
             .apply_discovery_outcome_with_input_and_persistence(
-                outcome(),
+                outcome(&target),
                 &mut catalog,
                 &rejected_path,
                 2,
@@ -61104,7 +61113,7 @@ mod tests {
         assert!(!rejected_path.exists());
         client
             .apply_discovery_outcome_with_input_and_persistence(
-                outcome(),
+                outcome(&target),
                 &mut catalog,
                 &catalog_path,
                 2,
@@ -61134,7 +61143,7 @@ mod tests {
         // TCP timestamp-профиль: C `trigger_tcp_profile` пишется в привязку,
         // а форма становится контекстной (R2O модель shape 8-13).
         Catalog::default().save_atomic(&catalog_path, 1).unwrap();
-        let outcome = super::DiscoveryOutcome {
+        let ts_outcome = super::DiscoveryOutcome {
             target: target.clone(),
             plan_text: Some(
                 "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n"
@@ -61161,7 +61170,7 @@ mod tests {
         let mut confirmed = false;
         client
             .apply_discovery_outcome_with_input_and_persistence(
-                outcome,
+                ts_outcome,
                 &mut catalog,
                 &catalog_path,
                 2,
@@ -61179,6 +61188,62 @@ mod tests {
             .unwrap();
         assert_eq!(binding.tcp_profile, 2);
         assert_eq!(binding.shape, r2o_core::control::SHAPE_MODERN_TS);
+
+        // Настоящий холодный переход UNKNOWN → известная сеть без
+        // thread-local override: наблюдение сначала откладывается, затем
+        // применяется после заполнения ограниченного кеша сети.
+        #[cfg(target_os = "linux")]
+        {
+            use r2o_controller::network_scope::{
+                R2O_NETWORK_ID_UNKNOWN, r2o_network_scope_test_seed_cache,
+            };
+
+            let cold_target = r2o_controller::discovery::DiscoveryTarget {
+                host: "cold-apply.example.com".into(),
+                endpoint: "198.51.100.213:443".into(),
+                ..target.clone()
+            };
+            let cold_ip = "198.51.100.213".parse::<std::net::IpAddr>().unwrap();
+            let known = 0x5555_6666_7777_8888;
+            r2o_network_scope_test_seed_cache(cold_ip, R2O_NETWORK_ID_UNKNOWN);
+            Catalog::default().save_atomic(&catalog_path, 1).unwrap();
+            let mut cold_catalog = Catalog::default();
+            let mut cold_confirmed = false;
+            client
+                .apply_discovery_outcome_with_input_and_persistence(
+                    outcome(&cold_target),
+                    &mut cold_catalog,
+                    &catalog_path,
+                    2,
+                    None,
+                    Some("/cold.css"),
+                    &mut cold_confirmed,
+                    None,
+                )
+                .unwrap();
+            assert!(cold_confirmed);
+            let state = cold_catalog.domain_state.as_ref().unwrap();
+            assert!(
+                state.observations.is_empty(),
+                "при неизвестной сети наблюдение не должно теряться или применяться сразу"
+            );
+            assert_eq!(state.pending_network.len(), 1);
+            r2o_network_scope_test_seed_cache(cold_ip, known);
+            let wall_now = super::r2o_wall_now_unix().unwrap_or(0);
+            assert!(
+                cold_catalog
+                    .domain_state
+                    .as_mut()
+                    .unwrap()
+                    .resolve_pending_network_at(wall_now + 1)
+            );
+            let state = cold_catalog.domain_state.as_ref().unwrap();
+            assert!(!state.has_pending_network());
+            assert_eq!(state.observations.len(), 1);
+            assert_eq!(state.observations[0].name, "cold-apply.example.com");
+            assert_eq!(state.observations[0].key.network_id, known);
+            assert_eq!(state.observations[0].key.probe_path, "/cold.css");
+        }
         std::fs::remove_dir_all(work).unwrap();
     }
 
@@ -62201,7 +62266,7 @@ mod tests {
                 .domain_state
                 .as_mut()
                 .unwrap()
-                .resolve_pending_network()
+                .resolve_pending_network_at(101)
         );
         let state = catalog.domain_state.as_ref().unwrap();
         assert!(!state.has_pending_network());

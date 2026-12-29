@@ -1126,7 +1126,7 @@ impl R2oVolumeNetworkHistory {
             return false;
         };
         let volume_kb = volume_kb.clamp(1, R2O_VOLUME_NETWORK_MAX_KB);
-        let _ = self.resolve_pending_network();
+        let _ = self.resolve_pending_network_at(now_secs);
         let network_id = r2o_network_id_for_ip(endpoint.ip());
         if network_id == 0 || network_id == R2O_NETWORK_ID_UNKNOWN {
             return self.enqueue_pending_network(PendingNetworkObservation {
@@ -1192,25 +1192,42 @@ impl R2oVolumeNetworkHistory {
     }
 
     /// Перенести наблюдения, ожидавшие определения сети, если сеть уже
-    /// известна и поколение WAN не изменилось. Наблюдения другого поколения
-    /// отбрасываются, чтобы не переносить доверие между сетями.
+    /// известна, поколение WAN не изменилось и TTL не истёк. Наблюдения
+    /// другого поколения и сети отбрасываются. Очередь разбирается на месте,
+    /// без `mem::take` и пересборки на каждом событии.
     pub fn resolve_pending_network(&mut self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        self.resolve_pending_network_at(now)
+    }
+
+    pub fn resolve_pending_network_at(&mut self, now_secs: i64) -> bool {
         if self.pending_network.is_empty() {
             return false;
         }
         let generation = crate::route_scope::r2o_route_scope_generation();
-        let mut pending = std::mem::take(&mut self.pending_network);
         let mut changed = false;
-        while let Some(item) = pending.pop_front() {
-            if item.generation != generation {
+        let mut index = 0;
+        while index < self.pending_network.len() {
+            let item = &self.pending_network[index];
+            let expired = now_secs > 0
+                && item.now_secs > 0
+                && now_secs.saturating_sub(item.now_secs) > R2O_VOLUME_NETWORK_TTL_SECS;
+            if item.generation != generation || expired || item.endpoint.port() != 443 {
+                self.pending_network.remove(index);
                 changed = true;
                 continue;
             }
             let network_id = r2o_network_id_for_ip(item.endpoint.ip());
             if network_id == 0 || network_id == R2O_NETWORK_ID_UNKNOWN {
-                self.pending_network.push_back(item);
+                index += 1;
                 continue;
             }
+            let item = self
+                .pending_network
+                .remove(index)
+                .expect("pending network observation");
             changed |= self.apply_observation(
                 &item.host,
                 item.endpoint,
@@ -1466,7 +1483,7 @@ impl R2oVolumeNetworkHistory {
     }
 
     pub fn pending_observations(&mut self, now_secs: i64) -> Vec<R2oVolumeNetworkObservation> {
-        let _ = self.resolve_pending_network();
+        let _ = self.resolve_pending_network_at(now_secs);
         let mut due: Vec<_> = self
             .observations
             .iter()
@@ -1481,7 +1498,7 @@ impl R2oVolumeNetworkHistory {
         &mut self,
         now_secs: i64,
     ) -> Option<&R2oVolumeNetworkObservation> {
-        let _ = self.resolve_pending_network();
+        let _ = self.resolve_pending_network_at(now_secs);
         self.observations
             .iter()
             .filter(|observation| Self::observation_due(observation, now_secs))
@@ -1739,7 +1756,7 @@ impl R2oVolumeNetworkHistory {
     }
 
     pub fn prune_observations(&mut self, now_secs: i64) -> bool {
-        let _ = self.resolve_pending_network();
+        let _ = self.resolve_pending_network_at(now_secs);
         let generation = crate::route_scope::r2o_route_scope_generation();
         let pending_before = self.pending_network.len();
         self.pending_network.retain(|item| {
@@ -2949,7 +2966,7 @@ mod tests {
         let generation = crate::route_scope::r2o_route_scope_generation();
         history.pending_network[0].generation = generation.wrapping_add(1);
         r2o_network_scope_set_test_override(Some(known));
-        assert!(history.resolve_pending_network());
+        assert!(history.resolve_pending_network_at(now + 10));
         assert!(!history.has_pending_network());
         assert!(
             history
@@ -2959,6 +2976,98 @@ mod tests {
             "наблюдение другого поколения WAN не переносится"
         );
         r2o_network_scope_set_test_override(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_network_observation_real_cache_unknown_to_known_checks_ttl_and_scope() {
+        use crate::network_scope::{R2O_NETWORK_ID_UNKNOWN, r2o_network_scope_test_seed_cache};
+
+        let endpoint: SocketAddr = "198.51.100.212:443".parse().unwrap();
+        let ip = endpoint.ip();
+        let known = 0x5555_6666_7777_8888;
+        let now = 1_000_000;
+        r2o_network_scope_test_seed_cache(ip, R2O_NETWORK_ID_UNKNOWN);
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            "real-volume.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now,
+        ));
+        assert!(history.observations.is_empty());
+        assert_eq!(history.pending_network.len(), 1);
+        assert!(
+            !history.resolve_pending_network_at(now),
+            "пока сеть неизвестна, очередь сохраняется без изменений"
+        );
+        assert_eq!(history.pending_network.len(), 1);
+        r2o_network_scope_test_seed_cache(ip, known);
+        assert!(history.resolve_pending_network_at(now + 1));
+        assert!(!history.has_pending_network());
+        assert_eq!(history.observations.len(), 1);
+        assert_eq!(history.observations[0].network_id, known);
+
+        // TTL: просроченное наблюдение не переносится в новую сеть.
+        r2o_network_scope_test_seed_cache(ip, R2O_NETWORK_ID_UNKNOWN);
+        assert!(history.observe_volume_evidence(
+            "expired-volume.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now + 10,
+        ));
+        r2o_network_scope_test_seed_cache(ip, known);
+        assert!(history.resolve_pending_network_at(now + 10 + R2O_VOLUME_NETWORK_TTL_SECS + 1));
+        assert!(!history.has_pending_network());
+        assert!(
+            history
+                .observations
+                .iter()
+                .all(|observation| observation.host != "expired-volume.example")
+        );
+
+        // Чужое поколение и неверная область endpoint отбрасываются.
+        r2o_network_scope_test_seed_cache(ip, R2O_NETWORK_ID_UNKNOWN);
+        assert!(history.observe_volume_evidence(
+            "stale-volume.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now + 20,
+        ));
+        let generation = crate::route_scope::r2o_route_scope_generation();
+        history.pending_network[0].generation = generation.wrapping_add(1);
+        r2o_network_scope_test_seed_cache(ip, R2O_NETWORK_ID_UNKNOWN);
+        assert!(history.observe_volume_evidence(
+            "bad-scope-volume.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now + 20,
+        ));
+        if let Some(last) = history.pending_network.back_mut() {
+            last.endpoint.set_port(8443);
+        }
+        r2o_network_scope_test_seed_cache(ip, known);
+        assert!(history.resolve_pending_network_at(now + 21));
+        assert!(!history.has_pending_network());
+        assert!(
+            history
+                .observations
+                .iter()
+                .all(|observation| observation.host != "stale-volume.example"
+                    && observation.host != "bad-scope-volume.example")
+        );
     }
 
     #[test]

@@ -22,6 +22,9 @@ const MAX_DOMAIN_OBSERVATIONS: usize = 256;
 /// Ограниченная очередь наблюдений, ожидающих определения сети после
 /// холодного старта network_scope.
 const R2O_PENDING_DOMAIN_OBSERVATIONS_CAP: usize = 64;
+/// Отложенное наблюдение без определённой сети живёт не дольше минуты:
+/// после истечения TTL оно не должно переносить устаревшее доверие.
+const R2O_PENDING_DOMAIN_OBSERVATIONS_TTL_SECS: i64 = 60;
 const TTL_SLACK: u8 = 2;
 pub(crate) const VOLUME_SLACK: i64 = 4;
 pub const FINGERPRINT_METHOD: i32 = 2;
@@ -793,6 +796,7 @@ pub struct DomainState {
 pub struct PendingDomainObservation {
     pub endpoint: String,
     pub generation: u64,
+    pub deferred_at: i64,
     pub observation: DomainObservation,
 }
 
@@ -862,6 +866,19 @@ impl DomainState {
         endpoint: &str,
         generation: u64,
     ) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        self.defer_network_observation_at(observation, endpoint, generation, now);
+    }
+
+    pub fn defer_network_observation_at(
+        &mut self,
+        observation: DomainObservation,
+        endpoint: &str,
+        generation: u64,
+        now_secs: i64,
+    ) {
         if let Some(existing) = self.pending_network.iter_mut().find(|item| {
             item.endpoint == endpoint
                 && item.observation.name == observation.name
@@ -871,6 +888,7 @@ impl DomainState {
             *existing = PendingDomainObservation {
                 endpoint: endpoint.to_owned(),
                 generation,
+                deferred_at: now_secs.max(0),
                 observation,
             };
             return;
@@ -881,32 +899,58 @@ impl DomainState {
         self.pending_network.push_back(PendingDomainObservation {
             endpoint: endpoint.to_owned(),
             generation,
+            deferred_at: now_secs.max(0),
             observation,
         });
     }
 
     /// Перенести отложенные наблюдения после определения сети. Наблюдения
-    /// другого поколения WAN отбрасываются, чтобы не переносить доверие
-    /// между сетями.
+    /// другого поколения WAN, просроченные по TTL и чужие по области сети
+    /// отбрасываются, чтобы не переносить доверие между сетями. Очередь
+    /// разбирается на месте, без `mem::take` и пересборки на каждом событии.
     pub fn resolve_pending_network(&mut self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        self.resolve_pending_network_at(now)
+    }
+
+    pub fn resolve_pending_network_at(&mut self, now_secs: i64) -> bool {
         if self.pending_network.is_empty() {
             return false;
         }
         let generation = crate::route_scope::r2o_route_scope_generation();
-        let mut pending = std::mem::take(&mut self.pending_network);
         let mut changed = false;
-        while let Some(mut item) = pending.pop_front() {
+        let mut index = 0;
+        while index < self.pending_network.len() {
+            let item = &self.pending_network[index];
+            let expired = now_secs > 0
+                && item.deferred_at > 0
+                && now_secs.saturating_sub(item.deferred_at)
+                    > R2O_PENDING_DOMAIN_OBSERVATIONS_TTL_SECS;
             if item.generation != generation
+                || expired
                 || item.endpoint.parse::<std::net::SocketAddr>().is_err()
             {
+                self.pending_network.remove(index);
                 changed = true;
                 continue;
             }
             let network_id = crate::network_scope::r2o_network_id_for_endpoint(&item.endpoint);
             if network_id == 0 || network_id == crate::network_scope::R2O_NETWORK_ID_UNKNOWN {
-                self.pending_network.push_back(item);
+                index += 1;
                 continue;
             }
+            if item.observation.key.network_id != 0
+                && item.observation.key.network_id != crate::network_scope::R2O_NETWORK_ID_UNKNOWN
+                && item.observation.key.network_id != network_id
+            {
+                // Область действия записи уже относится к другой сети.
+                self.pending_network.remove(index);
+                changed = true;
+                continue;
+            }
+            let mut item = self.pending_network.remove(index).expect("pending item");
             item.observation.key.network_id = network_id;
             let _ = crate::groups::learn(self, item.observation);
             changed = true;
@@ -2945,6 +2989,94 @@ fn pending_domain_observation_resolves_after_network_known_and_checks_generation
         "наблюдение другого поколения WAN не переносится"
     );
     r2o_network_scope_set_test_override(None);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pending_domain_observation_real_cache_unknown_to_known_checks_ttl_and_scope() {
+    use crate::network_scope::{R2O_NETWORK_ID_UNKNOWN, r2o_network_scope_test_seed_cache};
+
+    let endpoint = "198.51.100.211:443";
+    let ip = endpoint.parse::<std::net::SocketAddr>().unwrap().ip();
+    let known = 0x5555_6666_7777_8888;
+    let observation = |name: &str, network_id: u64| DomainObservation {
+        name: name.into(),
+        plan_id: "p1".into(),
+        key: GroupKey {
+            transport: 6,
+            family: 4,
+            shape: 1,
+            network_id,
+            ..GroupKey::default()
+        },
+        evidence: 1,
+        at: 100,
+        ..DomainObservation::default()
+    };
+
+    // Настоящий кеш сети: сначала UNKNOWN, затем известная сеть, без
+    // thread-local override.
+    r2o_network_scope_test_seed_cache(ip, R2O_NETWORK_ID_UNKNOWN);
+    let generation = crate::route_scope::r2o_route_scope_generation();
+    let mut state = DomainState::default();
+    state.defer_network_observation_at(
+        observation("real-cold.example.com", R2O_NETWORK_ID_UNKNOWN),
+        endpoint,
+        generation,
+        1_000,
+    );
+    assert!(!state.resolve_pending_network_at(1_001));
+    assert!(state.has_pending_network());
+    assert!(state.observations.is_empty());
+
+    r2o_network_scope_test_seed_cache(ip, known);
+    assert!(state.resolve_pending_network_at(1_002));
+    assert!(!state.has_pending_network());
+    assert_eq!(state.observations.len(), 1);
+    assert_eq!(state.observations[0].name, "real-cold.example.com");
+    assert_eq!(state.observations[0].key.network_id, known);
+
+    // TTL: после истечения окна наблюдение не применяется.
+    r2o_network_scope_test_seed_cache(ip, R2O_NETWORK_ID_UNKNOWN);
+    let generation = crate::route_scope::r2o_route_scope_generation();
+    state.defer_network_observation_at(
+        observation("expired-cold.example.com", R2O_NETWORK_ID_UNKNOWN),
+        endpoint,
+        generation,
+        2_000,
+    );
+    r2o_network_scope_test_seed_cache(ip, known);
+    assert!(state.resolve_pending_network_at(2_000 + R2O_PENDING_DOMAIN_OBSERVATIONS_TTL_SECS + 1));
+    assert!(!state.has_pending_network());
+    assert!(
+        state
+            .observations
+            .iter()
+            .all(|observation| observation.name != "expired-cold.example.com")
+    );
+
+    // Поколение сети и чужая область действия отбрасываются.
+    r2o_network_scope_test_seed_cache(ip, R2O_NETWORK_ID_UNKNOWN);
+    let generation = crate::route_scope::r2o_route_scope_generation();
+    state.defer_network_observation_at(
+        observation("stale-generation.example.com", R2O_NETWORK_ID_UNKNOWN),
+        endpoint,
+        generation.wrapping_add(1),
+        3_000,
+    );
+    r2o_network_scope_test_seed_cache(ip, R2O_NETWORK_ID_UNKNOWN);
+    state.defer_network_observation_at(
+        observation("other-scope.example.com", known.wrapping_add(1)),
+        endpoint,
+        generation,
+        3_000,
+    );
+    r2o_network_scope_test_seed_cache(ip, known);
+    assert!(state.resolve_pending_network_at(3_001));
+    assert!(!state.has_pending_network());
+    assert!(state.observations.iter().all(|observation| observation.name
+        != "stale-generation.example.com"
+        && observation.name != "other-scope.example.com"));
 }
 
 #[cfg(test)]
