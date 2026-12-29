@@ -2297,7 +2297,10 @@ mod tests {
             history.observations[0].cursor, 9,
             "курсор становится следующим исходным индексом генератора"
         );
-        assert_eq!(history.observations[0].generated_probed, 0b1100_0000);
+        assert_eq!(
+            history.observations[0].generated_probed,
+            (1_u64 << 7) | (1_u64 << 8)
+        );
         assert!(!history.note_observation_search_progress(
             "cursor.example",
             endpoint,
