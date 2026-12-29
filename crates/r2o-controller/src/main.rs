@@ -67350,6 +67350,17 @@ mod tests {
             pending[0].cancel.clone()
         };
         assert!(!background_cancel.load(Ordering::Relaxed));
+        // Имитируем выполняющийся фон: задача снята с очереди, но остаётся
+        // активной, поэтому срочный запрос может мягко её остановить.
+        let task: R2oFamilyRecoveryTask = {
+            let (pending, _) = &*worker.jobs;
+            let mut pending = pending.lock().unwrap();
+            let index = pending
+                .iter()
+                .position(|task| task.target == background)
+                .expect("фоновая задача в очереди");
+            pending.remove(index).expect("фоновая задача")
+        };
         assert!(worker.queue_task(
             urgent,
             candidates(),
@@ -67366,15 +67377,6 @@ mod tests {
             "срочная задача обязана мягко отменить выполняющийся фон"
         );
         assert_eq!(worker.cancels[&background].priority, Priority::Background);
-        let task: R2oFamilyRecoveryTask = {
-            let (pending, _) = &*worker.jobs;
-            let mut pending = pending.lock().unwrap();
-            let index = pending
-                .iter()
-                .position(|task| task.target == background)
-                .expect("фоновая задача в очереди");
-            pending.remove(index).expect("фоновый задача")
-        };
         let (commands, _receiver) = std::sync::mpsc::sync_channel(1);
         let outcome = super::r2o_family_recovery_run(task, &commands, &background_cancel);
         assert_eq!(
