@@ -12095,10 +12095,22 @@ fn r2o_family_recovery_aging_boost(
     total_budget: std::time::Duration,
     estimate: std::time::Duration,
 ) -> u8 {
-    let span = total_budget.saturating_sub(estimate.saturating_mul(2));
-    if span.is_zero() {
-        return 4;
+    // Свежая задача никогда не получает возрастную надбавку мгновенно.
+    // Если на две оценки пробы бюджет не рассчитан, окно старения сжимается
+    // до половины допустимого времени ожидания, но остаётся ненулевым.
+    if age.is_zero() || estimate.is_zero() {
+        return 0;
     }
+    let usable = total_budget.saturating_sub(estimate);
+    if usable.is_zero() {
+        return 0;
+    }
+    let reserve = estimate.saturating_mul(2);
+    let span = if total_budget > reserve {
+        total_budget - reserve
+    } else {
+        usable / 2
+    };
     let span_ms = span.as_millis().max(1);
     let age_ms = age.as_millis();
     ((age_ms.saturating_mul(4) / span_ms).min(4)) as u8
@@ -12389,9 +12401,17 @@ fn r2o_family_admission_required(
     running: usize,
 ) -> std::time::Duration {
     let workers = R2O_FAMILY_RECOVERY_WORKERS.max(1);
-    let busy = queued.saturating_add(running);
-    let batches = busy.div_ceil(workers) as u32;
-    estimate.saturating_add(estimate.saturating_mul(batches))
+    let running = running.min(workers);
+    let free = workers.saturating_sub(running);
+    // Задачи впереди занимают сначала реально свободные слоты, затем идут
+    // волнами по числу воркеров. Один занятый воркер из двух не задерживает
+    // новую задачу: при queued < free ожидание равно нулю.
+    let batches = if queued < free {
+        0
+    } else {
+        1 + (queued - free) / workers
+    };
+    estimate.saturating_add(estimate.saturating_mul(batches as u32))
 }
 
 #[cfg(unix)]
@@ -67473,6 +67493,17 @@ mod tests {
             );
         }
         assert!(
+            worker.queue_task(
+                target("second-background.example"),
+                vec![candidate(0x66)],
+                None,
+                false,
+                None,
+                Mode::PlanNews(Instant::now() + Duration::from_secs(3)),
+            ),
+            "вторая фоновая задача занимает второй свободный слот"
+        );
+        assert!(
             !worker.queue_task(
                 target("loaded-background.example"),
                 vec![candidate(0x22)],
@@ -67481,7 +67512,7 @@ mod tests {
                 None,
                 Mode::PlanNews(Instant::now() + Duration::from_millis(1500)),
             ),
-            "с учётом занятости воркера и измеренной длительности пробы задача не помещается в бюджет"
+            "когда оба свободных слота заняты ожидающей работой, задача с бюджетом 1,5 с не помещается"
         );
         assert!(
             !worker.queue_task(
@@ -67526,6 +67557,152 @@ mod tests {
                 Mode::PlanNews(Instant::now() - Duration::from_millis(1)),
             ),
             "заведомо просроченная задача не ставится в очередь"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_admission_counts_really_free_workers_and_fresh_fast_is_not_boosted() {
+        use super::{
+            R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode,
+            R2oFamilyRecoveryPriority as Priority,
+        };
+        use std::time::{Duration, Instant};
+
+        let estimate = Duration::from_millis(510);
+        assert_eq!(
+            super::r2o_family_admission_required(estimate, 0, 0),
+            estimate
+        );
+        assert_eq!(
+            super::r2o_family_admission_required(estimate, 0, 1),
+            estimate,
+            "при одном занятом воркере из двух второй свободен: ожидание 0"
+        );
+        assert_eq!(
+            super::r2o_family_admission_required(estimate, 0, 2),
+            estimate.saturating_mul(2),
+            "при обоих занятых воркерах новая задача ждёт одну волну"
+        );
+        assert_eq!(
+            super::r2o_family_admission_required(estimate, 1, 0),
+            estimate,
+            "одна ожидающая задача занимает один из двух свободных слотов"
+        );
+        assert_eq!(
+            super::r2o_family_admission_required(estimate, 1, 1),
+            estimate.saturating_mul(2)
+        );
+        assert_eq!(
+            super::r2o_family_admission_required(estimate, 2, 0),
+            estimate.saturating_mul(2)
+        );
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let now = Instant::now();
+        worker
+            .probe_stats
+            .lock()
+            .unwrap()
+            .observe_at(Priority::Fast, estimate, false, false, now);
+        let target = |host: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.77:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = |id: u8| R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [id; 16],
+            plan_text: format!(
+                "r2o-plan 1 11\nid {}\nproto tcp tls\nsplit sni_middle +0\n",
+                super::r2o_plan_id_text(&[id; 16])
+            ),
+            group_plan: false,
+            probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
+        };
+        // Один воркер занят, второй свободен; бюджет 1000 мс > 510 мс.
+        worker
+            .active
+            .insert(target("busy-worker.example"), VecDeque::new());
+        assert!(
+            worker.queue_task(
+                target("free-worker-fast.example"),
+                vec![candidate(0x71)],
+                None,
+                false,
+                None,
+                Mode::Fast {
+                    deadline: Instant::now() + Duration::from_millis(1000),
+                    saved_probes: 0,
+                },
+            ),
+            "занятый один из двух воркеров не должен требовать 1020 мс"
+        );
+        assert_eq!(
+            super::r2o_family_recovery_aging_boost(
+                Duration::ZERO,
+                Duration::from_millis(1000),
+                estimate,
+            ),
+            0,
+            "свежая быстрая задача не получает возрастную надбавку мгновенно"
+        );
+        let fast = super::R2oFamilyRecoveryTask {
+            target: target("fresh-fast.example"),
+            candidates: vec![candidate(0x72)],
+            measure_mark: None,
+            confirm_mark: None,
+            client_hello: None,
+            bootstrap: false,
+            mode: Mode::Fast {
+                deadline: now + Duration::from_millis(1000),
+                saved_probes: 0,
+            },
+            volume_boundary: None,
+            route: None,
+            route_generation: None,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queued_at: now,
+            deadline: now + Duration::from_millis(1000),
+            control_probe: false,
+        };
+        let active = super::R2oFamilyRecoveryTask {
+            target: target("active.example"),
+            candidates: vec![candidate(0x73)],
+            measure_mark: None,
+            confirm_mark: None,
+            client_hello: None,
+            bootstrap: false,
+            mode: Mode::RtcRecheck(now + Duration::from_secs(15)),
+            volume_boundary: None,
+            route: None,
+            route_generation: None,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queued_at: now,
+            deadline: now + Duration::from_secs(15),
+            control_probe: false,
+        };
+        let estimates = [
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            estimate,
+            Duration::from_secs(5),
+        ];
+        assert_eq!(
+            super::r2o_family_recovery_effective_priority(&fast, now, estimate),
+            Priority::Fast as u8,
+            "свежий Fast имеет базовый приоритет 2, а не 6"
+        );
+        let pending = VecDeque::from([fast, active]);
+        assert_eq!(
+            super::r2o_family_recovery_pick_index(&pending, now, false, false, &estimates),
+            Some(1),
+            "свежий ActiveClient (3) остаётся выше свежего Fast (2)"
         );
     }
 
