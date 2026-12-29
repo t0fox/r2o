@@ -112,7 +112,7 @@ case "${1:-}" in
         exit 0 ;;
     boot-supervise)
         shift
-        printf '%s\n' "$*" > "$R2O_TEST_SUPERVISOR_ARGS"
+        printf 'boot-supervise %s\n' "$*" > "$R2O_TEST_SUPERVISOR_ARGS"
         while :; do sleep 1; done ;;
 esac
 [ "${1:-}" = exec ] || exit 2
