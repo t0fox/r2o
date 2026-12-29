@@ -14824,6 +14824,11 @@ struct R2oFamilyRecoveryWorker {
     next_route_check: std::time::Instant,
     next_pressure_check: std::time::Instant,
     fast_attempted: R2oFastAttemptCache,
+    /// Оставшиеся после единственной быстрой пробы кандидаты, ограниченные
+    /// тем же LRU-лимитом, что и `fast_attempted`. Они подмешиваются к
+    /// следующему полноценному поиску этой цели.
+    fast_deferred:
+        LruCache<r2o_controller::discovery::DiscoveryTarget, Vec<R2oFamilyRecoveryCandidate>>,
     background_active: Arc<AtomicUsize>,
     background_paused: Arc<AtomicBool>,
     background_throttle_tick: Option<std::time::Instant>,
@@ -14934,6 +14939,7 @@ impl R2oFamilyRecoveryWorker {
             next_route_check: std::time::Instant::now(),
             next_pressure_check: std::time::Instant::now(),
             fast_attempted: R2oFastAttemptCache::new(R2O_FAST_FAMILY_CAP, R2O_FAST_FAMILY_TTL),
+            fast_deferred: r2o_sparse_lru(R2O_FAST_FAMILY_CAP),
             background_active: Arc::new(AtomicUsize::new(0)),
             background_paused: Arc::new(AtomicBool::new(false)),
             background_throttle_tick: None,
@@ -15117,10 +15123,49 @@ impl R2oFamilyRecoveryWorker {
                 saved_probes,
             },
         );
-        if !queued {
+        if !queued && !self.target_has_task(&target) {
             self.fast_attempted.remove(&target);
         }
         queued
+    }
+
+    fn target_has_task(&self, target: &r2o_controller::discovery::DiscoveryTarget) -> bool {
+        if self.active.contains_key(target) || self.upgrades.contains_key(target) {
+            return true;
+        }
+        let jobs = Arc::clone(&self.jobs);
+        let (pending, _) = &*jobs;
+        pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|task| &task.target == target)
+    }
+
+    fn remember_fast_deferred(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        candidates: Vec<R2oFamilyRecoveryCandidate>,
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        let mut merged = self.fast_deferred.pop(target).unwrap_or_default();
+        r2o_family_merge_candidates(&mut merged, candidates);
+        if !merged.is_empty() {
+            self.fast_deferred.put(target.clone(), merged);
+        }
+    }
+
+    fn append_fast_deferred(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        candidates: &mut Vec<R2oFamilyRecoveryCandidate>,
+    ) {
+        let deferred = self.fast_deferred.pop(target).unwrap_or_default();
+        if !deferred.is_empty() {
+            r2o_family_merge_candidates(candidates, deferred);
+        }
     }
 
     fn queue_task(
@@ -15178,6 +15223,14 @@ impl R2oFamilyRecoveryWorker {
         if candidates.is_empty() || self.cancel.load(Ordering::Relaxed) {
             return false;
         }
+        let fast_mode = matches!(mode, R2oFamilyRecoveryMode::Fast { .. });
+        // ??????? ???????? ?????? ?????? ????? ???? ?????. ?????????
+        // ????????? ??????????? ??? ?????????? ???????????? ??????.
+        let fast_remainder = if fast_mode && candidates.len() > 1 {
+            candidates.split_off(1)
+        } else {
+            Vec::new()
+        };
         self.ensure_runtime();
         let queued_at = std::time::Instant::now();
         let deadline = mode.deadline_from(queued_at);
@@ -15190,12 +15243,17 @@ impl R2oFamilyRecoveryWorker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = pending.iter_mut().find(|task| task.target == target) {
-            // Маршрут сменился — старую ожидающую задачу нельзя переносить
-            // на новый WAN; заменяем её новым контекстом с новым токеном.
+            // ??????? ???????? ? ?????? ????????? ?????? ?????? ??????????
+            // ?? ????? WAN; ???????? ?? ????? ?????????? ? ????? ???????.
             let route_changed = (existing.route_generation.is_some()
                 && existing.route_generation != route_generation)
                 || (existing.route.is_some() && route.is_some() && existing.route != route);
             if route_changed {
+                if fast_mode {
+                    self.remember_fast_deferred(&target, fast_remainder);
+                } else {
+                    self.append_fast_deferred(&target, &mut candidates);
+                }
                 let cancel = Arc::new(AtomicBool::new(false));
                 existing.candidates = candidates;
                 existing.measure_mark = mark;
@@ -15226,6 +15284,15 @@ impl R2oFamilyRecoveryWorker {
             let old_priority = existing.mode.priority();
             existing.deadline = existing.deadline.min(deadline);
             if priority > old_priority {
+                if fast_mode {
+                    let previous = std::mem::take(&mut existing.candidates);
+                    existing.candidates = candidates;
+                    self.remember_fast_deferred(&target, previous);
+                    self.remember_fast_deferred(&target, fast_remainder);
+                } else {
+                    self.append_fast_deferred(&target, &mut candidates);
+                    r2o_family_merge_candidates(&mut existing.candidates, candidates);
+                }
                 existing.mode = mode;
                 existing.measure_mark = mark;
                 existing.confirm_mark = self.confirm_mark;
@@ -15236,34 +15303,67 @@ impl R2oFamilyRecoveryWorker {
                 if existing.volume_boundary.is_none() {
                     existing.volume_boundary = volume_boundary;
                 }
-                r2o_family_merge_candidates(&mut existing.candidates, candidates);
                 if existing.route.is_none() {
                     existing.route = route;
                 }
                 if existing.route_generation.is_none() {
                     existing.route_generation = route_generation;
                 }
+                if let Some(active) = self.cancels.get_mut(&target) {
+                    active.priority = existing.mode.priority();
+                    active.route = existing.route;
+                    active.route_generation = existing.route_generation;
+                    active.mark = existing.measure_mark;
+                }
+                available.notify_one();
+                return true;
             } else if priority == old_priority {
                 if existing.volume_boundary.is_none() {
                     existing.volume_boundary = volume_boundary;
                 }
-                let merged = r2o_family_merge_candidates(&mut existing.candidates, candidates);
                 if existing.client_hello.is_none() {
                     existing.client_hello = client_hello;
                 }
+                let accepted = if fast_mode {
+                    let mut accepted = false;
+                    let mut deferred = Vec::new();
+                    if existing.candidates.len() > 1 {
+                        deferred.extend(existing.candidates.split_off(1));
+                        accepted = true;
+                    }
+                    if existing.candidates.is_empty() {
+                        existing.candidates = candidates;
+                        accepted = true;
+                    } else {
+                        let current = existing.candidates[0].plan_text.clone();
+                        deferred.extend(
+                            candidates
+                                .into_iter()
+                                .filter(|candidate| candidate.plan_text != current),
+                        );
+                    }
+                    deferred.extend(fast_remainder);
+                    if !deferred.is_empty() {
+                        self.remember_fast_deferred(&target, deferred);
+                        accepted = true;
+                    }
+                    accepted
+                } else {
+                    self.append_fast_deferred(&target, &mut candidates);
+                    r2o_family_merge_candidates(&mut existing.candidates, candidates)
+                };
                 if let Some(active) = self.cancels.get_mut(&target) {
                     active.priority = existing.mode.priority();
                     active.route = existing.route;
                     active.route_generation = existing.route_generation;
                     active.mark = existing.measure_mark;
                 }
-                if merged {
-                    available.notify_one();
-                    return true;
-                }
                 available.notify_one();
-                return false;
+                return accepted;
             } else {
+                if fast_mode {
+                    self.remember_fast_deferred(&target, fast_remainder);
+                }
                 if let Some(active) = self.cancels.get_mut(&target) {
                     active.priority = existing.mode.priority();
                     active.route = existing.route;
@@ -15273,32 +15373,68 @@ impl R2oFamilyRecoveryWorker {
                 available.notify_one();
                 return false;
             }
-            if let Some(active) = self.cancels.get_mut(&target) {
-                active.priority = existing.mode.priority();
-                active.route = existing.route;
-                active.route_generation = existing.route_generation;
-                active.mark = existing.measure_mark;
-            }
-            available.notify_one();
-            return false;
         }
         if let Some(active) = self.cancels.get(&target).cloned() {
-            // Цель уже выполняется. Если новый запрос срочнее или пришёл
-            // после смены маршрута, мягко отменяем текущую задачу и
-            // сохраняем запрос на повышение до её завершения.
+            // ???? ??? ???????????. ???? ????? ?????? ??????? ??? ??????
+            // ????? ????? ????????, ????? ???????? ??????? ?????? ?
+            // ????????? ?????? ?? ????????? ?? ?? ??????????.
             let route_changed = r2o_route_generation_stale(active.route_generation, generation)
                 || (active.route.is_some() && route.is_some() && active.route != route);
             let higher = mode.priority() > active.priority;
             if !higher && !route_changed {
+                if fast_mode {
+                    self.remember_fast_deferred(&target, fast_remainder);
+                }
                 return false;
             }
+            let cached_deferred = if fast_mode {
+                Vec::new()
+            } else {
+                self.fast_deferred.pop(&target).unwrap_or_default()
+            };
+            let mut deferred_after = Vec::new();
             if let Some(upgrade) = self.upgrades.get_mut(&target) {
                 upgrade.deadline = upgrade.deadline.min(deadline);
                 if mode.priority() > upgrade.mode.priority() {
+                    if fast_mode {
+                        let previous = std::mem::take(&mut upgrade.candidates);
+                        upgrade.candidates = candidates;
+                        deferred_after.extend(previous);
+                        deferred_after.extend(fast_remainder);
+                    } else {
+                        if !cached_deferred.is_empty() {
+                            r2o_family_merge_candidates(&mut candidates, cached_deferred);
+                        }
+                        r2o_family_merge_candidates(&mut upgrade.candidates, candidates);
+                    }
                     upgrade.mode = mode;
                     upgrade.measure_mark = mark;
                     upgrade.confirm_mark = self.confirm_mark;
                     upgrade.bootstrap = bootstrap;
+                } else if matches!(upgrade.mode, R2oFamilyRecoveryMode::Fast { .. }) {
+                    if upgrade.candidates.len() > 1 {
+                        deferred_after.extend(upgrade.candidates.split_off(1));
+                    }
+                    if upgrade.candidates.is_empty() {
+                        upgrade.candidates = candidates;
+                    } else {
+                        let current = upgrade.candidates[0].plan_text.clone();
+                        deferred_after.extend(
+                            candidates
+                                .into_iter()
+                                .filter(|candidate| candidate.plan_text != current),
+                        );
+                    }
+                    deferred_after.extend(fast_remainder);
+                    deferred_after.extend(cached_deferred);
+                } else {
+                    if fast_mode {
+                        candidates.extend(fast_remainder);
+                    }
+                    if !cached_deferred.is_empty() {
+                        r2o_family_merge_candidates(&mut candidates, cached_deferred);
+                    }
+                    r2o_family_merge_candidates(&mut upgrade.candidates, candidates);
                 }
                 if upgrade.client_hello.is_none() {
                     upgrade.client_hello = client_hello;
@@ -15308,12 +15444,16 @@ impl R2oFamilyRecoveryWorker {
                 }
                 upgrade.route = route;
                 upgrade.route_generation = route_generation;
-                r2o_family_merge_candidates(&mut upgrade.candidates, candidates);
             } else {
+                if fast_mode {
+                    self.remember_fast_deferred(&target, fast_remainder);
+                } else if !cached_deferred.is_empty() {
+                    r2o_family_merge_candidates(&mut candidates, cached_deferred);
+                }
                 self.upgrades.insert(
                     target.clone(),
                     R2oFamilyRecoveryTask {
-                        target,
+                        target: target.clone(),
                         candidates,
                         measure_mark: mark,
                         confirm_mark: self.confirm_mark,
@@ -15328,6 +15468,9 @@ impl R2oFamilyRecoveryWorker {
                         deadline,
                     },
                 );
+            }
+            if !deferred_after.is_empty() {
+                self.remember_fast_deferred(&target, deferred_after);
             }
             active.cancel.store(true, Ordering::Relaxed);
             available.notify_one();
@@ -15355,14 +15498,19 @@ impl R2oFamilyRecoveryWorker {
         if self.active.len() >= R2O_FAMILY_RECOVERY_QUEUE + R2O_FAMILY_RECOVERY_WORKERS {
             return false;
         }
-        // Появление срочной задачи мягко останавливает выполняющийся фон:
-        // он завершится после текущей пробы и продолжит с оставшихся
-        // кандидатов, не занимая слоты активных запросов.
+        if fast_mode {
+            self.remember_fast_deferred(&target, fast_remainder);
+        } else {
+            self.append_fast_deferred(&target, &mut candidates);
+        }
+        // ????????? ??????? ?????? ????? ????????????? ????????????? ???:
+        // ?? ?????????? ????? ??????? ????? ? ????????? ? ??????????
+        // ??????????, ?? ??????? ????? ???????? ????????.
         if mode.priority() > R2oFamilyRecoveryPriority::Background {
             for active in self.cancels.values() {
-                // Срочный запрос вытесняет только фон. Полноценный Discovery
-                // другой цели не отменяется: он завершит свою пробу и
-                // освободит слот штатно.
+                // ??????? ?????? ????????? ?????? ???. ??????????? Discovery
+                // ?????? ???? ?? ??????????: ?? ???????? ???? ????? ?
+                // ????????? ???? ??????.
                 if active.priority == R2oFamilyRecoveryPriority::Background {
                     active.cancel.store(true, Ordering::Relaxed);
                 }
@@ -15576,7 +15724,21 @@ impl R2oFamilyRecoveryWorker {
             if upgrade.route_generation.is_none() {
                 upgrade.route_generation = task.route_generation;
             }
-            r2o_family_merge_candidates(&mut upgrade.candidates, task.candidates);
+            if matches!(upgrade.mode, R2oFamilyRecoveryMode::Fast { .. }) {
+                let mut deferred = Vec::new();
+                if upgrade.candidates.len() > 1 {
+                    deferred.extend(upgrade.candidates.split_off(1));
+                }
+                if upgrade.candidates.is_empty()
+                    && let Some(first) = task.candidates.drain(..1).next()
+                {
+                    upgrade.candidates.push(first);
+                }
+                deferred.extend(task.candidates);
+                self.remember_fast_deferred(&upgrade.target, deferred);
+            } else {
+                r2o_family_merge_candidates(&mut upgrade.candidates, task.candidates);
+            }
             self.active.entry(upgrade.target.clone()).or_default();
             self.enqueue_preserved_task(upgrade)
         } else {
@@ -46431,7 +46593,7 @@ impl ControlClient {
                         && let Some(family) = family_recovery.as_mut()
                     {
                         let ranking = r2o_outcomes_ranking(outcome_stats.as_ref(), &target, *mark);
-                        let mut candidates = if matching_domain_group(catalog, &target).is_some() {
+                        let candidates = if matching_domain_group(catalog, &target).is_some() {
                             matching_domain_recovery_candidates(catalog, &target, ranking.as_ref())
                         } else {
                             let mut sibling =
@@ -46440,7 +46602,6 @@ impl ControlClient {
                             sibling
                         };
                         let fast_candidate_count = candidates.len();
-                        candidates.truncate(1);
                         if !candidates.is_empty()
                             && !worker.r2o_http_retry_blocked(&target, std::time::Instant::now())
                         {
@@ -64611,24 +64772,36 @@ mod tests {
             super::R2oFamilyRecoveryMode::PlanNews(now + std::time::Duration::from_secs(15)),
         ));
         let fast_deadline = now + super::R2O_FAST_FAMILY_BUDGET;
-        assert!(!worker.queue_task(
-            target,
-            candidates(),
-            None,
-            false,
-            None,
-            super::R2oFamilyRecoveryMode::Fast {
-                deadline: fast_deadline,
-                saved_probes: 0,
-            },
-        ));
-        let (pending, _) = &*worker.jobs;
-        let pending = pending.lock().unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].deadline, fast_deadline);
-        assert_eq!(
-            pending[0].mode.priority(),
-            super::R2oFamilyRecoveryPriority::Fast
+        assert!(
+            worker.queue_task(
+                target.clone(),
+                candidates(),
+                None,
+                false,
+                None,
+                super::R2oFamilyRecoveryMode::Fast {
+                    deadline: fast_deadline,
+                    saved_probes: 0,
+                },
+            ),
+            "повышение приоритета уже ожидающей задачи принято"
+        );
+        {
+            let (pending, _) = &*worker.jobs;
+            let pending = pending.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].deadline, fast_deadline);
+            assert_eq!(
+                pending[0].mode.priority(),
+                super::R2oFamilyRecoveryPriority::Fast
+            );
+            assert_eq!(pending[0].candidates.len(), 1);
+        }
+        assert!(
+            !worker
+                .fast_attempted
+                .allow(&target, now + std::time::Duration::from_secs(1)),
+            "cooldown не сбрасывается при повышении задачи"
         );
     }
 
@@ -64948,12 +65121,233 @@ mod tests {
             upgraded.mode.priority(),
             super::R2oFamilyRecoveryPriority::Fast
         );
+        assert_eq!(
+            upgraded.candidates.len(),
+            1,
+            "быстрая задача проверяет ровно одного кандидата"
+        );
+        assert_eq!(upgraded.candidates[0].plan_id, [0x11; 16]);
         assert!(
-            upgraded
-                .candidates
+            worker
+                .fast_deferred
+                .peek(&target)
+                .is_some_and(|deferred| deferred
+                    .iter()
+                    .any(|candidate| candidate.plan_id == [0x22; 16])),
+            "оставшийся кандидат сохранён для последующего поиска"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_probe_is_single_preserves_tail_and_keeps_cooldown() {
+        use super::{R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode};
+        use std::time::Duration;
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let target = DiscoveryTarget {
+            host: "fast-single.example".into(),
+            endpoint: "198.51.100.90:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = |id: u8| R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [id; 16],
+            plan_text: format!(
+                "r2o-plan 1 11\nid {}\nproto tcp tls\nsplit sni_middle +0\n",
+                super::r2o_plan_id_text(&[id; 16])
+            ),
+            group_plan: false,
+            probe_path: "/".into(),
+        };
+        let now = std::time::Instant::now();
+        assert!(worker.queue_fast(
+            target.clone(),
+            vec![candidate(0x33), candidate(0x44)],
+            None,
+            None,
+            1,
+        ));
+        {
+            let (pending, _) = &*worker.jobs;
+            let pending = pending.lock().unwrap();
+            let task = pending
                 .iter()
-                .any(|candidate| candidate.plan_id == [0x22; 16]),
-            "оставшийся кандидат не потерян при слиянии"
+                .find(|task| task.target == target)
+                .expect("быстрая задача поставлена");
+            assert_eq!(task.mode.priority(), super::R2oFamilyRecoveryPriority::Fast);
+            assert_eq!(task.candidates.len(), 1);
+            assert_eq!(task.candidates[0].plan_id, [0x33; 16]);
+        }
+        assert!(
+            worker.fast_deferred.peek(&target).is_some_and(|deferred| {
+                deferred.len() == 1 && deferred[0].plan_id == [0x44; 16]
+            }),
+            "хвост быстрого списка сохранён для полного поиска"
+        );
+        assert!(
+            !worker.queue_fast(
+                target.clone(),
+                vec![candidate(0x33), candidate(0x44)],
+                None,
+                None,
+                1,
+            ),
+            "повторная быстрая проба запрещена cooldown"
+        );
+        assert!(
+            !worker
+                .fast_attempted
+                .allow(&target, now + Duration::from_secs(1)),
+            "cooldown сохраняется после постановки"
+        );
+        let fast_task = {
+            let (pending, _) = &*worker.jobs;
+            let mut pending = pending.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            pending.pop_front().unwrap()
+        };
+        worker.complete(&fast_task.target);
+        assert!(worker.queue_task(
+            target.clone(),
+            vec![candidate(0x33)],
+            None,
+            false,
+            None,
+            Mode::Discovery,
+        ));
+        let (pending, _) = &*worker.jobs;
+        let pending = pending.lock().unwrap();
+        let full = pending
+            .iter()
+            .find(|task| task.target == target)
+            .expect("полноценный поиск поставлен");
+        assert!(
+            full.candidates
+                .iter()
+                .any(|candidate| candidate.plan_id == [0x44; 16]),
+            "сохранённый хвост подмешан к следующему полному поиску"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_duplicate_and_active_tasks_do_not_reset_cooldown() {
+        use super::{R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let target = |host: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.91:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = |id: u8| R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [id; 16],
+            plan_text: format!(
+                "r2o-plan 1 11\nid {}\nproto tcp tls\nsplit sni_middle +0\n",
+                super::r2o_plan_id_text(&[id; 16])
+            ),
+            group_plan: false,
+            probe_path: "/".into(),
+        };
+        let now = std::time::Instant::now();
+        let duplicate = target("fast-duplicate.example");
+        assert!(worker.queue_fast(duplicate.clone(), vec![candidate(0x33)], None, None, 0,));
+        // Имитируем истечение TTL при всё ещё ожидающей задаче.
+        worker.fast_attempted.remove(&duplicate);
+        assert!(
+            !worker.queue_fast(duplicate.clone(), vec![candidate(0x33)], None, None, 0,),
+            "дубликат не создаёт вторую быструю задачу"
+        );
+        assert!(
+            !worker
+                .fast_attempted
+                .allow(&duplicate, now + Duration::from_secs(1)),
+            "дедупликация не должна сбрасывать cooldown"
+        );
+
+        let active = target("active-fast.example");
+        assert!(worker.queue_fast(active.clone(), vec![candidate(0x55)], None, None, 0,));
+        let _running = {
+            let (pending, _) = &*worker.jobs;
+            let mut pending = pending.lock().unwrap();
+            pending
+                .iter()
+                .position(|task| task.target == active)
+                .and_then(|index| pending.remove(index))
+        }
+        .expect("быстрая задача снята в выполнение");
+        worker.fast_attempted.remove(&active);
+        assert!(
+            !worker.queue_fast(active.clone(), vec![candidate(0x55)], None, None, 0,),
+            "активная быстрая задача не дублируется"
+        );
+        assert!(
+            !worker
+                .fast_attempted
+                .allow(&active, now + Duration::from_secs(1)),
+            "отказ из-за активной задачи не сбрасывает cooldown"
+        );
+
+        let full_active = target("active-full.example");
+        assert!(worker.queue_task(
+            full_active.clone(),
+            vec![candidate(0x11)],
+            None,
+            false,
+            None,
+            Mode::Discovery,
+        ));
+        let running = {
+            let (pending, _) = &*worker.jobs;
+            let mut pending = pending.lock().unwrap();
+            pending
+                .iter()
+                .position(|task| task.target == full_active)
+                .and_then(|index| pending.remove(index))
+                .expect("полная задача снята в выполнение")
+        };
+        let running_cancel = std::sync::Arc::clone(&running.cancel);
+        assert!(worker.queue_fast(
+            full_active.clone(),
+            vec![candidate(0x22), candidate(0x44)],
+            None,
+            None,
+            1,
+        ));
+        assert!(running_cancel.load(Ordering::Relaxed));
+        let upgrade = worker
+            .upgrades
+            .get(&full_active)
+            .expect("повышение активной задачи сохранено");
+        assert_eq!(
+            upgrade.mode.priority(),
+            super::R2oFamilyRecoveryPriority::Fast
+        );
+        assert_eq!(upgrade.candidates.len(), 1);
+        assert_eq!(upgrade.candidates[0].plan_id, [0x22; 16]);
+        assert!(
+            worker
+                .fast_deferred
+                .peek(&full_active)
+                .is_some_and(|deferred| {
+                    deferred
+                        .iter()
+                        .any(|candidate| candidate.plan_id == [0x44; 16])
+                })
+        );
+        assert!(
+            !worker
+                .fast_attempted
+                .allow(&full_active, now + Duration::from_secs(1)),
+            "повышение активной задачи сохраняет cooldown"
         );
     }
 
@@ -78287,6 +78681,7 @@ group_block_proven: false,
                 super::R2O_FAST_FAMILY_CAP,
                 super::R2O_FAST_FAMILY_TTL,
             ),
+            fast_deferred: super::r2o_sparse_lru(super::R2O_FAST_FAMILY_CAP),
             background_active: std::sync::Arc::new(AtomicUsize::new(0)),
             background_paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             background_throttle_tick: None,
