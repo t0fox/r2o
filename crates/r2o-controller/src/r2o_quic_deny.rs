@@ -78,6 +78,25 @@ impl R2oQuicDenyCache {
         Some(delay)
     }
 
+    pub fn r2o_next_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        let mut note = |deadline: Instant| {
+            if deadline > now {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+        };
+        for entry in self.entries.iter().flatten() {
+            if entry.remove_pending {
+                if let Some(retry_at) = entry.remove_retry_at {
+                    note(retry_at);
+                }
+            } else if entry.active && !entry.rechecking {
+                note(entry.until);
+            }
+        }
+        next
+    }
+
     pub fn r2o_due_rechecks(&self, now: Instant) -> Vec<R2oQuicDenyEntry> {
         self.entries
             .iter()

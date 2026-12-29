@@ -2364,6 +2364,14 @@ impl Persistence {
         )
     }
 
+    pub fn next_deadline(&self, outcomes: &std::sync::Mutex<Outcomes>) -> Option<Instant> {
+        let dirty = outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dirty;
+        dirty.then(|| self.last_write + SAVE_INTERVAL)
+    }
+
     pub fn save(
         &mut self,
         outcomes: &std::sync::Mutex<Outcomes>,

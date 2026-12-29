@@ -2906,6 +2906,11 @@ impl R2oCatalogPersistence {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.dirty
+            .then(|| self.last_save + R2O_CATALOG_SAVE_INTERVAL)
+    }
+
     #[cfg(test)]
     fn persist_due(
         &mut self,
@@ -4351,6 +4356,7 @@ struct R2oDnsHealth {
     checked_doh: HashMap<u64, std::time::Instant>,
     checked_doh_release: CapacityRelease,
     family: Option<u8>,
+    wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
 }
 
 #[cfg(unix)]
@@ -4364,7 +4370,12 @@ impl R2oDnsHealth {
             checked_doh: HashMap::new(),
             checked_doh_release: CapacityRelease::default(),
             family: None,
+            wake: None,
         }
+    }
+
+    fn set_wake(&mut self, wake: Option<Arc<std::os::unix::net::UnixDatagram>>) {
+        self.wake = wake;
     }
 
     fn in_flight(&self, state: &R2oDnsServices) -> bool {
@@ -4487,7 +4498,15 @@ impl R2oDnsHealth {
             self.task_slot = Some(slot);
             let sender = self.sender.clone();
             let family = self.family;
+            let wake = self.wake.clone();
             std::thread::spawn(move || {
+                let send = |message| {
+                    let delivered = sender.send(message).is_ok();
+                    if delivered {
+                        notify_discovery_controller(wake.as_deref());
+                    }
+                    delivered
+                };
                 let mut resolved = None;
                 let mut probe = probe;
                 let mut alternatives = dns_recovery::Alternatives::default();
@@ -4552,7 +4571,7 @@ impl R2oDnsHealth {
                             } else {
                                 "Bootstrap не вернул IP DNS-сервера за время проверки."
                             };
-                            let _ = sender.send((
+                            let _ = send((
                                 slot,
                                 generation,
                                 None,
@@ -4575,7 +4594,7 @@ impl R2oDnsHealth {
                     && r2o_dns_health_preflight(transport, probe_family, mark)
                         != R2oDnsHealthPreflight::Ok
                 {
-                    let _ = sender.send((
+                    let _ = send((
                         slot,
                         generation,
                         None,
@@ -4598,7 +4617,7 @@ impl R2oDnsHealth {
                     && probe.host.parse().ok() == prior
                     && dns_recovery::doh_timeout(result.failure, result.elapsed_ms))
                 .then(|| alternatives.recover(&upstream, mark, &mut resolved, &mut result));
-                let _ = sender.send((slot, generation, resolved, result, proxy));
+                let _ = send((slot, generation, resolved, result, proxy));
             });
             return; // одно сетевое DNS-испытание за раз
         }
@@ -11798,6 +11817,7 @@ struct R2oLateRxWorker {
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
     cancel: Arc<AtomicBool>,
     active: HashSet<R2oLateRxKey>,
+    wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -15035,6 +15055,7 @@ impl HttpSearchCommandSink for SyncSender<HttpSearchCommand> {
 }
 
 #[cfg(unix)]
+#[derive(Clone)]
 struct DiscoveryCommandSender {
     queue: SyncSender<HttpSearchCommand>,
     wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
@@ -16022,6 +16043,32 @@ impl R2oFamilyRecoveryWorker {
 
     /// Проверить активные задачи на смену WAN/маршрута. Проверка редкая
     /// (не чаще раза в секунду) и ограничена числом активных задач.
+    fn next_deadline(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let mut next: Option<std::time::Instant> = None;
+        let mut note = |deadline: std::time::Instant| {
+            if deadline > now {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+        };
+        if !self.cancels.is_empty() || !self.upgrades.is_empty() {
+            note(self.next_route_check);
+        }
+        let background_pending = self.background_active.load(Ordering::Acquire) != 0
+            || self.background_throttle_tick.is_some()
+            || {
+                let (pending, _) = &*self.jobs;
+                pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|task| task.mode.priority() == R2oFamilyRecoveryPriority::Background)
+            };
+        if background_pending {
+            note(self.next_pressure_check);
+        }
+        next
+    }
+
     fn cancel_stale_routes(&mut self, now: std::time::Instant) -> usize {
         if now < self.next_route_check || (self.cancels.is_empty() && self.upgrades.is_empty()) {
             return 0;
@@ -19863,8 +19910,13 @@ impl R2oLateRxWorker {
             measurement_gate,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             active: HashSet::new(),
+            wake: None,
             thread: None,
         }
+    }
+
+    fn set_wake(&mut self, wake: Option<Arc<std::os::unix::net::UnixDatagram>>) {
+        self.wake = wake;
     }
 
     fn r2o_ensure_worker(&mut self) {
@@ -19890,6 +19942,7 @@ impl R2oLateRxWorker {
         };
         let worker_cancel = Arc::clone(&self.cancel);
         let worker_gate = self.measurement_gate.clone();
+        let worker_wake = self.wake.clone();
         let thread = std::thread::spawn(move || {
             loop {
                 let (mut key, input) = match job_receiver.recv_timeout(R2O_ON_DEMAND_WORKER_IDLE) {
@@ -19921,6 +19974,7 @@ impl R2oLateRxWorker {
                 {
                     break;
                 }
+                notify_discovery_controller(worker_wake.as_deref());
             }
         });
         self.jobs = Some(jobs);
@@ -20070,6 +20124,7 @@ struct HttpSearchWorker {
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
     diagnostic_seq: Arc<R2oAtomicU64>,
     idle_timeout: std::time::Duration,
+    wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -20097,8 +20152,13 @@ impl HttpSearchWorker {
             measurement_gate,
             diagnostic_seq: Arc::new(R2oAtomicU64::new(0)),
             idle_timeout: R2O_ON_DEMAND_WORKER_IDLE,
+            wake: None,
             thread: None,
         }
+    }
+
+    fn set_wake(&mut self, wake: Option<Arc<std::os::unix::net::UnixDatagram>>) {
+        self.wake = wake;
     }
 
     fn r2o_spawn_worker(&mut self) -> std::io::Result<JoinHandle<()>> {
@@ -20111,6 +20171,7 @@ impl HttpSearchWorker {
         let worker_jobs = Arc::clone(&self.jobs);
         let worker_diagnostic_seq = Arc::clone(&self.diagnostic_seq);
         let worker_idle = self.idle_timeout;
+        let worker_wake = self.wake.clone();
         r2o_spawn_worker_thread("r2o-http-search", move || {
             let mut life = HttpSearchWorkerLife {
                 queue: Arc::clone(&worker_jobs),
@@ -20210,6 +20271,7 @@ impl HttpSearchWorker {
                 {
                     break;
                 }
+                notify_discovery_controller(worker_wake.as_deref());
             }
         })
     }
@@ -20494,7 +20556,7 @@ const R2O_QUIC_DISCOVERY_WORKER_COUNT: usize = 2;
 #[cfg(unix)]
 type R2oQuicDiscoveryRunner = dyn Fn(
         &mut R2oQuicDiscoveryTask,
-        SyncSender<HttpSearchCommand>,
+        DiscoveryCommandSender,
         Arc<AtomicBool>,
     ) -> Result<Option<(String, String, R2oQuicConfirmProof)>, String>
     + Send
@@ -20602,6 +20664,7 @@ struct R2oQuicDiscoveryWorker {
     pending_snapshots: Arc<std::sync::Mutex<HashMap<std::net::SocketAddr, (Vec<u8>, String)>>>,
     runner: Arc<R2oQuicDiscoveryRunner>,
     idle_timeout: std::time::Duration,
+    wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -20676,8 +20739,13 @@ impl R2oQuicDiscoveryWorker {
             pending_snapshots,
             runner,
             idle_timeout: R2O_ON_DEMAND_WORKER_IDLE,
+            wake: None,
             threads: Vec::new(),
         }
+    }
+
+    fn set_wake(&mut self, wake: Option<Arc<std::os::unix::net::UnixDatagram>>) {
+        self.wake = wake;
     }
 
     fn r2o_reap_threads(&mut self) {
@@ -20694,13 +20762,17 @@ impl R2oQuicDiscoveryWorker {
 
     fn r2o_spawn_worker(&mut self) -> std::io::Result<JoinHandle<()>> {
         let worker_queue = Arc::clone(&self.queue);
-        let worker_commands = self.command_sender.clone();
+        let worker_commands = DiscoveryCommandSender {
+            queue: self.command_sender.clone(),
+            wake: self.wake.clone(),
+        };
         let worker_outcomes = self.outcome_sender.clone();
         let worker_addresses = self.address_sender.clone();
         let worker_cancel = Arc::clone(&self.cancel);
         let worker_snapshots = Arc::clone(&self.pending_snapshots);
         let worker_runner = Arc::clone(&self.runner);
         let worker_idle = self.idle_timeout;
+        let worker_wake = self.wake.clone();
         r2o_spawn_worker_thread("r2o-quic-discovery", move || {
             let mut life = R2oQuicDiscoveryWorkerLife {
                 queue: Arc::clone(&worker_queue),
@@ -20827,6 +20899,7 @@ impl R2oQuicDiscoveryWorker {
                 if !keep_running {
                     break;
                 }
+                notify_discovery_controller(worker_wake.as_deref());
             }
         })
     }
@@ -22399,6 +22472,7 @@ impl std::ops::Deref for R2oDiscoveryWorkOutcome {
 struct R2oDiscoveryOutcomeSender {
     sender: SyncSender<R2oDiscoveryWorkOutcome>,
     pending: Arc<AtomicUsize>,
+    wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
 }
 
 #[cfg(unix)]
@@ -22410,6 +22484,7 @@ impl R2oDiscoveryOutcomeSender {
             self.pending.fetch_sub(1, Ordering::Relaxed);
             return false;
         }
+        notify_discovery_controller(self.wake.as_deref());
         true
     }
 }
@@ -22443,12 +22518,21 @@ impl R2oDiscoveryOutcomes {
 fn r2o_discovery_outcome_channel(
     capacity: usize,
 ) -> (R2oDiscoveryOutcomeSender, R2oDiscoveryOutcomes) {
+    r2o_discovery_outcome_channel_with_wake(capacity, None)
+}
+
+#[cfg(unix)]
+fn r2o_discovery_outcome_channel_with_wake(
+    capacity: usize,
+    wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
+) -> (R2oDiscoveryOutcomeSender, R2oDiscoveryOutcomes) {
     let (sender, receiver) = mpsc::sync_channel(capacity);
     let pending = Arc::new(AtomicUsize::new(0));
     (
         R2oDiscoveryOutcomeSender {
             sender,
             pending: Arc::clone(&pending),
+            wake,
         },
         R2oDiscoveryOutcomes { receiver, pending },
     )
@@ -29457,6 +29541,7 @@ impl DiscoveryWorker {
         network_whitelist_updates: Arc<std::sync::Mutex<VecDeque<R2oNetworkWhitelistUpdate>>>,
         catalog_snapshot: CatalogSnapshot,
         outcomes: Arc<std::sync::Mutex<discovery_outcomes::Outcomes>>,
+        wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     ) -> Self {
         let searches = Arc::new(std::sync::Mutex::new(R2oDiscoverySearches::default()));
         let dead_addresses = Arc::new(std::sync::Mutex::new(R2oDeadAddressCache::default()));
@@ -33039,6 +33124,7 @@ group_block_proven: false,
             ech_rx_cursor,
             searches,
             network_whitelist_updates,
+            wake,
         );
         worker.suspect_fingerprints = suspect_fingerprints;
         worker.ech_witness_exhaustions = ech_witness_exhaustions;
@@ -33085,6 +33171,7 @@ group_block_proven: false,
             Arc::new(std::sync::Mutex::new(HashMap::new())),
             Arc::new(std::sync::Mutex::new(R2oDiscoverySearches::default())),
             network_whitelist_updates,
+            None,
         )
     }
 
@@ -33105,12 +33192,13 @@ group_block_proven: false,
         >,
         searches: Arc<std::sync::Mutex<R2oDiscoverySearches>>,
         network_whitelist_updates: Arc<std::sync::Mutex<VecDeque<R2oNetworkWhitelistUpdate>>>,
+        wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     ) -> Self {
         let jobs = Arc::new((
             std::sync::Mutex::new(R2oDiscoveryQueue::default()),
             std::sync::Condvar::new(),
         ));
-        let (outcome_sender, outcomes) = r2o_discovery_outcome_channel(8);
+        let (outcome_sender, outcomes) = r2o_discovery_outcome_channel_with_wake(8, wake);
         let cancel = Arc::new(AtomicBool::new(false));
         let active_cancels = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let catalog_refreshes = Arc::new(std::sync::Mutex::new(HashSet::new()));
@@ -38696,10 +38784,50 @@ fn wait_for_control_frame(
 }
 
 #[cfg(unix)]
+const R2O_EVENT_IDLE_FALLBACK: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(unix)]
+const R2O_EVENT_FAILURE_FALLBACK: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(unix)]
+const R2O_EARLY_TCP_WAKE_FALLBACK: std::time::Duration = std::time::Duration::from_millis(25);
+
+#[cfg(unix)]
+fn r2o_note_future_deadline(
+    next: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    deadline: std::time::Instant,
+) {
+    if deadline > now {
+        *next = Some(next.map_or(deadline, |current| current.min(deadline)));
+    }
+}
+
+#[cfg(unix)]
+fn r2o_event_wait_duration(
+    now: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+    fallback: std::time::Duration,
+) -> std::time::Duration {
+    deadline.map_or(fallback, |deadline| {
+        deadline.saturating_duration_since(now).min(fallback)
+    })
+}
+
+#[cfg(unix)]
 fn wait_for_control_or_worker(
     socket: &std::os::unix::net::UnixStream,
     timeout: std::time::Duration,
     wake: Option<&std::os::unix::net::UnixDatagram>,
+) -> std::io::Result<bool> {
+    wait_for_control_or_worker_events(socket, timeout, wake, -1, false)
+}
+
+#[cfg(unix)]
+fn wait_for_control_or_worker_events(
+    socket: &std::os::unix::net::UnixStream,
+    timeout: std::time::Duration,
+    wake: Option<&std::os::unix::net::UnixDatagram>,
+    extra_wake_fd: libc::c_int,
+    writable: bool,
 ) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
 
@@ -38711,7 +38839,7 @@ fn wait_for_control_or_worker(
     let mut descriptors = [
         libc::pollfd {
             fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
+            events: libc::POLLIN | if writable { libc::POLLOUT } else { 0 },
             revents: 0,
         },
         libc::pollfd {
@@ -38719,35 +38847,54 @@ fn wait_for_control_or_worker(
             events: libc::POLLIN,
             revents: 0,
         },
+        libc::pollfd {
+            fd: extra_wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
+    let count = if extra_wake_fd >= 0 {
+        3
+    } else if wake.is_some() {
+        2
+    } else {
+        1
+    };
     loop {
         let millis = timeout
             .saturating_sub(started.elapsed())
             .as_nanos()
             .div_ceil(1_000_000)
             .min(i32::MAX as u128) as i32;
-        let result = unsafe {
-            libc::poll(
-                descriptors.as_mut_ptr(),
-                if wake.is_some() { 2 } else { 1 },
-                millis,
-            )
-        };
+        let result = unsafe { libc::poll(descriptors.as_mut_ptr(), count, millis) };
         if result > 0 {
             if descriptors[0].revents & libc::POLLNVAL != 0 {
                 return Err(std::io::Error::from_raw_os_error(libc::EBADF));
             }
-            if descriptors[1].revents & libc::POLLIN != 0
-                && let Some(wake) = wake
-            {
-                let _ = wake.recv(&mut [0]);
+            let socket_ready =
+                descriptors[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
+            let wake_ready = descriptors[1].revents & libc::POLLIN != 0;
+            let extra_ready = extra_wake_fd >= 0 && descriptors[2].revents & libc::POLLIN != 0;
+            if wake_ready {
+                if let Some(wake) = wake {
+                    let mut byte = [0u8; 64];
+                    while wake.recv(&mut byte).is_ok() {}
+                }
+            }
+            if socket_ready {
+                return Ok(true);
+            }
+            if wake_ready || extra_ready {
                 return Ok(false);
             }
-            return Ok(
-                descriptors[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0,
-            );
+            if descriptors[0].revents & libc::POLLOUT != 0 && writable {
+                return Ok(false);
+            }
         }
         if result == 0 {
+            return Ok(false);
+        }
+        if result > 0 {
             return Ok(false);
         }
         let error = std::io::Error::last_os_error();
@@ -38787,6 +38934,17 @@ impl ControlInput {
         timeout: std::time::Duration,
         wake: Option<&std::os::unix::net::UnixDatagram>,
     ) -> std::io::Result<ControlRead> {
+        self.read_with_worker_events(socket, timeout, wake, -1, false)
+    }
+
+    fn read_with_worker_events(
+        &mut self,
+        socket: &mut std::os::unix::net::UnixStream,
+        timeout: std::time::Duration,
+        wake: Option<&std::os::unix::net::UnixDatagram>,
+        extra_wake_fd: libc::c_int,
+        writable: bool,
+    ) -> std::io::Result<ControlRead> {
         use std::io::{Error, ErrorKind, Read};
         let started = std::time::Instant::now();
         loop {
@@ -38821,7 +38979,13 @@ impl ControlInput {
 
             let remaining = timeout.saturating_sub(started.elapsed());
             if !timeout.is_zero() && remaining.is_zero()
-                || !wait_for_control_or_worker(socket, remaining, wake)?
+                || !wait_for_control_or_worker_events(
+                    socket,
+                    remaining,
+                    wake,
+                    extra_wake_fd,
+                    writable,
+                )?
             {
                 return Ok(ControlRead::Pending);
             }
@@ -40508,6 +40672,10 @@ impl ControlClient {
         } else {
             (None, None)
         };
+        if let Some(worker) = http_search.as_mut() {
+            worker.set_wake(discovery_notify.clone());
+        }
+        dns_health.set_wake(discovery_notify.clone());
         let mut early_tcp_catalog = discovery
             .as_ref()
             .map(|(catalog, path, _)| (Arc::clone(catalog), path.clone()))
@@ -40534,6 +40702,7 @@ impl ControlClient {
                 Arc::clone(&network_whitelist_updates),
                 Arc::clone(catalog_snapshot.as_ref().expect("каталог Discovery создан")),
                 Arc::clone(outcome_stats.as_ref().expect("опыт Discovery загружен")),
+                discovery_notify.clone(),
             );
             worker.r2o_set_installed_groups(&active_groups);
             worker
@@ -40646,11 +40815,15 @@ impl ControlClient {
                         .update_quic_progress(&target, question, sent);
                 },
             );
-            R2oQuicDiscoveryWorker::r2o_new_with_progress(Some(progress))
+            let mut worker = R2oQuicDiscoveryWorker::r2o_new_with_progress(Some(progress));
+            worker.set_wake(discovery_notify.clone());
+            worker
         });
-        let mut r2o_late_rx = discovery
-            .as_ref()
-            .map(|_| R2oLateRxWorker::new(measurement_gate.clone()));
+        let mut r2o_late_rx = discovery.as_ref().map(|_| {
+            let mut worker = R2oLateRxWorker::new(measurement_gate.clone());
+            worker.set_wake(discovery_notify.clone());
+            worker
+        });
         let mut r2o_late_rx_hellos = R2oLateRxCache::default();
         #[cfg(target_os = "linux")]
         let mut followups = rx_followup::Followups::default();
@@ -43994,57 +44167,156 @@ impl ControlClient {
                     let sync_can_send = catalog_sync
                         .as_ref()
                         .is_some_and(|cursor| !cursor.waiting_for_ack());
+                    self.flush_deferred_writes()?;
                     let wait = if sync_can_send
                         || (catalog_sync.is_none() && pending_catalog_sync.is_some())
                     {
                         std::time::Duration::ZERO
                     } else {
-                        // В простое обслуживающие проверки не требуют частоты
-                        // 10 Гц; события датапата и пробуждения Discovery будят
-                        // poll немедленно, а 250 мс ограничивают задержку
-                        // периодических таймеров.
-                        std::time::Duration::from_millis(250)
-                    };
-                    self.flush_deferred_writes()?;
-                    let now = std::time::Instant::now();
-                    let wait = pending_candidate_acks
-                        .values()
-                        .map(|ack| ack.deadline)
-                        .chain(
-                            early_tcp_state
-                                .pending_installs
-                                .values()
-                                .map(|pending| pending.deadline),
-                        )
-                        .chain(pending_name_deletes.values().map(|ack| ack.deadline))
-                        .chain(pending_addr_acks.values().map(|ack| ack.deadline))
-                        .chain(syn_probes.iter().map(|probe| probe.deadline))
-                        .chain(
-                            catalog_sync
+                        let now = std::time::Instant::now();
+                        let mut next_deadline: Option<std::time::Instant> = None;
+                        for deadline in pending_candidate_acks
+                            .values()
+                            .map(|ack| ack.deadline)
+                            .chain(
+                                early_tcp_state
+                                    .pending_installs
+                                    .values()
+                                    .map(|pending| pending.deadline),
+                            )
+                            .chain(
+                                early_tcp_state
+                                    .pending
+                                    .iter()
+                                    .map(|pending| pending.deadline),
+                            )
+                            .chain(pending_name_deletes.values().map(|ack| ack.deadline))
+                            .chain(pending_addr_acks.values().map(|ack| ack.deadline))
+                            .chain(syn_probes.iter().map(|probe| probe.deadline))
+                            .chain(
+                                catalog_sync
+                                    .as_ref()
+                                    .and_then(|cursor| cursor.pending_area_ack.as_ref())
+                                    .map(|ack| ack.deadline),
+                            )
+                            .chain(
+                                catalog_sync
+                                    .as_ref()
+                                    .and_then(|cursor| cursor.binding.as_ref())
+                                    .and_then(PendingCatalogBindingAck::deadline),
+                            )
+                        {
+                            r2o_note_future_deadline(&mut next_deadline, now, deadline);
+                        }
+                        r2o_note_future_deadline(&mut next_deadline, now, next_shape_prune);
+                        if ipv6 != Some(true) {
+                            r2o_note_future_deadline(&mut next_deadline, now, rtc_wildcard_scan_at);
+                        }
+                        if let Some(at) = groups_expired_at {
+                            r2o_note_future_deadline(&mut next_deadline, now, at);
+                        }
+                        if live_writer.is_some() && (discovery.is_some() || live_catalog.is_some())
+                        {
+                            let at = live_written_at
+                                .map_or(now, |last| last + std::time::Duration::from_secs(2));
+                            r2o_note_future_deadline(&mut next_deadline, now, at);
+                        }
+                        r2o_note_future_deadline(&mut next_deadline, now, dns_services_refresh);
+                        if plain_dns_marks.is_some() {
+                            for (_, due) in &plain_dns_due {
+                                r2o_note_future_deadline(&mut next_deadline, now, *due);
+                            }
+                        }
+                        if r2o_early_tcp_enabled {
+                            r2o_note_future_deadline(
+                                &mut next_deadline,
+                                now,
+                                volume_network_next_sync,
+                            );
+                            if family_recovery
                                 .as_ref()
-                                .and_then(|cursor| cursor.pending_area_ack.as_ref())
-                                .map(|ack| ack.deadline),
-                        )
-                        .chain(
-                            catalog_sync
-                                .as_ref()
-                                .and_then(|cursor| cursor.binding.as_ref())
-                                .and_then(PendingCatalogBindingAck::deadline),
-                        )
-                        .map(|deadline| deadline.saturating_duration_since(now))
-                        .fold(wait, std::time::Duration::min);
-                    // Ранняя HTTPS-проба выполняется вне основного цикла;
-                    // при отсутствии уведомляющего сокета будимся коротко,
-                    // чтобы забрать результат в пределах удержания SYN.
-                    let wait = if early_tcp_state.has_probe_work() {
-                        wait.min(std::time::Duration::from_millis(25))
-                    } else {
-                        wait
+                                .is_none_or(|family| family.active.is_empty())
+                            {
+                                r2o_note_future_deadline(
+                                    &mut next_deadline,
+                                    now,
+                                    volume_network_next_poll,
+                                );
+                            }
+                        }
+                        if let Some(family) = family_recovery.as_ref()
+                            && let Some(deadline) = family.next_deadline(now)
+                        {
+                            r2o_note_future_deadline(&mut next_deadline, now, deadline);
+                        }
+                        for trial in r2o_voice_trials.values() {
+                            r2o_note_future_deadline(&mut next_deadline, now, trial.renew_at);
+                            r2o_note_future_deadline(&mut next_deadline, now, trial.expires_at);
+                        }
+                        for trial in stun_trials.values() {
+                            r2o_note_future_deadline(&mut next_deadline, now, trial.expires);
+                        }
+                        for (_, _, seen) in &stun_pending {
+                            r2o_note_future_deadline(
+                                &mut next_deadline,
+                                now,
+                                *seen + std::time::Duration::from_secs(20),
+                            );
+                        }
+                        for entry in &r2o_pending_quic_discovery {
+                            r2o_note_future_deadline(
+                                &mut next_deadline,
+                                now,
+                                entry.captured + std::time::Duration::from_secs(60),
+                            );
+                        }
+                        if let Some(deadline) = quic_deny.r2o_next_deadline(now) {
+                            r2o_note_future_deadline(&mut next_deadline, now, deadline);
+                        }
+                        if let Some(meta) = &meta_traffic {
+                            r2o_note_future_deadline(&mut next_deadline, now, meta.next_deadline());
+                        }
+                        if let Some(diagnostics) = &diagnostics {
+                            r2o_note_future_deadline(
+                                &mut next_deadline,
+                                now,
+                                diagnostics.next_deadline(),
+                            );
+                        }
+                        if let Some(recovery) = &dns_recovery
+                            && let Some(deadline) = recovery.next_deadline(&dns_services)
+                        {
+                            r2o_note_future_deadline(&mut next_deadline, now, deadline);
+                        }
+                        if let Some(persistence) = &catalog_persistence
+                            && let Some(deadline) = persistence.next_deadline()
+                        {
+                            r2o_note_future_deadline(&mut next_deadline, now, deadline);
+                        }
+                        if let (Some(persistence), Some(outcomes)) =
+                            (&outcome_persistence, &outcome_stats)
+                            && let Some(deadline) = persistence.next_deadline(outcomes)
+                        {
+                            r2o_note_future_deadline(&mut next_deadline, now, deadline);
+                        }
+                        let fallback = if discovery_wake.is_none() {
+                            if early_tcp_state.has_probe_work() {
+                                R2O_EARLY_TCP_WAKE_FALLBACK
+                            } else {
+                                R2O_EVENT_FAILURE_FALLBACK
+                            }
+                        } else {
+                            R2O_EVENT_IDLE_FALLBACK
+                        };
+                        r2o_event_wait_duration(now, next_deadline, fallback)
                     };
-                    let frame = match self.input.read_with_worker(
+                    let writable = !self.deferred_writes.is_empty();
+                    let frame = match self.input.read_with_worker_events(
                         &mut self.socket,
                         wait,
                         discovery_wake.as_ref(),
+                        https_probe.wake_fd(),
+                        writable,
                     )? {
                         ControlRead::Frame(frame) => frame,
                         ControlRead::Pending => {
@@ -61931,6 +62203,94 @@ mod tests {
         };
         assert_eq!(frame.kind, 0x9000);
         assert_eq!(&frame.body[..], b"kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_wait_uses_nearest_future_deadline_and_idle_fallback() {
+        use super::{R2O_EVENT_IDLE_FALLBACK, r2o_event_wait_duration, r2o_note_future_deadline};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut next = None;
+        r2o_note_future_deadline(&mut next, now, now + Duration::from_secs(10));
+        r2o_note_future_deadline(&mut next, now, now + Duration::from_secs(2));
+        r2o_note_future_deadline(&mut next, now, now);
+        assert_eq!(next, Some(now + Duration::from_secs(2)));
+        assert_eq!(
+            r2o_event_wait_duration(now, next, R2O_EVENT_IDLE_FALLBACK),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            r2o_event_wait_duration(now, None, R2O_EVENT_IDLE_FALLBACK),
+            R2O_EVENT_IDLE_FALLBACK
+        );
+        assert_eq!(
+            r2o_event_wait_duration(
+                now,
+                Some(now + Duration::from_secs(30)),
+                R2O_EVENT_IDLE_FALLBACK
+            ),
+            R2O_EVENT_IDLE_FALLBACK
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extra_https_wake_fd_wakes_poll_without_consuming_socket() {
+        use super::wait_for_control_or_worker_events;
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let (wake_rx, mut wake_tx) = UnixStream::pair().unwrap();
+        wake_rx.set_nonblocking(true).unwrap();
+        wake_tx.write_all(b"x").unwrap();
+        let started = Instant::now();
+        assert!(
+            !wait_for_control_or_worker_events(
+                &socket,
+                Duration::from_secs(2),
+                None,
+                wake_rx.as_raw_fd(),
+                false,
+            )
+            .unwrap()
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buffered_worker_wake_is_drained_without_repeated_poll_wakeup() {
+        use super::wait_for_control_or_worker_events;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        use std::time::{Duration, Instant};
+
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let (wake_rx, wake_tx) = UnixDatagram::pair().unwrap();
+        wake_rx.set_nonblocking(true).unwrap();
+        wake_tx.send(b"1").unwrap();
+        wake_tx.send(b"2").unwrap();
+        let started = Instant::now();
+        assert!(
+            !wait_for_control_or_worker_events(
+                &socket,
+                Duration::from_secs(2),
+                Some(&wake_rx),
+                -1,
+                false,
+            )
+            .unwrap()
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+        let mut byte = [0u8; 1];
+        assert!(
+            wake_rx.recv(&mut byte).is_err(),
+            "очередь wake должна быть пуста"
+        );
     }
 
     #[cfg(unix)]
@@ -83664,6 +84024,7 @@ group_block_proven: false,
                 }
                 let (reply, result) = mpsc::sync_channel(1);
                 commands
+                    .queue
                     .send(HttpSearchCommand::R2oDeleteAddrProbe {
                         command: super::encode_delete_addr_probe(local, server, trial_id).unwrap(),
                         deadline: std::time::Instant::now() + super::CONTROL_ACK_TIMEOUT,

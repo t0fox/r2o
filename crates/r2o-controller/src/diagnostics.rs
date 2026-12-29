@@ -1543,6 +1543,11 @@ impl Recorder {
         true
     }
 
+    pub fn next_deadline(&self) -> Instant {
+        self.checked
+            .map_or_else(Instant::now, |last| last + Duration::from_secs(1))
+    }
+
     pub fn tick(&mut self, collect_counts: impl FnOnce() -> Counts) {
         let now = Instant::now();
         if self

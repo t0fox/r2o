@@ -714,6 +714,52 @@ impl Recovery {
         }
     }
 
+    /// Ближайший срок, когда Recovery требуется обслужить без внешнего
+    /// события: дедлайн попытки, очистки маршрута, продления или повтора.
+    pub(super) fn next_deadline(&self, state: &R2oDnsServices) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        let mut note = |deadline: Instant| {
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        };
+        for command in &self.cleanup {
+            note(command.deadline);
+        }
+        if let Some(attempt) = &self.attempt {
+            note(attempt.expires);
+            match &attempt.phase {
+                Phase::Search { started } => note(*started + TCP_SEARCH_WITH_WAITERS),
+                Phase::QuicCapture { deadline, .. } => note(*deadline),
+                _ => {}
+            }
+        }
+        for entry in &self.retained {
+            note(entry.expires);
+            note(entry.renew_at);
+        }
+        for live in &state.live {
+            if let Some(retry) = live.recovery_retry_at {
+                note(retry);
+            }
+        }
+        let needs_scan = state
+            .services
+            .iter()
+            .zip(&state.live)
+            .any(|(service, live)| {
+                matches!(service.protocol.as_str(), "doh" | "dot" | "doq" | "doh3")
+                    && live.state == DnsServiceState::Failed
+                    && live.consecutive_network_failures >= 2
+                    && live.router_seen_at.is_some()
+            });
+        if next.is_some() {
+            next
+        } else if needs_scan {
+            Some(self.next_scan)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn tick(
         &mut self,
         client: &mut ControlClient,

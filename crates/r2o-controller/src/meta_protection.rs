@@ -118,6 +118,10 @@ impl MetaTraffic {
                 .is_some_and(|path| !path.exists())
     }
 
+    pub fn next_deadline(&self) -> Instant {
+        self.poll_at
+    }
+
     pub fn poll(&mut self, now: Instant, wall: u64) -> Vec<DiscoveryTarget> {
         if now < self.poll_at {
             return Vec::new();
