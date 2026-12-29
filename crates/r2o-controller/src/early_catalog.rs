@@ -287,7 +287,9 @@ fn early_observation_scope_matches(
     (observation.transport == 6 || observation.transport == 0)
         && (observation.family == family || observation.family == 0)
         && (observation.network_id == 0
-            || (network_id != 0 && observation.network_id == network_id))
+            || (observation.network_id != crate::network_scope::R2O_NETWORK_ID_UNKNOWN
+                && network_id != 0
+                && observation.network_id == network_id))
         && (observation.client_profile == 0
             || (client_profile != 0 && observation.client_profile == client_profile))
         && normalized_probe_path(&observation.probe_path) == probe_path
@@ -450,6 +452,36 @@ mod tests {
             !lookup(0, 2, "/asset.css"),
             "неизвестная сеть не подтверждает чужую"
         );
+        assert!(
+            !lookup(
+                crate::network_scope::R2O_NETWORK_ID_UNKNOWN,
+                2,
+                "/asset.css"
+            ),
+            "отдельный маркер неизвестной сети не подтверждает чужую"
+        );
+        {
+            let state = catalog.domain_state.as_mut().unwrap();
+            state.observations[0].key.network_id = crate::network_scope::R2O_NETWORK_ID_UNKNOWN;
+        }
+        let unknown_index = R2oEarlyTcpCatalogIndex::from_catalog(&catalog);
+        assert!(
+            !unknown_index
+                .target_observation(
+                    "rr3---sn-test.googlevideo.com",
+                    "11111111111111111111111111111111",
+                    4,
+                    crate::network_scope::R2O_NETWORK_ID_UNKNOWN,
+                    2,
+                    "/asset.css",
+                )
+                .is_some(),
+            "неизвестная сеть не наследует доверие даже от другой неизвестной"
+        );
+        {
+            let state = catalog.domain_state.as_mut().unwrap();
+            state.observations[0].key.network_id = 42;
+        }
         assert!(
             !lookup(42, 1, "/asset.css"),
             "другой профиль не наследует доверие"

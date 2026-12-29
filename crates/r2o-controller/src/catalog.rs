@@ -637,7 +637,9 @@ impl GroupKey {
             && self.ech_origin == observed.ech_origin
             && (self.network_id == 0
                 || observed.network_id == 0
-                || self.network_id == observed.network_id)
+                || (self.network_id != crate::network_scope::R2O_NETWORK_ID_UNKNOWN
+                    && observed.network_id != crate::network_scope::R2O_NETWORK_ID_UNKNOWN
+                    && observed.network_id == self.network_id))
             && (self.client_profile == 0
                 || observed.client_profile == 0
                 || self.client_profile == observed.client_profile)
@@ -2260,6 +2262,17 @@ fn legacy_group_key_reads_as_network_and_profile_wildcard() {
     };
     assert!(current.fits(&unknown_cluster));
     assert!(unknown_cluster.fits(&current));
+    // Старые нулевые записи остаются wildcard, а неизвестная новая сеть
+    // не совпадает ни с известной, ни с другой неизвестной сетью.
+    let unknown_network = GroupKey {
+        network_id: crate::network_scope::R2O_NETWORK_ID_UNKNOWN,
+        ..current.clone()
+    };
+    assert!(!current.fits(&unknown_network));
+    assert!(!unknown_network.fits(&current));
+    assert!(!unknown_network.fits(&unknown_network));
+    assert!(legacy.network_id == 0 && legacy.fits(&unknown_network));
+    assert!(unknown_network.fits(&legacy));
 }
 
 #[cfg(test)]

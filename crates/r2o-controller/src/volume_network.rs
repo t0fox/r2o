@@ -15,7 +15,7 @@ use crate::catalog::{
     legacy_cluster_id_for_endpoint,
 };
 use crate::network_scope::{
-    r2o_client_profile, r2o_network_id_for_endpoint, r2o_network_id_for_ip,
+    R2O_NETWORK_ID_UNKNOWN, r2o_client_profile, r2o_network_id_for_endpoint, r2o_network_id_for_ip,
 };
 use r2o_core::control;
 use serde::{Deserialize, Serialize};
@@ -288,6 +288,15 @@ impl R2oVolumeNetworkCatalogIndex {
         &self.early
     }
 
+    /// Индекс содержит источник, для которого сеть ещё не определена.
+    /// Такой индекс нельзя фиксировать как текущий: после прогрева кеша
+    /// маршрутов его нужно перестроить, чтобы не закрепить неизвестную сеть.
+    pub fn has_unknown_network_ids(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| source.key.network_id == R2O_NETWORK_ID_UNKNOWN)
+    }
+
     pub fn has_exact_binding(&self, host: &str, endpoint: SocketAddr) -> bool {
         let family = if endpoint.is_ipv4() { 4 } else { 6 };
         if !self.exact_names.is_empty() && !host.is_empty() {
@@ -344,9 +353,10 @@ impl R2oVolumeNetworkCatalogIndex {
 }
 
 /// Запись/наблюдение, относящееся к другой известной сети, не переносит
-/// доверие на текущий WAN; нулевой network_id — совместимость старых state.
+/// доверие на текущий WAN; нулевой network_id — совместимость старых state,
+/// а неизвестная текущая сеть не совпадает с известными записями.
 fn volume_network_scope_fits(saved: u64, current: u64) -> bool {
-    saved == 0 || (current != 0 && saved == current)
+    saved == 0 || (saved != R2O_NETWORK_ID_UNKNOWN && current != 0 && saved == current)
 }
 
 fn volume_scope_key(endpoint_text: &str, shape: u8, tcp_profile: u8, family: u8) -> GroupKey {
@@ -646,7 +656,9 @@ fn select_plan_indexed(
             if record_family != family {
                 continue;
             }
-            let key = volume_scope_key(&record.endpoint, shape, record.tcp_profile, record_family);
+            let mut key =
+                volume_scope_key(&record.endpoint, shape, record.tcp_profile, record_family);
+            key.network_id = record.network_id;
             consider_volume_candidate(
                 &destination,
                 VolumeCandidateView {
@@ -1103,7 +1115,7 @@ impl R2oVolumeNetworkHistory {
                 observation.failures = 0;
                 observation.searches = 0;
                 observation.cursor = 0;
-                if previous_network != 0 {
+                if previous_network != 0 || network_id == R2O_NETWORK_ID_UNKNOWN {
                     observation.evidence = 0;
                     observation.cut_bytes = 0;
                     observation.range_bytes = 0;
@@ -1376,11 +1388,11 @@ impl R2oVolumeNetworkHistory {
         } else {
             observation.tcp_profile
         };
-        if let Some(record) = self
-            .records
-            .iter_mut()
-            .find(|record| record.endpoint == endpoint_text && record.plan_id == plan_id)
-        {
+        if let Some(record) = self.records.iter_mut().find(|record| {
+            record.endpoint == endpoint_text
+                && record.plan_id == plan_id
+                && record.network_id == observation.network_id
+        }) {
             record.host = host;
             record.family = observation.family;
             record.shape = shape;
@@ -1463,7 +1475,9 @@ impl R2oVolumeNetworkHistory {
             }
             let key_endpoint = source.endpoint.to_string();
             if let Some(existing) = self.records.iter_mut().find(|record| {
-                record.endpoint == key_endpoint && record.plan_id == source.plan_id.as_ref()
+                record.endpoint == key_endpoint
+                    && record.plan_id == source.plan_id.as_ref()
+                    && record.network_id == source.key.network_id
             }) {
                 if existing.plan_text != source.plan_text.as_ref()
                     || existing.shape != source.key.shape
@@ -1612,13 +1626,19 @@ impl R2oVolumeNetworkHistory {
     pub fn has_fresh_records(&self, now_secs: i64) -> bool {
         now_secs > 0
             && self.records.iter().any(|record| {
+                let Ok(endpoint) = record.endpoint.parse::<SocketAddr>() else {
+                    return false;
+                };
                 record.failures < 3
                     && record.confirmed > 0
                     && now_secs.saturating_sub(record.confirmed) <= R2O_VOLUME_NETWORK_TTL_SECS
                     && !record.plan_id.is_empty()
                     && !record.plan_text.is_empty()
-                    && record.endpoint.parse::<SocketAddr>().is_ok()
                     && tcp_shape(record.shape).is_some()
+                    && volume_network_scope_fits(
+                        record.network_id,
+                        r2o_network_id_for_ip(endpoint.ip()),
+                    )
             })
     }
 
@@ -1641,7 +1661,12 @@ impl R2oVolumeNetworkHistory {
             let Ok(endpoint) = record.endpoint.parse::<SocketAddr>() else {
                 continue;
             };
-            if tcp_shape(record.shape).is_none() {
+            if tcp_shape(record.shape).is_none()
+                || !volume_network_scope_fits(
+                    record.network_id,
+                    r2o_network_id_for_ip(endpoint.ip()),
+                )
+            {
                 continue;
             }
             let (address, bits) = match endpoint.ip() {
@@ -2367,6 +2392,113 @@ mod tests {
                 "подтверждение из другой сети не выбирается"
             );
         }
+    }
+
+    #[test]
+    fn unknown_network_marker_neither_activates_nor_transfers_state() {
+        use crate::network_scope::R2O_NETWORK_ID_UNKNOWN;
+
+        assert!(volume_network_scope_fits(0, 42));
+        assert!(volume_network_scope_fits(0, R2O_NETWORK_ID_UNKNOWN));
+        assert!(volume_network_scope_fits(42, 42));
+        assert!(!volume_network_scope_fits(41, 42));
+        assert!(!volume_network_scope_fits(42, 0));
+        assert!(!volume_network_scope_fits(42, R2O_NETWORK_ID_UNKNOWN));
+        assert!(!volume_network_scope_fits(
+            R2O_NETWORK_ID_UNKNOWN,
+            R2O_NETWORK_ID_UNKNOWN
+        ));
+        assert!(!volume_network_scope_fits(R2O_NETWORK_ID_UNKNOWN, 42));
+
+        let now = 1_000_000;
+        let catalog = catalog(16, "198.51.100.10:443", now);
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.merge_catalog(&catalog, now));
+        assert_eq!(history.records.len(), 1);
+        let current = history.records[0].network_id;
+        assert_ne!(current, 0);
+        assert_ne!(current, R2O_NETWORK_ID_UNKNOWN);
+        assert!(history.has_fresh_records(now + 1));
+        assert!(!history.active_prefixes(now + 1).is_empty());
+        assert_eq!(history.refresh_due(now + 1).len(), 1);
+
+        let endpoint: SocketAddr = "198.51.100.20:443".parse().unwrap();
+        let select_history = |history: &R2oVolumeNetworkHistory| {
+            select_plan_indexed(
+                &R2oVolumeNetworkCatalogIndex::default(),
+                Some(history),
+                "new.example",
+                endpoint,
+                None,
+                None,
+                now + 10,
+                false,
+                None,
+            )
+            .is_some()
+        };
+
+        let other = current.wrapping_add(1);
+        history.records[0].network_id = other;
+        assert!(!history.has_fresh_records(now + 1));
+        assert!(history.active_prefixes(now + 1).is_empty());
+        assert!(history.refresh_due(now + 1).is_empty());
+        assert!(!select_history(&history));
+
+        history.records[0].network_id = R2O_NETWORK_ID_UNKNOWN;
+        assert!(!history.has_fresh_records(now + 1));
+        assert!(history.active_prefixes(now + 1).is_empty());
+        assert!(history.refresh_due(now + 1).is_empty());
+        assert!(!select_history(&history));
+
+        history.records[0].network_id = 0;
+        assert!(history.has_fresh_records(now + 1));
+        assert!(!history.active_prefixes(now + 1).is_empty());
+        assert!(history.refresh_due(now + 1).len() == 1);
+        assert!(select_history(&history), "старый state с нулём совместим");
+    }
+
+    #[test]
+    fn catalog_merge_and_index_keep_unknown_and_other_network_scoped() {
+        use crate::network_scope::R2O_NETWORK_ID_UNKNOWN;
+
+        let now = 1_000_000;
+        let catalog = catalog(16, "198.51.100.10:443", now);
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.merge_catalog(&catalog, now));
+        let current = history.records[0].network_id;
+        assert_ne!(current, 0);
+        assert_ne!(current, R2O_NETWORK_ID_UNKNOWN);
+
+        let mut other_index = R2oVolumeNetworkCatalogIndex::from_catalog(&catalog);
+        let other = current.wrapping_add(1);
+        other_index.sources[0].key.network_id = other;
+        assert!(!other_index.has_unknown_network_ids());
+        assert!(history.merge_catalog_index(&other_index, now + 1));
+        assert_eq!(history.records.len(), 2);
+        assert!(
+            history
+                .records
+                .iter()
+                .any(|record| record.network_id == current)
+        );
+        assert!(
+            history
+                .records
+                .iter()
+                .any(|record| record.network_id == other)
+        );
+        assert!(
+            !history.merge_catalog_index(&other_index, now + 2),
+            "повторное слияние не дублирует запись другой сети"
+        );
+
+        let mut unknown_index = R2oVolumeNetworkCatalogIndex::from_catalog(&catalog);
+        unknown_index.sources[0].key.network_id = R2O_NETWORK_ID_UNKNOWN;
+        assert!(
+            unknown_index.has_unknown_network_ids(),
+            "неизвестную сеть нельзя фиксировать в индексе"
+        );
     }
 
     #[test]

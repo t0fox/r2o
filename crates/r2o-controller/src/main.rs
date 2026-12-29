@@ -40155,12 +40155,17 @@ impl ControlClient {
         let mut volume_network_catalog_generation = catalog_persistence
             .as_ref()
             .map_or(0, |persistence| persistence.generation);
+        let mut volume_network_catalog_stale =
+            volume_network_catalog_index.has_unknown_network_ids();
         let volume_network_initial_wall = r2o_wall_now_unix().unwrap_or(0);
         #[cfg(not(test))]
         r2o_controller::volume_network::r2o_volume_network_asn_refresh();
-        let initial_history_changed = volume_network_history
-            .merge_catalog_index(&volume_network_catalog_index, volume_network_initial_wall)
-            | volume_network_history.prune_observations(volume_network_initial_wall);
+        let observations_pruned_initially =
+            volume_network_history.prune_observations(volume_network_initial_wall);
+        let catalog_merged_initially = !volume_network_catalog_stale
+            && volume_network_history
+                .merge_catalog_index(&volume_network_catalog_index, volume_network_initial_wall);
+        let initial_history_changed = catalog_merged_initially || observations_pruned_initially;
         if initial_history_changed
             && let Some(path) = &volume_network_path
             && let Err(error) = volume_network_history.save(path)
@@ -40172,7 +40177,6 @@ impl ControlClient {
         }
         let mut volume_network_prefixes_sent = Vec::<(std::net::IpAddr, u8)>::new();
         let mut volume_network_dirty = false;
-        let mut volume_network_catalog_stale = false;
         let mut volume_network_last_save = std::time::Instant::now();
         let mut volume_network_next_poll = std::time::Instant::now();
         let mut volume_network_next_sync = std::time::Instant::now();
@@ -41090,17 +41094,27 @@ impl ControlClient {
                         .as_ref()
                         .map_or(0, |persistence| persistence.generation);
                     let mut catalog_changed = false;
+                    let mut catalog_ready = true;
                     if volume_network_catalog_stale
                         || current_catalog_generation != volume_network_catalog_generation
                     {
                         if let Some(catalog) = &catalog_for_network {
-                            volume_network_catalog_stale = false;
-                            volume_network_catalog_generation = current_catalog_generation;
-                            volume_network_catalog_index =
-                                R2oVolumeNetworkCatalogIndex::from_catalog(catalog);
-                            catalog_changed = volume_network_history
-                                .merge_catalog_index(&volume_network_catalog_index, wall_now);
+                            let candidate = R2oVolumeNetworkCatalogIndex::from_catalog(catalog);
+                            if candidate.has_unknown_network_ids() {
+                                // Ждём прогрева кеша сети: фиксировать
+                                // неизвестную сеть в индексе нельзя.
+                                catalog_ready = false;
+                            } else {
+                                volume_network_catalog_stale = false;
+                                volume_network_catalog_generation = current_catalog_generation;
+                                volume_network_catalog_index = candidate;
+                                catalog_changed = volume_network_history
+                                    .merge_catalog_index(&volume_network_catalog_index, wall_now);
+                            }
                         }
+                    }
+                    if !catalog_ready {
+                        volume_network_next_sync = r2o_now + std::time::Duration::from_secs(1);
                     }
                     let observations_pruned = volume_network_history.prune_observations(wall_now);
                     if catalog_changed || observations_pruned {
@@ -43607,7 +43621,10 @@ impl ControlClient {
                 } else if frame.kind == EVENT_R2O_ROUTE_GENERATION {
                     let generation = decode_r2o_route_generation(&frame)
                         .map_err(|error| format!("событие поколения сети: {error}"))?;
-                    r2o_note_route_generation(generation);
+                    if r2o_note_route_generation(generation) {
+                        volume_network_catalog_stale = true;
+                        volume_network_next_sync = std::time::Instant::now();
+                    }
                     continue;
                 } else if frame.kind == control::EVENT_STATS {
                     self.r2o_update_dropped_events(&frame)?;
@@ -45973,7 +45990,10 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_EARLY {
                     let event = decode_r2o_early_tcp(&frame)
                         .map_err(|error| format!("событие раннего TCP-preflight: {error}"))?;
-                    r2o_note_route_generation(event.route_generation);
+                    if r2o_note_route_generation(event.route_generation) {
+                        volume_network_catalog_stale = true;
+                        volume_network_next_sync = std::time::Instant::now();
+                    }
                     if r2o_early_tcp_enabled {
                         if let Some((_, catalog, path, _)) = &mut discovery {
                             r2o_early_tcp_start(

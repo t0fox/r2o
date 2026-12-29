@@ -74,11 +74,17 @@ pub fn r2o_route_scope_set_generation(generation: u64) -> bool {
     if previous == generation {
         return false;
     }
-    let mut state = route_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.entries.clear();
-    state.pending.clear();
+    {
+        let mut state = route_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.clear();
+        state.pending.clear();
+    }
+    // Кеш network_scope выводит network_id из тех же маршрутов; сбрасываем
+    // его вне блокировки route_cache, чтобы не создавать циклическую
+    // блокировку с вычислением network_id.
+    crate::network_scope::r2o_network_scope_invalidate();
     true
 }
 
