@@ -14882,6 +14882,109 @@ mod early_tcp_preflight_tests {
     }
 
     #[test]
+    fn volume_local_errors_are_neutral_and_do_not_advance_cursor() {
+        use r2o_controller::discovery::DiscoveryTarget;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let target = |host: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "127.0.0.1:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate =
+            |plan_text: &str, plan_id: [u8; 16], index: u16| super::R2oFamilyRecoveryCandidate {
+                prepared: None,
+                plan_id,
+                plan_text: plan_text.into(),
+                group_plan: false,
+                probe_path: "/asset.css".into(),
+                origin: super::R2oFamilyCandidateOrigin::VolumeGenerated,
+                generator_index: Some(index),
+                generator_len: 10,
+            };
+        let task = |target: DiscoveryTarget, candidate| {
+            let queued_at = Instant::now();
+            super::R2oFamilyRecoveryTask {
+                target,
+                candidates: vec![candidate],
+                measure_mark: None,
+                confirm_mark: Some(0x2d),
+                client_hello: None,
+                bootstrap: false,
+                mode: super::R2oFamilyRecoveryMode::VolumeNetworkSearch(
+                    queued_at + Duration::from_secs(15),
+                ),
+                volume_boundary: None,
+                route: None,
+                route_generation: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                queued_at,
+                deadline: queued_at + Duration::from_secs(15),
+                control_probe: false,
+            }
+        };
+        let mut history = R2oVolumeNetworkHistory::default();
+
+        // Ошибка подготовки плана: локальная, нейтральная и без прогресса курсора.
+        let (commands, pending) = std::sync::mpsc::sync_channel(4);
+        let outcome = super::r2o_family_recovery_run(
+            task(
+                target("volume-local-prep.example"),
+                candidate("r2o-plan 1 5\n", [0x11; 16], 3),
+            ),
+            &commands,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            outcome.failure,
+            Some(super::discovery_outcomes::ProbeFailureKind::Procedure)
+        );
+        assert!(outcome.neutral_for_history());
+        assert_eq!(outcome.attempted_candidates, 0);
+        assert_eq!(outcome.probed_generated_count, 0);
+        assert!(!super::r2o_volume_search_record_progress(
+            &mut history,
+            &outcome
+        ));
+        assert!(pending.try_recv().is_err());
+
+        // Ошибка открытия локального сокета (инъекция отказа SO_MARK):
+        // кандидат не считается проверенным, курсор не двигается.
+        const PLAN: &str = "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n";
+        let (_, plan_id) = r2o_controller::discovery::plan_ident(PLAN).expect("валидный план");
+        let (commands, pending) = std::sync::mpsc::sync_channel(4);
+        super::r2o_force_mark_failure(true);
+        let outcome = super::r2o_family_recovery_run(
+            task(
+                target("volume-local-socket.example"),
+                candidate(PLAN, plan_id, 4),
+            ),
+            &commands,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        super::r2o_force_mark_failure(false);
+        assert_eq!(
+            outcome.failure,
+            Some(super::discovery_outcomes::ProbeFailureKind::LocalLimit)
+        );
+        assert!(
+            outcome.neutral_for_history(),
+            "локальная ошибка сокета не штрафует историю"
+        );
+        assert_eq!(outcome.attempted_candidates, 0);
+        assert_eq!(outcome.probed_generated_count, 0);
+        assert!(!super::r2o_volume_search_record_progress(
+            &mut history,
+            &outcome
+        ));
+        assert!(pending.try_recv().is_err());
+    }
+
+    #[test]
     fn volume_network_search_rotates_candidates_and_checks_ech_record() {
         r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
             0x1234_5678_9abc_def1,
@@ -17615,6 +17718,27 @@ impl TrialEvidence {
         });
     }
 
+    fn note_local_failure(&mut self, kind: discovery_outcomes::ProbeFailureKind) {
+        if self.failure.is_none() {
+            self.failure = Some(kind);
+        }
+    }
+
+    /// Локальная ошибка подготовки, сокета или управляющей команды не является
+    /// информативной проверкой кандидата: она нейтральна для истории и не
+    /// должна двигать курсор объёмного поиска.
+    fn is_local_failure(&self) -> bool {
+        use discovery_outcomes::ProbeFailureKind;
+        matches!(
+            self.failure,
+            Some(
+                ProbeFailureKind::LocalLimit
+                    | ProbeFailureKind::Procedure
+                    | ProbeFailureKind::Deadline
+            )
+        )
+    }
+
     fn observe_response(&mut self, fetch: &r2o_controller::fetch::FetchResult) {
         self.local_port = fetch.local_port;
         self.protocol = Some(family_protocol_verified(fetch));
@@ -18285,6 +18409,7 @@ fn r2o_family_recovery_run(
         Ok(destination) => destination,
         Err(error) => {
             outcome.result = Err(format!("адрес семейной пробы недопустим: {error}"));
+            outcome.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
             return outcome;
         }
     };
@@ -18484,16 +18609,19 @@ fn r2o_family_recovery_run(
         outcome.result = trial.0;
         outcome.applied = trial.1;
         outcome.failure = evidence.failure;
-        if !candidate.group_plan {
-            outcome.attempted_candidates = outcome.attempted_candidates.saturating_add(1);
-        }
-        if candidate.origin == R2oFamilyCandidateOrigin::VolumeGenerated
-            && let Some(generator_index) = candidate.generator_index
-            && usize::from(outcome.probed_generated_count) < R2O_FAMILY_RECOVERY_CANDIDATES_CAP
-        {
-            outcome.probed_generated[usize::from(outcome.probed_generated_count)] = generator_index;
-            outcome.probed_generated_count += 1;
-            outcome.generated_len = candidate.generator_len;
+        if !evidence.is_local_failure() {
+            if !candidate.group_plan {
+                outcome.attempted_candidates = outcome.attempted_candidates.saturating_add(1);
+            }
+            if candidate.origin == R2oFamilyCandidateOrigin::VolumeGenerated
+                && let Some(generator_index) = candidate.generator_index
+                && usize::from(outcome.probed_generated_count) < R2O_FAMILY_RECOVERY_CANDIDATES_CAP
+            {
+                outcome.probed_generated[usize::from(outcome.probed_generated_count)] =
+                    generator_index;
+                outcome.probed_generated_count += 1;
+                outcome.generated_len = candidate.generator_len;
+            }
         }
         if let Some((mark, baseline, wire_len, probe)) = rtc_before
             && outcome.applied
@@ -18742,7 +18870,13 @@ fn r2o_family_recovery_sibling_trial(
                 matches!(replay_result, Ok(true)),
             );
             if !matches!(replay_result, Ok(true)) {
-                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Replay);
+                evidence.failure = Some(if replay.is_local_failure() {
+                    replay
+                        .failure
+                        .unwrap_or(discovery_outcomes::ProbeFailureKind::Procedure)
+                } else {
+                    discovery_outcomes::ProbeFailureKind::Replay
+                });
             }
             match replay_result {
                 Ok(true) => {
@@ -18805,6 +18939,20 @@ enum R2oFamilyTrialBudget {
     Discovery(std::time::Instant),
     Transfer(std::time::Instant),
     RtcTransfer(std::time::Instant, R2oRtcProbe),
+}
+
+#[cfg(unix)]
+fn r2o_local_control_failure(
+    error: &str,
+    deadline: Option<std::time::Instant>,
+) -> discovery_outcomes::ProbeFailureKind {
+    if error.contains("истёк срок")
+        || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    {
+        discovery_outcomes::ProbeFailureKind::Deadline
+    } else {
+        discovery_outcomes::ProbeFailureKind::Procedure
+    }
 }
 
 #[cfg(unix)]
@@ -18890,35 +19038,63 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         };
         let probe_key = target.probe_key();
         let address_alpn = if !is_dns && target.address_key().is_some() {
-            let trigger = r2o_discovery_trigger(target, client_hello, None)?;
-            Some(
-                r2o_controller::r2o_tls::r2o_tls_client_hello_alpn(&trigger.payload)
-                    .ok_or("ALPN адресного ClientHello повреждён")?,
-            )
+            let trigger = match r2o_discovery_trigger(target, client_hello, None) {
+                Ok(trigger) => trigger,
+                Err(error) => {
+                    evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+                    return Err(error);
+                }
+            };
+            let Some(alpn) = r2o_controller::r2o_tls::r2o_tls_client_hello_alpn(&trigger.payload)
+            else {
+                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+                return Err("ALPN адресного ClientHello повреждён".into());
+            };
+            Some(alpn)
         } else {
             None
         };
-        let ech_tls = ech
-            .map(r2o_controller::ech::r2o_ech_tls_config)
-            .transpose()?;
+        let ech_tls = match ech.map(r2o_controller::ech::r2o_ech_tls_config).transpose() {
+            Ok(config) => config,
+            Err(error) => {
+                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+                return Err(error);
+            }
+        };
         let wire_shape = r2o_plan_wire_shape(target.shape, has_timestamp);
         let confirmation_mark = r2o_candidate_confirmation_mark(confirm_mark);
-        let bound = BoundTcpProbe::open(target.family, confirmation_mark)
-            .map_err(|error| format!("не удалось открыть сокет семейной пробы: {error}"))?;
+        let bound = match BoundTcpProbe::open(target.family, confirmation_mark) {
+            Ok(bound) => bound,
+            Err(error) => {
+                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::LocalLimit);
+                return Err(format!("не удалось открыть сокет семейной пробы: {error}"));
+            }
+        };
         let local_port = bound.local_port;
-        let trial_id = random_id().map_err(|error| error.to_string())?;
+        let trial_id = match random_id() {
+            Ok(trial_id) => trial_id,
+            Err(error) => {
+                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::LocalLimit);
+                return Err(error.to_string());
+            }
+        };
         evidence.local_port = local_port;
         evidence.trial_id = Some(trial_id);
-        let command = encode_set_name_probe(
+        let command = match encode_set_name_probe(
             &probe_key,
             wire_shape,
             target.family,
             local_port,
             &candidate.wire_records,
             trial_id,
-        )
-        .map_err(|error| error.to_string())?;
-        let ack = ask_http_controller_until(
+        ) {
+            Ok(command) => command,
+            Err(error) => {
+                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+                return Err(error.to_string());
+            }
+        };
+        let ack = match ask_http_controller_until(
             commands,
             remaining(CONTROL_ACK_TIMEOUT),
             |deadline, reply| HttpSearchCommand::InstallProbe {
@@ -18932,13 +19108,21 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 deadline,
                 reply,
             },
-        )?;
+        ) {
+            Ok(ack) => ack,
+            Err(error) => {
+                evidence.note_local_failure(r2o_local_control_failure(&error, probe_deadline));
+                return Err(error);
+            }
+        };
         let install_us = phase_elapsed_us();
         if let Some(ack) = ack.filter(|ack| ack.trial_id != Some(trial_id) || !ack.ok) {
             if ack.trial_id == Some(trial_id) {
                 evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Refused);
+            } else {
+                evidence.note_local_failure(discovery_outcomes::ProbeFailureKind::Procedure);
             }
-            ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
+            match ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
                 host: probe_key.clone(),
                 shape: wire_shape,
                 family: target.family,
@@ -18947,7 +19131,13 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 collect_trial: None,
                 deadline,
                 reply,
-            })?;
+            }) {
+                Ok(_) => {}
+                Err(error) => {
+                    evidence.note_local_failure(r2o_local_control_failure(&error, probe_deadline));
+                    return Err(error);
+                }
+            }
             let error = if ack.trial_id != Some(trial_id) {
                 "подтверждение семейной пробы содержит чужой trial ID"
             } else {
@@ -18984,7 +19174,10 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             Ok((stream, local_ip, connected_port, _)) if connected_port == local_port => {
                 transport_established = true;
                 match stream.try_clone() {
-                    Err(error) => Err(format!("не удалось удержать сокет до APPLIED: {error}")),
+                    Err(error) => {
+                        evidence.failure = Some(discovery_outcomes::ProbeFailureKind::LocalLimit);
+                        Err(format!("не удалось удержать сокет до APPLIED: {error}"))
+                    }
                     Ok(held) => {
                         socket_hold = Some(R2oFamilyProbeSocket::hold(
                             R2oFamilyRefusalKey {
@@ -19070,7 +19263,10 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                     }
                 }
             }
-            Ok((_stream, _, _, _)) => Err("TCP-зонд получил неожиданный локальный порт".into()),
+            Ok((_stream, _, _, _)) => {
+                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+                Err("TCP-зонд получил неожиданный локальный порт".into())
+            }
             Err(error) => Err(format!("не удалось подключить семейную пробу: {error}")),
         };
         if let Ok(fetch) = &fetch_result {
@@ -19149,8 +19345,20 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Refused);
         }
         drop(socket_hold);
-        let mut events = events?;
-        events.extend(delete_result?);
+        let mut events = match events {
+            Ok(events) => events,
+            Err(error) => {
+                evidence.note_local_failure(r2o_local_control_failure(&error, probe_deadline));
+                return Err(error);
+            }
+        };
+        match delete_result {
+            Ok(mut deleted) => events.append(&mut deleted),
+            Err(error) => {
+                evidence.note_local_failure(r2o_local_control_failure(&error, probe_deadline));
+                return Err(error);
+            }
+        }
         // C `ver_unsent_early`: отказ может прийти раньше сетевого результата.
         // Параллельные проверки одного плана различаются по trial ID.
         if let Some(code) = refusal {
@@ -20169,7 +20377,11 @@ fn r2o_run_discovery_candidate_trial_with_progress(
                                     &mut attempt_evidence,
                                 )
                             }
-                            Err(error) => (Err(error), false, false, false),
+                            Err(error) => {
+                                attempt_evidence.failure =
+                                    Some(discovery_outcomes::ProbeFailureKind::Procedure);
+                                (Err(error), false, false, false)
+                            }
                         };
                         if trial.0.as_ref().err().map(String::as_str)
                             == Some(r2o_controller::fetch::R2O_ECH_PEER_REJECTED)
@@ -21011,30 +21223,55 @@ fn r2o_discovery_client_shape_trial(
     evidence: &mut TrialEvidence,
 ) -> Result<bool, String> {
     let remaining = |limit| r2o_probe_time_left(probe_deadline, limit);
-    if target.address_key().is_some() {
-        r2o_discovery_trigger(target, Some(client_hello), None)?;
+    if target.address_key().is_some()
+        && let Err(error) = r2o_discovery_trigger(target, Some(client_hello), None)
+    {
+        evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+        return Err(error);
     }
     let probe_key = target.probe_key();
-    let destination = target
-        .endpoint
-        .parse::<std::net::SocketAddr>()
-        .map_err(|error| format!("адрес снимка ClientHello недопустим: {error}"))?;
-    let bound = BoundTcpProbe::open(target.family, r2o_candidate_confirmation_mark(confirm_mark))
-        .map_err(|error| format!("не удалось открыть сокет снимка ClientHello: {error}"))?;
+    let destination = match target.endpoint.parse::<std::net::SocketAddr>() {
+        Ok(destination) => destination,
+        Err(error) => {
+            evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+            return Err(format!("адрес снимка ClientHello недопустим: {error}"));
+        }
+    };
+    let bound =
+        match BoundTcpProbe::open(target.family, r2o_candidate_confirmation_mark(confirm_mark)) {
+            Ok(bound) => bound,
+            Err(error) => {
+                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::LocalLimit);
+                return Err(format!(
+                    "не удалось открыть сокет снимка ClientHello: {error}"
+                ));
+            }
+        };
     let local_port = bound.local_port;
-    let trial_id = random_id().map_err(|error| error.to_string())?;
+    let trial_id = match random_id() {
+        Ok(trial_id) => trial_id,
+        Err(error) => {
+            evidence.failure = Some(discovery_outcomes::ProbeFailureKind::LocalLimit);
+            return Err(error.to_string());
+        }
+    };
     evidence.trial_id = Some(trial_id);
     evidence.local_port = local_port;
-    let command = encode_set_name_probe(
+    let command = match encode_set_name_probe(
         &probe_key,
         wire_shape,
         target.family,
         local_port,
         &candidate.wire_records,
         trial_id,
-    )
-    .map_err(|error| error.to_string())?;
-    let ack = ask_http_controller_until(
+    ) {
+        Ok(command) => command,
+        Err(error) => {
+            evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+            return Err(error.to_string());
+        }
+    };
+    let ack = match ask_http_controller_until(
         commands,
         remaining(CONTROL_ACK_TIMEOUT),
         |deadline, reply| HttpSearchCommand::InstallProbe {
@@ -21048,7 +21285,13 @@ fn r2o_discovery_client_shape_trial(
             deadline,
             reply,
         },
-    )?;
+    ) {
+        Ok(ack) => ack,
+        Err(error) => {
+            evidence.note_local_failure(r2o_local_control_failure(&error, probe_deadline));
+            return Err(error);
+        }
+    };
     if ack
         .as_ref()
         .is_some_and(|ack| ack.trial_id != Some(trial_id))
@@ -21063,11 +21306,12 @@ fn r2o_discovery_client_shape_trial(
             deadline,
             reply,
         });
+        evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
         return Err("подтверждение пробы снимка содержит чужой trial ID".into());
     }
     if ack.as_ref().is_some_and(|ack| !ack.ok) {
         evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Refused);
-        ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
+        match ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
             host: probe_key.clone(),
             shape: wire_shape,
             family: target.family,
@@ -21076,7 +21320,13 @@ fn r2o_discovery_client_shape_trial(
             collect_trial: None,
             deadline,
             reply,
-        })?;
+        }) {
+            Ok(_) => {}
+            Err(error) => {
+                evidence.note_local_failure(r2o_local_control_failure(&error, probe_deadline));
+                return Err(error);
+            }
+        }
         return Err("датапат отверг временный план снимка ClientHello".into());
     }
 
@@ -21096,10 +21346,16 @@ fn r2o_discovery_client_shape_trial(
                     )
                     .map_err(|error| format!("не удалось повторить снимок ClientHello: {error}"))
                 }
-                Err(error) => Err(format!("не удалось удержать сокет до APPLIED: {error}")),
+                Err(error) => {
+                    evidence.failure = Some(discovery_outcomes::ProbeFailureKind::LocalLimit);
+                    Err(format!("не удалось удержать сокет до APPLIED: {error}"))
+                }
             }
         }
-        Ok((_stream, _, _, _)) => Err("сокет снимка получил неожиданный локальный порт".into()),
+        Ok((_stream, _, _, _)) => {
+            evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+            Err("сокет снимка получил неожиданный локальный порт".into())
+        }
         Err(error) => {
             evidence.connect_failed(error.kind());
             Err(format!("не удалось подключить снимок ClientHello: {error}"))
@@ -21136,8 +21392,20 @@ fn r2o_discovery_client_shape_trial(
         evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
     }
     let server_hello = send_result?;
-    delete_result?;
-    let events = events?;
+    match delete_result {
+        Ok(_) => {}
+        Err(error) => {
+            evidence.note_local_failure(r2o_local_control_failure(&error, probe_deadline));
+            return Err(error);
+        }
+    }
+    let events = match events {
+        Ok(events) => events,
+        Err(error) => {
+            evidence.note_local_failure(r2o_local_control_failure(&error, probe_deadline));
+            return Err(error);
+        }
+    };
     let applied = events.iter().any(|event| {
         r2o_family_applied_flow_matches(event, target, local_port, candidate.plan_id, trial_id)
     });
