@@ -68656,6 +68656,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn background_pause_changes_state_and_notifies_under_jobs_mutex() {
         use std::sync::atomic::Ordering;
