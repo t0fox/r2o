@@ -924,6 +924,9 @@ pub struct Completion {
     failure_class: Option<FailureClass>,
     legacy_program: Option<u64>,
     plan_model: u16,
+    /// Положительный исход ещё не подтверждён финальной строгой проверкой
+    /// ветки: диагностика сохраняется, но история кандидата не меняется.
+    application_unverified: bool,
 }
 
 impl Completion {
@@ -995,6 +998,11 @@ impl Completion {
         self
     }
 
+    pub fn with_application_unverified(mut self, unverified: bool) -> Self {
+        self.application_unverified = unverified;
+        self
+    }
+
     /// Хеш программы до перехода на канонический текст. Позволяет найти и
     /// обновить строку, записанную прежней версией, без второй истории.
     pub fn with_program_legacy(mut self, program: Option<u64>) -> Self {
@@ -1025,6 +1033,7 @@ impl Completion {
                 self.failure_class.take(),
                 self.legacy_program.take(),
                 self.plan_model,
+                self.application_unverified,
                 now,
             );
         }
@@ -1259,6 +1268,7 @@ impl Outcomes {
         failure_class: Option<FailureClass>,
         legacy_program: Option<u64>,
         plan_model: u16,
+        application_unverified: bool,
         now: u64,
     ) {
         use ResultKind::{Application, Rejected};
@@ -1266,7 +1276,23 @@ impl Outcomes {
         if let Some(class) = failure_class {
             self.diagnostics.failures.add(class);
         }
-        let result = observation.evidence.result;
+        let raw_result = observation.evidence.result;
+        let result = if application_unverified && raw_result == Application {
+            ResultKind::Unknown
+        } else {
+            raw_result
+        };
+        let observation = if result != raw_result {
+            Observation {
+                evidence: Evidence {
+                    result,
+                    ..observation.evidence
+                },
+                ..observation
+            }
+        } else {
+            observation
+        };
         let has_multicut = multicut.is_some_and(|recipe| {
             !recipe.is_empty()
                 && observation.evidence.transport_established
@@ -2435,6 +2461,23 @@ mod tests {
             probes: 2,
             elapsed: Duration::from_millis(70),
         }
+    }
+
+    #[test]
+    fn unverified_application_is_recorded_only_in_diagnostics() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application))
+            .with_application_unverified(true)
+            .commit(&mut outcomes, 50);
+        assert!(outcomes.entries.is_empty());
+        assert_eq!(outcomes.diagnostics.application, 1);
+        assert_eq!(
+            outcomes.diagnostics.last_result,
+            Some(ResultKind::Application)
+        );
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 51);
+        assert_eq!(outcomes.entries.len(), 1);
+        assert_eq!(outcomes.entries[0].successes, 1);
     }
 
     #[test]

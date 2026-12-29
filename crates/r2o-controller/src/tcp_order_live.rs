@@ -203,38 +203,41 @@ fn tcp_order_nfq_lifecycle() {
             }
             client
         });
-        let record =
-            |text: &str,
-             fetch: &Result<r2o_controller::fetch::FetchResult, String>,
-             applied: bool,
-             evidence: R2oCandidateTrialEvidence,
-             probes: usize,
-             started: Instant,
-             route: Option<discovery_outcomes::ProbeScope>,
-             recipe: Option<r2o_controller::discovery::plan_model::PlanParameters>,
-             multicut: Option<r2o_controller::tcp_order::MultiCutOrder>| {
-                let result = r2o_discovery_attempt_result(fetch, applied, evidence, true);
-                let scope = routes.confirm(route, lookup_route);
-                let id = r2o_catalog_plan_id(text).unwrap();
-                discovery_outcomes::Completion::for_candidate(
-                    discovery_outcomes::Observation {
-                        scope,
-                        plan: 0,
-                        program: 0,
-                        target: 0,
-                        evidence: Evidence::new(result, applied, evidence.transport_established),
-                        probes,
-                        elapsed: started.elapsed(),
-                    },
-                    &id,
-                    text,
-                    &target,
-                    control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile()),
-                )
-                .with_recipe(recipe)
-                .with_multicut_recipe(multicut)
-                .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
-            };
+        let record = |text: &str,
+                      fetch: &Result<r2o_controller::fetch::FetchResult, String>,
+                      applied: bool,
+                      evidence: R2oCandidateTrialEvidence,
+                      probes: usize,
+                      started: Instant,
+                      route: Option<discovery_outcomes::ProbeScope>,
+                      recipe: Option<r2o_controller::discovery::plan_model::PlanParameters>,
+                      multicut: Option<r2o_controller::tcp_order::MultiCutOrder>,
+                      strict_application: bool| {
+            let result = r2o_discovery_attempt_result(fetch, applied, evidence, true);
+            let scope = routes.confirm(route, lookup_route);
+            let id = r2o_catalog_plan_id(text).unwrap();
+            discovery_outcomes::Completion::for_candidate(
+                discovery_outcomes::Observation {
+                    scope,
+                    plan: 0,
+                    program: 0,
+                    target: 0,
+                    evidence: Evidence::new(result, applied, evidence.transport_established),
+                    probes,
+                    elapsed: started.elapsed(),
+                },
+                &id,
+                text,
+                &target,
+                control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile()),
+            )
+            .with_recipe(recipe)
+            .with_multicut_recipe(multicut)
+            .with_application_unverified(
+                result == discovery_outcomes::ResultKind::Application && !strict_application,
+            )
+            .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
+        };
         let mut saved_selection = recipe_use::Selection::default();
         let saved_recipe = new_target
             .then(|| {
@@ -303,6 +306,7 @@ fn tcp_order_nfq_lifecycle() {
                 Some(route),
                 Some(recipe),
                 None,
+                true,
             );
             drop(commands);
             return Some((text, fetch.unwrap(), service.join().unwrap()));

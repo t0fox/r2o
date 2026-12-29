@@ -15645,6 +15645,8 @@ fn r2o_verified_http_response(fetch: &r2o_controller::fetch::FetchResult) -> boo
         && fetch.complete
         && fetch.application_verified
         && !fetch.r2o_volume_observation.local_limit
+        && fetch.r2o_volume_observation.body_framing_valid
+        && !fetch.r2o_volume_observation.resource_mismatch
         && (matches!(fetch.status, 101 | 204 | 304)
             || fetch
                 .body_expected
@@ -15665,6 +15667,8 @@ fn r2o_verified_http_response(fetch: &r2o_controller::fetch::FetchResult) -> boo
 fn r2o_complete_protocol_response(fetch: &r2o_controller::fetch::FetchResult) -> bool {
     fetch.tls.is_some()
         && fetch.complete
+        && fetch.r2o_volume_observation.body_framing_valid
+        && !fetch.r2o_volume_observation.resource_mismatch
         && (400..600).contains(&fetch.status)
         && !fetch.cloudflare_challenge
         && !matches!(
@@ -17781,6 +17785,8 @@ fn r2o_own_plan_failed(
             fetch.tls.is_some()
                 && fetch.peer_name_ok == Some(true)
                 && fetch.complete
+                && fetch.r2o_volume_observation.body_framing_valid
+                && !fetch.r2o_volume_observation.resource_mismatch
                 && !fetch.cloudflare_challenge
                 && fetch.http_outcome == r2o_controller::fetch::R2oFetchHttpOutcome::Blocked
         })
@@ -18760,6 +18766,7 @@ type R2oOrderAttemptRecorder<'a> = dyn Fn(
         Option<discovery_outcomes::ProbeScope>,
         Option<r2o_controller::discovery::plan_model::PlanParameters>,
         Option<r2o_controller::tcp_order::MultiCutOrder>,
+        bool,
     ) + 'a;
 
 /// Два строгих контроля используют тот же измеренный разрез; только
@@ -18868,6 +18875,11 @@ fn r2o_run_tcp_order_experiment(
         let recipe = experiment.recipe(order);
         let multicut = experiment.recipe_v2(order);
         tried.push(key);
+        let correlated = applied
+            && established
+            && dropped_after == before
+            && !cancel.load(Ordering::Relaxed)
+            && std::time::Instant::now() < deadline;
         record_attempt(
             &text,
             &result,
@@ -18886,12 +18898,8 @@ fn r2o_run_tcp_order_experiment(
             route_before,
             recipe,
             multicut,
+            correlated && result.as_ref().is_ok_and(r2o_named_https_verified),
         );
-        let correlated = applied
-            && established
-            && dropped_after == before
-            && !cancel.load(Ordering::Relaxed)
-            && std::time::Instant::now() < deadline;
         if correlated && result.as_ref().is_ok_and(r2o_named_https_verified) {
             println!(
                 "TCP order {} {}: {name} applied and HTTPS verified",
@@ -29136,7 +29144,8 @@ impl DiscoveryWorker {
                                   recipe: Option<
                 r2o_controller::discovery::plan_model::PlanParameters,
             >,
-                                  verify_route: bool| {
+                                  verify_route: bool,
+                                  strict_application: bool| {
                 if probes == 0 {
                     return None;
                 }
@@ -29156,8 +29165,22 @@ impl DiscoveryWorker {
                     );
                 let elapsed = started.elapsed();
                 let kind = r2o_discovery_attempt_result(result, applied, evidence, active);
+                let application_unverified = kind == ResultKind::Application
+                    && (!strict_application
+                        || r2o_budget_mark_from_result(result) == R2O_CAT_BUDGET_CUT
+                        || r2o_plan_wire_id(text).is_some_and(|wire_id| {
+                            runner_searches
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .plan_unfit(&target, &wire_id)
+                        }));
+                let history_kind = if application_unverified {
+                    ResultKind::Unknown
+                } else {
+                    kind
+                };
                 let scope = if matches!(
-                    kind,
+                    history_kind,
                     discovery_outcomes::ResultKind::Application
                         | discovery_outcomes::ResultKind::Rejected
                 ) && verify_route
@@ -29191,7 +29214,7 @@ impl DiscoveryWorker {
                 let failure_class =
                     r2o_discovery_failure_class(result, kind, family, evidence, active);
                 let recipe = recipe.or_else(|| {
-                    if kind != ResultKind::Application || !learn_tls || scope.is_none() {
+                    if history_kind != ResultKind::Application || !learn_tls || scope.is_none() {
                         return None;
                     }
                     match family {
@@ -29223,7 +29246,7 @@ impl DiscoveryWorker {
                     }
                 });
                 use discovery_outcomes::RecipeSkip;
-                let recipe_skip = match kind {
+                let recipe_skip = match history_kind {
                     ResultKind::Handshake => Some(RecipeSkip::InsufficientEvidence),
                     ResultKind::Application if recipe.is_none() => {
                         Some(if !family.supports_recipe() {
@@ -29245,6 +29268,7 @@ impl DiscoveryWorker {
                     .with_recipe_skip(recipe_skip)
                     .with_failure_class(failure_class)
                     .with_tls_mode(tls_mode)
+                    .with_application_unverified(application_unverified)
                     .commit(
                         &mut outcomes
                             .lock()
@@ -29264,7 +29288,8 @@ impl DiscoveryWorker {
                  started: std::time::Instant,
                  route_before: Option<discovery_outcomes::ProbeScope>,
                  multicut: r2o_controller::tcp_order::MultiCutOrder,
-                 verify_route: bool| {
+                 verify_route: bool,
+                 strict_application: bool| {
                     if probes == 0 {
                         return None;
                     }
@@ -29284,8 +29309,22 @@ impl DiscoveryWorker {
                         );
                     let elapsed = started.elapsed();
                     let kind = r2o_discovery_attempt_result(result, applied, evidence, active);
+                    let application_unverified = kind == ResultKind::Application
+                        && (!strict_application
+                            || r2o_budget_mark_from_result(result) == R2O_CAT_BUDGET_CUT
+                            || r2o_plan_wire_id(text).is_some_and(|wire_id| {
+                                runner_searches
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .plan_unfit(&target, &wire_id)
+                            }));
+                    let history_kind = if application_unverified {
+                        ResultKind::Unknown
+                    } else {
+                        kind
+                    };
                     let scope = if matches!(
-                        kind,
+                        history_kind,
                         discovery_outcomes::ResultKind::Application
                             | discovery_outcomes::ResultKind::Rejected
                     ) && verify_route
@@ -29317,7 +29356,7 @@ impl DiscoveryWorker {
                         &target,
                         r2o_plan_wire_shape(target.shape, client_has_tcp_timestamps),
                     );
-                    let recipe_skip = match kind {
+                    let recipe_skip = match history_kind {
                         discovery_outcomes::ResultKind::Handshake => {
                             Some(discovery_outcomes::RecipeSkip::InsufficientEvidence)
                         }
@@ -29335,6 +29374,7 @@ impl DiscoveryWorker {
                         .with_recipe_skip(recipe_skip)
                         .with_failure_class(failure_class)
                         .with_tls_mode(tls_mode)
+                        .with_application_unverified(application_unverified)
                         .commit(
                             &mut outcomes
                                 .lock()
@@ -29767,6 +29807,29 @@ impl DiscoveryWorker {
                                 }
                             }
                             own_probes = own_probes.saturating_add(attempts);
+                            let candidate_verified = !candidate_evidence.layered_rx_handled
+                                && r2o_family_recovery_decision(&result, applied)
+                                    == R2oFamilyRecoveryDecision::Verified;
+                            let cloudflare_challenge = result
+                                .as_ref()
+                                .is_ok_and(|fetch| fetch.cloudflare_challenge);
+                            let result_action = r2o_controller::discovery::own_first_result_action(
+                                r2o_discovery_trial_time_available(
+                                    runner_started.elapsed(),
+                                    lifetime,
+                                ),
+                                candidate_verified,
+                                cloudflare_challenge,
+                            );
+                            let bound_budget_ok =
+                                own_bound_plan_id.as_deref().is_none_or(|bound| {
+                                    r2o_catalog_plan_id(text).as_deref() != Some(bound)
+                                        || r2o_budget_mark_from_result(&result)
+                                            == R2O_CAT_BUDGET_PASSED
+                                });
+                            let strict_application = result_action
+                                == r2o_controller::discovery::OwnFirstResultAction::Accept
+                                && bound_budget_ok;
                             let result_scope = record_attempt(
                                 &candidate.plan.id,
                                 text,
@@ -29778,14 +29841,12 @@ impl DiscoveryWorker {
                                 route_before,
                                 None,
                                 true,
+                                strict_application,
                             );
                             if attempts > 0 {
                                 R2oOwnPlanHistory::remember(&mut own_tried, candidate.key);
                                 R2oOwnPlanHistory::remember(&mut own_seen, candidate.key);
                             }
-                            let candidate_verified = !candidate_evidence.layered_rx_handled
-                                && r2o_family_recovery_decision(&result, applied)
-                                    == R2oFamilyRecoveryDecision::Verified;
                             if !candidate_verified
                                 && applied
                                 && attempts > 0
@@ -29807,17 +29868,6 @@ impl DiscoveryWorker {
                                     .or_default();
                                 R2oOwnPlanHistory::remember(&mut history.failed, candidate.key);
                             }
-                            let cloudflare_challenge = result
-                                .as_ref()
-                                .is_ok_and(|fetch| fetch.cloudflare_challenge);
-                            let result_action = r2o_controller::discovery::own_first_result_action(
-                                r2o_discovery_trial_time_available(
-                                    runner_started.elapsed(),
-                                    lifetime,
-                                ),
-                                candidate_verified,
-                                cloudflare_challenge,
-                            );
                             if result_action
                                 == r2o_controller::discovery::OwnFirstResultAction::ContinueFullClassifier
                             {
@@ -30029,19 +30079,6 @@ group_block_proven: false,
                             r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(arm, PlanFamily::Fake)
                                 .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
                         });
-                        record_attempt(
-                            &id,
-                            &candidate,
-                            &result,
-                            applied,
-                            evidence,
-                            attempts,
-                            attempt_started,
-                            route_before,
-                            recipe,
-                            true,
-                        );
-                        own_probes = own_probes.saturating_add(attempts);
                         let early_result = queue_arm.map(|_| {
                             r2o_discovery_attempt_result(
                                 &result,
@@ -30061,6 +30098,20 @@ group_block_proven: false,
                             Some(ResultKind::Handshake) => r2o_is_ech_shape(target.shape),
                             _ => false,
                         };
+                        record_attempt(
+                            &id,
+                            &candidate,
+                            &result,
+                            applied,
+                            evidence,
+                            attempts,
+                            attempt_started,
+                            route_before,
+                            recipe,
+                            true,
+                            verified,
+                        );
+                        own_probes = own_probes.saturating_add(attempts);
                         if verified && r2o_budget_mark_from_result(&result) != R2O_CAT_BUDGET_CUT {
                             let verify = r2o_discovery_verify_snapshot(
                                 &result,
@@ -30310,6 +30361,8 @@ group_block_proven: false,
                             &mut progress,
                         );
                         full_counts.candidates = full_counts.candidates.saturating_add(attempts);
+                        let verified = r2o_family_recovery_decision(&result, applied)
+                            == R2oFamilyRecoveryDecision::Verified;
                         if let Some(id) = r2o_catalog_plan_id(plan) {
                             record_attempt(
                                 &id,
@@ -30322,6 +30375,7 @@ group_block_proven: false,
                                 route_before,
                                 None,
                                 true,
+                                verified,
                             );
                         } else if attempts > 0 {
                             runner_searches
@@ -30334,9 +30388,7 @@ group_block_proven: false,
                                     std::time::Instant::now(),
                                 );
                         }
-                        if r2o_family_recovery_decision(&result, applied)
-                            == R2oFamilyRecoveryDecision::Verified
-                        {
+                        if verified {
                             outcome.plan_text = Some(plan.clone());
                             outcome.detail = format!(
                                 "вопросы о свойствах прошли; план из свойств подтверждён (вариантов {})",
@@ -30485,6 +30537,8 @@ group_block_proven: false,
                             discovery_tried.push(tried);
                         }
                     }
+                    let verified = r2o_family_recovery_decision(&result, applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     if let Some(id) = r2o_catalog_plan_id(&candidate.text) {
                         record_attempt(
                             &id,
@@ -30497,6 +30551,7 @@ group_block_proven: false,
                             route_before,
                             None,
                             true,
+                            verified,
                         );
                     } else if attempts > 0 {
                         runner_searches
@@ -30509,8 +30564,6 @@ group_block_proven: false,
                                 std::time::Instant::now(),
                             );
                     }
-                    let verified = r2o_family_recovery_decision(&result, applied)
-                        == R2oFamilyRecoveryDecision::Verified;
                     runner_searches
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -30580,7 +30633,8 @@ group_block_proven: false,
                  applied: bool,
                  evidence: R2oCandidateTrialEvidence,
                  probes: usize,
-                 started: std::time::Instant| {
+                 started: std::time::Instant,
+                 strict_application: bool| {
                     if probes == 0 {
                         return;
                     }
@@ -30605,6 +30659,7 @@ group_block_proven: false,
                         probe_scope,
                         recipe,
                         true,
+                        strict_application,
                     );
                 };
             let volume_recovered = r2o_discovery_volume_recovery(
@@ -30819,6 +30874,8 @@ group_block_proven: false,
             } else {
                 None
             };
+            let primary_verified = r2o_family_recovery_decision(&result, applied)
+                == R2oFamilyRecoveryDecision::Verified;
             if let Some(id) = r2o_catalog_plan_id(plan_text) {
                 record_attempt(
                     &id,
@@ -30831,6 +30888,7 @@ group_block_proven: false,
                     route_before,
                     primary_recipe,
                     true,
+                    primary_verified,
                 );
             } else if candidate_attempts > 0 {
                 runner_searches
@@ -30844,8 +30902,6 @@ group_block_proven: false,
                     );
             }
             let mut probes_used = probe_counts.total();
-            let primary_verified = r2o_family_recovery_decision(&result, applied)
-                == R2oFamilyRecoveryDecision::Verified;
             runner_searches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -31023,6 +31079,15 @@ group_block_proven: false,
                             discovery_tried
                                 .push(r2o_controller::r2o_fallback::tried_key(&recipe_text));
                         }
+                        let mut recipe_trial = r2o_recipe_trial_result(
+                            &recipe_result,
+                            recipe_applied,
+                            recipe_evidence,
+                            recipe_attempts,
+                            elapsed,
+                            trial_policy.active(),
+                        );
+                        let recipe_verified = recipe_trial.outcome == ResultKind::Application;
                         let recorded_recipe_route =
                             if learn_tls && let Some(id) = r2o_catalog_plan_id(&recipe_text) {
                                 record_attempt(
@@ -31036,19 +31101,11 @@ group_block_proven: false,
                                     Some(recipe_route),
                                     Some(recipe),
                                     true,
+                                    recipe_verified,
                                 )
                             } else {
                                 None
                             };
-                        let mut recipe_trial = r2o_recipe_trial_result(
-                            &recipe_result,
-                            recipe_applied,
-                            recipe_evidence,
-                            recipe_attempts,
-                            elapsed,
-                            trial_policy.active(),
-                        );
-                        let recipe_verified = recipe_trial.outcome == ResultKind::Application;
                         runner_searches
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -31185,6 +31242,13 @@ group_block_proven: false,
                             discovery_tried
                                 .push(r2o_controller::r2o_fallback::tried_key(&multicut_text));
                             probe_counts.candidates = probe_counts.candidates.saturating_add(1);
+                            let correlated = multicut_applied
+                                && multicut_established
+                                && after == before
+                                && !cancel.load(Ordering::Relaxed)
+                                && std::time::Instant::now() < deadline;
+                            let strict_application = correlated
+                                && multicut_result.as_ref().is_ok_and(r2o_named_https_verified);
                             record_multicut_attempt(
                                 &multicut_text,
                                 &multicut_result,
@@ -31195,6 +31259,7 @@ group_block_proven: false,
                                 Some(multicut_route),
                                 multicut,
                                 true,
+                                strict_application,
                             );
                             if r2o_controller::diagnostics::memory_active() {
                                 let mut searches = runner_searches
@@ -31204,22 +31269,11 @@ group_block_proven: false,
                                     searches.tcp_order_experiments.saturating_add(1);
                                 searches.tcp_order_probes =
                                     searches.tcp_order_probes.saturating_add(1);
-                                searches.tcp_order_confirmations =
-                                    searches.tcp_order_confirmations.saturating_add(u64::from(
-                                        multicut_applied
-                                            && multicut_result
-                                                .as_ref()
-                                                .is_ok_and(r2o_named_https_verified),
-                                    ));
+                                searches.tcp_order_confirmations = searches
+                                    .tcp_order_confirmations
+                                    .saturating_add(u64::from(strict_application));
                             }
-                            let correlated = multicut_applied
-                                && multicut_established
-                                && after == before
-                                && !cancel.load(Ordering::Relaxed)
-                                && std::time::Instant::now() < deadline;
-                            if correlated
-                                && multicut_result.as_ref().is_ok_and(r2o_named_https_verified)
-                            {
+                            if strict_application {
                                 outcome.plan_text = Some(multicut_text);
                                 outcome.group_block_proven = false;
                                 outcome.retry_after = None;
@@ -31257,78 +31311,74 @@ group_block_proven: false,
                             )
                     {
                         let mut order_probes = 0;
-                        let record_order_attempt = |text: &str,
-                                                    result: &Result<
-                            r2o_controller::fetch::FetchResult,
-                            String,
-                        >,
-                                                    applied: bool,
-                                                    evidence: R2oCandidateTrialEvidence,
-                                                    probes: usize,
-                                                    started: std::time::Instant,
-                                                    route_before: Option<
-                            discovery_outcomes::ProbeScope,
-                        >,
-                                                    recipe: Option<
-                            r2o_controller::discovery::plan_model::PlanParameters,
-                        >,
-                                                    multicut: Option<
-                            r2o_controller::tcp_order::MultiCutOrder,
-                        >| {
-                            let Some(id) = r2o_catalog_plan_id(text) else {
-                                return;
-                            };
-                            let scope = record_attempt(
-                                &id,
-                                text,
-                                result,
-                                applied,
-                                evidence,
-                                probes,
-                                started,
-                                route_before,
-                                recipe,
-                                true,
-                            );
-                            let attach = recipe.is_none()
-                                || multicut.is_some_and(|recipe| recipe.cut_count() > 1);
-                            let (Some(scope), Some(multicut)) = (scope, multicut) else {
-                                return;
-                            };
-                            if !attach {
-                                return;
-                            }
-                            let active = !cancel.load(Ordering::Relaxed)
-                                && r2o_discovery_trial_time_available(
-                                    runner_started.elapsed(),
-                                    lifetime,
+                        let record_order_attempt =
+                            |text: &str,
+                             result: &Result<r2o_controller::fetch::FetchResult, String>,
+                             applied: bool,
+                             evidence: R2oCandidateTrialEvidence,
+                             probes: usize,
+                             started: std::time::Instant,
+                             route_before: Option<discovery_outcomes::ProbeScope>,
+                             recipe: Option<
+                                r2o_controller::discovery::plan_model::PlanParameters,
+                            >,
+                             multicut: Option<r2o_controller::tcp_order::MultiCutOrder>,
+                             strict_application: bool| {
+                                let Some(id) = r2o_catalog_plan_id(text) else {
+                                    return;
+                                };
+                                let scope = record_attempt(
+                                    &id,
+                                    text,
+                                    result,
+                                    applied,
+                                    evidence,
+                                    probes,
+                                    started,
+                                    route_before,
+                                    recipe,
+                                    true,
+                                    strict_application,
                                 );
-                            let kind =
-                                r2o_discovery_attempt_result(result, applied, evidence, active);
-                            if !matches!(
-                                kind,
-                                discovery_outcomes::ResultKind::Application
-                                    | discovery_outcomes::ResultKind::Rejected
-                            ) {
-                                return;
-                            }
-                            let (plan, program, _) = discovery_outcomes::candidate_keys(
-                                &id,
-                                text,
-                                &target,
-                                r2o_plan_wire_shape(target.shape, client_has_tcp_timestamps),
-                            );
-                            outcomes
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .attach_multicut_recipe(
-                                    scope,
-                                    plan,
-                                    program,
-                                    multicut,
-                                    kind == discovery_outcomes::ResultKind::Rejected,
+                                let attach = recipe.is_none()
+                                    || multicut.is_some_and(|recipe| recipe.cut_count() > 1);
+                                let (Some(scope), Some(multicut)) = (scope, multicut) else {
+                                    return;
+                                };
+                                if !attach {
+                                    return;
+                                }
+                                let active = !cancel.load(Ordering::Relaxed)
+                                    && r2o_discovery_trial_time_available(
+                                        runner_started.elapsed(),
+                                        lifetime,
+                                    );
+                                let kind =
+                                    r2o_discovery_attempt_result(result, applied, evidence, active);
+                                if !matches!(
+                                    kind,
+                                    discovery_outcomes::ResultKind::Application
+                                        | discovery_outcomes::ResultKind::Rejected
+                                ) {
+                                    return;
+                                }
+                                let (plan, program, _) = discovery_outcomes::candidate_keys(
+                                    &id,
+                                    text,
+                                    &target,
+                                    r2o_plan_wire_shape(target.shape, client_has_tcp_timestamps),
                                 );
-                        };
+                                outcomes
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .attach_multicut_recipe(
+                                        scope,
+                                        plan,
+                                        program,
+                                        multicut,
+                                        kind == discovery_outcomes::ResultKind::Rejected,
+                                    );
+                            };
                         let ordered = r2o_run_tcp_order_experiment(
                             &target,
                             &experiment,
@@ -31580,6 +31630,8 @@ group_block_proven: false,
                     );
                     let saved_elapsed = preferred_recipe.map(|_| attempt_started.elapsed());
                     probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
+                    let verified = r2o_family_recovery_decision(&result, applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     if let Some(id) = r2o_catalog_plan_id(&candidate) {
                         record_attempt(
                             &id,
@@ -31592,6 +31644,7 @@ group_block_proven: false,
                             route_before,
                             recipe,
                             true,
+                            verified,
                         );
                     } else if attempts > 0 {
                         runner_searches
@@ -31604,8 +31657,6 @@ group_block_proven: false,
                                 std::time::Instant::now(),
                             );
                     }
-                    let verified = r2o_family_recovery_decision(&result, applied)
-                        == R2oFamilyRecoveryDecision::Verified;
                     if let Some(elapsed) = saved_elapsed {
                         let mut trial = r2o_recipe_trial_result(
                             &result,
@@ -31742,6 +31793,8 @@ group_block_proven: false,
                         );
                         let id = r2o_catalog_plan_id(retry_plan)
                             .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
+                        let verified = r2o_family_recovery_decision(&result, applied)
+                            == R2oFamilyRecoveryDecision::Verified;
                         record_attempt(
                             &id,
                             retry_plan,
@@ -31753,6 +31806,7 @@ group_block_proven: false,
                             None,
                             None,
                             false,
+                            verified,
                         );
                         probes_used = probes_used.saturating_add(attempts);
                         (result, applied)
@@ -31854,6 +31908,8 @@ group_block_proven: false,
                     );
                     let id = r2o_catalog_plan_id(&candidate)
                         .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
+                    let trial_verified = r2o_family_recovery_decision(&trial.result, trial.applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     record_attempt(
                         &id,
                         &candidate,
@@ -31865,6 +31921,7 @@ group_block_proven: false,
                         None,
                         None,
                         false,
+                        trial_verified,
                     );
                     probes_used = probes_used.saturating_add(trial.probes);
                     r2o_ech_rx_note_probe(
@@ -32033,6 +32090,8 @@ group_block_proven: false,
                         None,
                         trial_policy,
                     );
+                    let first_verified = r2o_family_recovery_decision(&first_result, first_applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     record_attempt(
                         &candidate_id,
                         &candidate,
@@ -32044,6 +32103,7 @@ group_block_proven: false,
                         None,
                         None,
                         false,
+                        first_verified,
                     );
                     probes_used = probes_used.saturating_add(attempts);
                     if r2o_discovery_count_connect_timeouts(
@@ -32120,6 +32180,8 @@ group_block_proven: false,
                                     r2o_catalog_plan_id(retry_plan).unwrap_or_else(|| {
                                         "00000000000000000000000000000000".to_owned()
                                     });
+                                let retry_verified = r2o_family_recovery_decision(&result, applied)
+                                    == R2oFamilyRecoveryDecision::Verified;
                                 record_attempt(
                                     &retry_id,
                                     retry_plan,
@@ -32131,6 +32193,7 @@ group_block_proven: false,
                                     None,
                                     None,
                                     false,
+                                    retry_verified,
                                 );
                                 probes_used = probes_used.saturating_add(attempts);
                                 (result, applied)
@@ -36570,6 +36633,7 @@ type R2oVolumeAttemptRecorder<'a> = dyn FnMut(
         R2oCandidateTrialEvidence,
         usize,
         std::time::Instant,
+        bool,
     ) + 'a;
 
 #[cfg(unix)]
@@ -36736,6 +36800,9 @@ fn r2o_discovery_volume_recovery(
         if rx_boundary.is_some() {
             return applied && result.as_ref().is_ok_and(verifies_range);
         }
+        if search.rx.evidence.is_some() {
+            return false;
+        }
         r2o_family_recovery_decision(result, applied) == R2oFamilyRecoveryDecision::Verified
     };
     outcome.direct_clear = false;
@@ -36785,14 +36852,6 @@ fn r2o_discovery_volume_recovery(
             trial_policy,
         );
         probe_counts.candidates = probe_counts.candidates.saturating_add(trial.probes);
-        record_attempt(
-            &candidate,
-            &trial.result,
-            trial.applied,
-            trial.evidence,
-            trial.probes,
-            attempt_started,
-        );
         let verified = trial.applied
             && trial.result.as_ref().is_ok_and(|fetch| {
                 if rx_boundary.is_some() {
@@ -36813,6 +36872,15 @@ fn r2o_discovery_volume_recovery(
                     && fetch.body_bytes > u64::from(partial.cut_kb) * 1024
                     && expected.is_none_or(|length| fetch.body_bytes >= length)
             });
+        record_attempt(
+            &candidate,
+            &trial.result,
+            trial.applied,
+            trial.evidence,
+            trial.probes,
+            attempt_started,
+            verified,
+        );
         let (application, last_result) =
             r2o_discovery_plan_result(&trial.result, trial.applied, verified);
         r2o_discovery_record_plan_progress(
@@ -36901,6 +36969,8 @@ fn r2o_discovery_volume_recovery(
             candidate_request_encoding,
             trial_policy,
         );
+        probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
+        let verified = verifies_transfer(&result, applied);
         record_attempt(
             candidate,
             &result,
@@ -36908,9 +36978,8 @@ fn r2o_discovery_volume_recovery(
             evidence,
             attempts,
             attempt_started,
+            verified,
         );
-        probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
-        let verified = verifies_transfer(&result, applied);
         live_searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -37025,6 +37094,8 @@ fn r2o_discovery_volume_recovery(
             candidate_request_encoding,
             trial_policy,
         );
+        probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
+        let verified = verifies_transfer(&result, applied);
         record_attempt(
             candidate,
             &result,
@@ -37032,9 +37103,8 @@ fn r2o_discovery_volume_recovery(
             evidence,
             attempts,
             attempt_started,
+            verified,
         );
-        probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
-        let verified = verifies_transfer(&result, applied);
         live_searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -37211,14 +37281,6 @@ fn r2o_discovery_volume_recovery(
             candidate_request_encoding,
             trial_policy,
         );
-        record_attempt(
-            &candidate,
-            &result,
-            applied,
-            evidence,
-            attempts,
-            attempt_started,
-        );
         probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
         // C `verify_confirm` (`sched.c:9593-9605`). Гейт объёмной лестницы
         // решает судьбу кандидата ДО отчёта о входе: неизмеримый бюджет
@@ -37244,8 +37306,18 @@ fn r2o_discovery_volume_recovery(
             tx_ladder_requires_packet_budget,
         ) == R2oFamilyRecoveryDecision::Verified
             && ladder_gate.is_none()
-            && (rx_boundary.is_none() || result.as_ref().is_ok_and(verifies_range))
+            && (search.rx.evidence.is_none()
+                || rx_boundary.is_some() && result.as_ref().is_ok_and(verifies_range))
             && (!rx_body_cut || result.as_ref().is_ok_and(r2o_named_https_verified));
+        record_attempt(
+            &candidate,
+            &result,
+            applied,
+            evidence,
+            attempts,
+            attempt_started,
+            verified,
+        );
         live_searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -71874,7 +71946,12 @@ mod tests {
             dns_reply: false,
             elapsed: std::time::Duration::from_millis(30),
             reason: None,
-            r2o_volume_observation: Default::default(),
+            r2o_volume_observation: r2o_controller::r2o_volume::R2oVolumeObservation {
+                body_framing_valid: true,
+                status: 200,
+                body_complete: true,
+                ..Default::default()
+            },
             budget_note: None,
             r2o_resources: Vec::new(),
         };
@@ -74971,7 +75048,12 @@ mod tests {
             dns_reply: false,
             elapsed: std::time::Duration::from_millis(30),
             reason: None,
-            r2o_volume_observation: Default::default(),
+            r2o_volume_observation: r2o_controller::r2o_volume::R2oVolumeObservation {
+                body_framing_valid: true,
+                status: 200,
+                body_complete: true,
+                ..Default::default()
+            },
             budget_note: None,
             r2o_resources: Vec::new(),
         }
@@ -75247,6 +75329,12 @@ mod tests {
         }
         fetch.body_bytes = 65_536;
         assert!(super::r2o_named_https_verified(&fetch));
+        fetch.r2o_volume_observation.resource_mismatch = true;
+        assert!(!super::r2o_named_https_verified(&fetch));
+        fetch.r2o_volume_observation.resource_mismatch = false;
+        fetch.r2o_volume_observation.body_framing_valid = false;
+        assert!(!super::r2o_named_https_verified(&fetch));
+        fetch.r2o_volume_observation.body_framing_valid = true;
         fetch.r2o_volume_observation.local_limit = true;
         assert!(!super::r2o_named_https_verified(&fetch));
     }
@@ -75278,6 +75366,12 @@ mod tests {
         fetch.complete = false;
         assert!(!super::r2o_own_plan_failed(&Ok(fetch.clone()), evidence));
         fetch.complete = true;
+        fetch.r2o_volume_observation.resource_mismatch = true;
+        assert!(!super::r2o_own_plan_failed(&Ok(fetch.clone()), evidence));
+        fetch.r2o_volume_observation.resource_mismatch = false;
+        fetch.r2o_volume_observation.body_framing_valid = false;
+        assert!(!super::r2o_own_plan_failed(&Ok(fetch.clone()), evidence));
+        fetch.r2o_volume_observation.body_framing_valid = true;
         fetch.cloudflare_challenge = true;
         assert!(!super::r2o_own_plan_failed(&Ok(fetch), evidence));
         for status in [429, 500, 503] {
@@ -76316,7 +76410,7 @@ mod tests {
                 raw,
                 false,
                 false,
-                &mut |_, _, _, _, _, _| {},
+                &mut |_, _, _, _, _, _, _| {},
                 &mut ladder_unmeasurable,
             ));
             drop(commands);
