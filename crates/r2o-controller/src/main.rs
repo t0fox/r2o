@@ -60652,6 +60652,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn direct_clear_group_record_needs_rx_direct_complete() {
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
         let work = std::env::temp_dir().join(format!(
             "r2o-direct-clear-group-{}-{}",
             std::process::id(),
@@ -60739,6 +60742,7 @@ mod tests {
         let saved = Catalog::load(&catalog_path).unwrap();
         assert!(saved.domain_state.is_none());
         std::fs::remove_dir_all(work).unwrap();
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[cfg(unix)]
@@ -65504,6 +65508,9 @@ mod tests {
     #[test]
     fn плановый_отказ_исключает_имя_из_общего_группового_плана() {
         use r2o_controller::catalog::{Binding, Catalog, DomainObservation, DomainState, GroupKey};
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
 
         let key = GroupKey {
             transport: 6,
@@ -65600,6 +65607,7 @@ mod tests {
             bypass_names.iter().any(|name| name == "gateway.discord.gg"),
             "recheck-привязка не должна снова покрываться общим планом группы"
         );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[cfg(unix)]
@@ -67593,6 +67601,9 @@ mod tests {
     #[test]
     fn автоматический_отказ_плана_не_становится_sticky_запретом() {
         use r2o_controller::catalog::{Binding, Catalog};
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
 
         let plan_id = "a0479da26d1df262779028a171882465".to_owned();
         let mut catalog = Catalog {
@@ -67642,12 +67653,16 @@ mod tests {
             "автоматический отказ не должен блокировать план навсегда"
         );
         assert_ne!(observation.evidence & super::DOMAIN_PLAN_FAILED, 0);
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[cfg(unix)]
     #[test]
     fn операторский_запрет_переживает_подтверждение_плана_и_даёт_bypass() {
         use r2o_controller::catalog::{Binding, Catalog, DomainObservation, GroupKey};
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
 
         let key = GroupKey {
             transport: 6,
@@ -67741,6 +67756,7 @@ mod tests {
             bypass,
             "операторский запрет обязан отправлять SET_BYPASS даже при активной exact-привязке"
         );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[test]
