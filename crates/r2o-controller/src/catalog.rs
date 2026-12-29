@@ -2,7 +2,7 @@ use arcstr::ArcStr;
 use compact_str::CompactString;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -19,6 +19,9 @@ const MAX_CATALOG_PATH_BYTES: usize = 255;
 const MAX_SIGNALS: usize = 8;
 const MAX_DOMAIN_GROUPS: usize = 64;
 const MAX_DOMAIN_OBSERVATIONS: usize = 256;
+/// Ограниченная очередь наблюдений, ожидающих определения сети после
+/// холодного старта network_scope.
+const R2O_PENDING_DOMAIN_OBSERVATIONS_CAP: usize = 64;
 const TTL_SLACK: u8 = 2;
 pub(crate) const VOLUME_SLACK: i64 = 4;
 pub const FINGERPRINT_METHOD: i32 = 2;
@@ -781,6 +784,16 @@ pub struct DomainState {
     pub frozen: bool,
     pub disabled: bool,
     pub disabled_at: Option<i64>,
+    /// Наблюдения, полученные до определения сети после холодного старта
+    /// network_scope. Хранятся только в памяти до определения сети.
+    pub pending_network: VecDeque<PendingDomainObservation>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingDomainObservation {
+    pub endpoint: String,
+    pub generation: u64,
+    pub observation: DomainObservation,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -835,6 +848,70 @@ impl DomainState {
     /// Сохранить измеренное наблюдение и обновить производный рабочий кеш.
     pub fn learn(&mut self, observation: DomainObservation) -> Result<bool, CatalogError> {
         crate::groups::learn(self, observation)
+    }
+
+    pub fn has_pending_network(&self) -> bool {
+        !self.pending_network.is_empty()
+    }
+
+    /// Отложить наблюдение до определения текущей сети. Очередь ограничена
+    /// и хранится только в памяти; при переполнении вытесняется самое старое.
+    pub fn defer_network_observation(
+        &mut self,
+        observation: DomainObservation,
+        endpoint: &str,
+        generation: u64,
+    ) {
+        if let Some(existing) = self.pending_network.iter_mut().find(|item| {
+            item.endpoint == endpoint
+                && item.observation.name == observation.name
+                && item.observation.plan_id == observation.plan_id
+                && item.observation.key == observation.key
+        }) {
+            *existing = PendingDomainObservation {
+                endpoint: endpoint.to_owned(),
+                generation,
+                observation,
+            };
+            return;
+        }
+        while self.pending_network.len() >= R2O_PENDING_DOMAIN_OBSERVATIONS_CAP {
+            self.pending_network.pop_front();
+        }
+        self.pending_network.push_back(PendingDomainObservation {
+            endpoint: endpoint.to_owned(),
+            generation,
+            observation,
+        });
+    }
+
+    /// Перенести отложенные наблюдения после определения сети. Наблюдения
+    /// другого поколения WAN отбрасываются, чтобы не переносить доверие
+    /// между сетями.
+    pub fn resolve_pending_network(&mut self) -> bool {
+        if self.pending_network.is_empty() {
+            return false;
+        }
+        let generation = crate::route_scope::r2o_route_scope_generation();
+        let mut pending = std::mem::take(&mut self.pending_network);
+        let mut changed = false;
+        while let Some(mut item) = pending.pop_front() {
+            if item.generation != generation
+                || item.endpoint.parse::<std::net::SocketAddr>().is_err()
+            {
+                changed = true;
+                continue;
+            }
+            let network_id = crate::network_scope::r2o_network_id_for_endpoint(&item.endpoint);
+            if network_id == 0 || network_id == crate::network_scope::R2O_NETWORK_ID_UNKNOWN {
+                self.pending_network.push_back(item);
+                continue;
+            }
+            item.observation.key.network_id = network_id;
+            let _ = crate::groups::learn(self, item.observation);
+            changed = true;
+        }
+        changed
     }
 
     /// Забыть неудачные планы для недоступной точки и обновить кеш.
@@ -1018,6 +1095,7 @@ impl Catalog {
                 frozen: decoded.domain_groups_frozen.unwrap_or_default(),
                 disabled: decoded.domain_groups_disabled.unwrap_or_default(),
                 disabled_at: decoded.domain_groups_disabled_at,
+                pending_network: VecDeque::new(),
             })
         } else {
             None
@@ -2049,6 +2127,7 @@ fn merge_domain_state(
             &latest.disabled,
         ),
         disabled_at,
+        pending_network: local.pending_network.clone(),
     }
 }
 
@@ -2813,6 +2892,65 @@ fn intern_shared_strings_deduplicates_and_respects_limits() {
         bindings[1].raw_profile.as_str().as_ptr()
     ));
     assert_eq!(bindings[1].raw_profile.len(), 5000);
+}
+
+#[test]
+fn pending_domain_observation_resolves_after_network_known_and_checks_generation() {
+    use crate::network_scope::{R2O_NETWORK_ID_UNKNOWN, r2o_network_scope_set_test_override};
+
+    let endpoint = "198.51.100.20:443";
+    let known = 0x1234_5678_9abc_def1;
+    let observation = |name: &str| DomainObservation {
+        name: name.into(),
+        plan_id: "p1".into(),
+        key: GroupKey {
+            transport: 6,
+            family: 4,
+            shape: 1,
+            network_id: R2O_NETWORK_ID_UNKNOWN,
+            ..GroupKey::default()
+        },
+        evidence: 1,
+        at: 100,
+        ..DomainObservation::default()
+    };
+
+    r2o_network_scope_set_test_override(Some(R2O_NETWORK_ID_UNKNOWN));
+    let generation = crate::route_scope::r2o_route_scope_generation();
+    let mut state = DomainState::default();
+    state.defer_network_observation(observation("cold.example.com"), endpoint, generation);
+    assert!(state.observations.is_empty());
+    assert!(state.has_pending_network());
+
+    r2o_network_scope_set_test_override(Some(known));
+    assert!(state.resolve_pending_network());
+    assert!(!state.has_pending_network());
+    assert_eq!(state.observations.len(), 1);
+    assert_eq!(state.observations[0].key.network_id, known);
+    assert!(
+        state
+            .groups
+            .iter()
+            .any(|group| group.key.network_id == known && group.suffix == "example.com")
+    );
+
+    r2o_network_scope_set_test_override(Some(R2O_NETWORK_ID_UNKNOWN));
+    state.defer_network_observation(
+        observation("stale.example.com"),
+        endpoint,
+        generation.wrapping_add(1),
+    );
+    r2o_network_scope_set_test_override(Some(known));
+    assert!(state.resolve_pending_network());
+    assert!(!state.has_pending_network());
+    assert!(
+        state
+            .observations
+            .iter()
+            .all(|observation| observation.name != "stale.example.com"),
+        "наблюдение другого поколения WAN не переносится"
+    );
+    r2o_network_scope_set_test_override(None);
 }
 
 #[cfg(test)]

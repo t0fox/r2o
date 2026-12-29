@@ -6057,6 +6057,29 @@ fn r2o_budget_cut_reject(
 /// ech_origin/by_addr. Возвращает false, если запись не положена (by_addr,
 /// IP-литерал, нерегистрируемое имя).
 #[cfg(unix)]
+fn r2o_domain_learn(
+    catalog: &mut Catalog,
+    mut observation: r2o_controller::catalog::DomainObservation,
+    endpoint: &str,
+) -> Result<bool, r2o_controller::catalog::CatalogError> {
+    let state = catalog
+        .domain_state
+        .get_or_insert_with(r2o_controller::catalog::DomainState::default);
+    state.resolve_pending_network();
+    let network_id = r2o_controller::network_scope::r2o_network_id_for_endpoint(endpoint);
+    if network_id == 0 || network_id == r2o_controller::network_scope::R2O_NETWORK_ID_UNKNOWN {
+        state.defer_network_observation(
+            observation,
+            endpoint,
+            r2o_controller::route_scope::r2o_route_scope_generation(),
+        );
+        return Ok(true);
+    }
+    observation.key.network_id = network_id;
+    state.learn(observation)
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn r2o_group_record(
     catalog: &mut Catalog,
@@ -6080,46 +6103,40 @@ fn r2o_group_record(
     {
         return Ok(false);
     }
-    let state = catalog
-        .domain_state
-        .get_or_insert_with(r2o_controller::catalog::DomainState::default);
-    state
-        .learn(r2o_controller::catalog::DomainObservation {
-            name: target.host.clone(),
-            plan_id: plan_id.to_owned().into(),
-            key: r2o_controller::catalog::GroupKey {
-                transport,
-                family,
+    let network_id = r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
+    let observation = r2o_controller::catalog::DomainObservation {
+        name: target.host.clone(),
+        plan_id: plan_id.to_owned().into(),
+        key: r2o_controller::catalog::GroupKey {
+            transport,
+            family,
+            shape,
+            probe_path: group_path(transport, probe_path).to_owned().into(),
+            ech_origin: ech_origin.to_owned().into(),
+            network_id,
+            client_profile: r2o_controller::network_scope::r2o_client_profile(target.tcp_profile()),
+            cluster_id: r2o_controller::catalog::cluster_id_for_endpoint(
+                &target.endpoint,
+                if transport == 17 { "quic" } else { "tls" },
                 shape,
-                probe_path: group_path(transport, probe_path).to_owned().into(),
-                ech_origin: ech_origin.to_owned().into(),
-                network_id: r2o_controller::network_scope::r2o_network_id_for_endpoint(
-                    &target.endpoint,
-                ),
-                client_profile: r2o_controller::network_scope::r2o_client_profile(
-                    target.tcp_profile(),
-                ),
-                cluster_id: r2o_controller::catalog::cluster_id_for_endpoint(
-                    &target.endpoint,
-                    if transport == 17 { "quic" } else { "tls" },
-                    shape,
-                    target.tcp_profile(),
-                ),
-                cluster_id_legacy: r2o_controller::catalog::legacy_cluster_id_for_endpoint(
-                    &target.endpoint,
-                    if transport == 17 { "quic" } else { "tls" },
-                    shape,
-                    target.tcp_profile(),
-                ),
-            },
-            evidence,
-            at: now,
-            source,
-            verified_by,
-            cost_ms: 0,
-            probes: 0,
-            last_success: if evidence & (1 | 2) != 0 { now } else { 0 },
-        })
+                target.tcp_profile(),
+            ),
+            cluster_id_legacy: r2o_controller::catalog::legacy_cluster_id_for_endpoint(
+                &target.endpoint,
+                if transport == 17 { "quic" } else { "tls" },
+                shape,
+                target.tcp_profile(),
+            ),
+        },
+        evidence,
+        at: now,
+        source,
+        verified_by,
+        cost_ms: 0,
+        probes: 0,
+        last_success: if evidence & (1 | 2) != 0 { now } else { 0 },
+    };
+    r2o_domain_learn(catalog, observation, &target.endpoint)
         .map_err(|error| format!("catalog domain observation: {error}"))?;
     Ok(true)
 }
@@ -7979,6 +7996,9 @@ mod generic_recovery_tests {
     #[test]
     fn learned_group_is_available_for_syn_candidate() {
         use r2o_controller::catalog::{BoxRecord, Plan as SavedPlan};
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
 
         let plan_id = "33333333333333333333333333333333";
         let plan = SavedPlan {
@@ -8029,6 +8049,7 @@ mod generic_recovery_tests {
         let candidate = r2o_group_syn_candidate(&catalog, &target)
             .expect("learned group must be available for the first SYN");
         assert_eq!(candidate.plan_id, [0x33; 16]);
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[test]
@@ -39488,11 +39509,7 @@ fn r2o_exclude_failed_group_with_policy(
         probes: 0,
         last_success: 0,
     };
-    catalog
-        .domain_state
-        .get_or_insert_with(r2o_controller::catalog::DomainState::default)
-        .learn(observation)
-        .ok()?;
+    r2o_domain_learn(catalog, observation, &target.endpoint).ok()?;
     Some(
         group.unwrap_or_else(|| r2o_controller::catalog::DomainGroup {
             suffix,
@@ -40818,6 +40835,46 @@ impl ControlClient {
                     break Ok(());
                 }
                 let now = std::time::Instant::now();
+                if volume_network_history.has_pending_network()
+                    && volume_network_history.resolve_pending_network()
+                {
+                    volume_network_dirty = true;
+                    volume_network_next_sync = std::time::Instant::now();
+                }
+                let catalog_pending = if let Some((_, catalog, _, _)) = discovery.as_mut() {
+                    catalog
+                        .r2o_catalog()
+                        .domain_state
+                        .as_ref()
+                        .is_some_and(|state| state.has_pending_network())
+                } else {
+                    early_tcp_catalog.as_ref().is_some_and(|(catalog, _)| {
+                        catalog
+                            .domain_state
+                            .as_ref()
+                            .is_some_and(|state| state.has_pending_network())
+                    })
+                };
+                if catalog_pending {
+                    let resolved = if let Some((_, catalog, _, _)) = discovery.as_mut() {
+                        catalog
+                            .r2o_catalog_mut()
+                            .domain_state
+                            .as_mut()
+                            .is_some_and(|state| state.resolve_pending_network())
+                    } else if let Some((catalog, _)) = early_tcp_catalog.as_mut() {
+                        catalog
+                            .r2o_catalog_mut()
+                            .domain_state
+                            .as_mut()
+                            .is_some_and(|state| state.resolve_pending_network())
+                    } else {
+                        false
+                    };
+                    if resolved && let Some(persistence) = catalog_persistence.as_mut() {
+                        persistence.mark_dirty();
+                    }
+                }
                 #[cfg(target_os = "linux")]
                 if r2o_control_wire() == control::WireProfile::V48
                     && let Some(mark) = discovery.as_ref().and_then(|(_, _, _, mark)| *mark)
@@ -60656,6 +60713,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn group_record_confirmed_uses_probe_path_and_registrable_suffix() {
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
             host: "media.example.com".into(),
@@ -60724,6 +60784,56 @@ mod tests {
             no_path.domain_state.unwrap().observations[0].key.probe_path,
             "/"
         );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_record_cold_network_waits_for_scope_and_keeps_observation() {
+        use r2o_controller::network_scope::{
+            R2O_NETWORK_ID_UNKNOWN, r2o_network_scope_set_test_override,
+        };
+
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            tcp_profile: 0,
+            host: "media.example.com".into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let known = 0x1234_5678_9abc_def1;
+        r2o_network_scope_set_test_override(Some(R2O_NETWORK_ID_UNKNOWN));
+        let mut catalog = Catalog::default();
+        assert!(
+            super::r2o_group_record_confirmed(
+                &mut catalog,
+                &target,
+                "plan-1",
+                SHAPE_MODERN,
+                "/",
+                "",
+                100,
+                1,
+            )
+            .unwrap()
+        );
+        let state = catalog.domain_state.as_ref().unwrap();
+        assert!(state.observations.is_empty());
+        assert!(state.has_pending_network());
+
+        r2o_network_scope_set_test_override(Some(known));
+        assert!(
+            catalog
+                .domain_state
+                .as_mut()
+                .unwrap()
+                .resolve_pending_network()
+        );
+        let state = catalog.domain_state.as_ref().unwrap();
+        assert!(!state.has_pending_network());
+        assert_eq!(state.observations.len(), 1);
+        assert_eq!(state.observations[0].key.network_id, known);
+        r2o_network_scope_set_test_override(None);
     }
 
     #[cfg(unix)]

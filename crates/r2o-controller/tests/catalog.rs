@@ -269,6 +269,7 @@ fn catalog_json_output_matches_c_fields() {
             frozen: true,
             disabled: true,
             disabled_at: Some(1_788_000_005),
+            pending_network: Default::default(),
         }),
         network_whitelist: Some(NetworkWhitelist {
             name: "white.example".into(),

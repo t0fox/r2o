@@ -19,6 +19,7 @@ use crate::network_scope::{
 };
 use r2o_core::control;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -29,6 +30,9 @@ pub const R2O_VOLUME_NETWORK_MAX_KB: i32 = 64;
 pub const R2O_VOLUME_NETWORK_TARGET_KB: i32 = 16;
 pub const R2O_VOLUME_NETWORK_TTL_SECS: i64 = 6 * 3600;
 pub const R2O_VOLUME_NETWORK_HISTORY_CAP: usize = 64;
+/// Ограниченная очередь наблюдений, ожидающих определения сети после
+/// холодного старта network_scope.
+pub const R2O_VOLUME_NETWORK_PENDING_NETWORK_CAP: usize = 64;
 pub const R2O_VOLUME_NETWORK_OBSERVATION_CAP: usize = 64;
 pub const R2O_VOLUME_NETWORK_CATALOG_INDEX_CAP: usize = 256;
 pub const R2O_VOLUME_NETWORK_RETRY_BASE_SECS: i64 = 10 * 60;
@@ -140,11 +144,43 @@ pub struct R2oVolumeNetworkObservation {
     pub kind: u8,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default)]
 pub struct R2oVolumeNetworkHistory {
     pub records: Vec<R2oVolumeNetworkRecord>,
     pub observations: Vec<R2oVolumeNetworkObservation>,
+    /// Наблюдения, полученные до определения текущей сети. Хранятся только в
+    /// памяти и переносятся в observations после прогрева network_scope, если
+    /// поколение WAN не изменилось.
+    #[serde(skip)]
+    pending_network: VecDeque<PendingNetworkObservation>,
+}
+
+impl Default for R2oVolumeNetworkHistory {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            observations: Vec::new(),
+            pending_network: VecDeque::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingNetworkObservation {
+    host: String,
+    endpoint: SocketAddr,
+    shape: u8,
+    tcp_profile: u8,
+    probe_path: String,
+    volume_kb: i32,
+    volume_domain: u8,
+    cut_bytes: u32,
+    range_bytes: u32,
+    now_secs: i64,
+    proven: bool,
+    kind: u8,
+    generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -630,8 +666,12 @@ fn select_plan_indexed(
         network_id: r2o_network_id_for_ip(endpoint.ip()),
         asn: asn_number(asn_database, endpoint.ip()),
     };
-    let has_tombstones =
-        history.is_some_and(|history| history.records.iter().any(|record| record.failures >= 3));
+    let has_tombstones = history.is_some_and(|history| {
+        history.records.iter().any(|record| {
+            record.failures >= 3
+                && volume_network_scope_fits(record.network_id, destination.network_id)
+        })
+    });
     let mut best: Option<(VolumeScore, R2oVolumeNetworkPlan)> = None;
     if let Some(history) = history {
         for record in &history.records {
@@ -697,6 +737,7 @@ fn select_plan_indexed(
                     record.failures >= 3
                         && record.plan_id == source.plan_id.as_ref()
                         && record.endpoint.parse::<SocketAddr>().ok() == Some(source.endpoint)
+                        && volume_network_scope_fits(record.network_id, destination.network_id)
                 })
             })
         {
@@ -1078,24 +1119,146 @@ impl R2oVolumeNetworkHistory {
         let Some(shape) = tcp_shape(shape) else {
             return false;
         };
+        let volume_kb = volume_kb.clamp(1, R2O_VOLUME_NETWORK_MAX_KB);
+        let _ = self.resolve_pending_network();
+        let network_id = r2o_network_id_for_ip(endpoint.ip());
+        if network_id == 0 || network_id == R2O_NETWORK_ID_UNKNOWN {
+            return self.enqueue_pending_network(PendingNetworkObservation {
+                host,
+                endpoint,
+                shape,
+                tcp_profile,
+                probe_path: probe_path.to_owned(),
+                volume_kb,
+                volume_domain,
+                cut_bytes,
+                range_bytes,
+                now_secs,
+                proven,
+                kind,
+                generation: crate::route_scope::r2o_route_scope_generation(),
+            });
+        }
+        self.apply_observation(
+            &host,
+            endpoint,
+            shape,
+            tcp_profile,
+            probe_path,
+            volume_kb,
+            volume_domain,
+            cut_bytes,
+            range_bytes,
+            now_secs,
+            proven,
+            kind,
+            network_id,
+        )
+    }
+
+    fn enqueue_pending_network(&mut self, pending: PendingNetworkObservation) -> bool {
+        if let Some(existing) = self.pending_network.iter_mut().find(|item| {
+            item.host.eq_ignore_ascii_case(&pending.host)
+                && item.endpoint == pending.endpoint
+                && item.shape == pending.shape
+        }) {
+            *existing = pending;
+            return true;
+        }
+        while self.pending_network.len() >= R2O_VOLUME_NETWORK_PENDING_NETWORK_CAP {
+            let Some(index) = self
+                .pending_network
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, item)| item.now_secs)
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            self.pending_network.remove(index);
+        }
+        self.pending_network.push_back(pending);
+        true
+    }
+
+    pub fn has_pending_network(&self) -> bool {
+        !self.pending_network.is_empty()
+    }
+
+    /// Перенести наблюдения, ожидавшие определения сети, если сеть уже
+    /// известна и поколение WAN не изменилось. Наблюдения другого поколения
+    /// отбрасываются, чтобы не переносить доверие между сетями.
+    pub fn resolve_pending_network(&mut self) -> bool {
+        if self.pending_network.is_empty() {
+            return false;
+        }
+        let generation = crate::route_scope::r2o_route_scope_generation();
+        let mut pending = std::mem::take(&mut self.pending_network);
+        let mut changed = false;
+        while let Some(item) = pending.pop_front() {
+            if item.generation != generation {
+                changed = true;
+                continue;
+            }
+            let network_id = r2o_network_id_for_ip(item.endpoint.ip());
+            if network_id == 0 || network_id == R2O_NETWORK_ID_UNKNOWN {
+                self.pending_network.push_back(item);
+                continue;
+            }
+            changed |= self.apply_observation(
+                &item.host,
+                item.endpoint,
+                item.shape,
+                item.tcp_profile,
+                &item.probe_path,
+                item.volume_kb,
+                item.volume_domain,
+                item.cut_bytes,
+                item.range_bytes,
+                item.now_secs,
+                item.proven,
+                item.kind,
+                network_id,
+            );
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_observation(
+        &mut self,
+        host: &str,
+        endpoint: SocketAddr,
+        shape: u8,
+        tcp_profile: u8,
+        probe_path: &str,
+        volume_kb: i32,
+        volume_domain: u8,
+        cut_bytes: u32,
+        range_bytes: u32,
+        now_secs: i64,
+        proven: bool,
+        kind: u8,
+        network_id: u64,
+    ) -> bool {
         let family = if endpoint.is_ipv4() { 4 } else { 6 };
         let endpoint_text = endpoint.to_string();
-        let volume_kb = volume_kb.clamp(1, R2O_VOLUME_NETWORK_MAX_KB);
-        let network_id = r2o_network_id_for_ip(endpoint.ip());
         if self.records.iter().any(|record| {
-            record.host.eq_ignore_ascii_case(&host)
+            record.host.eq_ignore_ascii_case(host)
                 && record.endpoint == endpoint_text
                 && record.shape == shape
                 && record.failures < 3
                 && record.confirmed > 0
                 && now_secs.saturating_sub(record.confirmed) <= R2O_VOLUME_NETWORK_TTL_SECS
+                && volume_network_scope_fits(record.network_id, network_id)
         }) {
             return false;
         }
         if let Some(index) = self.observations.iter().position(|observation| {
-            observation.host.eq_ignore_ascii_case(&host)
+            observation.host.eq_ignore_ascii_case(host)
                 && observation.endpoint == endpoint_text
                 && observation.shape == shape
+                && volume_network_scope_fits(observation.network_id, network_id)
         }) {
             let mut changed = false;
             let previous_checked = self.observations[index].checked;
@@ -1186,7 +1349,7 @@ impl R2oVolumeNetworkHistory {
             self.observations.remove(index);
         }
         self.observations.push(R2oVolumeNetworkObservation {
-            host,
+            host: host.to_owned(),
             endpoint: endpoint_text,
             family,
             shape,
@@ -1290,7 +1453,8 @@ impl R2oVolumeNetworkHistory {
         now_secs.saturating_sub(observation.checked) >= wait
     }
 
-    pub fn pending_observations(&self, now_secs: i64) -> Vec<R2oVolumeNetworkObservation> {
+    pub fn pending_observations(&mut self, now_secs: i64) -> Vec<R2oVolumeNetworkObservation> {
+        let _ = self.resolve_pending_network();
         let mut due: Vec<_> = self
             .observations
             .iter()
@@ -1301,7 +1465,11 @@ impl R2oVolumeNetworkHistory {
         due
     }
 
-    pub fn next_pending_observation(&self, now_secs: i64) -> Option<&R2oVolumeNetworkObservation> {
+    pub fn next_pending_observation(
+        &mut self,
+        now_secs: i64,
+    ) -> Option<&R2oVolumeNetworkObservation> {
+        let _ = self.resolve_pending_network();
         self.observations
             .iter()
             .filter(|observation| Self::observation_due(observation, now_secs))
@@ -1315,11 +1483,13 @@ impl R2oVolumeNetworkHistory {
         shape: u8,
         now_secs: i64,
     ) -> bool {
-        let endpoint = endpoint.to_string();
+        let endpoint_text = endpoint.to_string();
+        let network_id = r2o_network_id_for_ip(endpoint.ip());
         let Some(observation) = self.observations.iter_mut().find(|observation| {
             observation.host.eq_ignore_ascii_case(host)
-                && observation.endpoint == endpoint
+                && observation.endpoint == endpoint_text
                 && observation.shape == shape
+                && volume_network_scope_fits(observation.network_id, network_id)
         }) else {
             return false;
         };
@@ -1335,11 +1505,13 @@ impl R2oVolumeNetworkHistory {
         shape: u8,
         now_secs: i64,
     ) -> bool {
-        let endpoint = endpoint.to_string();
+        let endpoint_text = endpoint.to_string();
+        let network_id = r2o_network_id_for_ip(endpoint.ip());
         let Some(observation) = self.observations.iter_mut().find(|observation| {
             observation.host.eq_ignore_ascii_case(host)
-                && observation.endpoint == endpoint
+                && observation.endpoint == endpoint_text
                 && observation.shape == shape
+                && volume_network_scope_fits(observation.network_id, network_id)
         }) else {
             return false;
         };
@@ -1369,10 +1541,12 @@ impl R2oVolumeNetworkHistory {
             return false;
         }
         let endpoint_text = endpoint.to_string();
+        let network_id = r2o_network_id_for_ip(endpoint.ip());
         let Some(index) = self.observations.iter().position(|observation| {
             observation.host.eq_ignore_ascii_case(host)
                 && observation.endpoint == endpoint_text
                 && observation.shape == shape
+                && volume_network_scope_fits(observation.network_id, network_id)
         }) else {
             return false;
         };
@@ -1444,6 +1618,13 @@ impl R2oVolumeNetworkHistory {
     }
 
     pub fn prune_observations(&mut self, now_secs: i64) -> bool {
+        let _ = self.resolve_pending_network();
+        let generation = crate::route_scope::r2o_route_scope_generation();
+        let pending_before = self.pending_network.len();
+        self.pending_network.retain(|item| {
+            item.generation == generation
+                && now_secs.saturating_sub(item.now_secs) <= R2O_VOLUME_NETWORK_TTL_SECS
+        });
         let before = self.observations.len();
         self.observations.retain(|observation| {
             let age = now_secs.saturating_sub(observation.seen.max(observation.evidence));
@@ -1453,7 +1634,7 @@ impl R2oVolumeNetworkHistory {
                 age <= R2O_VOLUME_NETWORK_TTL_SECS
             }
         });
-        before != self.observations.len()
+        before != self.observations.len() || pending_before != self.pending_network.len()
     }
 
     /// Добавить в историю подтверждённые небольшие обрывы из каталога.
@@ -1689,11 +1870,16 @@ impl R2oVolumeNetworkHistory {
     }
 
     pub fn finish_check(&mut self, endpoint: &str, plan_id: &str, now_secs: i64, ok: bool) -> bool {
-        let Some(index) = self
-            .records
-            .iter()
-            .position(|record| record.endpoint == endpoint && record.plan_id == plan_id)
-        else {
+        let Some(index) = self.records.iter().position(|record| {
+            record.endpoint == endpoint
+                && record.plan_id == plan_id
+                && record.endpoint.parse::<SocketAddr>().is_ok_and(|address| {
+                    volume_network_scope_fits(
+                        record.network_id,
+                        r2o_network_id_for_ip(address.ip()),
+                    )
+                })
+        }) else {
             return false;
         };
         if ok {
@@ -2499,6 +2685,90 @@ mod tests {
             unknown_index.has_unknown_network_ids(),
             "неизвестную сеть нельзя фиксировать в индексе"
         );
+    }
+
+    #[test]
+    fn pending_network_observation_survives_cold_cache_and_checks_generation() {
+        use crate::network_scope::r2o_network_scope_set_test_override;
+
+        let now = 1_000_000;
+        let endpoint: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let known = 0x1234_5678_9abc_def1;
+        r2o_network_scope_set_test_override(Some(R2O_NETWORK_ID_UNKNOWN));
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            "cold.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now,
+        ));
+        assert!(history.observations.is_empty());
+        assert!(history.has_pending_network());
+        assert_eq!(history.pending_network.len(), 1);
+        assert!(history.pending_observations(now).is_empty());
+        r2o_network_scope_set_test_override(Some(known));
+        let pending = history.pending_observations(now);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].network_id, known);
+        assert!(!history.has_pending_network());
+
+        r2o_network_scope_set_test_override(Some(R2O_NETWORK_ID_UNKNOWN));
+        assert!(history.observe_volume_evidence(
+            "other.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now + 10,
+        ));
+        let generation = crate::route_scope::r2o_route_scope_generation();
+        history.pending_network[0].generation = generation.wrapping_add(1);
+        r2o_network_scope_set_test_override(Some(known));
+        assert!(history.resolve_pending_network());
+        assert!(!history.has_pending_network());
+        assert!(
+            history
+                .observations
+                .iter()
+                .all(|observation| observation.host != "other.example"),
+            "наблюдение другого поколения WAN не переносится"
+        );
+        r2o_network_scope_set_test_override(None);
+    }
+
+    #[test]
+    fn existing_volume_record_is_not_reused_for_another_network() {
+        use crate::network_scope::r2o_network_scope_set_test_override;
+
+        let now = 1_000_000;
+        let catalog = catalog(16, "198.51.100.10:443", now);
+        let current = 0x1234_5678_9abc_def1;
+        r2o_network_scope_set_test_override(Some(current));
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.merge_catalog(&catalog, now));
+        assert_eq!(history.records.len(), 1);
+        r2o_network_scope_set_test_override(Some(current.wrapping_add(1)));
+        assert!(history.observe_volume_evidence(
+            "measured.example",
+            "198.51.100.10:443".parse().unwrap(),
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now + 1,
+        ));
+        assert!(
+            history
+                .observations
+                .iter()
+                .any(|observation| observation.host == "measured.example"),
+            "запись другой сети не подавляет наблюдение текущей"
+        );
+        r2o_network_scope_set_test_override(None);
     }
 
     #[test]
