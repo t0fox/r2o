@@ -116,6 +116,7 @@ case "${1:-}" in
         while :; do sleep 1; done ;;
 esac
 [ "${1:-}" = exec ] || exit 2
+shift
 component=
 root=
 while [ "$#" -gt 0 ]; do

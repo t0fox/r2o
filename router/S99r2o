@@ -1069,6 +1069,7 @@ engine_reconcile_locked() {
         RECOVERY_REASON=manager_missing
         return 1
     fi
+    datapath_restarted=0
     if ! datapath_ready; then
         stop_component r2o-controller "$CT_PID" >/dev/null 2>&1 || true
         stop_component r2o-controller "$CT4_PID" >/dev/null 2>&1 || true
@@ -1086,8 +1087,12 @@ engine_reconcile_locked() {
             RECOVERY_REASON=start
             return 1
         fi
+        datapath_restarted=1
     fi
-    if ! firewall_ready; then
+    # После запуска нового поколения datapath правила firewall применяются
+    # заново; при исправном datapath и временной ошибке firewall повторяется
+    # только up без перезапуска процессов.
+    if [ "$datapath_restarted" = 1 ] || ! firewall_ready; then
         if ! engine_firewall_up; then
             RECOVERY_STAGE=firewall
             RECOVERY_REASON=up

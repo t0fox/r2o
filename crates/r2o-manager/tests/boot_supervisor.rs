@@ -151,6 +151,23 @@ esac
         serde_json::from_str(&text).ok()
     }
 
+    fn cli_status(&self) -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_r2o-manager"))
+            .arg("boot-status")
+            .arg("--root")
+            .arg(&self.root)
+            .arg("--runtime")
+            .arg(&self.runtime)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "boot-status завершился ошибкой: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     fn attempts(&self) -> u64 {
         fs::read_to_string(self.runtime.join("count"))
             .ok()
@@ -197,9 +214,10 @@ fn supervisor_backs_off_then_waits_for_events_and_reloads_release() {
     assert_eq!(first["attempt"], 1);
     assert_eq!(first["backoff_seconds"], 1);
     assert_eq!(first["release"], "test-release");
-    assert_eq!(first["stale"], false);
-    assert_eq!(first["supervisor_alive"], true);
-    assert_eq!(first["pid"], child.0.id());
+    let live = fixture.cli_status();
+    assert_eq!(live["stale"], false);
+    assert_eq!(live["supervisor_alive"], true);
+    assert_eq!(live["pid"], child.0.id());
 
     // Вторая неудача подряд увеличивает backoff до 2 секунд по лестнице.
     let second = fixture.wait_status(Duration::from_secs(5), |status| {
@@ -259,12 +277,13 @@ fn supervisor_backs_off_then_waits_for_events_and_reloads_release() {
     let reloaded = fixture.status().unwrap();
     assert_eq!(reloaded["state"], "reloading");
     assert_eq!(reloaded["release"], "next-release");
-    assert_eq!(reloaded["stale"], true);
+    assert_eq!(fixture.cli_status()["stale"], true);
     let restarted = fixture.spawn_supervisor("keenetic");
     let switched = fixture.wait_status(Duration::from_secs(5), |status| {
         status["state"] == "ready" && status["release"] == "next-release"
     });
-    assert_eq!(switched["supervisor_alive"], true);
+    assert_eq!(switched["state"], "ready");
+    assert_eq!(fixture.cli_status()["supervisor_alive"], true);
     assert!(restarted.0.id() != 0);
     drop(restarted);
 
@@ -293,7 +312,7 @@ fn supervisor_backs_off_then_waits_for_events_and_reloads_release() {
     assert_eq!(reloading["stage"], "release");
     assert_eq!(reloading["reason"], "changed");
     assert_eq!(reloading["release"], "next-release");
-    assert_eq!(reloading["stale"], true);
+    assert_eq!(openwrt.cli_status()["stale"], true);
 }
 
 #[test]
@@ -349,9 +368,10 @@ fn once_reports_each_outcome_without_touching_runtime_lock() {
         assert_eq!(status["state"], state, "режим {mode}");
         assert_eq!(status["attempt"], attempt, "режим {mode}");
         assert_eq!(status["backoff_seconds"], backoff, "режим {mode}");
-        assert_eq!(status["stale"], true, "разовый запуск уже завершён");
+        let diagnosed = fixture.cli_status();
+        assert_eq!(diagnosed["stale"], true, "разовый запуск уже завершён");
         assert_eq!(
-            status["supervisor_alive"], false,
+            diagnosed["supervisor_alive"], false,
             "разовый запуск уже завершён"
         );
     }
