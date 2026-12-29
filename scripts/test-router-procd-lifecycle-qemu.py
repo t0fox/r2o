@@ -196,7 +196,7 @@ def main() -> int:
                 "cat > /opt/etc/init.d/S99r2o <<'SH'\n"
                 "#!/bin/sh\n"
                 "case \"${1:-}\" in\n"
-                "  start|supervise)\n"
+                "  start|supervise|boot-recover)\n"
                 "    [ -e /tmp/r2o-procd-r2o-alive ] && exit 0\n"
                 "    : > /tmp/r2o-procd-r2o-alive\n"
                 "    echo R2O:start >> /tmp/r2o-procd-trace\n"
@@ -208,8 +208,24 @@ def main() -> int:
             )
             guest.command(
                 "install manager and config",
-                'printf "%s\\n" "#!/bin/sh" "exit 0" > /opt/r2o/r2o-manager; '
-                'chmod 755 /opt/r2o/r2o-manager; : > /opt/r2o/config',
+                "cat > /opt/r2o/r2o-manager <<'SH'\n"
+                "#!/bin/sh\n"
+                "case \"${1:-}\" in\n"
+                "  --help) printf 'usage: r2o-manager boot-supervise --root DIR\\n' ;;\n"
+                "  boot-supervise)\n"
+                "    shift\n"
+                "    interval=60\n"
+                "    while [ \"$#\" -gt 0 ]; do\n"
+                "      case \"$1\" in --interval) interval=$2; shift 2 ;; *) shift ;; esac\n"
+                "    done\n"
+                "    [ \"$interval\" -ge 1 ] 2>/dev/null || interval=1\n"
+                "    while :; do\n"
+                "      /opt/etc/init.d/S99r2o boot-recover >/dev/null 2>&1 || true\n"
+                "      sleep \"$interval\"\n"
+                "    done ;;\n"
+                "  *) exit 2 ;;\n"
+                "esac\n"
+                "SH\nchmod 755 /opt/r2o/r2o-manager; : > /opt/r2o/config",
             )
             canceled = guest.command(
                 "canceled waiters do not start late",
@@ -224,6 +240,12 @@ def main() -> int:
             )
             if trace_lines(started) != ["R2O:start"]:
                 raise AssertionError(f"expected one start: {trace_lines(started)}")
+            supervised = guest.command(
+                "verify boot_wait handed off to the Rust supervisor",
+                "ps w | grep '[b]oot-supervise' || echo NO_SUPERVISOR",
+            )
+            if "boot-supervise" not in supervised:
+                raise AssertionError("boot_wait did not exec r2o-manager boot-supervise after /opt appeared")
             stopped = guest.command(
                 "stop R2O and check no repeated start",
                 "/etc/init.d/r2o stop; sleep 3; cat /tmp/r2o-procd-trace",

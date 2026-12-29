@@ -41,7 +41,8 @@ case "${1:-}" in
     status) test -e /tmp/r2o-test/firewall-installed ;;
     up) : > /tmp/r2o-test/firewall-installed ;;
     down) rm -f /tmp/r2o-test/firewall-installed ;;
-    flowoffload-ensure|flowoffload-restore|dns-ensure) ;;
+    rst-down) ;;
+    flowoffload-ensure|flowoffload-restore|dns-ensure|event) ;;
     *) echo "unexpected firewall action: ${1:-}" >&2; exit 2 ;;
 esac
 """
@@ -141,7 +142,7 @@ if [ "$PHASE" = first ]; then
     start_engine after-crash 2
     NEW_DPID=$(cat "$ROOT/run/r2o-datapath4.pid")
     NEW_CPID=$(cat "$ROOT/run/r2o-controller4.pid")
-    [ "$NEW_DPID" != "$DPID" ] || { echo "crash recovery did not restart datapath" >&2; exit 1; }
+    [ "$NEW_DPID" = "$DPID" ] || { echo "controller recovery replaced healthy datapath" >&2; exit 1; }
     [ "$NEW_CPID" != "$CPID" ] || { echo "crash recovery did not restart controller" >&2; exit 1; }
 
     : > "$ROOT/engine-procd-start.log"
@@ -172,7 +173,7 @@ if [ "$PHASE" = first ]; then
     wait_for_sync after-procd-controller-crash 4 1
     NEW_DPID=$(cat "$ROOT/run/r2o-datapath4.pid")
     NEW_CPID=$(cat "$ROOT/run/r2o-controller4.pid")
-    [ "$NEW_DPID" != "$DPID" ] || { echo "controller crash recovery did not restart datapath" >&2; exit 1; }
+    [ "$NEW_DPID" = "$DPID" ] || { echo "controller crash recovery replaced healthy datapath" >&2; exit 1; }
     [ "$NEW_CPID" != "$CPID" ] || { echo "controller crash recovery did not restart controller" >&2; exit 1; }
     echo R2O_PROCD_CONTROLLER_RECOVERY_OK=1
 elif [ "$PHASE" = reboot ]; then

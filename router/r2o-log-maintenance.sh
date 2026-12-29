@@ -70,7 +70,7 @@ tick() {
                 r2o-datapath4.log r2o-datapath6.log \
                 r2o-controller4.log r2o-controller6.log \
                 panel.log telegram.log lists-update.log update-scheduler.log \
-                instagram-dns.log instagram-dns-scheduler.log; do
+                instagram-dns.log instagram-dns-scheduler.log boot-supervisor.log; do
         rotate_one "$LOG/$name"
     done
 }
@@ -82,18 +82,6 @@ stop_worker() {
     fi
     [ -z "$stage" ] || rm -f "$stage"
     exit 0
-}
-
-recover_keenetic_controller() {
-    case "${R2O_PLATFORM:-}" in
-        keenetic) ;;
-        '') [ -d /opt/etc/ndm ] || [ -x /bin/ndmc ] || return 0 ;;
-        *) return 0 ;;
-    esac
-    [ ! -e "$RUNTIME_DIR/supervisor-disabled" ] || return 0
-    [ -s "$ROOT/run/r2o-datapath.pid" ] || [ -s "$ROOT/run/r2o-datapath4.pid" ] || return 0
-    "${R2O_INIT:-/opt/etc/init.d/S99r2o}" recover-controller >/dev/null 2>&1 ||
-        logger -t r2o 'не удалось восстановить контроллер Keenetic' 2>/dev/null || true
 }
 
 case "${1:-}" in
@@ -108,7 +96,6 @@ case "${1:-}" in
             sleep_pid=$!
             wait "$sleep_pid"
             sleep_pid=
-            recover_keenetic_controller
         done
         ;;
     *) echo "usage: $0 {tick|run}" >&2; exit 2 ;;

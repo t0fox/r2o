@@ -2,6 +2,7 @@
 
 extern crate self as r2o_manager;
 
+pub mod boot;
 #[path = "main.rs"]
 pub mod cli;
 pub mod config;

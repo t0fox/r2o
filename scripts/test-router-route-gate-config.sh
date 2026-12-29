@@ -219,16 +219,22 @@ done
 }
 : >"$r2o_temp/up-runtime"
 r2o_run_service engine-start
-grep -Fxq '<>' "$r2o_temp/up-runtime" || {
-    echo "engine-start did not restore firewall rules after controller SIGKILL" >&2
+[ ! -s "$r2o_temp/up-runtime" ] || {
+    echo "controller-only recovery touched healthy firewall" >&2
     exit 1
 }
 new_dp=$(cat "$r2o_temp/root/run/r2o-datapath.pid")
 new_ct=$(cat "$r2o_temp/root/run/r2o-controller.pid")
-[ "$new_dp" != "$old_dp" ]
-[ "$new_ct" != "$old_ct" ]
+[ "$new_dp" = "$old_dp" ] || {
+    echo "controller recovery replaced healthy datapath" >&2
+    exit 1
+}
+[ "$new_ct" != "$old_ct" ] || {
+    echo "controller recovery did not restart controller" >&2
+    exit 1
+}
 
-echo "engine-start recovered merged datapath and controller after controller SIGKILL"
+echo "engine-start recovered only controller after controller SIGKILL"
 
 : >"$r2o_temp/up-runtime"
 R2O_IPV6_TEST_CAPABILITY=0 r2o_run_service reapply

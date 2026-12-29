@@ -387,7 +387,7 @@ integration_stop_pids() (
             r2o-controller[46].pid|r2o-controller.pid) integration_kind=r2o-controller ;;
             r2o-panel.pid) integration_kind=r2o-panel ;;
             r2o-telegram.pid|meta-dns-scheduler.pid) integration_kind=r2o-telegram ;;
-            update-scheduler.pid) integration_kind=r2o-manager ;;
+            update-scheduler.pid|boot-supervisor.pid) integration_kind=r2o-manager ;;
             r2o-firewall-watchdog.pid|r2o-telegram-watchdog.pid|r2o-log-maintenance.pid)
                 integration_kind=${integration_pidfile##*/}
                 integration_kind=${integration_kind%.pid}.sh ;;

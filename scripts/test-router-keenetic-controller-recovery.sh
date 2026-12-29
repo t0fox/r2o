@@ -52,6 +52,7 @@ cat > "$WORK/r2o-firewall.sh" <<'EOF'
 case "$1" in
     backend) echo iptables ;;
     ipv6-enabled) echo 0 ;;
+    status|up|down|rst-down|event|flowoffload-ensure|flowoffload-restore) exit 0 ;;
     *) exit 2 ;;
 esac
 EOF
@@ -104,30 +105,31 @@ touch "$STATE/update-pending.json"
 rm "$STATE/update-pending.json"
 test ! -e "$R2O_TEST_LAUNCHES"
 
-sh "$SOURCE/router/r2o-log-maintenance.sh" run &
-worker=$!
-for _ in $(seq 1 50); do
-    [ ! -s "$R2O_TEST_LAUNCHES" ] || break
-    sleep 0.1
-done
-test "$(cat "$R2O_TEST_LAUNCHES")" = --serve-both
-# The next check must leave the recovered controller and original datapath running.
+# Явное восстановление поднимает только контроллер, сохраняя datapath.
 "$R2O_INIT" recover-controller
 test "$(cat "$R2O_TEST_LAUNCHES")" = --serve-both
 test "$(cat "$RUN/r2o-controller.pid")" != "$old_controller"
 test "$(cat "$RUN/r2o-datapath.pid")" = "$datapath"
 kill -0 "$datapath"
+
+# Плановая ротация журналов больше не дублирует восстановление контроллера.
+controller=$(cat "$RUN/r2o-controller.pid")
+kill -TERM "$controller"
+rm "$RUN/r2o-controller.pid"
+: > "$R2O_TEST_LAUNCHES"
+sh "$SOURCE/router/r2o-log-maintenance.sh" run &
+worker=$!
+sleep 2
+test ! -s "$R2O_TEST_LAUNCHES"
 kill -TERM "$worker"
 wait "$worker"
 worker=
 
-controller=$(cat "$RUN/r2o-controller.pid")
-kill -TERM "$controller"
-rm "$RUN/r2o-controller.pid"
+# Раздельный runtime: контроллер IPv4 восстанавливается без замены datapath.
 mv "$RUN/r2o-datapath.pid" "$RUN/r2o-datapath4.pid"
 "$R2O_INIT" recover-controller
 test "$(tail -n 1 "$R2O_TEST_LAUNCHES")" = --serve
 test "$(cat "$RUN/r2o-datapath4.pid")" = "$datapath"
 kill -0 "$datapath"
 
-echo 'Keenetic: periodic controller recovery, preserved datapath, split runtime and stop/update guards'
+echo 'Keenetic: controller-only recovery, preserved datapath, split runtime, no log-maintenance watchdog and stop/update guards'

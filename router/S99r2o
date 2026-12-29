@@ -6,6 +6,20 @@ export PATH
 export R2O_POLICY_HELPER="$SCRIPT_DIR/r2o-policy-mark.sh"
 
 ROOT=${R2O_DIR:-/opt/r2o}
+R2O_ACTION=${1:-}
+
+say() { echo "r2o: $*"; }
+die() { say "$*" >&2; exit 1; }
+recovery_emit() {
+    printf 'state=%s stage=%s reason=%s\n' "$1" "$2" "$3"
+}
+# Постоянная ошибка конфигурации: супервизор не должен запускать циклические
+# повторы, пока файл конфигурации или слот не изменятся.
+config_error() {
+    say "$*" >&2
+    [ "$R2O_ACTION" != boot-recover ] || recovery_emit failed config invalid
+    exit 78
+}
 
 clear_inherited_release_paths() {
     # После смены слота его скрипты определяет новый адаптер.
@@ -17,15 +31,6 @@ clear_inherited_release_paths() {
     esac
 }
 clear_inherited_release_paths
-
-# NDM вызывает netfilter-hook на каждую транзакцию. Полный heal с повторным
-# применением Telegram здесь не нужен и может сам порождать новые транзакции:
-# событие принимает datapath, а Telegram firewall восстанавливает отдельный
-# watchdog. Быстрый путь не читает config, не ищет метку политики через ndmc
-# и не запускает backend-пробу.
-if [ "${1:-}" = firewall-heal ] && [ -z "${R2O_FIREWALL:-}" ]; then
-    exec "$SCRIPT_DIR/r2o-firewall.sh" event
-fi
 
 CONF=${R2O_CONFIG:-$ROOT/config}
 INIT=${R2O_INIT:-/opt/etc/init.d/S99r2o}
@@ -99,7 +104,72 @@ UPDATER=$SCRIPT_DIR/r2o-update-scheduler.sh
 UPD_PID=$RUN/update-scheduler.pid
 LOG_WORKER=${R2O_LOG_MAINTENANCE:-$SCRIPT_DIR/r2o-log-maintenance.sh}
 LM_PID=$RUN/r2o-log-maintenance.pid
+BOOT_SUP_PID=$RUN/boot-supervisor.pid
 META_DNS_PID=$RUN/meta-dns-scheduler.pid
+recovery_wake() {
+    [ ! -L "$RUNTIME" ] || return 1
+    mkdir -p "$RUNTIME" 2>/dev/null || return 1
+    chmod 0700 "$RUNTIME" 2>/dev/null || return 1
+    [ ! -L "$RUNTIME/boot.wake" ] || return 1
+    (umask 077; printf '%s\n' "$$" > "$RUNTIME/boot.wake") 2>/dev/null || true
+}
+FIREWALL=${R2O_FIREWALL:-$SCRIPT_DIR/r2o-firewall.sh}
+
+# NDM вызывает netfilter-hook на каждую транзакцию. Полный heal с повторным
+# применением Telegram здесь не нужен и может сам порождать новые транзакции:
+# событие принимает datapath, а Telegram firewall восстанавливает отдельный
+# watchdog. Быстрые пути не читают config, не ищут метку политики через ndmc
+# и не запускают backend-пробу; они лишь будят datapath и супервизор.
+if [ "${ACTION:-}" = includes ]; then
+    recovery_wake
+    if [ -x "$FIREWALL" ]; then "$FIREWALL" event >/dev/null 2>&1 || true; fi
+    exit 0
+fi
+if [ "$R2O_ACTION" = firewall-heal ]; then
+    recovery_wake
+    exec "$FIREWALL" event
+fi
+if [ "$R2O_ACTION" = recovery-event ]; then
+    recovery_wake
+    if [ -x "$FIREWALL" ]; then "$FIREWALL" event >/dev/null 2>&1 || true; fi
+    exit 0
+fi
+
+r2o_usb_rps_action() (
+    [ -r "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh" ] || return 0
+    # shellcheck source=router/r2o-openwrt-usb-rps.sh
+    . "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh"
+    ndm_hook_dir=${R2O_NDM_DIR:-/opt/etc/ndm/netfilter.d}
+    USB_RPS_NDM=${R2O_NDM_PLATFORM_DIR:-${ndm_hook_dir%/*}}
+    USB_RPS_PLATFORM=$(usb_rps_platform "$USB_RPS_NDM") || return 0
+    if [ "$USB_RPS_PLATFORM" = keenetic ]; then
+        [ -r "$SCRIPT_DIR/integration.sh" ] || return 1
+        # shellcheck source=router/integration.sh
+        . "$SCRIPT_DIR/integration.sh"
+        # shellcheck disable=SC2034 # Путь читает обработчик RPS из подключённого файла.
+        USB_RPS_HOOK=$SCRIPT_DIR/r2o-ndm-usb-rps.sh
+    fi
+    usb_rps_run "$1"
+)
+
+case "$R2O_ACTION" in
+    usb-rps-refresh)
+        r2o_usb_rps_action refresh || true
+        recovery_wake
+        exit 0
+        ;;
+    ndm-heal)
+        # NDM netfilter hook: обновить USB RPS, разбудить datapath и супервизор,
+        # не запуская полный heal с повторным применением Telegram. Ошибка
+        # события при отсутствующем datapath не должна ронять hook.
+        r2o_usb_rps_action refresh || true
+        recovery_wake
+        if [ -x "$FIREWALL" ]; then "$FIREWALL" event >/dev/null 2>&1 || true; fi
+        exit 0
+        ;;
+    heal) r2o_usb_rps_action refresh || true ;;
+esac
+
 # shellcheck disable=SC1090  # конфигурация owner-managed, путь задаётся выше
 [ ! -r "$CONF" ] || . "$CONF"
 # Пустой список перекрывает старое окружение, а прокси принимает только корректные домены.
@@ -115,13 +185,13 @@ export R2O_ASN_DB
 R2O_IPV4_PREFERENCE=${R2O_IPV4_PREFERENCE:-0}
 case "$R2O_IPV4_PREFERENCE" in
     0|1) ;;
-    *) die "R2O_IPV4_PREFERENCE должен быть 0 или 1" ;;
+    *) config_error "R2O_IPV4_PREFERENCE должен быть 0 или 1" ;;
 esac
 export R2O_IPV4_PREFERENCE
 R2O_EXCLUDE_RU=${R2O_EXCLUDE_RU:-1}
 case "$R2O_EXCLUDE_RU" in
     0|1) ;;
-    *) die "R2O_EXCLUDE_RU должен быть 0 или 1" ;;
+    *) config_error "R2O_EXCLUDE_RU должен быть 0 или 1" ;;
 esac
 export R2O_EXCLUDE_RU
 export R2O_EARLY_TCP_DEBUG
@@ -181,41 +251,6 @@ export R2O_DIR="$ROOT" R2O_CONFIG="$CONF" R2O_RUN_DIR="$RUN" R2O_PPE_ADAPTER="$P
     TG_CIDRS4 TG_CIDRS6 \
     R2O_MEASUREMENT_LIMIT R2O_NDM_DNS_TTL R2O_KEENETIC_POLICY_TTL R2O_NDM_TRACE R2O_RCI_TOKEN_FILE \
     R2O_META_RANGES R2O_INSTAGRAM_SCHED_ATTEMPT R2O_LISTS_SCHED_ATTEMPT DNS_DISCOVERY_ENDPOINTS
-
-if [ "${ACTION:-}" = includes ] || [ "${1:-}" = firewall-heal ]; then
-    exec "$FIREWALL" event
-fi
-
-r2o_usb_rps_action() (
-    [ -r "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh" ] || return 0
-    # shellcheck source=router/r2o-openwrt-usb-rps.sh
-    . "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh"
-    ndm_hook_dir=${R2O_NDM_DIR:-/opt/etc/ndm/netfilter.d}
-    USB_RPS_NDM=${R2O_NDM_PLATFORM_DIR:-${ndm_hook_dir%/*}}
-    USB_RPS_PLATFORM=$(usb_rps_platform "$USB_RPS_NDM") || return 0
-    if [ "$USB_RPS_PLATFORM" = keenetic ]; then
-        [ -r "$SCRIPT_DIR/integration.sh" ] || return 1
-        # shellcheck source=router/integration.sh
-        . "$SCRIPT_DIR/integration.sh"
-        # shellcheck disable=SC2034 # Путь читает обработчик RPS из подключённого файла.
-        USB_RPS_HOOK=$SCRIPT_DIR/r2o-ndm-usb-rps.sh
-    fi
-    usb_rps_run "$1"
-)
-
-case "${1:-}" in
-    usb-rps-refresh) r2o_usb_rps_action refresh || true; exit 0 ;;
-    ndm-heal)
-        # NDM netfilter hook: обновить USB RPS и разбудить datapath, не запуская
-        # полный heal с повторным применением Telegram.
-        r2o_usb_rps_action refresh || true
-        exec "$FIREWALL" event
-        ;;
-    heal) r2o_usb_rps_action refresh || true ;;
-esac
-
-say() { echo "r2o: $*"; }
-die() { say "$*" >&2; exit 1; }
 
 select_command_shell() {
     # PATH выше предпочитает Entware. /bin/sh в Keenetic — NDM wrapper,
@@ -294,31 +329,6 @@ valid_positive_decimal() {
     [ -n "$r2o_positive_value" ]
 }
 
-R2O_FW=$(R2O_DIR="$ROOT" R2O_CONFIG="$CONF" "$SCRIPT_DIR/r2o-firewall.sh" backend) ||
-    die "не удалось определить FW_BACKEND для дочерних процессов"
-case "$R2O_FW" in nft|iptables) ;; *) die "адаптер вернул неизвестный FW_BACKEND: $R2O_FW" ;; esac
-export R2O_FW
-R2O_RUNTIME_DIR=$RUNTIME
-R2O_TG_MANAGER=$MANAGER
-export R2O_RUNTIME_DIR R2O_TG_MANAGER
-
-configure_ipv6() {
-    IPV6_ENABLED_RUNTIME=$(R2O_DIR="$ROOT" R2O_CONFIG="$CONF" R2O_RUN_DIR="$RUN" \
-        R2O_IPV6_ENABLED_RUNTIME='' "$FIREWALL" ipv6-enabled) || die "не определить поддержку IPv6 NFQUEUE"
-    R2O_IPV6_ENABLED_RUNTIME=$IPV6_ENABLED_RUNTIME
-    export R2O_IPV6_ENABLED_RUNTIME
-}
-configure_ipv6
-case "$IPV6_ENABLED_RUNTIME" in
-    0|1) ;;
-    '') IPV6_ENABLED_RUNTIME=$IPV6_ENABLED ;;
-    *) die "адаптер вернул неизвестное состояние IPv6" ;;
-esac
-export QUEUE_NUM QUEUE_NUM6 MARK PROBE_MARK MEASURE_MARK FW_BACKEND IPV6_ENABLED PORTS CONNBYTES \
-    VOICE_PORTS VOICE_CONNBYTES HTTP_KEEPALIVE_PORTS DNS_PORTS R2O_GATE HEAL_EVERY \
-    R2O_SOFTWARE_PATH_ENDPOINTS R2O_PPE_DEOFFLOAD R2O_PPE_TARGET R2O_PPE_CONNSKIP R2O_PPE_HTTP_CONNSKIP \
-    R2O_PPE_TCP_PORTS R2O_PPE_UDP_PORTS R2O_PPE_HTTP_PORTS
-
 r2o_normalize_mark() {
     r2o_mark_value=$1
     case "$r2o_mark_value" in
@@ -344,28 +354,28 @@ r2o_normalize_only_mark() {
     esac
 }
 
-valid_number "$QUEUE4" 65535 || die "неверный QUEUE_NUM"
-valid_number "$QUEUE6" 65535 || die "неверный QUEUE_NUM6"
-valid_positive_decimal "$R2O_FLOW_CAPACITY" || die "неверный R2O_FLOW_CAPACITY"
-[ "$QUEUE4" != "$QUEUE6" ] || die "QUEUE_NUM и QUEUE_NUM6 должны различаться"
-case "$MODE" in off|observe|apply) ;; *) die "неверный MODE" ;; esac
-case "$IPV6_ENABLED" in 0|1) ;; *) die "IPV6_ENABLED должен быть 0 или 1" ;; esac
-case "$SPLIT_RUNTIME" in 0|1) ;; *) die "R2O_SPLIT_RUNTIME должен быть 0 или 1" ;; esac
-case "$AUTOUPDATE" in 1|yes) AUTOUPDATE=1 ;; 0|no) AUTOUPDATE=0 ;; *) die "AUTOUPDATE должен быть 0, 1, yes или no" ;; esac
-case "$TG_ENABLED" in 1|yes) TG_ENABLED=1 ;; 0|no) TG_ENABLED=0 ;; *) die "TG_ENABLED должен быть 0, 1, yes или no" ;; esac
-case "$R2O_PPE_DEOFFLOAD" in 0|1) ;; *) die "R2O_PPE_DEOFFLOAD должен быть 0 или 1" ;; esac
+valid_number "$QUEUE4" 65535 || config_error "неверный QUEUE_NUM"
+valid_number "$QUEUE6" 65535 || config_error "неверный QUEUE_NUM6"
+valid_positive_decimal "$R2O_FLOW_CAPACITY" || config_error "неверный R2O_FLOW_CAPACITY"
+[ "$QUEUE4" != "$QUEUE6" ] || config_error "QUEUE_NUM и QUEUE_NUM6 должны различаться"
+case "$MODE" in off|observe|apply) ;; *) config_error "неверный MODE" ;; esac
+case "$IPV6_ENABLED" in 0|1) ;; *) config_error "IPV6_ENABLED должен быть 0 или 1" ;; esac
+case "$SPLIT_RUNTIME" in 0|1) ;; *) config_error "R2O_SPLIT_RUNTIME должен быть 0 или 1" ;; esac
+case "$AUTOUPDATE" in 1|yes) AUTOUPDATE=1 ;; 0|no) AUTOUPDATE=0 ;; *) config_error "AUTOUPDATE должен быть 0, 1, yes или no" ;; esac
+case "$TG_ENABLED" in 1|yes) TG_ENABLED=1 ;; 0|no) TG_ENABLED=0 ;; *) config_error "TG_ENABLED должен быть 0, 1, yes или no" ;; esac
+case "$R2O_PPE_DEOFFLOAD" in 0|1) ;; *) config_error "R2O_PPE_DEOFFLOAD должен быть 0 или 1" ;; esac
 # shellcheck disable=SC2015 # fail unless the port is within range
-valid_number "$TG_PORT" 65535 && [ "$TG_PORT" -gt 0 ] || die "неверный TG_PORT"
-case "$TG_MTPROTO_ENABLED" in 1|yes) TG_MTPROTO_ENABLED=1 ;; 0|no) TG_MTPROTO_ENABLED=0 ;; *) die "неверный TG_MTPROTO_ENABLED" ;; esac
-valid_number "$TG_MTPROTO_PORT" 65535 && [ "$TG_MTPROTO_PORT" -gt 0 ] || die "неверный TG_MTPROTO_PORT"
+valid_number "$TG_PORT" 65535 && [ "$TG_PORT" -gt 0 ] || config_error "неверный TG_PORT"
+case "$TG_MTPROTO_ENABLED" in 1|yes) TG_MTPROTO_ENABLED=1 ;; 0|no) TG_MTPROTO_ENABLED=0 ;; *) config_error "неверный TG_MTPROTO_ENABLED" ;; esac
+valid_number "$TG_MTPROTO_PORT" 65535 && [ "$TG_MTPROTO_PORT" -gt 0 ] || config_error "неверный TG_MTPROTO_PORT"
 telegram_configured() { [ "$TG_ENABLED" = 1 ] || [ "$TG_MTPROTO_ENABLED" = 1 ]; }
-MARK=$(r2o_normalize_mark "$MARK") || die "неверный MARK"
-PROBE_MARK=$(r2o_normalize_mark "$PROBE_MARK") || die "неверный PROBE_MARK"
-[ "$PROBE_MARK" = 0 ] || [ "$PROBE_MARK" != "$MARK" ] || die "PROBE_MARK и MARK должны различаться"
-MEASURE_MARK=$(r2o_normalize_mark "$MEASURE_MARK") || die "неверный MEASURE_MARK"
-[ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$MARK" ] || die "MEASURE_MARK и MARK должны различаться"
-[ "$PROBE_MARK" = 0 ] || [ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$PROBE_MARK" ] || die "MEASURE_MARK и PROBE_MARK должны различаться"
-ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || die "неверный ONLY_MARK"
+MARK=$(r2o_normalize_mark "$MARK") || config_error "неверный MARK"
+PROBE_MARK=$(r2o_normalize_mark "$PROBE_MARK") || config_error "неверный PROBE_MARK"
+[ "$PROBE_MARK" = 0 ] || [ "$PROBE_MARK" != "$MARK" ] || config_error "PROBE_MARK и MARK должны различаться"
+MEASURE_MARK=$(r2o_normalize_mark "$MEASURE_MARK") || config_error "неверный MEASURE_MARK"
+[ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$MARK" ] || config_error "MEASURE_MARK и MARK должны различаться"
+[ "$PROBE_MARK" = 0 ] || [ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$PROBE_MARK" ] || config_error "MEASURE_MARK и PROBE_MARK должны различаться"
+ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || config_error "неверный ONLY_MARK"
 # Nonzero PROBE_MARK sends controller verifier traffic through NFQUEUE.
 CONTROLLER_MARK=$PROBE_MARK
 [ "$CONTROLLER_MARK" != 0 ] || CONTROLLER_MARK=$MARK
@@ -374,17 +384,91 @@ CONTROLLER_MARK=$PROBE_MARK
 # штатный монитор маршрутов datapath, без опроса NDM в netfilter-hook.
 export KEENETIC_POLICY KEENETIC_POLICY_MODE
 
+r2o_action=${1:-}
+if [ "$r2o_action" = boot-recover ]; then
+    if [ -e "$ROOT/.integration/stopped" ] || [ -L "$ROOT/.integration/stopped" ]; then
+        recovery_emit idle integration stopped
+        exit 3
+    fi
+    if [ -e "$ROOT/.integration/pending" ] || [ -L "$ROOT/.integration/pending" ]; then
+        recovery_emit idle integration pending
+        exit 3
+    fi
+    if [ -e "$ROOT/state/update-pending.json" ] || [ -L "$ROOT/state/update-pending.json" ]; then
+        recovery_emit idle update pending
+        exit 3
+    fi
+    if [ -e "$SUPERVISOR_DISABLED" ] || [ -L "$SUPERVISOR_DISABLED" ]; then
+        recovery_emit idle supervisor manual_stop
+        exit 3
+    fi
+    if [ "$MODE" = off ]; then
+        recovery_emit idle config mode_off
+        exit 3
+    fi
+fi
+
+skip_runtime_probe=0
+case "$r2o_action:$MODE" in
+    start:off|update-start:off|supervise:off) skip_runtime_probe=1 ;;
+esac
+if [ "$skip_runtime_probe" = 0 ]; then
+    if [ "$r2o_action" = boot-recover ]; then
+        if ! R2O_FW=$(R2O_DIR="$ROOT" R2O_CONFIG="$CONF" "$SCRIPT_DIR/r2o-firewall.sh" backend 2>/dev/null); then
+            recovery_emit retry firewall backend
+            exit 1
+        fi
+    else
+        R2O_FW=$(R2O_DIR="$ROOT" R2O_CONFIG="$CONF" "$SCRIPT_DIR/r2o-firewall.sh" backend) ||
+            die "не удалось определить FW_BACKEND для дочерних процессов"
+    fi
+    case "$R2O_FW" in nft|iptables) ;; *) config_error "адаптер вернул неизвестный FW_BACKEND: $R2O_FW" ;; esac
+    export R2O_FW
+    R2O_RUNTIME_DIR=$RUNTIME
+    R2O_TG_MANAGER=$MANAGER
+    export R2O_RUNTIME_DIR R2O_TG_MANAGER
+
+    configure_ipv6() {
+        IPV6_ENABLED_RUNTIME=$(R2O_DIR="$ROOT" R2O_CONFIG="$CONF" R2O_RUN_DIR="$RUN" \
+            R2O_IPV6_ENABLED_RUNTIME='' "$FIREWALL" ipv6-enabled) || return 1
+        R2O_IPV6_ENABLED_RUNTIME=$IPV6_ENABLED_RUNTIME
+        export R2O_IPV6_ENABLED_RUNTIME
+    }
+    if ! configure_ipv6; then
+        if [ "$r2o_action" = boot-recover ]; then
+            recovery_emit retry firewall ipv6
+            exit 1
+        fi
+        die "не определить поддержку IPv6 NFQUEUE"
+    fi
+    case "$IPV6_ENABLED_RUNTIME" in
+        0|1) ;;
+        '') IPV6_ENABLED_RUNTIME=$IPV6_ENABLED ;;
+        *) config_error "адаптер вернул неизвестное состояние IPv6" ;;
+    esac
+    export IPV6_ENABLED_RUNTIME
+else
+    R2O_RUNTIME_DIR=$RUNTIME
+    R2O_TG_MANAGER=$MANAGER
+    export R2O_RUNTIME_DIR R2O_TG_MANAGER
+fi
+export QUEUE_NUM QUEUE_NUM6 MARK PROBE_MARK MEASURE_MARK FW_BACKEND IPV6_ENABLED PORTS CONNBYTES \
+    VOICE_PORTS VOICE_CONNBYTES HTTP_KEEPALIVE_PORTS DNS_PORTS R2O_GATE HEAL_EVERY \
+    R2O_SOFTWARE_PATH_ENDPOINTS R2O_PPE_DEOFFLOAD R2O_PPE_TARGET R2O_PPE_CONNSKIP R2O_PPE_HTTP_CONNSKIP \
+    R2O_PPE_TCP_PORTS R2O_PPE_UDP_PORTS R2O_PPE_HTTP_PORTS
+
 prepare_dirs() {
-    [ ! -L "$RUN" ] || die "каталог run не должен быть ссылкой"
-    [ ! -L "$STATE" ] || die "каталог state не должен быть ссылкой"
-    [ ! -L "$RUNTIME" ] || die "каталог runtime не должен быть ссылкой"
-    mkdir -p "$RUN" "$STATE" "$LOG" "$RUNTIME" || die "не создать рабочие каталоги"
-    chmod 0700 "$RUN" "$RUNTIME" 2>/dev/null || die "не закрыть права рабочих каталогов"
+    [ ! -L "$RUN" ] || { say "каталог run не должен быть ссылкой" >&2; return 1; }
+    [ ! -L "$STATE" ] || { say "каталог state не должен быть ссылкой" >&2; return 1; }
+    [ ! -L "$LOG" ] || { say "каталог log не должен быть ссылкой" >&2; return 1; }
+    [ ! -L "$RUNTIME" ] || { say "каталог runtime не должен быть ссылкой" >&2; return 1; }
+    mkdir -p "$RUN" "$STATE" "$LOG" "$RUNTIME" || { say "не создать рабочие каталоги" >&2; return 1; }
+    chmod 0700 "$RUN" "$RUNTIME" 2>/dev/null || { say "не закрыть права рабочих каталогов" >&2; return 1; }
     if [ ! -e "$CATALOG" ]; then
-        (umask 077; printf '{"schema":1,"boxes":[]}\n' > "$CATALOG") || die "не создать каталог решений"
+        (umask 077; printf '{"schema":1,"boxes":[]}\n' > "$CATALOG") || { say "не создать каталог решений" >&2; return 1; }
     fi
     # shellcheck disable=SC2015 # fail unless the catalog is a regular file
-    [ ! -L "$CATALOG" ] && [ -f "$CATALOG" ] || die "catalog должен быть обычным файлом"
+    [ ! -L "$CATALOG" ] && [ -f "$CATALOG" ] || { say "catalog должен быть обычным файлом" >&2; return 1; }
 }
 
 disable_supervisor() {
@@ -406,12 +490,130 @@ ensure_openwrt_supervisor() (
         *) return 0 ;;
     esac
     # Установщик запускает procd после фиксации файлов интеграции.
-    [ ! -e "$ROOT/.integration/pending" ] && [ ! -e "$SUPERVISOR_DISABLED" ] || return 0
+    [ ! -e "$ROOT/.integration/pending" ] && [ ! -e "$ROOT/.integration/stopped" ] &&
+        [ ! -e "$SUPERVISOR_DISABLED" ] || return 0
+    [ "${MODE:-apply}" != off ] || return 0
     service=${R2O_OPENWRT_INIT_DIR:-/etc/init.d}/r2o
     [ -x "$service" ] && [ ! -L "$service" ] && "$service" enabled >/dev/null 2>&1 || return 0
     "$service" running boot >/dev/null 2>&1 || "$service" start ||
         say "не удалось запустить супервизор OpenWrt" >&2
 )
+
+# После обновления openwrt-init procd-экземпляр обязан перечитать новый скрипт:
+# старый boot_wait иначе останется в цикле supervise до перезагрузки.
+restart_openwrt_supervisor() (
+    case "${R2O_PLATFORM:-}" in
+        openwrt) ;;
+        '') [ -r "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] || return 0 ;;
+        *) return 0 ;;
+    esac
+    [ ! -e "$ROOT/.integration/pending" ] && [ ! -e "$ROOT/.integration/stopped" ] &&
+        [ ! -e "$SUPERVISOR_DISABLED" ] || return 0
+    [ "${MODE:-apply}" != off ] || return 0
+    service=${R2O_OPENWRT_INIT_DIR:-/etc/init.d}/r2o
+    [ -x "$service" ] && [ ! -L "$service" ] && "$service" enabled >/dev/null 2>&1 || return 0
+    "$service" detach >/dev/null 2>&1 || true
+    openwrt_wait=0
+    while "$service" running boot >/dev/null 2>&1 && [ "$openwrt_wait" -lt 20 ]; do
+        wait_tick || break
+        openwrt_wait=$((openwrt_wait + 1))
+    done
+    "$service" start || say "не удалось перезапустить супервизор OpenWrt" >&2
+)
+
+# На Entware/Keenetic нет procd: единственный супервизор запускает сам адаптер.
+boot_supervisor_platform_supported() {
+    case "${R2O_PLATFORM:-}" in
+        openwrt) return 1 ;;
+        keenetic) return 0 ;;
+        '') [ ! -r "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] ;;
+        *) return 0 ;;
+    esac
+}
+
+boot_supervisor_pid() {
+    [ -s "$BOOT_SUP_PID" ] || return 1
+    boot_sup_pid=$(cat "$BOOT_SUP_PID" 2>/dev/null) || return 1
+    case "$boot_sup_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+    kill -0 "$boot_sup_pid" 2>/dev/null || return 1
+    boot_sup_cmdline=$(tr '\000' ' ' < "$PROC/$boot_sup_pid/cmdline" 2>/dev/null) || return 1
+    case " $boot_sup_cmdline " in
+        *" boot-supervise "*) ;;
+        *) return 1 ;;
+    esac
+    case " $boot_sup_cmdline " in
+        *" --root $ROOT "*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$boot_sup_pid"
+}
+
+boot_supervisor_running() { boot_supervisor_pid >/dev/null; }
+
+boot_supervisor_start() (
+    boot_supervisor_platform_supported || return 0
+    [ "$MODE" != off ] || return 0
+    [ ! -e "$ROOT/.integration/stopped" ] && [ ! -e "$SUPERVISOR_DISABLED" ] &&
+        [ ! -e "$ROOT/.integration/pending" ] && [ ! -e "$ROOT/state/update-pending.json" ] || return 0
+    boot_supervisor_running && return 0
+    [ -x "$MANAGER" ] || return 1
+    "$MANAGER" --help 2>/dev/null | grep -q 'boot-supervise' || return 0
+    prepare_dirs || return 1
+    rm -f "$BOOT_SUP_PID"
+    if [ -n "${R2O_PLATFORM:-}" ]; then
+        spawn_logged "$BOOT_SUP_PID" "$LOG/boot-supervisor.log" \
+            "$MANAGER" boot-supervise --root "$ROOT" --runtime "$RUNTIME" \
+            --service "$INIT" --config "$CONF" --platform "$R2O_PLATFORM" || return 1
+    else
+        spawn_logged "$BOOT_SUP_PID" "$LOG/boot-supervisor.log" \
+            "$MANAGER" boot-supervise --root "$ROOT" --runtime "$RUNTIME" \
+            --service "$INIT" --config "$CONF" || return 1
+    fi
+    wait_until 20 boot_supervisor_running
+)
+
+boot_supervisor_terminate() {
+    boot_term_pid=$1
+    kill -TERM "$boot_term_pid" 2>/dev/null || true
+    boot_term_attempt=0
+    while service_pid_alive "$boot_term_pid" && [ "$boot_term_attempt" -lt 50 ]; do
+        wait_tick || break
+        boot_term_attempt=$((boot_term_attempt + wait_ticks))
+    done
+    if service_pid_alive "$boot_term_pid"; then kill -KILL "$boot_term_pid" 2>/dev/null || true; fi
+}
+
+boot_supervisor_stop() {
+    boot_sup_pid=$(boot_supervisor_pid) || boot_sup_pid=
+    if [ -n "$boot_sup_pid" ]; then
+        boot_supervisor_terminate "$boot_sup_pid"
+        rm -f "$BOOT_SUP_PID"
+        return 0
+    fi
+    rm -f "$BOOT_SUP_PID"
+    # На Entware pid-файл мог устареть при гонке запусков: добиваем оставшийся
+    # единственный экземпляр по командной строке. На OpenWrt экземпляром
+    # управляет procd, поэтому его процесс адаптер не ищет.
+    boot_supervisor_platform_supported || return 0
+    for boot_link in "$PROC"/[0-9]*/cmdline; do
+        [ -r "$boot_link" ] || continue
+        boot_cmdline=$(tr '\000' ' ' < "$boot_link" 2>/dev/null) || continue
+        case " $boot_cmdline " in
+            *" boot-supervise "*) ;;
+            *) continue ;;
+        esac
+        case " $boot_cmdline " in
+            *" --root $ROOT "*) ;;
+            *) continue ;;
+        esac
+        boot_candidate=${boot_link#"$PROC"/}
+        boot_candidate=${boot_candidate%/cmdline}
+        case "$boot_candidate" in ''|*[!0-9]*) continue ;; esac
+        [ "$boot_candidate" != "$$" ] || continue
+        boot_supervisor_terminate "$boot_candidate"
+    done
+    return 0
+}
 
 supervise() {
     if [ -e "$ROOT/state/update-pending.json" ]; then
@@ -422,7 +624,14 @@ supervise() {
         "$MANAGER" update-recover --root "$ROOT" || return 0
     fi
     [ ! -e "$SUPERVISOR_DISABLED" ] || return 0
-    start
+    boot_recover_run
+    supervise_rc=$?
+    [ "$supervise_rc" -eq 0 ] && return 0
+    if [ "$supervise_rc" -eq 3 ]; then
+        [ "$BOOT_REASON" != mode_off ] || return 1
+        return 0
+    fi
+    return 1
 }
 
 service_pid_alive() {
@@ -704,6 +913,41 @@ wait_queue() {
     wait_until 50 queue_ready "$1" "$2"
 }
 
+firewall_ready() {
+    "$FIREWALL" status >/dev/null 2>&1
+}
+
+datapath_ready() {
+    if component_running r2o-datapath "$DP_PID"; then
+        queue_ready "$QUEUE4" "$SOCK4" || return 1
+        if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+            queue_ready "$QUEUE6" "$SOCK6" || return 1
+        fi
+        return 0
+    fi
+    component_running r2o-datapath "$DP4_PID" || return 1
+    queue_ready "$QUEUE4" "$SOCK4" || return 1
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        component_running r2o-datapath "$DP6_PID" || return 1
+        queue_ready "$QUEUE6" "$SOCK6" || return 1
+    fi
+    return 0
+}
+
+controller_ready() {
+    if component_running r2o-datapath "$DP_PID"; then
+        component_running r2o-controller "$CT_PID"
+    elif component_running r2o-datapath "$DP4_PID"; then
+        component_running r2o-controller "$CT4_PID" || return 1
+        if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+            component_running r2o-controller "$CT6_PID" || return 1
+        fi
+        return 0
+    else
+        return 1
+    fi
+}
+
 engine_stop_locked() {
     r2o_usb_rps_action stop || true
     firewall_rc=0
@@ -758,55 +1002,279 @@ engine_action() (
 engine_start() { engine_action engine_start_locked; }
 engine_stop() { engine_action engine_stop_locked; }
 
+start_datapath_runtime() {
+    DATAPATH_FAILURE_STAGE=datapath
+    if [ "$SPLIT_RUNTIME" = 1 ]; then
+        say "R2O_SPLIT_RUNTIME=1 — используется раздельный режим"
+        start_datapath "$QUEUE4" ipv4 "$DP4_PID" "$LOG/r2o-datapath4.log" "$SOCK4" || return 1
+        if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+            start_datapath "$QUEUE6" ipv6 "$DP6_PID" "$LOG/r2o-datapath6.log" "$SOCK6" || return 1
+        fi
+        DATAPATH_FAILURE_STAGE=nfqueue
+        wait_queue "$QUEUE4" "$SOCK4" || return 1
+        if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+            wait_queue "$QUEUE6" "$SOCK6" || return 1
+        fi
+        return 0
+    fi
+    if start_datapath_both; then
+        DATAPATH_FAILURE_STAGE=nfqueue
+        if wait_queue "$QUEUE4" "$SOCK4" &&
+            { [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" != 1 ] || wait_queue "$QUEUE6" "$SOCK6"; }; then
+            return 0
+        fi
+        stop_component r2o-datapath "$DP_PID" >/dev/null 2>&1 || true
+        rm -f "$SOCK4" "$SOCK6"
+    else
+        stop_component r2o-datapath "$DP_PID" >/dev/null 2>&1 || true
+        rm -f "$SOCK4" "$SOCK6"
+    fi
+    say "объединённый runtime не поднялся; откат на раздельные процессы"
+    DATAPATH_FAILURE_STAGE=datapath
+    start_datapath "$QUEUE4" ipv4 "$DP4_PID" "$LOG/r2o-datapath4.log" "$SOCK4" || return 1
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        start_datapath "$QUEUE6" ipv6 "$DP6_PID" "$LOG/r2o-datapath6.log" "$SOCK6" || return 1
+    fi
+    DATAPATH_FAILURE_STAGE=nfqueue
+    wait_queue "$QUEUE4" "$SOCK4" || return 1
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        wait_queue "$QUEUE6" "$SOCK6" || return 1
+    fi
+    return 0
+}
+
+start_controller_runtime() {
+    if component_running r2o-datapath "$DP_PID"; then
+        start_controller_both "$CONTROLLER_MARK"
+    else
+        start_controllers_split "$CONTROLLER_MARK"
+    fi
+}
+
+# Идемпотентно проверяет и восстанавливает только неисправные компоненты
+# движка. Вызывается под блокировкой service.lock/engine.lock.
+engine_reconcile_locked() {
+    RECOVERY_STAGE=engine
+    RECOVERY_REASON=failed
+    prepare_dirs || { RECOVERY_STAGE=files; RECOVERY_REASON=prepare; return 1; }
+    if [ ! -x "$FIREWALL" ]; then
+        RECOVERY_STAGE=config
+        RECOVERY_REASON=firewall_missing
+        return 1
+    fi
+    if [ ! -x "$MANAGER" ]; then
+        RECOVERY_STAGE=config
+        RECOVERY_REASON=manager_missing
+        return 1
+    fi
+    if ! datapath_ready; then
+        stop_component r2o-controller "$CT_PID" >/dev/null 2>&1 || true
+        stop_component r2o-controller "$CT4_PID" >/dev/null 2>&1 || true
+        stop_component r2o-controller "$CT6_PID" >/dev/null 2>&1 || true
+        stop_component r2o-datapath "$DP_PID" >/dev/null 2>&1 || true
+        stop_component r2o-datapath "$DP4_PID" >/dev/null 2>&1 || true
+        stop_component r2o-datapath "$DP6_PID" >/dev/null 2>&1 || true
+        rm -f "$SOCK4" "$SOCK6"
+        if ! start_datapath_runtime; then
+            stop_component r2o-datapath "$DP_PID" >/dev/null 2>&1 || true
+            stop_component r2o-datapath "$DP4_PID" >/dev/null 2>&1 || true
+            stop_component r2o-datapath "$DP6_PID" >/dev/null 2>&1 || true
+            rm -f "$SOCK4" "$SOCK6"
+            RECOVERY_STAGE=$DATAPATH_FAILURE_STAGE
+            RECOVERY_REASON=start
+            return 1
+        fi
+    fi
+    if ! firewall_ready; then
+        if ! engine_firewall_up; then
+            RECOVERY_STAGE=firewall
+            RECOVERY_REASON=up
+            return 1
+        fi
+        if ! firewall_ready; then
+            RECOVERY_STAGE=firewall
+            RECOVERY_REASON=verify
+            return 1
+        fi
+    fi
+    if ! controller_ready; then
+        if ! start_controller_runtime; then
+            RECOVERY_STAGE=controller
+            RECOVERY_REASON=start
+            return 1
+        fi
+        if ! controller_ready; then
+            RECOVERY_STAGE=controller
+            RECOVERY_REASON=verify
+            return 1
+        fi
+    fi
+    return 0
+}
+
 recover_controller_locked() {
     [ "$MODE" != off ] && [ ! -e "$SUPERVISOR_DISABLED" ] &&
         [ ! -e "$ROOT/.integration/stopped" ] &&
         [ ! -e "$ROOT/.integration/pending" ] &&
         [ ! -e "$ROOT/state/update-pending.json" ] || return 0
-    engine_components_running && return 0
-    queue_ready "$QUEUE4" "$SOCK4" || return 0
-    if [ "$IPV6_ENABLED_RUNTIME" = 1 ]; then
-        queue_ready "$QUEUE6" "$SOCK6" || return 0
-    fi
-    if component_running r2o-datapath "$DP_PID"; then
-        start_controller_both "$CONTROLLER_MARK"
-    elif component_running r2o-datapath "$DP4_PID" &&
-        { [ "$IPV6_ENABLED_RUNTIME" = 0 ] || component_running r2o-datapath "$DP6_PID"; }; then
-        start_controllers_split "$CONTROLLER_MARK"
-    fi
+    engine_reconcile_locked
 }
 
 engine_start_locked() {
     [ "$MODE" != off ] || { say "MODE=off — datapath не запускается"; return 1; }
-    prepare_dirs
+    prepare_dirs || { say "не подготовить рабочие каталоги" >&2; return 1; }
     enable_supervisor || die "не снять ручную блокировку супервизора"
     [ -x "$FIREWALL" ] || die "нет firewall adapter $FIREWALL"
     [ -x "$MANAGER" ] || die "нет release manager $MANAGER"
     log_maintenance_start || say "ротация журналов не запустилась"
-    if engine_components_running; then
-        "$FIREWALL" event || return 1
+    if engine_reconcile_locked; then
+        "$FIREWALL" event >/dev/null 2>&1 || true
         r2o_usb_rps_action start || true
-        say "datapath уже запущен"
+        if component_running r2o-datapath "$DP_PID"; then
+            say "datapath запущен: один процесс, IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
+        else
+            say "datapath запущен раздельно: IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
+        fi
         return 0
     fi
-    engine_stop_locked || return 1
-    if [ "$SPLIT_RUNTIME" = 1 ]; then
-        say "R2O_SPLIT_RUNTIME=1 — используется раздельный режим"
-    elif start_engine_merged "$CONTROLLER_MARK"; then
-        r2o_usb_rps_action start || true
-        say "datapath запущен: один процесс, IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
-        return 0
+    say "не удалось обеспечить готовность движка: этап=$RECOVERY_STAGE причина=$RECOVERY_REASON"
+    return 1
+}
+
+boot_idle_check() {
+    if [ -e "$ROOT/.integration/stopped" ] || [ -L "$ROOT/.integration/stopped" ]; then
+        BOOT_STAGE=integration; BOOT_REASON=stopped; return 0
+    fi
+    if [ -e "$ROOT/.integration/pending" ] || [ -L "$ROOT/.integration/pending" ]; then
+        BOOT_STAGE=integration; BOOT_REASON=pending; return 0
+    fi
+    if [ -e "$ROOT/state/update-pending.json" ] || [ -L "$ROOT/state/update-pending.json" ]; then
+        BOOT_STAGE=update; BOOT_REASON=pending; return 0
+    fi
+    if [ -e "$SUPERVISOR_DISABLED" ] || [ -L "$SUPERVISOR_DISABLED" ]; then
+        BOOT_STAGE=control; BOOT_REASON=manual_stop; return 0
+    fi
+    if [ "$MODE" = off ]; then
+        BOOT_STAGE=config; BOOT_REASON=mode_off; return 0
+    fi
+    return 1
+}
+
+boot_optional_add() {
+    case " $BOOT_OPTIONAL " in
+        *" $1 "*) ;;
+        *) BOOT_OPTIONAL="${BOOT_OPTIONAL:+$BOOT_OPTIONAL }$1" ;;
+    esac
+}
+
+boot_reconcile_schedulers() {
+    if meta_protection_enabled && ! meta_dns_scheduler_running; then
+        meta_dns_scheduler_start || boot_optional_add meta
+    fi
+    if ! update_scheduler_running; then
+        update_scheduler_start || boot_optional_add update
+    fi
+}
+
+# Одна идемпотентная попытка согласования. Возвращает 0=ready, 1=retry,
+# 3=idle (ручная остановка/MODE=off/обновление), 78=постоянная ошибка.
+boot_recover_body() {
+    if boot_idle_check; then return 3; fi
+    if [ -L "$RUN" ] || { [ -e "$RUN" ] && [ ! -d "$RUN" ]; }; then
+        BOOT_STAGE=files; BOOT_REASON=run; return 78
+    fi
+    if [ -L "$STATE" ] || { [ -e "$STATE" ] && [ ! -d "$STATE" ]; }; then
+        BOOT_STAGE=files; BOOT_REASON=state; return 78
+    fi
+    if [ -L "$LOG" ] || { [ -e "$LOG" ] && [ ! -d "$LOG" ]; }; then
+        BOOT_STAGE=files; BOOT_REASON=log; return 78
+    fi
+    if [ -L "$RUNTIME" ] || { [ -e "$RUNTIME" ] && [ ! -d "$RUNTIME" ]; }; then
+        BOOT_STAGE=files; BOOT_REASON=runtime; return 78
+    fi
+    if [ -L "$CATALOG" ] || { [ -e "$CATALOG" ] && [ ! -f "$CATALOG" ]; }; then
+        BOOT_STAGE=files; BOOT_REASON=catalog; return 78
+    fi
+    prepare_dirs || { BOOT_STAGE=files; BOOT_REASON=prepare; return 1; }
+    if [ ! -x "$FIREWALL" ]; then
+        say "нет firewall adapter $FIREWALL" >&2
+        BOOT_STAGE=config; BOOT_REASON=firewall_missing; return 1
+    fi
+    if [ ! -x "$MANAGER" ]; then
+        say "нет release manager $MANAGER" >&2
+        BOOT_STAGE=config; BOOT_REASON=manager_missing; return 1
+    fi
+    if ! service_lock "$RUN/engine.lock" 0; then
+        BOOT_STAGE=lock; BOOT_REASON=busy; return 1
+    fi
+    BOOT_LOCK=$RUN/engine.lock
+
+    boot_engine_ok=1
+    if ! engine_reconcile_locked; then
+        boot_engine_ok=0
+        BOOT_STAGE=${RECOVERY_STAGE:-engine}
+        BOOT_REASON=${RECOVERY_REASON:-failed}
+    fi
+    if [ -n "$BOOT_LOCK" ]; then
+        lock=$BOOT_LOCK
+        service_unlock
+        BOOT_LOCK=
+    fi
+    if boot_idle_check; then return 3; fi
+
+    log_maintenance_start || say "ротация журналов не запустилась"
+
+    boot_panel_ok=1
+    boot_panel_reason=
+    if [ -n "$PANEL_LISTEN" ] && ! panel_ready; then
+        if panel_restart_needed; then panel_stop; fi
+        if ! panel_start; then
+            boot_panel_ok=0
+            boot_panel_reason=start
+        elif ! wait_until 50 panel_ready; then
+            boot_panel_ok=0
+            boot_panel_reason=verify
+        fi
+    fi
+    if boot_idle_check; then return 3; fi
+
+    if [ "$boot_engine_ok" = 1 ]; then
+        if telegram_configured && ! telegram_health_fresh; then
+            telegram_start || boot_optional_add telegram
+        fi
+        boot_reconcile_schedulers
     else
-        say "объединённый runtime не поднялся; откат на раздельные процессы"
+        # Планировщики не зависят от datapath; Telegram требует firewall движка.
+        boot_reconcile_schedulers
     fi
-    engine_stop_locked || return 1
-    if ! start_engine_split "$CONTROLLER_MARK"; then
-        engine_stop_locked
-        say "не удалось запустить datapath ни в объединённом, ни в раздельном режиме"
+    if boot_idle_check; then return 3; fi
+
+    if [ "$boot_engine_ok" != 1 ]; then
         return 1
     fi
-    r2o_usb_rps_action start || true
-    say "datapath запущен раздельно: IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
+    if [ "$boot_panel_ok" != 1 ]; then
+        BOOT_STAGE=panel
+        BOOT_REASON=$boot_panel_reason
+        return 1
+    fi
+    BOOT_STAGE=done
+    BOOT_REASON=ready
+    return 0
+}
+
+boot_recover_run() {
+    BOOT_STAGE=engine
+    BOOT_REASON=failed
+    BOOT_OPTIONAL=
+    BOOT_LOCK=
+    boot_recover_body
+    BOOT_RC=$?
+    if [ -n "$BOOT_LOCK" ]; then
+        lock=$BOOT_LOCK
+        service_unlock
+        BOOT_LOCK=
+    fi
+    return "$BOOT_RC"
 }
 
 policies_apply_locked() {
@@ -820,6 +1288,8 @@ settings_restart() {
         engine_stop || return 1
     else
         engine_stop && engine_start || return 1
+        recovery_wake || true
+        boot_supervisor_start || say "не удалось запустить супервизор восстановления" >&2
         ensure_openwrt_supervisor
     fi
     telegram_restart
@@ -1214,6 +1684,29 @@ export_telegram_config() {
 telegram_lock() { service_lock "${1:-$RUN/telegram.lock}"; }
 telegram_unlock() { service_unlock; }
 
+service_boot_id() {
+    [ -r "$PROC/sys/kernel/random/boot_id" ] || return 1
+    IFS= read -r service_boot_value < "$PROC/sys/kernel/random/boot_id" || return 1
+    [ -n "$service_boot_value" ] || return 1
+    printf '%s\n' "$service_boot_value"
+}
+
+service_process_ticks() {
+    service_ticks_pid=$1
+    case "$service_ticks_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -r "$PROC/$service_ticks_pid/stat" ] || return 1
+    service_ticks_value=$(awk '{ sub(/^.*\) /, ""); if (NF >= 20) print $20 }' \
+        "$PROC/$service_ticks_pid/stat" 2>/dev/null) || return 1
+    case "$service_ticks_value" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$service_ticks_value"
+}
+
+service_process_state() {
+    service_state_pid=$1
+    [ -r "$PROC/$service_state_pid/stat" ] || return 0
+    awk '{ sub(/^.*\) /, ""); print $1 }' "$PROC/$service_state_pid/stat" 2>/dev/null || true
+}
+
 service_lock_stale() {
     owner=$(cat "$lock/pid" 2>/dev/null || true)
     case "$owner" in
@@ -1221,50 +1714,85 @@ service_lock_stale() {
             now=$(date +%s 2>/dev/null || echo 0)
             mtime=$(date -r "$lock" +%s 2>/dev/null || echo "$now")
             [ $((now - mtime)) -gt 300 ] ;;
-        *) ! kill -0 "$owner" 2>/dev/null ;;
+        *)
+            kill -0 "$owner" 2>/dev/null || return 0
+            case "$(service_process_state "$owner")" in Z|X) return 0 ;; esac
+            lock_boot=$(cat "$lock/boot_id" 2>/dev/null || true)
+            current_boot=$(service_boot_id 2>/dev/null || true)
+            if [ -n "$lock_boot" ] && [ -n "$current_boot" ] && [ "$lock_boot" != "$current_boot" ]; then
+                return 0
+            fi
+            lock_ticks=$(cat "$lock/start_ticks" 2>/dev/null || true)
+            owner_ticks=$(service_process_ticks "$owner" 2>/dev/null || true)
+            if [ -n "$lock_ticks" ] && [ -n "$owner_ticks" ] && [ "$lock_ticks" != "$owner_ticks" ]; then
+                return 0
+            fi
+            return 1
     esac
 }
 
 service_reap_stale() {
     now=$(date +%s 2>/dev/null || echo 0)
     mtime=$(date -r "$lock.reap" +%s 2>/dev/null || echo "$now")
-    [ $((now - mtime)) -gt 300 ]
+    [ $((now - mtime)) -gt 300 ] && return 0
+    reap_boot=$(cat "$lock.reap/boot_id" 2>/dev/null || true)
+    current_boot=$(service_boot_id 2>/dev/null || true)
+    [ -n "$reap_boot" ] && [ -n "$current_boot" ] && [ "$reap_boot" != "$current_boot" ]
 }
 
 service_lock() {
     lock=$1
+    lock_limit=${2:-600}
     mkdir -p "$RUN" 2>/dev/null || return 1
     attempt=0
     while ! mkdir "$lock" 2>/dev/null; do
         if service_lock_stale; then
             if mkdir "$lock.reap" 2>/dev/null; then
+                service_boot_id > "$lock.reap/boot_id" 2>/dev/null || true
                 if service_lock_stale; then
-                    rm -f "$lock/pid"
+                    rm -f "$lock/pid" "$lock/boot_id" "$lock/start_ticks" 2>/dev/null
                     rmdir "$lock" 2>/dev/null || true
                 fi
+                rm -f "$lock.reap/boot_id" 2>/dev/null || true
                 rmdir "$lock.reap" 2>/dev/null || true
                 if [ ! -e "$lock" ]; then continue; fi
             elif service_reap_stale; then
+                rm -f "$lock.reap/boot_id" 2>/dev/null || true
                 rmdir "$lock.reap" 2>/dev/null || true
             fi
         fi
-        [ "$attempt" -lt 600 ] || return 1
+        [ "$attempt" -lt "$lock_limit" ] || return 1
         wait_tick || return 1
         attempt=$((attempt + wait_ticks))
     done
-    (umask 077; printf '%s\n' "$$" > "$lock/pid") 2>/dev/null || {
+    if ! (
+        umask 077
+        printf '%s\n' "$$" > "$lock/pid" || exit 1
+        service_boot_id > "$lock/boot_id" 2>/dev/null || true
+        service_process_ticks "$$" > "$lock/start_ticks" 2>/dev/null || true
+    ); then
+        rm -f "$lock/pid" "$lock/boot_id" "$lock/start_ticks" 2>/dev/null || true
         rmdir "$lock" 2>/dev/null || true
         return 1
-    }
+    fi
     return 0
 }
 
 service_unlock() {
     owner=$(cat "$lock/pid" 2>/dev/null || true)
-    if [ "$owner" = "$$" ]; then
-        rm -f "$lock/pid" 2>/dev/null || true
-        rmdir "$lock" 2>/dev/null || true
+    [ "$owner" = "$$" ] || return 0
+    lock_boot=$(cat "$lock/boot_id" 2>/dev/null || true)
+    current_boot=$(service_boot_id 2>/dev/null || true)
+    if [ -n "$lock_boot" ] && [ -n "$current_boot" ] && [ "$lock_boot" != "$current_boot" ]; then
+        return 0
     fi
+    lock_ticks=$(cat "$lock/start_ticks" 2>/dev/null || true)
+    owner_ticks=$(service_process_ticks "$$" 2>/dev/null || true)
+    if [ -n "$lock_ticks" ] && [ -n "$owner_ticks" ] && [ "$lock_ticks" != "$owner_ticks" ]; then
+        return 0
+    fi
+    rm -f "$lock/pid" "$lock/boot_id" "$lock/start_ticks" 2>/dev/null || true
+    rmdir "$lock" 2>/dev/null || true
 }
 
 telegram_stop_locked() {
@@ -1573,7 +2101,7 @@ heal() {
 panel_stop() { stop_component r2o-panel "$PN_PID"; }
 
 panel_start() {
-    prepare_dirs
+    prepare_dirs || return 1
     log_maintenance_start || say "ротация журналов не запустилась"
     [ -n "$PANEL_LISTEN" ] || return 0
     [ -x "$MANAGER" ] || return 1
@@ -1597,6 +2125,75 @@ panel_start() {
         --telegram-stats "$TG_STATS_SOCKET" --log "$LOG/panel.log"
 }
 
+# Свежесть heartbeat панели проверяется без HTTP и без запуска менеджера:
+# только процесс, его start_ticks, boot_id и возраст CLOCK_MONOTONIC.
+panel_health_fresh() {
+    panel_health_file=$RUNTIME/r2o-panel.health
+    [ -f "$panel_health_file" ] && [ ! -L "$panel_health_file" ] && [ -r "$panel_health_file" ] || return 1
+    IFS=' ' read -r panel_magic panel_health_pid panel_health_ticks panel_heartbeat_ms panel_health_boot _panel_rest < "$panel_health_file" || return 1
+    [ "$panel_magic" = R2OH1 ] || return 1
+    case "$panel_health_pid:$panel_health_ticks:$panel_heartbeat_ms" in
+        *[!0-9:]*|::*|*::*) return 1 ;;
+    esac
+    [ -n "$panel_health_pid" ] && [ -n "$panel_health_ticks" ] && [ -n "$panel_heartbeat_ms" ] || return 1
+    [ "$(cat "$PN_PID" 2>/dev/null || true)" = "$panel_health_pid" ] || return 1
+    component_running r2o-panel "$PN_PID" || return 1
+    panel_current_ticks=$(service_process_ticks "$panel_health_pid" 2>/dev/null || true)
+    [ -n "$panel_current_ticks" ] && [ "$panel_current_ticks" = "$panel_health_ticks" ] || return 1
+    panel_current_boot=$(service_boot_id 2>/dev/null || true)
+    [ -n "$panel_current_boot" ] && [ "$panel_current_boot" = "$panel_health_boot" ] || return 1
+    [ -r "$PROC/uptime" ] || return 1
+    awk -v heartbeat="$panel_heartbeat_ms" -v max_age="${PANEL_HEALTH_MAX_AGE_MS:-30000}" '
+        BEGIN {
+            if ((getline line) <= 0) exit 1
+            split(line, values)
+            age = values[1] * 1000 - heartbeat
+            exit !(age >= 0 && age <= max_age)
+        }
+    ' "$PROC/uptime" || return 1
+    return 0
+}
+
+panel_ready() {
+    [ -n "$PANEL_LISTEN" ] || return 0
+    panel_health_fresh
+}
+
+panel_restart_needed() {
+    component_running r2o-panel "$PN_PID" || return 0
+    panel_health_fresh && return 1
+    panel_now=$(date +%s 2>/dev/null || echo 0)
+    panel_started=$(date -r "$PN_PID" +%s 2>/dev/null || echo "$panel_now")
+    [ $((panel_now - panel_started)) -ge "${PANEL_RESTART_AFTER:-30}" ]
+}
+
+# Дешёвая проверка Telegram для периодических сверок: без запуска менеджера.
+telegram_health_fresh() {
+    component_running r2o-telegram "$TG_PID" || return 1
+    telegram_health_file=$RUNTIME/r2o-telegram.health
+    [ -f "$telegram_health_file" ] && [ ! -L "$telegram_health_file" ] && [ -r "$telegram_health_file" ] || return 1
+    IFS=' ' read -r tg_magic tg_health_pid tg_health_ticks tg_heartbeat_ms tg_health_boot _tg_release _tg_wire _tg_peer _tg_connected tg_ready _tg_external < "$telegram_health_file" || return 1
+    [ "$tg_magic" = R2OH1 ] && [ "$tg_ready" = 1 ] || return 1
+    case "$tg_health_pid:$tg_health_ticks:$tg_heartbeat_ms" in
+        *[!0-9:]*|::*|*::*) return 1 ;;
+    esac
+    [ "$(cat "$TG_PID" 2>/dev/null || true)" = "$tg_health_pid" ] || return 1
+    tg_current_ticks=$(service_process_ticks "$tg_health_pid" 2>/dev/null || true)
+    [ -n "$tg_current_ticks" ] && [ "$tg_current_ticks" = "$tg_health_ticks" ] || return 1
+    tg_current_boot=$(service_boot_id 2>/dev/null || true)
+    [ -n "$tg_current_boot" ] && [ "$tg_current_boot" = "$tg_health_boot" ] || return 1
+    [ -r "$PROC/uptime" ] || return 1
+    awk -v heartbeat="$tg_heartbeat_ms" -v max_age="${TG_HEALTH_MAX_AGE_MS:-15000}" '
+        BEGIN {
+            if ((getline line) <= 0) exit 1
+            split(line, values)
+            age = values[1] * 1000 - heartbeat
+            exit !(age >= 0 && age <= max_age)
+        }
+    ' "$PROC/uptime" || return 1
+    return 0
+}
+
 start() {
     if [ -e "$ROOT/.integration/stopped" ] || [ -L "$ROOT/.integration/stopped" ]; then
         say "удаление R2O ещё не завершено"
@@ -1611,19 +2208,24 @@ start() {
         "$MANAGER" exec --root "$ROOT" --component r2o-manager -- link-active-applets --root "$ROOT" ||
             say "не удалось объединить бинарники активного выпуска"
     fi
-    engine_start || return 1
+    # Панель не должна ждать восстановления движка.
+    panel_start || say "панель не запущена; подробности в $LOG/panel.log"
+    start_engine_rc=0
+    engine_start || start_engine_rc=$?
     telegram_start || say "Telegram не запущен; см. $LOG/telegram.log и $TG_STATUS"
-    panel_start || say "панель не запущена; datapath продолжает работу"
     if ! meta_protection_enabled; then
         meta_protection_disable || say "не удалось снять принадлежащие R2O записи Meta DNS"
     else
         meta_dns_scheduler_start || say "планировщик Meta DNS не запустился"
     fi
     update_scheduler_start || say "ночная проверка обновлений не запустилась"
+    recovery_wake || true
+    return "$start_engine_rc"
 }
 
 stop() {
     stop_rc=0
+    boot_supervisor_stop
     disable_supervisor || stop_failure "не удалось отключить автоматическое восстановление" "${1:-}"
     meta_dns_scheduler_stop || stop_failure "не удалось остановить планировщик Meta DNS" "${1:-}"
     update_scheduler_stop || stop_failure "не удалось остановить планировщик обновлений" "${1:-}"
@@ -1639,6 +2241,7 @@ stop() {
     panel_stop
     log_maintenance_stop
     "$FIREWALL" rst-down || { stop_rc=1; say "не удалось снять RST таблицу firewall"; }
+    recovery_wake || true
     return "$stop_rc"
 }
 
@@ -1734,11 +2337,113 @@ status() {
         queue_bound "$QUEUE6" && echo "  очередь IPv6 $QUEUE6: привязана" || echo "  очередь IPv6 $QUEUE6: не привязана"
     fi
     "$FIREWALL" status || echo "  firewall: текущее состояние не подтверждено"
+    if [ -r "$RUNTIME/boot-status.json" ] && [ ! -L "$RUNTIME/boot-status.json" ]; then
+        recovery_line=$(sed -n 's/^{"format":[0-9][0-9]*,"state":"\([^"]*\)","stage":"\([^"]*\)","reason":"\([^"]*\)".*/\1, этап \2, причина \3/p' \
+            "$RUNTIME/boot-status.json" 2>/dev/null)
+        [ -z "$recovery_line" ] || echo "  автозапуск: $recovery_line"
+    fi
     [ -z "$ppe_target_ip" ] || ppe_status "$ppe_target_ip"
+}
+
+integration_refresh_file() {
+    int_name=$1
+    int_target=$2
+    int_source=$SCRIPT_DIR/$int_name
+    integration_exists "$int_target" || return 0
+    if ! integration_regular "$int_target"; then
+        say "файл интеграции занят небезопасным объектом: $int_target" >&2
+        return 0
+    fi
+    if ! integration_matches "$int_target" "$int_name" "$int_source"; then
+        say "файл интеграции изменён владельцем, оставлен без изменений: $int_target" >&2
+        return 0
+    fi
+    integration_regular "$int_source" || return 1
+    if ! cmp -s "$int_target" "$int_source"; then
+        integration_prepare_directory "${int_target%/*}" || return 1
+        integration_replace "$int_source" "$int_target" || return 1
+        sync -f "${int_target%/*}" 2>/dev/null || true
+    fi
+    if [ "$int_records" = 1 ]; then
+        integration_record "$int_source" "$int_name" ||
+            say "хэш файла интеграции не записан: $int_name" >&2
+    fi
+    return 0
+}
+
+# Обновление существующей установки: системные файлы интеграции принадлежат
+# R2O и обновляются из активного нового выпуска. Файлы, изменённые владельцем,
+# сохраняются без перезаписи.
+refresh_integration() {
+    [ -f "$SCRIPT_DIR/integration.sh" ] && [ ! -L "$SCRIPT_DIR/integration.sh" ] || return 0
+    # shellcheck source=router/integration.sh
+    . "$SCRIPT_DIR/integration.sh"
+    # shellcheck disable=SC2034 # пути читает integration_destination из integration.sh
+    INIT_DIR=${R2O_INIT_DIR:-/opt/etc/init.d}
+    # shellcheck disable=SC2034 # пути читает integration_destination из integration.sh
+    NDM_DIR=${R2O_NDM_DIR:-/opt/etc/ndm/netfilter.d}
+    # shellcheck disable=SC2034 # пути читает integration_destination из integration.sh
+    OPENWRT_INIT_DIR=${R2O_OPENWRT_INIT_DIR:-/etc/init.d}
+    int_release=${SCRIPT_DIR%/router}
+    case "$int_release" in
+        "$ROOT"/releases/*) ;;
+        *) return 0 ;;
+    esac
+    int_release=${int_release##*/}
+    [ -d "$ROOT/releases/$int_release/router" ] || return 0
+    [ "$(cat "$ROOT/releases/$int_release/release-id" 2>/dev/null || true)" = "$int_release" ] || return 0
+    int_records=0
+    if [ -e "$ROOT/.integration" ] || [ -L "$ROOT/.integration" ]; then
+        integration_directory "$ROOT/.integration" && int_records=1
+    elif (umask 077; mkdir "$ROOT/.integration") 2>/dev/null; then
+        int_records=1
+    fi
+    integration_refresh_file S99r2o.shim "$(integration_destination S99r2o.shim)" || return 1
+    integration_refresh_file r2o-firewall-fw3-include.sh \
+        "$(integration_destination r2o-firewall-fw3-include.sh)" || return 1
+    if [ -e "$NDM_DIR/001-r2o.sh" ] || [ -L "$NDM_DIR/001-r2o.sh" ]; then
+        integration_refresh_file 001-r2o.sh "$(integration_destination 001-r2o.sh)" || return 1
+    fi
+    int_openwrt=0
+    case "${R2O_PLATFORM:-}" in
+        openwrt) int_openwrt=1 ;;
+        keenetic) int_openwrt=0 ;;
+        '')
+            if [ -r "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] &&
+                ! { [ -d /opt/etc/ndm ] && [ -x "${R2O_ENTWARE_OPKG:-/opt/bin/opkg}" ]; }; then
+                int_openwrt=1
+            fi
+            ;;
+        *) int_openwrt=0 ;;
+    esac
+    if [ "$int_openwrt" = 1 ] && { [ -e "$OPENWRT_INIT_DIR/r2o" ] || [ -L "$OPENWRT_INIT_DIR/r2o" ]; }; then
+        integration_refresh_file openwrt-init "$(integration_destination openwrt-init)" || return 1
+    fi
+    return 0
+}
+
+restart_boot_services() {
+    recovery_wake || true
+    boot_supervisor_start || say "не удалось запустить супервизор восстановления" >&2
+    ensure_openwrt_supervisor
 }
 
 case "${1:-}" in
     "") echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|update-window|log-tick}" >&2; exit 2 ;;
+    boot-recover)
+        boot_recover_run
+        boot_rc=$?
+        case "$boot_rc" in
+            0) recovery_emit ready done ok ;;
+            3) recovery_emit idle "$BOOT_STAGE" "$BOOT_REASON" ;;
+            78) recovery_emit failed "$BOOT_STAGE" "$BOOT_REASON" ;;
+            *) recovery_emit retry "$BOOT_STAGE" "$BOOT_REASON" ;;
+        esac
+        for boot_opt in $BOOT_OPTIONAL; do
+            printf 'optional=%s\n' "$boot_opt"
+        done
+        exit "$boot_rc"
+        ;;
     start)
         if [ -e "$ROOT/state/update-pending.json" ]; then
             "$MANAGER" update-recover --root "$ROOT" || exit 1
@@ -1748,11 +2453,27 @@ case "${1:-}" in
         if [ -f "$SCRIPT_DIR/update-schema" ]; then
             "$MANAGER" update-recover --root "$ROOT" || exit 1
         fi
-        start && ensure_openwrt_supervisor
+        start
+        start_rc=$?
+        if [ "$MODE" != off ] && [ ! -e "$ROOT/.integration/stopped" ]; then
+            restart_boot_services
+        fi
+        exit "$start_rc"
         ;;
     update-start)
         rm -f "$RUNTIME/live4.json" "$RUNTIME/live6.json"
-        start && ensure_openwrt_supervisor
+        if ! refresh_integration; then
+            say "не удалось обновить файлы интеграции активного выпуска" >&2
+            exit 1
+        fi
+        start
+        start_rc=$?
+        if [ "$MODE" != off ] && [ ! -e "$ROOT/.integration/stopped" ]; then
+            recovery_wake || true
+            boot_supervisor_start || say "не удалось запустить супервизор восстановления" >&2
+            restart_openwrt_supervisor
+        fi
+        exit "$start_rc"
         ;;
     update-save-recovery)
         if [ -f "$SCRIPT_DIR/integration.sh" ] && [ ! -L "$SCRIPT_DIR/integration.sh" ]; then
@@ -1769,7 +2490,17 @@ case "${1:-}" in
     update-health) update_health ;;
     stop) stop ;;
     uninstall-stop) stop uninstall ;;
-    restart) stop && start && ensure_openwrt_supervisor ;;
+    restart)
+        if stop; then
+            start
+            start_rc=$?
+            if [ "$MODE" != off ] && [ ! -e "$ROOT/.integration/stopped" ]; then
+                restart_boot_services
+            fi
+            exit "$start_rc"
+        fi
+        exit 1
+        ;;
     supervise) supervise ;;
     recover-controller) engine_components_running || engine_action recover_controller_locked ;;
     status)
@@ -1777,13 +2508,32 @@ case "${1:-}" in
         [ "$#" -le 1 ] || die "использование: $0 status [IPv4-address]"
         status "${1:-}"
         ;;
-    engine-start) engine_start && ensure_openwrt_supervisor ;;
-    engine-stop) disable_supervisor || die "не отключить автоматическое восстановление"; engine_stop ;;
+    engine-start)
+        engine_start
+        engine_rc=$?
+        if [ "$MODE" != off ] && [ ! -e "$ROOT/.integration/stopped" ]; then
+            restart_boot_services
+        fi
+        exit "$engine_rc"
+        ;;
+    engine-stop)
+        disable_supervisor || die "не отключить автоматическое восстановление"
+        engine_stop
+        engine_rc=$?
+        recovery_wake || true
+        exit "$engine_rc"
+        ;;
     engine-restart)
         [ "$MODE" != off ] || die "MODE=off — перезапуск невозможен"
-        engine_stop && engine_start && ensure_openwrt_supervisor
+        if engine_stop; then
+            engine_start
+            engine_rc=$?
+            restart_boot_services
+            exit "$engine_rc"
+        fi
+        exit 1
         ;;
-    settings-restart) settings_restart ;;
+    settings-restart) settings_restart; recovery_wake || true ;;
     policies) exec "$FIREWALL" "$@" ;;
     policies-apply)
         # Telegram может работать и при остановленном движке.

@@ -57,35 +57,71 @@ grep -q '^param:command /bin/sh /etc/rc.common /etc/init.d/r2o boot_wait$' "$CAL
 grep -q '^param:respawn 3600 5 0$' "$CALLS" || fail "procd does not respawn a crashed recovery worker"
 grep -q '^param:env R2O_RECOVERY_INTERVAL=5$' "$CALLS" || fail "procd worker does not inherit its recovery interval"
 
-TEST_PATH=$PATH
-sleep_count=0
-sleep() {
-    [ ! -e "/proc/$$/fd/1000" ] || fail "boot worker inherited the procd lock"
-    [ -z "${LD_PRELOAD+x}" ] || fail "boot worker inherited LD_PRELOAD"
-    sleep_count=$((sleep_count + 1))
-    if [ "$sleep_count" -eq 1 ]; then
+: > "$CALLS"
+
+# Новый выпуск: после готовности /opt boot_wait заменяется единым Rust-супервизором.
+(
+    sleep_count=0
+    sleep() {
+        [ ! -e "/proc/$$/fd/1000" ] || fail "boot worker inherited the procd lock"
+        [ -z "${LD_PRELOAD+x}" ] || fail "boot worker inherited LD_PRELOAD"
+        sleep_count=$((sleep_count + 1))
+        [ "$sleep_count" -eq 1 ] || return 1
         printf '#!/bin/sh\nprintf "service-%%s\\n" "$1" >> "$CALLS"\n' > "$SERVICE"
         chmod 0755 "$SERVICE"
-        printf '#!/bin/sh\nexit 0\n' > "$MANAGER"
+        cat > "$MANAGER" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = --help ]; then
+    printf 'usage: r2o-manager boot-supervise --root DIR\n'
+    exit 0
+fi
+printf 'manager:%s\n' "$*" >> "$CALLS"
+exit 0
+EOF
         chmod 0755 "$MANAGER"
         : > "$CONFIG"
         return 0
-    fi
-    [ "$sleep_count" -eq 2 ]
-}
-exec 1000>"$TEMP/procd.lock"
-export LD_PRELOAD=must-be-cleared
-if R2O_RECOVERY_INTERVAL=5 boot_wait; then
-    fail "recovery loop exited unexpectedly"
-else
-    boot_rc=$?
-    [ "$boot_rc" -eq 1 ] || fail "sleep shim did not stop the recovery loop as expected"
+    }
+    exec 1000>"$TEMP/procd.lock"
+    export LD_PRELOAD=must-be-cleared
+    R2O_RECOVERY_INTERVAL=5 boot_wait || fail "boot_wait did not exec the Rust supervisor"
+)
+grep -q '^manager:boot-supervise --root /opt/r2o .*--platform openwrt --interval 5$' "$CALLS" ||
+    fail "boot_wait не передал управление r2o-manager boot-supervise"
+if grep -q '^service-start$' "$CALLS"; then
+    fail "новый boot_wait запустил устаревший shell-цикл"
 fi
-PATH=$TEST_PATH
-unset LD_PRELOAD
+: > "$CALLS"
 
-grep -qx 'service-start' "$CALLS" || fail "boot_wait did not start R2O after files appeared"
-grep -qx 'service-supervise' "$CALLS" || fail "boot_wait did not enter the recovery loop"
+# Откат на старый выпуск без boot-supervise: сохраняется прежняя петля supervise.
+: > "$CALLS"
+rm -f "$SERVICE" "$MANAGER" "$CONFIG"
+(
+    sleep_count=0
+    sleep() {
+        sleep_count=$((sleep_count + 1))
+        if [ "$sleep_count" -eq 1 ]; then
+            printf '#!/bin/sh\nprintf "service-%%s\\n" "$1" >> "$CALLS"\n' > "$SERVICE"
+            chmod 0755 "$SERVICE"
+            printf '#!/bin/sh\nexit 0\n' > "$MANAGER"
+            chmod 0755 "$MANAGER"
+            : > "$CONFIG"
+            return 0
+        fi
+        [ "$sleep_count" -eq 2 ]
+    }
+    export LD_PRELOAD=must-be-cleared
+    exec 1000>"$TEMP/procd.lock"
+    if R2O_RECOVERY_INTERVAL=5 boot_wait; then
+        fail "recovery loop exited unexpectedly"
+    else
+        boot_rc=$?
+        [ "$boot_rc" -eq 1 ] || fail "sleep shim did not stop the recovery loop as expected"
+    fi
+)
+unset LD_PRELOAD
+grep -qx 'service-start' "$CALLS" || fail "fallback boot_wait did not start R2O after files appeared"
+grep -qx 'service-supervise' "$CALLS" || fail "fallback boot_wait did not enter the supervise loop"
 : > "$CALLS"
 stop_service
 grep -qx 'kill:r2o/boot' "$CALLS" || fail "stop_service did not cancel the boot worker first"

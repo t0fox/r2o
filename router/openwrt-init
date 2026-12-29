@@ -42,6 +42,18 @@ boot_wait() {
     done
     export PATH=/opt/sbin:/opt/bin:/opt/usr/sbin:/opt/usr/bin:/usr/sbin:/usr/bin:/sbin:/bin
     r2o_recovery_interval=$(recovery_interval)
+    if /opt/r2o/r2o-manager --help 2>/dev/null | grep -q 'boot-supervise'; then
+        # Единый супервизор: ожидание готовности /opt уже выполнено выше,
+        # backoff, события и точечное восстановление компонентов ведёт Rust.
+        # При смене слота процесс завершается, и procd поднимает новый выпуск.
+        export R2O_RECOVERY_INTERVAL="$r2o_recovery_interval"
+        exec /opt/r2o/r2o-manager boot-supervise --root /opt/r2o \
+            --runtime "${R2O_RUNTIME_DIR:-/tmp/r2o}" \
+            --service /opt/etc/init.d/S99r2o \
+            --config "${R2O_CONFIG:-/opt/r2o/config}" \
+            --platform openwrt --interval "$r2o_recovery_interval"
+    fi
+    # Совместимость с прежним выпуском после отката.
     /opt/etc/init.d/S99r2o start || true
     while :; do
         sleep "$r2o_recovery_interval" || return 1

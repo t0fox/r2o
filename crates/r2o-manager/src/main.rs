@@ -61,6 +61,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("update-auto") => update_auto_command(args),
         Some("update-window") => update_window_command(args),
         Some("update-mark-bad-previous") => update_mark_bad_previous_command(args),
+        Some("boot-supervise") => boot_supervise_command(args),
+        Some("boot-event") => boot_event_command(args),
+        Some("boot-status") => boot_status_command(args),
         Some("exec") => exec_command(args),
         Some("install-local") => install_local_command(args),
         Some("config-init") => config_init_command(args),
@@ -99,6 +102,133 @@ fn warp_install_command(
         &required(signature, "--signature")?,
         &required(archive, "--archive")?,
     )?)
+}
+
+fn boot_supervise_command(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn Error>> {
+    let mut root = None;
+    let mut runtime = None;
+    let mut service = None;
+    let mut config = None;
+    let mut platform = None;
+    let mut interval = None;
+    let mut once = false;
+    while let Some(option) = args.next() {
+        match option.to_str() {
+            Some("--once") => {
+                if once {
+                    return Err(usage_error());
+                }
+                once = true;
+            }
+            Some(
+                "--root" | "--runtime" | "--service" | "--config" | "--platform" | "--interval",
+            ) => {
+                let value = args.next().ok_or_else(usage_error)?;
+                match option.to_str() {
+                    Some("--root") => set_once(&mut root, PathBuf::from(value), "--root")?,
+                    Some("--runtime") => set_once(&mut runtime, PathBuf::from(value), "--runtime")?,
+                    Some("--service") => set_once(&mut service, PathBuf::from(value), "--service")?,
+                    Some("--config") => set_once(&mut config, PathBuf::from(value), "--config")?,
+                    Some("--platform") => set_once(
+                        &mut platform,
+                        value
+                            .into_string()
+                            .map_err(|_| "platform must be UTF-8")?
+                            .chars()
+                            .take(32)
+                            .collect::<String>(),
+                        "--platform",
+                    )?,
+                    Some("--interval") => {
+                        let value = value
+                            .into_string()
+                            .map_err(|_| "interval must be UTF-8")?
+                            .parse::<u64>()
+                            .map_err(|_| "interval must be seconds")?;
+                        if !(1..=3600).contains(&value) {
+                            return Err("interval must be within 1..3600 seconds".into());
+                        }
+                        set_once(&mut interval, value, "--interval")?;
+                    }
+                    _ => return Err(usage_error()),
+                }
+            }
+            _ => return Err(usage_error()),
+        }
+    }
+    let root = required(root, "--root")?;
+    let mut options = r2o_manager::boot::SuperviseOptions::new(root);
+    if let Some(runtime) = runtime {
+        options.runtime = runtime;
+    }
+    if let Some(service) = service {
+        options.service = service;
+    }
+    if let Some(config) = config {
+        options.config = config;
+    }
+    options.platform = platform.filter(|value| !value.is_empty() && value != "auto");
+    if let Some(interval) = interval {
+        options.check_interval = std::time::Duration::from_secs(interval);
+    }
+    options.once = once;
+    r2o_manager::boot::supervise(options)?;
+    Ok(())
+}
+
+fn boot_event_command(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn Error>> {
+    let mut root = None;
+    let mut runtime = None;
+    let mut reason = None;
+    while let Some(option) = args.next() {
+        let value = args.next().ok_or_else(usage_error)?;
+        match option.to_str() {
+            Some("--root") => set_once(&mut root, PathBuf::from(value), "--root")?,
+            Some("--runtime") => set_once(&mut runtime, PathBuf::from(value), "--runtime")?,
+            Some("--reason") => set_once(
+                &mut reason,
+                value.into_string().map_err(|_| "reason must be UTF-8")?,
+                "--reason",
+            )?,
+            _ => return Err(usage_error()),
+        }
+    }
+    let root = required(root, "--root")?;
+    let runtime = runtime.unwrap_or_else(|| {
+        std::env::var_os("R2O_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/r2o"))
+    });
+    let _ = root;
+    r2o_manager::boot::notify(&runtime, reason.as_deref()).map_err(Into::into)
+}
+
+fn boot_status_command(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn Error>> {
+    let mut root = None;
+    let mut runtime = None;
+    while let Some(option) = args.next() {
+        let value = args.next().ok_or_else(usage_error)?;
+        match option.to_str() {
+            Some("--root") => set_once(&mut root, PathBuf::from(value), "--root")?,
+            Some("--runtime") => set_once(&mut runtime, PathBuf::from(value), "--runtime")?,
+            _ => return Err(usage_error()),
+        }
+    }
+    let _root = required(root, "--root")?;
+    let runtime = runtime.unwrap_or_else(|| {
+        std::env::var_os("R2O_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/r2o"))
+    });
+    let value = r2o_manager::boot::status(&runtime)?;
+    println!("{}", serde_json::to_string(&value)?);
+    Ok(())
 }
 
 fn exec_command(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
@@ -683,6 +813,11 @@ fn usage() {
     println!("  update-mark-bad-previous --root DIR");
     println!("  update-auto --root DIR --enabled 0|1");
     println!("  update-window --root DIR --start HH:MM --end HH:MM");
+    println!(
+        "  boot-supervise --root DIR [--runtime DIR] [--service PATH] [--config PATH] [--platform NAME] [--interval SECS] [--once]"
+    );
+    println!("  boot-event --root DIR [--runtime DIR] [--reason NAME]");
+    println!("  boot-status --root DIR [--runtime DIR]");
     println!("  exec --root DIR --component NAME [-- ARGS...]");
     println!("  link-active-applets --root DIR");
     println!("  install-local --root DIR --bundle DIR --release-id ID --architecture ARCH");
