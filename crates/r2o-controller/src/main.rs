@@ -9747,8 +9747,8 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Низкоуровневая постановка без резерва очистки; сохраняет прежний
-    /// контракт тестов и служебных вызовов, не являющихся установкой пробы.
+    /// Низкоуровневая постановка без резерва очистки для тестов.
+    #[cfg(test)]
     fn push_deferred_command(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
         self.push_deferred_write(bytes, None, false)
     }
@@ -15373,6 +15373,7 @@ impl R2oFastDeferredCache {
         self.bytes = self.bytes.saturating_add(bytes);
     }
 
+    #[cfg(test)]
     fn peek(
         &self,
         target: &r2o_controller::discovery::DiscoveryTarget,
@@ -23015,7 +23016,7 @@ impl R2oDiscoveryOutcomes {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn r2o_discovery_outcome_channel(
     capacity: usize,
 ) -> (R2oDiscoveryOutcomeSender, R2oDiscoveryOutcomes) {
@@ -39341,7 +39342,7 @@ fn r2o_event_wait_duration(
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn wait_for_control_or_worker(
     socket: &std::os::unix::net::UnixStream,
     timeout: std::time::Duration,
@@ -39404,11 +39405,9 @@ fn wait_for_control_or_worker_events(
                 descriptors[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
             let wake_ready = descriptors[1].revents & libc::POLLIN != 0;
             let extra_ready = extra_wake_fd >= 0 && descriptors[2].revents & libc::POLLIN != 0;
-            if wake_ready {
-                if let Some(wake) = wake {
-                    let mut byte = [0u8; 64];
-                    while wake.recv(&mut byte).is_ok() {}
-                }
+            if wake_ready && let Some(wake) = wake {
+                let mut byte = [0u8; 64];
+                while wake.recv(&mut byte).is_ok() {}
             }
             if socket_ready {
                 return Ok(true);
@@ -97175,7 +97174,7 @@ mod control_deferred_write_tests {
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut client = test_client(socket);
         let future = Instant::now() + Duration::from_secs(30);
-        let install = encode_frame(0x1236, &vec![0x5a; 128]).unwrap();
+        let install = encode_frame(0x1236, &[0x5a; 128]).unwrap();
         let cleanup = encode_frame(0x1237, b"delete-probe").unwrap();
         let mut expected = Vec::new();
         let limit = R2O_CONTROL_DEFERRED_FRAMES - R2O_CONTROL_DEFERRED_CLEANUP_FRAMES;
