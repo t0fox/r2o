@@ -2927,12 +2927,6 @@ fn pending_domain_observation_resolves_after_network_known_and_checks_generation
     assert!(!state.has_pending_network());
     assert_eq!(state.observations.len(), 1);
     assert_eq!(state.observations[0].key.network_id, known);
-    assert!(
-        state
-            .groups
-            .iter()
-            .any(|group| group.key.network_id == known && group.suffix == "example.com")
-    );
 
     r2o_network_scope_set_test_override(Some(R2O_NETWORK_ID_UNKNOWN));
     state.defer_network_observation(

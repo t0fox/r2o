@@ -66921,9 +66921,10 @@ mod tests {
                 pending[0].mode.priority() as u8,
             )
         };
-        assert_eq!(worker.r2o_set_background_throttle(true, now), 0);
+        let throttle_start = original_queued_at;
+        assert_eq!(worker.r2o_set_background_throttle(true, throttle_start), 0);
         assert_eq!(
-            worker.r2o_set_background_throttle(true, now + Duration::from_secs(3)),
+            worker.r2o_set_background_throttle(true, throttle_start + Duration::from_secs(3)),
             1
         );
         {
@@ -66932,7 +66933,7 @@ mod tests {
             assert_eq!(
                 super::r2o_family_recovery_pick_index(
                     &pending,
-                    now + Duration::from_secs(3),
+                    throttle_start + Duration::from_secs(3),
                     false,
                     true
                 ),
@@ -66941,7 +66942,7 @@ mod tests {
             );
         }
         assert_eq!(
-            worker.r2o_set_background_throttle(false, now + Duration::from_secs(5)),
+            worker.r2o_set_background_throttle(false, throttle_start + Duration::from_secs(5)),
             1
         );
         let (pending, _) = &*worker.jobs;
@@ -66950,14 +66951,17 @@ mod tests {
         assert_eq!(task.deadline, original_deadline + Duration::from_secs(5));
         assert_eq!(task.queued_at, original_queued_at + Duration::from_secs(5));
         assert_eq!(
-            super::r2o_family_recovery_effective_priority(task, now + Duration::from_secs(5)),
+            super::r2o_family_recovery_effective_priority(
+                task,
+                throttle_start + Duration::from_secs(5)
+            ),
             original_priority,
             "пауза не увеличивает возраст и не подменяет базовый приоритет"
         );
         assert_eq!(
             super::r2o_family_recovery_pick_index(
                 &pending,
-                now + Duration::from_secs(5),
+                throttle_start + Duration::from_secs(5),
                 false,
                 false
             ),
