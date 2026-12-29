@@ -553,8 +553,10 @@ boot_supervisor_running() { boot_supervisor_pid >/dev/null; }
 boot_supervisor_start() (
     boot_supervisor_platform_supported || return 0
     [ "$MODE" != off ] || return 0
-    [ ! -e "$ROOT/.integration/stopped" ] && [ ! -e "$SUPERVISOR_DISABLED" ] &&
-        [ ! -e "$ROOT/.integration/pending" ] && [ ! -e "$ROOT/state/update-pending.json" ] || return 0
+    [ ! -e "$ROOT/.integration/stopped" ] || return 0
+    [ ! -e "$SUPERVISOR_DISABLED" ] || return 0
+    [ ! -e "$ROOT/.integration/pending" ] || return 0
+    [ ! -e "$ROOT/state/update-pending.json" ] || return 0
     boot_supervisor_running && return 0
     [ -x "$MANAGER" ] || return 1
     "$MANAGER" --help 2>/dev/null | grep -q 'boot-supervise' || return 0
@@ -1257,7 +1259,7 @@ boot_recover_body() {
         BOOT_REASON=$boot_panel_reason
         return 1
     fi
-    BOOT_STAGE=done
+    BOOT_STAGE=complete
     BOOT_REASON=ready
     return 0
 }
@@ -2129,19 +2131,25 @@ panel_start() {
 # только процесс, его start_ticks, boot_id и возраст CLOCK_MONOTONIC.
 panel_health_fresh() {
     panel_health_file=$RUNTIME/r2o-panel.health
-    [ -f "$panel_health_file" ] && [ ! -L "$panel_health_file" ] && [ -r "$panel_health_file" ] || return 1
+    [ -f "$panel_health_file" ] || return 1
+    [ ! -L "$panel_health_file" ] || return 1
+    [ -r "$panel_health_file" ] || return 1
     IFS=' ' read -r panel_magic panel_health_pid panel_health_ticks panel_heartbeat_ms panel_health_boot _panel_rest < "$panel_health_file" || return 1
     [ "$panel_magic" = R2OH1 ] || return 1
     case "$panel_health_pid:$panel_health_ticks:$panel_heartbeat_ms" in
         *[!0-9:]*|::*|*::*) return 1 ;;
     esac
-    [ -n "$panel_health_pid" ] && [ -n "$panel_health_ticks" ] && [ -n "$panel_heartbeat_ms" ] || return 1
+    [ -n "$panel_health_pid" ] || return 1
+    [ -n "$panel_health_ticks" ] || return 1
+    [ -n "$panel_heartbeat_ms" ] || return 1
     [ "$(cat "$PN_PID" 2>/dev/null || true)" = "$panel_health_pid" ] || return 1
     component_running r2o-panel "$PN_PID" || return 1
     panel_current_ticks=$(service_process_ticks "$panel_health_pid" 2>/dev/null || true)
-    [ -n "$panel_current_ticks" ] && [ "$panel_current_ticks" = "$panel_health_ticks" ] || return 1
+    [ -n "$panel_current_ticks" ] || return 1
+    [ "$panel_current_ticks" = "$panel_health_ticks" ] || return 1
     panel_current_boot=$(service_boot_id 2>/dev/null || true)
-    [ -n "$panel_current_boot" ] && [ "$panel_current_boot" = "$panel_health_boot" ] || return 1
+    [ -n "$panel_current_boot" ] || return 1
+    [ "$panel_current_boot" = "$panel_health_boot" ] || return 1
     [ -r "$PROC/uptime" ] || return 1
     awk -v heartbeat="$panel_heartbeat_ms" -v max_age="${PANEL_HEALTH_MAX_AGE_MS:-30000}" '
         BEGIN {
@@ -2171,17 +2179,22 @@ panel_restart_needed() {
 telegram_health_fresh() {
     component_running r2o-telegram "$TG_PID" || return 1
     telegram_health_file=$RUNTIME/r2o-telegram.health
-    [ -f "$telegram_health_file" ] && [ ! -L "$telegram_health_file" ] && [ -r "$telegram_health_file" ] || return 1
+    [ -f "$telegram_health_file" ] || return 1
+    [ ! -L "$telegram_health_file" ] || return 1
+    [ -r "$telegram_health_file" ] || return 1
     IFS=' ' read -r tg_magic tg_health_pid tg_health_ticks tg_heartbeat_ms tg_health_boot _tg_release _tg_wire _tg_peer _tg_connected tg_ready _tg_external < "$telegram_health_file" || return 1
-    [ "$tg_magic" = R2OH1 ] && [ "$tg_ready" = 1 ] || return 1
+    [ "$tg_magic" = R2OH1 ] || return 1
+    [ "$tg_ready" = 1 ] || return 1
     case "$tg_health_pid:$tg_health_ticks:$tg_heartbeat_ms" in
         *[!0-9:]*|::*|*::*) return 1 ;;
     esac
     [ "$(cat "$TG_PID" 2>/dev/null || true)" = "$tg_health_pid" ] || return 1
     tg_current_ticks=$(service_process_ticks "$tg_health_pid" 2>/dev/null || true)
-    [ -n "$tg_current_ticks" ] && [ "$tg_current_ticks" = "$tg_health_ticks" ] || return 1
+    [ -n "$tg_current_ticks" ] || return 1
+    [ "$tg_current_ticks" = "$tg_health_ticks" ] || return 1
     tg_current_boot=$(service_boot_id 2>/dev/null || true)
-    [ -n "$tg_current_boot" ] && [ "$tg_current_boot" = "$tg_health_boot" ] || return 1
+    [ -n "$tg_current_boot" ] || return 1
+    [ "$tg_current_boot" = "$tg_health_boot" ] || return 1
     [ -r "$PROC/uptime" ] || return 1
     awk -v heartbeat="$tg_heartbeat_ms" -v max_age="${TG_HEALTH_MAX_AGE_MS:-15000}" '
         BEGIN {
@@ -2434,7 +2447,7 @@ case "${1:-}" in
         boot_recover_run
         boot_rc=$?
         case "$boot_rc" in
-            0) recovery_emit ready done ok ;;
+            0) recovery_emit ready complete ok ;;
             3) recovery_emit idle "$BOOT_STAGE" "$BOOT_REASON" ;;
             78) recovery_emit failed "$BOOT_STAGE" "$BOOT_REASON" ;;
             *) recovery_emit retry "$BOOT_STAGE" "$BOOT_REASON" ;;

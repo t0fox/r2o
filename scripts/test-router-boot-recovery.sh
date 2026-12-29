@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2034 # переменные читают S99r2o и скрипты-заглушки
 # Проверяет контракт S99r2o boot-recover, независимый запуск панели,
 # восстановление только неисправных компонентов и жизненный цикл супервизора.
 set -eu
@@ -203,7 +204,7 @@ fi
 # 2. Firewall освободился: datapath сохраняется, controller запускается.
 printf 'down\n' > "$R2O_TEST_FW_STATE"
 run_boot_recover || fail "boot-recover не завершился после готовности firewall: $(cat "$WORK/boot.out") $(cat "$WORK/boot.err")"
-grep -Fxq 'state=ready stage=done reason=ok' "$WORK/boot.out" || fail "неожиданный статус: $(cat "$WORK/boot.out")"
+grep -Fxq 'state=ready stage=complete reason=ok' "$WORK/boot.out" || fail "неожиданный статус: $(cat "$WORK/boot.out")"
 [ "$(cat "$RUN/r2o-datapath.pid")" = "$dp1" ] || fail "повторная попытка заменила здоровый datapath"
 kill -0 "$dp1" 2>/dev/null || fail "datapath умер после повторной попытки"
 [ -s "$RUN/r2o-controller.pid" ] || fail "controller не запущен после готовности firewall"
