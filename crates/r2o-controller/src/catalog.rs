@@ -2954,7 +2954,7 @@ mod layout_tests {
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(std::mem::size_of::<super::ArcStr>(), 8);
-            assert_eq!(std::mem::size_of::<super::Catalog>(), 128);
+            assert_eq!(std::mem::size_of::<super::Catalog>(), 160);
             assert_eq!(std::mem::align_of::<super::Catalog>(), 8);
             assert_eq!(std::mem::size_of::<super::BoxRecord>(), 104);
             assert_eq!(std::mem::align_of::<super::BoxRecord>(), 8);
@@ -2974,7 +2974,7 @@ mod layout_tests {
         #[cfg(target_pointer_width = "32")]
         {
             assert_eq!(std::mem::size_of::<super::ArcStr>(), 4);
-            assert_eq!(std::mem::size_of::<super::Catalog>(), 72);
+            assert_eq!(std::mem::size_of::<super::Catalog>(), 88);
             assert_eq!(std::mem::align_of::<super::Catalog>(), 4);
             assert_eq!(std::mem::size_of::<super::BoxRecord>(), 60);
             assert_eq!(std::mem::align_of::<super::BoxRecord>(), 4);
