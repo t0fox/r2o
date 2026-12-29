@@ -12324,6 +12324,7 @@ impl R2oFamilyProbeStats {
         });
     }
 
+    #[cfg(test)]
     fn observe(&mut self, priority: R2oFamilyRecoveryPriority, sample: std::time::Duration) {
         self.observe_at(priority, sample, false, false, std::time::Instant::now());
     }
