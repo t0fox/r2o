@@ -11877,6 +11877,10 @@ const R2O_FAST_FAMILY_BUDGET: std::time::Duration = std::time::Duration::from_mi
 const R2O_FAST_FAMILY_CAP: usize = 128;
 #[cfg(unix)]
 const R2O_FAST_FAMILY_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Байтовый предел остатка быстрого поиска: планы и подготовленные записи
+/// не должны накапливаться без ограничения при потоке новых целей.
+#[cfg(unix)]
+const R2O_FAST_DEFERRED_MAX_BYTES: usize = 256 * 1024;
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15190,6 +15194,141 @@ type R2oFamilyRecoveryJobs = (
 );
 
 #[cfg(unix)]
+struct R2oFastDeferredEntry {
+    target: r2o_controller::discovery::DiscoveryTarget,
+    candidates: Vec<R2oFamilyRecoveryCandidate>,
+    stored_at: std::time::Instant,
+    bytes: usize,
+}
+
+#[cfg(unix)]
+struct R2oFastDeferredCache {
+    entries: VecDeque<R2oFastDeferredEntry>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    ttl: std::time::Duration,
+}
+
+#[cfg(unix)]
+impl R2oFastDeferredCache {
+    fn new(max_entries: usize, ttl: std::time::Duration, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            ttl,
+        }
+    }
+
+    fn candidate_bytes(candidates: &[R2oFamilyRecoveryCandidate]) -> usize {
+        candidates
+            .iter()
+            .map(|candidate| {
+                std::mem::size_of::<R2oFamilyRecoveryCandidate>()
+                    + candidate.plan_text.capacity()
+                    + candidate.probe_path.capacity()
+                    + candidate.prepared.as_ref().map_or(0, |prepared| {
+                        std::mem::size_of::<PreparedCandidate>() + prepared.wire_records.capacity()
+                    })
+            })
+            .sum()
+    }
+
+    fn prune(&mut self, now: std::time::Instant) {
+        let ttl = self.ttl;
+        self.entries.retain(|entry| {
+            let keep = now.saturating_duration_since(entry.stored_at) < ttl;
+            if !keep {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+            }
+            keep
+        });
+    }
+
+    fn pop(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        now: std::time::Instant,
+    ) -> Option<Vec<R2oFamilyRecoveryCandidate>> {
+        self.prune(now);
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| &entry.target == target)?;
+        let entry = self.entries.remove(index)?;
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+        Some(entry.candidates)
+    }
+
+    fn put(
+        &mut self,
+        target: r2o_controller::discovery::DiscoveryTarget,
+        mut candidates: Vec<R2oFamilyRecoveryCandidate>,
+        now: std::time::Instant,
+    ) {
+        self.prune(now);
+        if let Some(index) = self.entries.iter().position(|entry| entry.target == target)
+            && let Some(entry) = self.entries.remove(index)
+        {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+        }
+        let mut bytes = Self::candidate_bytes(&candidates);
+        while bytes > self.max_bytes && candidates.len() > 1 {
+            candidates.pop();
+            bytes = Self::candidate_bytes(&candidates);
+        }
+        if bytes > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            if let Some(oldest) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(oldest.bytes);
+            }
+        }
+        self.entries.push_back(R2oFastDeferredEntry {
+            target,
+            candidates,
+            stored_at: now,
+            bytes,
+        });
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    fn peek(
+        &self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+    ) -> Option<&Vec<R2oFamilyRecoveryCandidate>> {
+        let now = std::time::Instant::now();
+        self.entries
+            .iter()
+            .find(|entry| {
+                &entry.target == target && now.saturating_duration_since(entry.stored_at) < self.ttl
+            })
+            .map(|entry| &entry.candidates)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+#[cfg(unix)]
 struct R2oFamilyRecoveryWorker {
     jobs: Arc<R2oFamilyRecoveryJobs>,
     outcome_sender: Option<SyncSender<R2oFamilyRecoveryOutcome>>,
@@ -15212,8 +15351,9 @@ struct R2oFamilyRecoveryWorker {
     /// Оставшиеся после единственной быстрой пробы кандидаты, ограниченные
     /// тем же LRU-лимитом, что и `fast_attempted`. Они подмешиваются к
     /// следующему полноценному поиску этой цели.
-    fast_deferred:
-        LruCache<r2o_controller::discovery::DiscoveryTarget, Vec<R2oFamilyRecoveryCandidate>>,
+    fast_deferred: R2oFastDeferredCache,
+    fast_deferred_generation: u64,
+    fast_deferred_catalog_generation: u64,
     background_active: Arc<AtomicUsize>,
     background_paused: Arc<AtomicBool>,
     background_throttle_tick: Option<std::time::Instant>,
@@ -15340,7 +15480,13 @@ impl R2oFamilyRecoveryWorker {
             next_route_check: std::time::Instant::now(),
             next_pressure_check: std::time::Instant::now(),
             fast_attempted: R2oFastAttemptCache::new(R2O_FAST_FAMILY_CAP, R2O_FAST_FAMILY_TTL),
-            fast_deferred: r2o_sparse_lru(R2O_FAST_FAMILY_CAP),
+            fast_deferred: R2oFastDeferredCache::new(
+                R2O_FAST_FAMILY_CAP,
+                R2O_FAST_FAMILY_TTL,
+                R2O_FAST_DEFERRED_MAX_BYTES,
+            ),
+            fast_deferred_generation: r2o_current_route_generation(),
+            fast_deferred_catalog_generation: 0,
             background_active: Arc::new(AtomicUsize::new(0)),
             background_paused: Arc::new(AtomicBool::new(false)),
             background_throttle_tick: None,
@@ -15661,10 +15807,11 @@ impl R2oFamilyRecoveryWorker {
         if candidates.is_empty() {
             return;
         }
-        let mut merged = self.fast_deferred.pop(target).unwrap_or_default();
+        let now = std::time::Instant::now();
+        let mut merged = self.fast_deferred.pop(target, now).unwrap_or_default();
         r2o_family_merge_candidates(&mut merged, candidates);
         if !merged.is_empty() {
-            self.fast_deferred.put(target.clone(), merged);
+            self.fast_deferred.put(target.clone(), merged, now);
         }
     }
 
@@ -15673,9 +15820,24 @@ impl R2oFamilyRecoveryWorker {
         target: &r2o_controller::discovery::DiscoveryTarget,
         candidates: &mut Vec<R2oFamilyRecoveryCandidate>,
     ) {
-        let deferred = self.fast_deferred.pop(target).unwrap_or_default();
+        let deferred = self
+            .fast_deferred
+            .pop(target, std::time::Instant::now())
+            .unwrap_or_default();
         if !deferred.is_empty() {
             r2o_family_merge_candidates(candidates, deferred);
+        }
+    }
+
+    fn invalidate_fast_deferred(&mut self) {
+        self.fast_deferred.clear();
+        self.fast_deferred_generation = r2o_current_route_generation();
+    }
+
+    fn note_catalog_generation(&mut self, generation: u64) {
+        if generation != self.fast_deferred_catalog_generation {
+            self.fast_deferred.clear();
+            self.fast_deferred_catalog_generation = generation;
         }
     }
 
@@ -15914,7 +16076,9 @@ impl R2oFamilyRecoveryWorker {
             let cached_deferred = if fast_mode {
                 Vec::new()
             } else {
-                self.fast_deferred.pop(&target).unwrap_or_default()
+                self.fast_deferred
+                    .pop(&target, std::time::Instant::now())
+                    .unwrap_or_default()
             };
             let mut deferred_after = Vec::new();
             if let Some(upgrade) = self.upgrades.get_mut(&target) {
@@ -16315,11 +16479,14 @@ impl R2oFamilyRecoveryWorker {
     }
 
     fn cancel_stale_routes(&mut self, now: std::time::Instant) -> usize {
+        let current_generation = r2o_current_route_generation();
+        if current_generation != self.fast_deferred_generation {
+            self.invalidate_fast_deferred();
+        }
         if now < self.next_route_check || (self.cancels.is_empty() && self.upgrades.is_empty()) {
             return 0;
         }
         self.next_route_check = now + std::time::Duration::from_secs(1);
-        let current_generation = r2o_current_route_generation();
         self.upgrades.retain(|target, task| {
             !r2o_family_task_route_stale(
                 target,
@@ -41860,6 +42027,9 @@ impl ControlClient {
                 let generation = catalog_persistence
                     .as_ref()
                     .map_or(0, |persistence| persistence.generation);
+                if let Some(worker) = family_recovery.as_mut() {
+                    worker.note_catalog_generation(generation);
+                }
                 let send_cap = self.send_cap.load(Ordering::Relaxed);
                 if catalog_sync.is_some()
                     && (generation != catalog_sync_generation || send_cap != catalog_sync_send_cap)
@@ -44663,6 +44833,9 @@ impl ControlClient {
                     let generation = decode_r2o_route_generation(&frame)
                         .map_err(|error| format!("событие поколения сети: {error}"))?;
                     if r2o_note_route_generation(generation) {
+                        if let Some(worker) = family_recovery.as_mut() {
+                            worker.invalidate_fast_deferred();
+                        }
                         volume_network_catalog_stale = true;
                         volume_network_next_sync = std::time::Instant::now();
                     }
@@ -47044,6 +47217,9 @@ impl ControlClient {
                     let event = decode_r2o_early_tcp(&frame)
                         .map_err(|error| format!("событие раннего TCP-preflight: {error}"))?;
                     if r2o_note_route_generation(event.route_generation) {
+                        if let Some(worker) = family_recovery.as_mut() {
+                            worker.invalidate_fast_deferred();
+                        }
                         volume_network_catalog_stale = true;
                         volume_network_next_sync = std::time::Instant::now();
                     }
@@ -66185,6 +66361,109 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn fast_deferred_cache_is_bounded_by_entries_bytes_ttl_and_invalidates() {
+        use super::{R2O_FAST_FAMILY_TTL, R2oFamilyRecoveryCandidate, R2oFastDeferredCache};
+        use std::time::{Duration, Instant};
+
+        let target = |host: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.77:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = |id: u8, text: String| R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [id; 16],
+            plan_text: text,
+            group_plan: false,
+            probe_path: "/".into(),
+        };
+        let now = Instant::now();
+        let mut entries = R2oFastDeferredCache::new(2, R2O_FAST_FAMILY_TTL, 64 * 1024);
+        for index in 0..3_u8 {
+            entries.put(
+                target(&format!("entry-{index}.example")),
+                vec![candidate(index, format!("plan-{index}"))],
+                now,
+            );
+        }
+        assert_eq!(entries.len(), 2, "число целей ограничено");
+        assert!(entries.peek(&target("entry-0.example")).is_none());
+        assert!(entries.peek(&target("entry-2.example")).is_some());
+
+        let one = candidate(0x11, "x".repeat(400));
+        let one_bytes = R2oFastDeferredCache::candidate_bytes(std::slice::from_ref(&one));
+        let mut bytes = R2oFastDeferredCache::new(
+            8,
+            R2O_FAST_FAMILY_TTL,
+            one_bytes.saturating_mul(2).saturating_sub(1),
+        );
+        bytes.put(
+            target("bytes.example"),
+            vec![
+                candidate(0x11, "x".repeat(400)),
+                candidate(0x22, "y".repeat(400)),
+            ],
+            now,
+        );
+        assert!(bytes.bytes() <= bytes.max_bytes, "байтовый предел соблюдён");
+        assert_eq!(
+            bytes.peek(&target("bytes.example")).map(Vec::len),
+            Some(1),
+            "лишние кандидаты отбрасываются вместо переполнения"
+        );
+
+        let mut ttl = R2oFastDeferredCache::new(8, Duration::from_millis(10), 64 * 1024);
+        ttl.put(
+            target("ttl.example"),
+            vec![candidate(0x33, "ttl".into())],
+            now,
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(ttl.peek(&target("ttl.example")).is_none());
+        assert!(ttl.pop(&target("ttl.example"), Instant::now()).is_none());
+        assert_eq!(ttl.bytes(), 0);
+
+        let mut worker = r2o_test_family_worker_without_threads();
+        let fast_target = target("invalidate-catalog.example");
+        assert!(worker.queue_fast(
+            fast_target.clone(),
+            vec![
+                candidate(0x33, "first".into()),
+                candidate(0x44, "tail".into()),
+            ],
+            None,
+            None,
+            0,
+        ));
+        assert!(worker.fast_deferred.peek(&fast_target).is_some());
+        worker.note_catalog_generation(1);
+        assert!(
+            worker.fast_deferred.peek(&fast_target).is_none(),
+            "смена каталога очищает отложенный остаток"
+        );
+        let other = target("invalidate-route.example");
+        assert!(worker.queue_fast(
+            other.clone(),
+            vec![
+                candidate(0x55, "first".into()),
+                candidate(0x66, "tail".into()),
+            ],
+            None,
+            None,
+            0,
+        ));
+        assert!(worker.fast_deferred.peek(&other).is_some());
+        worker.invalidate_fast_deferred();
+        assert!(
+            worker.fast_deferred.peek(&other).is_none(),
+            "смена WAN/маршрута очищает отложенный остаток"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fast_probe_is_single_preserves_tail_and_keeps_cooldown() {
         use super::{R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode};
         use std::time::Duration;
@@ -79956,7 +80235,13 @@ group_block_proven: false,
                 super::R2O_FAST_FAMILY_CAP,
                 super::R2O_FAST_FAMILY_TTL,
             ),
-            fast_deferred: super::r2o_sparse_lru(super::R2O_FAST_FAMILY_CAP),
+            fast_deferred: super::R2oFastDeferredCache::new(
+                super::R2O_FAST_FAMILY_CAP,
+                super::R2O_FAST_FAMILY_TTL,
+                super::R2O_FAST_DEFERRED_MAX_BYTES,
+            ),
+            fast_deferred_generation: super::r2o_current_route_generation(),
+            fast_deferred_catalog_generation: 0,
             background_active: std::sync::Arc::new(AtomicUsize::new(0)),
             background_paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             background_throttle_tick: None,
