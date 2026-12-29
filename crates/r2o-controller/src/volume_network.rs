@@ -1498,7 +1498,71 @@ impl R2oVolumeNetworkHistory {
         true
     }
 
+    pub fn observation_scope_fits(&self, observation: &R2oVolumeNetworkObservation) -> bool {
+        observation
+            .endpoint
+            .parse::<SocketAddr>()
+            .is_ok_and(|endpoint| {
+                volume_network_scope_fits(
+                    observation.network_id,
+                    r2o_network_id_for_ip(endpoint.ip()),
+                )
+            })
+    }
+
+    pub fn record_scope_fits(&self, record: &R2oVolumeNetworkRecord) -> bool {
+        record.endpoint.parse::<SocketAddr>().is_ok_and(|endpoint| {
+            volume_network_scope_fits(record.network_id, r2o_network_id_for_ip(endpoint.ip()))
+        })
+    }
+
+    /// Отметить неудачный поиск после фактически выполненных проб. Курсор
+    /// сдвигается только на число проверенных кандидатов; если проб не было,
+    /// вызывающий использует [`Self::skip_observation_search`].
+    pub fn fail_observation_search_after(
+        &mut self,
+        host: &str,
+        endpoint: SocketAddr,
+        shape: u8,
+        now_secs: i64,
+        probed_candidates: usize,
+    ) -> bool {
+        let endpoint_text = endpoint.to_string();
+        let network_id = r2o_network_id_for_ip(endpoint.ip());
+        let Some(observation) = self.observations.iter_mut().find(|observation| {
+            observation.host.eq_ignore_ascii_case(host)
+                && observation.endpoint == endpoint_text
+                && observation.shape == shape
+                && volume_network_scope_fits(observation.network_id, network_id)
+        }) else {
+            return false;
+        };
+        observation.checked = now_secs.max(1);
+        observation.failures = observation
+            .failures
+            .saturating_add(1)
+            .min(R2O_VOLUME_NETWORK_OBSERVATION_MAX_FAILURES);
+        // Курсор следующего поиска сдвигается только после фактически
+        // выполненной проверки, а не в момент постановки задачи в очередь.
+        observation.cursor = observation
+            .cursor
+            .wrapping_add(probed_candidates.min(u16::MAX as usize) as u16);
+        true
+    }
+
     pub fn fail_observation_search(
+        &mut self,
+        host: &str,
+        endpoint: SocketAddr,
+        shape: u8,
+        now_secs: i64,
+    ) -> bool {
+        self.fail_observation_search_after(host, endpoint, shape, now_secs, 1)
+    }
+
+    /// Отложить наблюдение, для которого не удалось построить задачу без
+    /// фактической пробы: выдержка растёт, но курсор не сдвигается.
+    pub fn skip_observation_search(
         &mut self,
         host: &str,
         endpoint: SocketAddr,
@@ -1520,9 +1584,6 @@ impl R2oVolumeNetworkHistory {
             .failures
             .saturating_add(1)
             .min(R2O_VOLUME_NETWORK_OBSERVATION_MAX_FAILURES);
-        // Курсор следующего поиска сдвигается только после фактически
-        // выполненной проверки, а не в момент постановки задачи в очередь.
-        observation.cursor = observation.cursor.wrapping_add(1);
         true
     }
 
@@ -1565,7 +1626,7 @@ impl R2oVolumeNetworkHistory {
         if let Some(record) = self.records.iter_mut().find(|record| {
             record.endpoint == endpoint_text
                 && record.plan_id == plan_id
-                && record.network_id == observation.network_id
+                && volume_network_scope_fits(record.network_id, observation.network_id)
         }) {
             record.host = host;
             record.family = observation.family;
@@ -2099,6 +2160,64 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn observation_cursor_advances_only_by_actually_probed_candidates() {
+        use crate::network_scope::r2o_network_scope_set_test_override;
+
+        let now = 1_000_000;
+        let endpoint: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        r2o_network_scope_set_test_override(Some(0x1234_5678_9abc_def1));
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            2,
+            "/",
+            16,
+            now,
+        ));
+        assert!(history.begin_observation_search(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            now + 1,
+        ));
+        assert_eq!(history.observations[0].cursor, 0);
+        assert!(history.skip_observation_search(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            now + 2,
+        ));
+        assert_eq!(
+            history.observations[0].cursor, 0,
+            "отсутствие задачи без пробы не сдвигает курсор"
+        );
+        assert_eq!(history.observations[0].failures, 1);
+        assert!(history.fail_observation_search_after(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            now + 3,
+            3,
+        ));
+        assert_eq!(
+            history.observations[0].cursor, 3,
+            "курсор сдвигается на число фактически проверенных кандидатов"
+        );
+        assert_eq!(history.observations[0].failures, 2);
+        assert!(history.fail_observation_search_after(
+            "cursor.example",
+            endpoint,
+            control::SHAPE_MODERN,
+            now + 4,
+            0,
+        ));
+        assert_eq!(history.observations[0].cursor, 3);
+        r2o_network_scope_set_test_override(None);
     }
 
     #[test]

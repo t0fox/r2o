@@ -12980,9 +12980,13 @@ fn r2o_volume_network_search_task(
     };
     // Сначала используем существующий групповой/родственный подбор Discovery,
     // затем добавляем сгенерированные безымянные сетевые планы.
-    let mut candidates = catalog
-        .map(|catalog| matching_domain_recovery_candidates(catalog, &target, None))
-        .unwrap_or_default();
+    let mut candidates = if observation.failures == 0 {
+        catalog
+            .map(|catalog| matching_domain_recovery_candidates(catalog, &target, None))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let plans = r2o_controller::volume_network::r2o_volume_network_plan_candidates_cached(
         observation.family,
         observation.shape,
@@ -14976,6 +14980,9 @@ struct R2oFamilyRecoveryOutcome {
     route: Option<[u8; 16]>,
     route_generation: Option<u64>,
     route_mark: Option<u32>,
+    /// Сколько сгенерированных кандидатов было фактически проверено в этой
+    /// задаче: на это число сдвигается курсор объёмного поиска.
+    attempted_generated: u16,
     /// Отменённая фоновая задача возвращается в очередь с оставшимися
     /// кандидатами и продолжает проверку позже.
     requeue: Option<Box<R2oFamilyRecoveryTask>>,
@@ -16919,6 +16926,7 @@ fn r2o_family_recovery_paused_task(task: R2oFamilyRecoveryTask) -> R2oFamilyReco
         route_generation: task.route_generation,
         route_mark: task.measure_mark,
         requeue: Some(Box::new(task)),
+        attempted_generated: 0,
     }
 }
 
@@ -16990,6 +16998,7 @@ fn r2o_family_recovery_run(
         route_generation: task.route_generation,
         route_mark: task.measure_mark,
         requeue: None,
+        attempted_generated: 0,
     };
     let now = std::time::Instant::now();
     let deadline = task.deadline;
@@ -17211,6 +17220,9 @@ fn r2o_family_recovery_run(
         outcome.result = trial.0;
         outcome.applied = trial.1;
         outcome.failure = evidence.failure;
+        if !candidate.group_plan {
+            outcome.attempted_generated = outcome.attempted_generated.saturating_add(1);
+        }
         if let Some((mark, baseline, wire_len, probe)) = rtc_before
             && outcome.applied
             && r2o_rtc_recheck_candidate(&outcome.result, destination, baseline)
@@ -17371,6 +17383,7 @@ fn r2o_family_recovery_sibling_trial(
     let ech = r2o_is_ech_shape(target.shape);
     if r2o_family_network_ech_snapshot_missing(target.shape, client_hello.is_some(), rtc_transport)
     {
+        evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
         return (
             Err("нет снимка ClientHello для семейной пробы ECH".into()),
             false,
@@ -17382,11 +17395,15 @@ fn r2o_family_recovery_sibling_trial(
     } else {
         local_preparation = match PreparedCandidate::new(&candidate.plan_text) {
             Ok(prepared) => prepared,
-            Err(error) => return (Err(error), false),
+            Err(error) => {
+                evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+                return (Err(error), false);
+            }
         };
         &local_preparation
     };
     if prepared.plan_id != candidate.plan_id {
+        evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
         return (Err("идентификатор семейного плана не совпал".into()), false);
     }
     let has_timestamp = match target.tcp_profile() {
@@ -17543,6 +17560,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
 ) {
     let dns_trial = r2o_dns_tcp_trial_for_target(target);
     if matches!(&dns_trial, Ok(Some(_))) && target.endpoint.parse() != Ok(destination) {
+        evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
         return (
             Err("DNS: адрес зонда не совпадает с endpoint сервиса".into()),
             false,
@@ -17554,7 +17572,10 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         Ok(Some(R2oDnsTcpTrial::Doh(path, query, pin))) => (Some((path, query)), None, pin),
         Ok(Some(R2oDnsTcpTrial::Dot(frame, pin))) => (None, Some(frame), pin),
         Ok(None) => (None, None, None),
-        Err(error) => return (Err(error.into()), false, false, false),
+        Err(error) => {
+            evidence.failure = Some(discovery_outcomes::ProbeFailureKind::Procedure);
+            return (Err(error.into()), false, false, false);
+        }
     };
     let is_dns = doh_request.is_some() || dot_frame.is_some();
     r2o_controller::fetch::r2o_fetch_doh_query_set(
@@ -32516,6 +32537,7 @@ group_block_proven: false,
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&target)
                     .map_or(0, |progress| progress.next_candidate);
+                let mut scan_index = next_index;
                 let mut cursor_tried = discovery_tried.clone();
                 let candidate_count = r2o_ech_rx_ladder_candidate_count(network_probe);
                 let mut batch_slots = 0;
@@ -32532,11 +32554,11 @@ group_block_proven: false,
                         || probe_cap.saturating_sub(probes_used)
                             < 1 + usize::from(client_hello.is_some())
                         || !r2o_discovery_trial_time_available(runner_started.elapsed(), lifetime)
-                        || next_index >= candidate_count
+                        || scan_index >= candidate_count
                     {
                         break;
                     }
-                    let index = next_index;
+                    let index = scan_index;
                     let (candidate, discovered_name) = match r2o_ech_rx_ladder_candidate(
                         index,
                         network_probe,
@@ -32544,17 +32566,23 @@ group_block_proven: false,
                         batch_send_cap,
                         client_has_tcp_timestamps.unwrap_or(true),
                     ) {
-                        Ok(Some(candidate)) => candidate,
-                        Ok(None) => break,
+                        Ok(Some(candidate)) => {
+                            scan_index = index.saturating_add(1);
+                            candidate
+                        }
+                        Ok(None) => {
+                            scan_index = candidate_count;
+                            break;
+                        }
                         Err(error) => {
                             eprintln!("RX-лестница ECH пропустила план {index}: {error}");
-                            next_index = index + 1;
+                            scan_index = index.saturating_add(1);
                             continue;
                         }
                     };
                     let candidate_hash = r2o_controller::r2o_fallback::tried_key(&candidate);
                     if discovery_tried.contains(&candidate_hash) {
-                        next_index = index + 1;
+                        scan_index = index.saturating_add(1);
                         continue;
                     }
                     let plan_candidate = r2o_discovery_plan_candidate(&candidate);
@@ -32620,6 +32648,7 @@ group_block_proven: false,
                         candidate_hash,
                         trial.probes,
                     );
+                    scan_index = scan_index.max(index.saturating_add(1));
                     result = trial.result;
                     applied = trial.applied;
                     let verified = r2o_family_recovery_decision(&result, applied)
@@ -32657,7 +32686,12 @@ group_block_proven: false,
                         break;
                     }
                 }
-                if next_index < candidate_count && rx_ladder_plan.is_none() && !challenge_stopped {
+                let cursor_exhausted = scan_index >= candidate_count;
+                if !cursor_exhausted
+                    && next_index < candidate_count
+                    && rx_ladder_plan.is_none()
+                    && !challenge_stopped
+                {
                     runner_ech_rx_cursor
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -32682,7 +32716,7 @@ group_block_proven: false,
                             name: Some(name.to_owned()),
                             rx_cut: true,
                         });
-                } else if network_probe && next_index >= candidate_count {
+                } else if network_probe && cursor_exhausted {
                     runner_ech_rx_cursor
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -32694,7 +32728,7 @@ group_block_proven: false,
                             name: None,
                             rx_cut: true,
                         });
-                } else if next_index >= candidate_count {
+                } else if cursor_exhausted {
                     runner_ech_rx_cursor
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -37909,14 +37943,16 @@ fn r2o_discovery_volume_recovery(
     .0;
     let mut next_candidate = search.next_candidate;
     let first_candidate = next_candidate;
+    let mut scan_index = next_candidate;
     let mut attempted = 0_usize;
+    let mut retry_current = false;
     while attempted < R2O_VOLUME_LADDER_BATCH
         && r2o_discovery_remaining_probes(&probe_counts, probe_cap) > 0
         && !cancel.load(Ordering::Relaxed)
         && r2o_discovery_trial_time_available(started.elapsed(), lifetime)
-        && next_candidate < candidate_count
+        && scan_index < candidate_count
     {
-        let index = next_candidate;
+        let index = scan_index;
         let (candidate, discovered_name) = match r2o_ech_rx_ladder_candidate(
             index,
             network_probe,
@@ -37924,21 +37960,26 @@ fn r2o_discovery_volume_recovery(
             send_cap.load(Ordering::Relaxed),
             client_has_tcp_timestamps,
         ) {
-            Ok(Some(candidate)) => candidate,
-            Ok(None) => break,
+            Ok(Some(candidate)) => {
+                scan_index = index.saturating_add(1);
+                candidate
+            }
+            Ok(None) => {
+                scan_index = candidate_count;
+                break;
+            }
             Err(error) => {
                 eprintln!("объёмная лестница пропустила план {index}: {error}");
-                next_candidate = index + 1;
-                attempted += 1;
+                scan_index = index.saturating_add(1);
                 continue;
             }
         };
         if search.tried_plans.iter().any(|tried| tried == &candidate) {
-            next_candidate = index + 1;
+            scan_index = index.saturating_add(1);
             continue;
         }
         if tried_hashes.contains(&r2o_controller::r2o_fallback::tried_key(&candidate)) {
-            next_candidate = index + 1;
+            scan_index = index.saturating_add(1);
             continue;
         }
         attempted += 1;
@@ -38069,10 +38110,15 @@ fn r2o_discovery_volume_recovery(
                 r2o_ladder_unmeasurable_fallback_allowed(search_owned, owned_fallback);
             return false;
         }
+        if attempts == 0 {
+            retry_current = true;
+            break;
+        }
         let Some(fetch) = result.as_ref().ok() else {
             outcome.detail.push_str(&format!(
                 "; проба объёмного плана {index} не завершилась и будет повторена"
             ));
+            retry_current = true;
             break;
         };
         if fetch.cloudflare_challenge {
@@ -38083,6 +38129,7 @@ fn r2o_discovery_volume_recovery(
             outcome.detail.push_str(&format!(
                 "; проба объёмного плана {index} не получила точное применение; повторю её"
             ));
+            retry_current = true;
             break;
         }
         if attempts > 0 {
@@ -38094,12 +38141,14 @@ fn r2o_discovery_volume_recovery(
                 search.tried_plans.push(candidate.clone());
             }
         }
-        next_candidate = index + 1;
+        next_candidate = index.saturating_add(1);
     }
 
     search.next_candidate = next_candidate;
     outcome.plan_text = None;
-    if network_probe && next_candidate >= candidate_count {
+    let exhausted =
+        !retry_current && (next_candidate >= candidate_count || scan_index >= candidate_count);
+    if network_probe && exhausted {
         if candidate_catalog.is_some() {
             network_whitelist_updates
                 .lock()
@@ -38120,7 +38169,7 @@ fn r2o_discovery_volume_recovery(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(target.clone(), search);
-    } else if next_candidate >= candidate_count {
+    } else if exhausted {
         searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -41895,7 +41944,7 @@ impl ControlClient {
                             } else if let Ok(endpoint) =
                                 observation.endpoint.parse::<std::net::SocketAddr>()
                             {
-                                let _ = volume_network_history.fail_observation_search(
+                                let _ = volume_network_history.skip_observation_search(
                                     &observation.host,
                                     endpoint,
                                     observation.shape,
@@ -42758,6 +42807,8 @@ impl ControlClient {
                                         observation.host.eq_ignore_ascii_case(&outcome.target.host)
                                             && observation.endpoint == endpoint.to_string()
                                             && observation.shape == outcome.target.shape
+                                            && volume_network_history
+                                                .observation_scope_fits(observation)
                                     })
                                     .and_then(|observation| {
                                         let path = if observation.probe_path.is_empty() {
@@ -42831,11 +42882,12 @@ impl ControlClient {
                                 }
                             }
                             if !ok || !updated {
-                                updated = volume_network_history.fail_observation_search(
+                                updated = volume_network_history.fail_observation_search_after(
                                     &outcome.target.host,
                                     endpoint,
                                     outcome.target.shape,
                                     now_secs,
+                                    usize::from(outcome.attempted_generated),
                                 );
                             }
                         }
@@ -42881,6 +42933,7 @@ impl ControlClient {
                             .find(|record| {
                                 record.endpoint == outcome.target.endpoint
                                     && record.plan_id == plan_id
+                                    && volume_network_history.record_scope_fits(record)
                             })
                             .and_then(|record| {
                                 let path = if record.probe_path.is_empty() {
@@ -65858,6 +65911,7 @@ mod tests {
                 route_generation: None,
                 route_mark: None,
                 requeue: None,
+                attempted_generated: 0,
             },
         );
         let requeue = *cancelled.requeue.expect("фоновая задача возвращается");
@@ -66431,6 +66485,7 @@ mod tests {
             route_generation: None,
             route_mark: None,
             requeue: None,
+            attempted_generated: 0,
         };
         assert!(super::r2o_family_recovery_route_stale(&stale));
         stale.route = super::r2o_family_recovery_route(&target, None);
@@ -66468,6 +66523,7 @@ mod tests {
             route_generation: None,
             route_mark: None,
             requeue: None,
+            attempted_generated: 0,
         };
         assert!(!make().neutral_for_history());
         for failure in [
@@ -66585,6 +66641,7 @@ mod tests {
                     client_input: false,
                     queue_expired: false,
                     failure: None,
+                    attempted_generated: 0,
                 })
                 .unwrap();
         }
@@ -76989,6 +77046,7 @@ mod tests {
             client_input: false,
             queue_expired: false,
             failure: None,
+            attempted_generated: 0,
         };
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut client = ControlClient {
@@ -79718,6 +79776,7 @@ group_block_proven: false,
             client_input: false,
             queue_expired: false,
             failure: None,
+            attempted_generated: 0,
         };
         let mut full = r2o_test_fetch_result();
         full.peer_name_ok = Some(true);
