@@ -61629,6 +61629,17 @@ mod tests {
             http_acknowledged_bindings: std::collections::HashMap::new(),
             deferred_writes: std::collections::VecDeque::new(),
         };
+        // Основной сценарий проверяет запись при уже известной сети.
+        // Заранее заполняем настоящий ограниченный кеш сети, чтобы результат
+        // не зависел от скорости фонового прогрева.
+        #[cfg(target_os = "linux")]
+        {
+            let known_network = 0x1111_2222_3333_4444;
+            r2o_controller::network_scope::r2o_network_scope_test_seed_cache(
+                "198.51.100.80".parse().unwrap(),
+                known_network,
+            );
+        }
         let mut catalog = Catalog::default();
         let mut confirmed = false;
         let rejected_path = work.join("x".repeat(240)).join("catalog.json");
@@ -61673,10 +61684,19 @@ mod tests {
         assert_eq!(binding.ech_origin, "edge.example");
         assert_eq!(binding.shape, SHAPE_MODERN);
         let state = catalog.domain_state.as_ref().unwrap();
+        assert!(
+            !state.has_pending_network(),
+            "при заранее известной сети наблюдение применяется сразу"
+        );
         assert_eq!(state.observations.len(), 1);
         assert_eq!(state.observations[0].name, "apply.example.com");
         assert_eq!(state.observations[0].key.probe_path, "/main.css");
         assert_eq!(state.observations[0].key.ech_origin, "edge.example");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            state.observations[0].key.network_id, 0x1111_2222_3333_4444,
+            "наблюдение относится к заранее известной сети"
+        );
 
         // TCP timestamp-профиль: C `trigger_tcp_profile` пишется в привязку,
         // а форма становится контекстной (R2O модель shape 8-13).
