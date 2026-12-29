@@ -18,6 +18,19 @@ pub(crate) fn tls_profile_without_sni(tls12: bool) -> Result<Vec<u8>, &'static s
     Ok(record)
 }
 
+/// Длина адресного профиля без SNI; результат кешируется, чтобы не собирать
+/// ClientHello повторно ради вычисления длины.
+pub fn tls_profile_without_sni_len(tls12: bool) -> Result<usize, &'static str> {
+    use std::sync::OnceLock;
+    static MODERN: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static LEGACY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let cell = if tls12 { &LEGACY } else { &MODERN };
+    cell.get_or_init(|| tls_profile_without_sni(tls12).ok())
+        .as_ref()
+        .map(Vec::len)
+        .ok_or("не удалось удалить SNI из профиля TLS")
+}
+
 /// Анализ разделителей байтов и ограничений размера, принятых R2O `r2o_trigger_raw_hex`.
 pub fn parse_raw_hex(hex: &str) -> Result<Vec<u8>, &'static str> {
     let mut payload = Vec::new();
@@ -74,6 +87,16 @@ mod tests {
         assert_eq!(trigger.name, "raw:4B");
         assert_eq!(trigger.payload, b"WA\x06\x03");
         assert_eq!(trigger.accept, Accept::Any);
+    }
+
+    #[test]
+    fn адресный_профиль_длины_совпадает_с_собранным() {
+        for tls12 in [false, true] {
+            assert_eq!(
+                super::tls_profile_without_sni_len(tls12).unwrap(),
+                super::tls_profile_without_sni(tls12).unwrap().len()
+            );
+        }
     }
 
     #[test]

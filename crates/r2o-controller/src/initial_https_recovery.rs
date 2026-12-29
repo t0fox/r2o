@@ -137,6 +137,7 @@ mod tests {
             dropped_events: Default::default(),
             http_search_started: Default::default(),
             http_acknowledged_bindings: Default::default(),
+            deferred_writes: Default::default(),
         };
         let endpoint = "198.51.100.20:443".parse().unwrap();
         let key = super::super::r2o_ask_flow_key("192.0.2.10".parse().unwrap(), 50_000, endpoint);

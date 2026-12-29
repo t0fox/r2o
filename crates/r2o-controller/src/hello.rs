@@ -1,5 +1,7 @@
 //! Профили ClientHello для первых проб, снятые с эталона на C.
 
+use std::sync::OnceLock;
+
 const LEGACY_PROFILE: &str = include_str!("profiles/legacy.hex");
 const MODERN_PROFILE: &str = include_str!("profiles/modern.hex");
 const R2O_RX_FAKE_PROFILE: &str = include_str!("profiles/r2o_rx_fake.hex");
@@ -590,12 +592,42 @@ fn write_len(bytes: &mut [u8], offset: usize, width: usize, value: usize) -> Opt
     Some(())
 }
 
+fn cached_profile(profile: &str) -> Option<&'static [u8]> {
+    static LEGACY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static MODERN: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    if profile == LEGACY_PROFILE {
+        LEGACY
+            .get_or_init(|| decode_profile(LEGACY_PROFILE))
+            .as_deref()
+    } else if profile == MODERN_PROFILE {
+        MODERN
+            .get_or_init(|| decode_profile(MODERN_PROFILE))
+            .as_deref()
+    } else {
+        None
+    }
+}
+
+fn client_hello_len_from_profile(sni: &str, profile: &str) -> Result<usize, &'static str> {
+    if sni.is_empty() || sni.as_bytes().contains(&0) || sni.len() > u16::MAX as usize {
+        return Err("invalid SNI length or NUL byte");
+    }
+    let template = cached_profile(profile).ok_or("invalid embedded TLS profile")?;
+    let layout = locate_sni(template).ok_or("embedded TLS profile has no valid SNI")?;
+    template
+        .len()
+        .checked_sub(layout.name_len)
+        .and_then(|base| base.checked_add(sni.len()))
+        .filter(|length| *length <= TEMPLATE_MAX)
+        .ok_or("ClientHello size out of range")
+}
+
 fn client_hello_from_profile(sni: &str, profile: &str) -> Result<Vec<u8>, &'static str> {
     if sni.is_empty() || sni.as_bytes().contains(&0) || sni.len() > u16::MAX as usize {
         return Err("invalid SNI length or NUL byte");
     }
-    let template = decode_profile(profile).ok_or("invalid embedded TLS profile")?;
-    let layout = locate_sni(&template).ok_or("embedded TLS profile has no valid SNI")?;
+    let template = cached_profile(profile).ok_or("invalid embedded TLS profile")?;
+    let layout = locate_sni(template).ok_or("embedded TLS profile has no valid SNI")?;
     let new_len = template
         .len()
         .checked_sub(layout.name_len)
@@ -633,9 +665,19 @@ pub fn legacy_client_hello(sni: &str) -> Result<Vec<u8>, &'static str> {
     client_hello_from_profile(sni, LEGACY_PROFILE)
 }
 
+/// Длина снятого ClientHello TLS 1.2 без сборки буфера.
+pub fn legacy_client_hello_len(sni: &str) -> Result<usize, &'static str> {
+    client_hello_len_from_profile(sni, LEGACY_PROFILE)
+}
+
 /// Собрать снятый браузерный ClientHello TLS 1.3, подставив `sni`.
 pub fn modern_client_hello(sni: &str) -> Result<Vec<u8>, &'static str> {
     client_hello_from_profile(sni, MODERN_PROFILE)
+}
+
+/// Длина снятого браузерного ClientHello TLS 1.3 без сборки буфера.
+pub fn modern_client_hello_len(sni: &str) -> Result<usize, &'static str> {
+    client_hello_len_from_profile(sni, MODERN_PROFILE)
 }
 
 /// Собрать снятую TLS-приманку RX-лестницы с заданным именем SNI.
@@ -647,7 +689,7 @@ pub fn r2o_rx_fake_client_hello(sni: &str) -> Result<Vec<u8>, &'static str> {
 mod tests {
     use super::{
         HelloEchOffer, HelloShape, hello_complete, hello_ech_offer, hello_shape, hello_sni_bounds,
-        legacy_client_hello, modern_client_hello,
+        legacy_client_hello, legacy_client_hello_len, modern_client_hello, modern_client_hello_len,
     };
 
     fn extension(kind: u16, data: &[u8]) -> Vec<u8> {
@@ -712,6 +754,22 @@ mod tests {
         record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
         record.extend_from_slice(&handshake);
         record
+    }
+
+    #[test]
+    fn client_hello_length_matches_built_payload_without_rebuilding() {
+        for sni in ["a.example", "media.example.com", &"x".repeat(200)] {
+            assert_eq!(
+                modern_client_hello_len(sni).unwrap(),
+                modern_client_hello(sni).unwrap().len()
+            );
+            assert_eq!(
+                legacy_client_hello_len(sni).unwrap(),
+                legacy_client_hello(sni).unwrap().len()
+            );
+        }
+        assert!(modern_client_hello_len("").is_err());
+        assert!(legacy_client_hello_len("bad\0name").is_err());
     }
 
     #[test]
