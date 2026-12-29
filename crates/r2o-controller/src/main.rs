@@ -9639,12 +9639,17 @@ fn write_control_bytes_until(
 impl ControlClient {
     fn write_command(&mut self, command: &[u8]) -> Result<(), Box<dyn Error>> {
         if !self.deferred_writes.is_empty() {
-            let timeout = self
-                .socket
-                .write_timeout()?
-                .unwrap_or(std::time::Duration::from_secs(2));
-            self.write_command_until(command, std::time::Instant::now() + timeout)?;
-            return Ok(());
+            // Основной цикл не должен ждать медленный сокет из-за накопленной
+            // очереди служебных кадров: пробуем неблокирующий слив, а при
+            // нехватке места в буфере оставляем кадры до следующего POLLOUT.
+            let _ = self.flush_deferred_nonblocking()?;
+            if !self.deferred_writes.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "отложенные служебные кадры ещё не отправлены",
+                )
+                .into());
+            }
         }
         use std::io::Write;
         self.socket.write_all(command)?;
@@ -9763,10 +9768,17 @@ impl ControlClient {
 
     fn flush_deferred_nonblocking(&mut self) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
-        self.prune_expired_deferred_writes();
         let fd = self.socket.as_raw_fd();
-        while let Some(pending) = self.deferred_writes.front_mut() {
+        loop {
+            let Some(pending) = self.deferred_writes.front() else {
+                return Ok(true);
+            };
             if pending.offset >= pending.bytes.len() {
+                self.deferred_writes.pop_front();
+                continue;
+            }
+            let now = std::time::Instant::now();
+            if pending.offset == 0 && pending.expires_at.is_some_and(|deadline| now >= deadline) {
                 self.deferred_writes.pop_front();
                 continue;
             }
@@ -9779,6 +9791,10 @@ impl ControlClient {
                 )
             };
             if result > 0 {
+                let pending = self
+                    .deferred_writes
+                    .front_mut()
+                    .expect("проверенный передний кадр очереди");
                 pending.offset += result as usize;
                 if pending.offset >= pending.bytes.len() {
                     self.deferred_writes.pop_front();
@@ -9798,7 +9814,6 @@ impl ControlClient {
                 _ => return Err(error),
             }
         }
-        Ok(true)
     }
 
     /// Поставить установку временной пробы с абсолютным сроком: после срока
@@ -9845,10 +9860,25 @@ impl ControlClient {
         self.prune_expired_deferred_writes();
         let previous_timeout = self.socket.write_timeout()?;
         let mut total_written = 0usize;
+        let mut command_offset = 0usize;
         let socket = &mut self.socket;
         let deferred = &mut self.deferred_writes;
         let result: std::io::Result<()> = (|| {
             while let Some(pending) = deferred.front_mut() {
+                if pending.offset >= pending.bytes.len() {
+                    deferred.pop_front();
+                    continue;
+                }
+                if pending.offset == 0
+                    && pending
+                        .expires_at
+                        .is_some_and(|expires_at| std::time::Instant::now() >= expires_at)
+                {
+                    // Проверка перед каждым кадром: установка, срок которой истёк
+                    // за время записи предыдущего кадра, уже не отправляется.
+                    deferred.pop_front();
+                    continue;
+                }
                 write_control_bytes_until(
                     socket,
                     &pending.bytes,
@@ -9858,11 +9888,19 @@ impl ControlClient {
                 )?;
                 deferred.pop_front();
             }
-            let mut offset = 0usize;
-            write_control_bytes_until(socket, command, &mut offset, deadline, &mut total_written)
+            write_control_bytes_until(
+                socket,
+                command,
+                &mut command_offset,
+                deadline,
+                &mut total_written,
+            )
         })();
-        if result.is_err() && total_written > 0 {
-            // Нельзя дописывать другие команды после оборванного кадра.
+        if result.is_err() && command_offset > 0 {
+            // Начатый новый кадр не сохранён в очереди: без shutdown следующая
+            // команда попала бы в середину кадра. Частично записанный кадр из
+            // deferred_writes, наоборот, остаётся с offset и будет дописан,
+            // поэтому очистка и границы кадров не теряются.
             let _ = self.socket.shutdown(std::net::Shutdown::Both);
         }
         let restore_result = self.socket.set_write_timeout(previous_timeout);
@@ -97717,6 +97755,179 @@ mod control_deferred_write_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(reader.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn write_command_until_rechecks_expiry_after_slow_frame_and_keeps_cleanup() {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        small_send_buffer(&socket);
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut client = test_client(socket);
+        let first = encode_frame(0x1234, &vec![0x11; 48 * 1024]).unwrap();
+        let expired = encode_frame(0x1235, &vec![0x22; 1024]).unwrap();
+        let cleanup = encode_frame(0x1236, b"delete-probe").unwrap();
+        let command = encode_frame(0x1237, b"interactive").unwrap();
+        let ttl = Instant::now() + Duration::from_millis(40);
+        client
+            .push_deferred_write(first.clone(), Some(ttl), false)
+            .unwrap();
+        client
+            .push_deferred_write(expired.clone(), Some(ttl), false)
+            .unwrap();
+        client
+            .push_deferred_write(cleanup.clone(), None, true)
+            .unwrap();
+        let total = first.len() + cleanup.len() + command.len();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut got = Vec::with_capacity(total);
+            let mut buffer = [0u8; 4096];
+            while got.len() < total {
+                match peer.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(length) => got.extend_from_slice(&buffer[..length]),
+                    Err(error) => panic!("чтение с задержкой: {error}"),
+                }
+            }
+            got
+        });
+        let started = Instant::now();
+        client
+            .write_command_until(&command, started + Duration::from_secs(3))
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "первый большой кадр ждал чтения с задержкой 100 мс"
+        );
+        let got = reader.join().unwrap();
+        let mut expected = first;
+        expected.extend_from_slice(&cleanup);
+        expected.extend_from_slice(&command);
+        assert_eq!(
+            got, expected,
+            "установка с TTL 40 мс, истёкшая за время кадра, не отправлена; очистка и новый кадр целы"
+        );
+    }
+
+    #[test]
+    fn write_command_until_timeout_preserves_partial_frame_and_cleanup() {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        small_send_buffer(&socket);
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut client = test_client(socket);
+        let first = encode_frame(0x1234, &vec![0x33; 48 * 1024]).unwrap();
+        let expired = encode_frame(0x1235, &vec![0x44; 1024]).unwrap();
+        let cleanup = encode_frame(0x1236, b"delete-after-timeout").unwrap();
+        let command = encode_frame(0x1237, b"interactive-not-sent").unwrap();
+        let ttl = Instant::now() + Duration::from_millis(40);
+        client
+            .push_deferred_write(first.clone(), Some(ttl), false)
+            .unwrap();
+        client
+            .push_deferred_write(expired.clone(), Some(ttl), false)
+            .unwrap();
+        client
+            .push_deferred_write(cleanup.clone(), None, true)
+            .unwrap();
+        let total = first.len() + cleanup.len();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let mut got = Vec::with_capacity(total);
+            let mut buffer = [0u8; 4096];
+            while got.len() < total {
+                match peer.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(length) => got.extend_from_slice(&buffer[..length]),
+                    Err(error) => panic!("чтение с задержкой: {error}"),
+                }
+            }
+            got
+        });
+        let started = Instant::now();
+        let error = client
+            .write_command_until(&command, started + Duration::from_millis(80))
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "запись ограничена дедлайном команды: {error}"
+        );
+        {
+            let front = client
+                .deferred_writes
+                .front()
+                .expect("частично записанный кадр остался в очереди");
+            assert_eq!(front.bytes, first);
+            assert!(
+                front.offset > 0,
+                "частично записанный кадр сохраняет смещение"
+            );
+        }
+        let drain_deadline = Instant::now() + Duration::from_secs(3);
+        while !client.deferred_writes.is_empty() && Instant::now() < drain_deadline {
+            let _ = client.flush_deferred_nonblocking().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(client.deferred_writes.is_empty());
+        let got = reader.join().unwrap();
+        let mut expected = first;
+        expected.extend_from_slice(&cleanup);
+        assert_eq!(
+            got, expected,
+            "после тайм-аута частичный кадр дописан целиком, просроченная установка отброшена, очистка не потеряна"
+        );
+    }
+
+    #[test]
+    fn write_command_does_not_block_on_backlogged_deferred_queue() {
+        use std::time::{Duration, Instant};
+
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        small_send_buffer(&socket);
+        let mut client = test_client(socket);
+        let cleanup = encode_frame(0x1236, &vec![0x55; 48 * 1024]).unwrap();
+        for _ in 0..3 {
+            client
+                .push_deferred_write(cleanup.clone(), None, true)
+                .unwrap();
+        }
+        let cranking = encode_frame(0x1237, b"interactive").unwrap();
+        let started = Instant::now();
+        let error = client.write_command(&cranking).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "write_command не блокирует основной цикл: {error}"
+        );
+        assert!(
+            error.to_string().contains("отложенные") || error.to_string().contains("очередь"),
+            "неожиданная ошибка: {error}"
+        );
+        assert!(!client.deferred_writes.is_empty());
+        let drain_deadline = Instant::now() + Duration::from_secs(3);
+        let expected_total = 3 * cleanup.len();
+        let reader = std::thread::spawn(move || {
+            let mut total = 0usize;
+            let mut buffer = [0u8; 4096];
+            while total < expected_total {
+                match std::io::Read::read(&mut peer, &mut buffer) {
+                    Ok(0) => break,
+                    Ok(length) => total += length,
+                    Err(error) => panic!("чтение очереди: {error}"),
+                }
+            }
+            total
+        });
+        while !client.deferred_writes.is_empty() && Instant::now() < drain_deadline {
+            let _ = client.flush_deferred_nonblocking().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(client.deferred_writes.is_empty());
+        assert_eq!(reader.join().unwrap(), expected_total);
     }
 
     #[test]
