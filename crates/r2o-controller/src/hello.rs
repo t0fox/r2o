@@ -595,6 +595,7 @@ fn write_len(bytes: &mut [u8], offset: usize, width: usize, value: usize) -> Opt
 fn cached_profile(profile: &str) -> Option<&'static [u8]> {
     static LEGACY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     static MODERN: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static RX_FAKE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     if profile == LEGACY_PROFILE {
         LEGACY
             .get_or_init(|| decode_profile(LEGACY_PROFILE))
@@ -602,6 +603,10 @@ fn cached_profile(profile: &str) -> Option<&'static [u8]> {
     } else if profile == MODERN_PROFILE {
         MODERN
             .get_or_init(|| decode_profile(MODERN_PROFILE))
+            .as_deref()
+    } else if profile == R2O_RX_FAKE_PROFILE {
+        RX_FAKE
+            .get_or_init(|| decode_profile(R2O_RX_FAKE_PROFILE))
             .as_deref()
     } else {
         None
@@ -770,6 +775,11 @@ mod tests {
         }
         assert!(modern_client_hello_len("").is_err());
         assert!(legacy_client_hello_len("bad\0name").is_err());
+        assert!(
+            !super::r2o_rx_fake_client_hello("hcaptcha.com")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
