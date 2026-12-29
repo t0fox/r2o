@@ -7720,6 +7720,7 @@ mod generic_recovery_tests {
             catalog_identity,
             send_cap: 1492,
             client_hello_digest: 42,
+            probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
         };
         let mut searches = R2oDiscoverySearches::default();
         let now = std::time::Instant::now();
@@ -7773,6 +7774,71 @@ mod generic_recovery_tests {
     }
 
     #[test]
+    fn resumable_discovery_budget_carries_ech_network_probe_remainder() {
+        use super::{
+            R2O_DISCOVERY_PROBE_CAP, R2O_DISCOVERY_RESUME_BUDGET, R2oDiscoveryResumeContext,
+            R2oDiscoverySearches, r2o_discovery_effective_probe_cap,
+        };
+        assert_eq!(
+            r2o_discovery_effective_probe_cap(true, true),
+            R2O_DISCOVERY_PROBE_CAP
+        );
+        assert_eq!(
+            r2o_discovery_effective_probe_cap(false, false),
+            R2O_DISCOVERY_PROBE_CAP
+        );
+        let cap = r2o_discovery_effective_probe_cap(false, true);
+        assert_eq!(
+            cap,
+            R2O_DISCOVERY_PROBE_CAP + r2o_controller::r2o_rx_volume::r2o_rx_volume_name_count()
+        );
+        assert_ne!(R2O_DISCOVERY_RESUME_BUDGET as usize, cap);
+        let target = DiscoveryTarget {
+            host: "ech-network.example".into(),
+            endpoint: "198.51.100.42:443".into(),
+            family: 4,
+            shape: SHAPE_ECH_TCP,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            catalog_identity: 5,
+            send_cap: 1492,
+            client_hello_digest: 42,
+            probe_budget: cap as u16,
+        };
+        let mut searches = R2oDiscoverySearches::default();
+        let now = std::time::Instant::now();
+        let first = searches.resume_begin(context.clone(), now);
+        assert_eq!(first.remaining_probes as usize, cap);
+        searches.resume_consume(&target, (cap - 5) as u16, now);
+        let resumed = searches.resume_begin(context, now + Duration::from_secs(1));
+        assert_eq!(resumed.remaining_probes, 5);
+    }
+
+    #[test]
+    fn ech_rx_cursor_advances_only_after_an_actual_probe() {
+        use super::r2o_ech_rx_note_probe;
+        let mut next_index = 3;
+        let mut discovered = vec![9];
+        let mut cursor = vec![9];
+        r2o_ech_rx_note_probe(&mut next_index, &mut discovered, &mut cursor, 3, 42, 0);
+        assert_eq!(
+            (next_index, discovered.clone(), cursor.clone()),
+            (3, vec![9], vec![9])
+        );
+        r2o_ech_rx_note_probe(&mut next_index, &mut discovered, &mut cursor, 3, 42, 2);
+        assert_eq!(next_index, 4);
+        assert_eq!(discovered, vec![9, 42]);
+        assert_eq!(cursor, vec![9, 42]);
+        r2o_ech_rx_note_probe(&mut next_index, &mut discovered, &mut cursor, 2, 42, 1);
+        assert_eq!(next_index, 4, "повторная запись не откатывает курсор");
+        assert_eq!(discovered, vec![9, 42]);
+        assert_eq!(cursor, vec![9, 42]);
+    }
+
+    #[test]
     fn resumable_discovery_ttl_is_not_extended_by_reads_and_expired_is_not_resurrected() {
         use super::{
             R2O_DISCOVERY_RESUME_BUDGET, R2O_DISCOVERY_RESUME_TTL, R2oDiscoveryResumeContext,
@@ -7791,6 +7857,7 @@ mod generic_recovery_tests {
             catalog_identity: 99,
             send_cap: 1492,
             client_hello_digest: 42,
+            probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
         };
         let mut searches = R2oDiscoverySearches::default();
         let now = std::time::Instant::now();
@@ -7816,6 +7883,7 @@ mod generic_recovery_tests {
                 catalog_identity: 99,
                 send_cap: 1492,
                 client_hello_digest: 42,
+                probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
             },
             stale_at + Duration::from_secs(3),
         );
@@ -23190,6 +23258,18 @@ const R2O_DISCOVERY_RESUME_TTL: std::time::Duration = R2O_DISCOVERY_TASK_LIFETIM
 #[cfg(unix)]
 const R2O_DISCOVERY_RESUME_BUDGET: u16 = R2O_DISCOVERY_PROBE_CAP as u16;
 
+/// Полный бюджет проб одной фазы поиска. Для не-обычного TLS с проверкой
+/// белого SNI к базовому лимиту добавляется число имён (как в донорском
+/// бюджете); остальные фазы делят один и тот же остаток.
+#[cfg(unix)]
+fn r2o_discovery_effective_probe_cap(ordinary_tls: bool, network_probe: bool) -> usize {
+    R2O_DISCOVERY_PROBE_CAP.saturating_add(if network_probe && !ordinary_tls {
+        r2o_controller::r2o_rx_volume::r2o_rx_volume_name_count()
+    } else {
+        0
+    })
+}
+
 /// Ограниченный контекст измерения возобновляемого Discovery. ClientHello
 /// не копируется: хранится только его хеш, чтобы не раздувать состояние.
 #[cfg(unix)]
@@ -23200,6 +23280,7 @@ struct R2oDiscoveryResumeContext {
     catalog_identity: u64,
     send_cap: usize,
     client_hello_digest: u64,
+    probe_budget: u16,
 }
 
 #[cfg(unix)]
@@ -23267,17 +23348,18 @@ impl R2oDiscoverySearches {
         {
             self.resume.remove(index);
         }
+        let remaining_probes = context.probe_budget;
         self.resume.push(R2oDiscoveryResume {
             context,
             tried: VecDeque::new(),
             resume_after: None,
             position: 0,
-            remaining_probes: R2O_DISCOVERY_RESUME_BUDGET,
+            remaining_probes,
             expires_at: now + R2O_DISCOVERY_RESUME_TTL,
             updated_at: now,
         });
         R2oDiscoveryResumeView {
-            remaining_probes: R2O_DISCOVERY_RESUME_BUDGET,
+            remaining_probes,
             ..Default::default()
         }
     }
@@ -29305,6 +29387,10 @@ impl DiscoveryWorker {
             let mut own_seen = Vec::new();
             let task_key = r2o_discovery_task_key(&target);
             let mut own_tried = persisted_ech_tried;
+            let network_probe =
+                r2o_discovery_network_whitelist_probe(candidate_catalog.as_deref(), false);
+            let effective_probe_cap =
+                r2o_discovery_effective_probe_cap(ordinary_tls, network_probe);
             let resume_context = R2oDiscoveryResumeContext {
                 target: target.clone(),
                 route: probe_scope.map(|scope| scope.path),
@@ -29313,6 +29399,7 @@ impl DiscoveryWorker {
                     .map_or(0, r2o_controller::catalog::Catalog::discovery_identity),
                 send_cap: runner_send_cap.load(Ordering::Relaxed),
                 client_hello_digest: r2o_resume_client_hello_digest(client_hello.as_deref()),
+                probe_budget: effective_probe_cap.min(u16::MAX as usize) as u16,
             };
             let (resume, video_cursor) = {
                 let mut searches = runner_searches
@@ -29351,17 +29438,7 @@ impl DiscoveryWorker {
             }
             own_tried.extend(resume.tried.iter().copied());
             let mut own_probes = 0;
-            let network_probe =
-                r2o_discovery_network_whitelist_probe(candidate_catalog.as_deref(), false);
-            let resume_consumed =
-                usize::from(R2O_DISCOVERY_RESUME_BUDGET.saturating_sub(resume.remaining_probes));
-            let search_probe_cap = R2O_DISCOVERY_PROBE_CAP
-                .saturating_add(if network_probe && !ordinary_tls {
-                    r2o_controller::r2o_rx_volume::r2o_rx_volume_name_count()
-                } else {
-                    0
-                })
-                .saturating_sub(resume_consumed);
+            let search_probe_cap = usize::from(resume.remaining_probes);
             if search_probe_cap == 0 {
                 let mut exhausted = r2o_own_first_exhausted_outcome(target.clone());
                 exhausted.detail =
@@ -29598,7 +29675,6 @@ impl DiscoveryWorker {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .offer_own_batch(&task_key, &batch);
                         }
-                        own_seen.extend(batch.iter().map(|candidate| candidate.key));
                         for candidate in batch {
                             if !saved_policy.active()
                                 || base_probes.saturating_add(own_probes) >= probe_cap
@@ -29703,8 +29779,9 @@ impl DiscoveryWorker {
                                 None,
                                 true,
                             );
-                            if applied && attempts > 0 {
-                                own_tried.push(candidate.key);
+                            if attempts > 0 {
+                                R2oOwnPlanHistory::remember(&mut own_tried, candidate.key);
+                                R2oOwnPlanHistory::remember(&mut own_seen, candidate.key);
                             }
                             let candidate_verified = !candidate_evidence.layered_rx_handled
                                 && r2o_family_recovery_decision(&result, applied)
@@ -29744,6 +29821,9 @@ impl DiscoveryWorker {
                             if result_action
                                 == r2o_controller::discovery::OwnFirstResultAction::ContinueFullClassifier
                             {
+                                // Оставшиеся кандидаты пакета ещё не проверены:
+                                // пересоберём очередь по фактически проверенным.
+                                own_batches = None;
                                 break;
                             }
                             let verified = result_action
@@ -30066,11 +30146,8 @@ group_block_proven: false,
                         .or_default(),
                 )
             };
-            let classifier_limit = if ordinary_tls {
-                search_probe_cap.saturating_sub(base_probes.saturating_add(own_probes))
-            } else {
-                usize::MAX
-            };
+            let classifier_limit =
+                search_probe_cap.saturating_sub(base_probes.saturating_add(own_probes));
             let (
                 outcome,
                 classifier_probes,
@@ -30144,8 +30221,7 @@ group_block_proven: false,
                         "",
                         "",
                     );
-                let remaining =
-                    r2o_discovery_remaining_probes(&full_counts, search_probe_cap, ordinary_tls);
+                let remaining = r2o_discovery_remaining_probes(&full_counts, search_probe_cap);
                 let props_probes_before = full_counts.candidates;
                 let props_plan = r2o_run_discovery_props_questions(
                     &target,
@@ -30224,11 +30300,7 @@ group_block_proven: false,
                             ),
                             ech_config.as_ref(),
                             &runner_resource_memory,
-                            r2o_discovery_remaining_probes(
-                                &full_counts,
-                                search_probe_cap,
-                                ordinary_tls,
-                            ),
+                            r2o_discovery_remaining_probes(&full_counts, search_probe_cap),
                             None,
                             r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                             false,
@@ -30320,11 +30392,6 @@ group_block_proven: false,
                     &suspect_fingerprint,
                     &discovery_tried,
                 );
-                discovery_tried.extend(
-                    known
-                        .iter()
-                        .map(|candidate| r2o_controller::r2o_fallback::tried_key(&candidate.text)),
-                );
                 let (known_probe_path, _) = r2o_discovery_resource_probe_paths(
                     &target,
                     candidate_catalog.as_deref(),
@@ -30412,6 +30479,12 @@ group_block_proven: false,
                     );
                     discovery_candidate_probes =
                         discovery_candidate_probes.saturating_add(attempts);
+                    if attempts > 0 {
+                        let tried = r2o_controller::r2o_fallback::tried_key(&candidate.text);
+                        if !discovery_tried.contains(&tried) {
+                            discovery_tried.push(tried);
+                        }
+                    }
                     if let Some(id) = r2o_catalog_plan_id(&candidate.text) {
                         record_attempt(
                             &id,
@@ -30545,7 +30618,7 @@ group_block_proven: false,
                 &runner_network_whitelist_updates,
                 candidate_catalog.as_deref(),
                 &suspect_fingerprint,
-                &discovery_tried,
+                &mut discovery_tried,
                 discovery_candidate_probes,
                 white_name,
                 &runner_send_cap,
@@ -30555,6 +30628,7 @@ group_block_proven: false,
                 &cancel,
                 runner_started,
                 lifetime,
+                search_probe_cap,
                 classify_probes,
                 search_owned,
                 owned_opaque_fallback,
@@ -30638,7 +30712,7 @@ group_block_proven: false,
                 candidate_catalog.as_deref(),
                 &runner_resource_memory,
             );
-            let mut probe_cap = search_probe_cap;
+            let probe_cap = search_probe_cap;
             runner_searches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -30706,7 +30780,7 @@ group_block_proven: false,
                 ),
                 ech_config.as_ref(),
                 &runner_resource_memory,
-                r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                r2o_discovery_remaining_probes(&probe_counts, probe_cap),
                 None,
                 r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                 false,
@@ -30769,7 +30843,7 @@ group_block_proven: false,
                         std::time::Instant::now(),
                     );
             }
-            let mut probes_used = probe_counts.candidates;
+            let mut probes_used = probe_counts.total();
             let primary_verified = r2o_family_recovery_decision(&result, applied)
                 == R2oFamilyRecoveryDecision::Verified;
             runner_searches
@@ -30856,7 +30930,7 @@ group_block_proven: false,
                             recipe_use::Skip::UnsupportedMode,
                         );
                         None
-                    } else if r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls)
+                    } else if r2o_discovery_remaining_probes(&probe_counts, probe_cap)
                         < 1 + usize::from(client_hello.is_some())
                     {
                         note_skip(recipe_use::Path::Measured, recipe_use::Skip::Budget);
@@ -30933,7 +31007,7 @@ group_block_proven: false,
                             ),
                             ech_config.as_ref(),
                             &runner_resource_memory,
-                            r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                            r2o_discovery_remaining_probes(&probe_counts, probe_cap),
                             None,
                             r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                             false,
@@ -31051,8 +31125,7 @@ group_block_proven: false,
                     // forward/reverse/mixed, но не отменяет их бюджет.
                     if learn_tls
                         && !cancel.load(Ordering::Relaxed)
-                        && r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls)
-                            >= 1
+                        && r2o_discovery_remaining_probes(&probe_counts, probe_cap) >= 1
                         && let Some((multicut, multicut_text, multicut_route)) =
                             r2o_preferred_multicut_recipe(
                                 &outcomes,
@@ -31177,7 +31250,7 @@ group_block_proven: false,
                             }
                         }
                     }
-                    if r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls) >= 3
+                    if r2o_discovery_remaining_probes(&probe_counts, probe_cap) >= 3
                         && let Some(experiment) =
                             r2o_controller::tcp_order::Experiment::from_measured(
                                 &target, hello, plan_text, send_cap,
@@ -31272,7 +31345,7 @@ group_block_proven: false,
                             recipe_rejection
                                 .as_ref()
                                 .map(|(text, scope)| (text.as_str(), *scope)),
-                            r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                            r2o_discovery_remaining_probes(&probe_counts, probe_cap),
                             &mut order_probes,
                         );
                         if r2o_controller::diagnostics::memory_active() {
@@ -31359,7 +31432,7 @@ group_block_proven: false,
                     let cancelled = cancel.load(Ordering::Relaxed);
                     if cancelled
                         || !r2o_discovery_trial_time_available(runner_started.elapsed(), lifetime)
-                        || r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls)
+                        || r2o_discovery_remaining_probes(&probe_counts, probe_cap)
                             < 1 + usize::from(client_hello.is_some())
                     {
                         if lookup_recipe {
@@ -31486,7 +31559,7 @@ group_block_proven: false,
                         ),
                         None,
                         &runner_resource_memory,
-                        r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                        r2o_discovery_remaining_probes(&probe_counts, probe_cap),
                         None,
                         r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                         false,
@@ -31695,11 +31768,6 @@ group_block_proven: false,
                 ech_rx_cut = true;
                 let network_probe =
                     r2o_discovery_network_whitelist_probe(candidate_catalog.as_deref(), true);
-                probe_cap = R2O_DISCOVERY_PROBE_CAP.saturating_add(if network_probe {
-                    r2o_controller::r2o_rx_volume::r2o_rx_volume_name_count()
-                } else {
-                    0
-                });
                 let mut discovered_network_name = None;
                 let mut next_index = runner_ech_rx_cursor
                     .lock()
@@ -31747,7 +31815,6 @@ group_block_proven: false,
                         next_index = index + 1;
                         continue;
                     }
-                    discovery_tried.push(candidate_hash);
                     let plan_candidate = r2o_discovery_plan_candidate(&candidate);
                     batch_slots += 1;
                     runner_searches
@@ -31757,7 +31824,7 @@ group_block_proven: false,
                             &target,
                             "проверяем выведенный план",
                             1,
-                            classify_probes.saturating_add(probes_used),
+                            probes_used,
                             &plan_candidate,
                             "ECH RX-лестница",
                         );
@@ -31800,6 +31867,14 @@ group_block_proven: false,
                         false,
                     );
                     probes_used = probes_used.saturating_add(trial.probes);
+                    r2o_ech_rx_note_probe(
+                        &mut next_index,
+                        &mut discovery_tried,
+                        &mut cursor_tried,
+                        index,
+                        candidate_hash,
+                        trial.probes,
+                    );
                     result = trial.result;
                     applied = trial.applied;
                     let verified = r2o_family_recovery_decision(&result, applied)
@@ -31836,8 +31911,6 @@ group_block_proven: false,
                     if !applied {
                         break;
                     }
-                    next_index = index + 1;
-                    cursor_tried.push(candidate_hash);
                 }
                 if next_index < candidate_count && rx_ladder_plan.is_none() && !challenge_stopped {
                     runner_ech_rx_cursor
@@ -31925,7 +31998,7 @@ group_block_proven: false,
                             &target,
                             "проверяем выведенный план",
                             index,
-                            classify_probes.saturating_add(probes_used),
+                            probes_used,
                             &plan_candidate,
                             "запасной перебор",
                         );
@@ -32187,7 +32260,7 @@ group_block_proven: false,
                     &target,
                     "проверяем выведенный план",
                     usize::from(outcome.plan_text.is_some()),
-                    classify_probes.saturating_add(probes_used),
+                    probes_used,
                     &outcome
                         .plan_text
                         .as_deref()
@@ -36394,6 +36467,29 @@ fn r2o_ech_witness_rx_cut(
         && fetch.body_bytes >= 8192
 }
 
+/// Продвинуть курсор ECH RX-лестницы только после фактически выполненной
+/// пробы: непроверенный кандидат остаётся для следующего запуска.
+#[cfg(unix)]
+fn r2o_ech_rx_note_probe(
+    next_index: &mut usize,
+    discovered_tried: &mut Vec<u64>,
+    cursor_tried: &mut Vec<u64>,
+    index: usize,
+    key: u64,
+    probes: usize,
+) {
+    if probes == 0 {
+        return;
+    }
+    if !discovered_tried.contains(&key) {
+        discovered_tried.push(key);
+    }
+    if !cursor_tried.contains(&key) {
+        cursor_tried.push(key);
+    }
+    *next_index = (*next_index).max(index.saturating_add(1));
+}
+
 #[cfg(unix)]
 fn r2o_ech_rx_ladder_candidate_count(network_probe: bool) -> usize {
     if network_probe {
@@ -36439,13 +36535,8 @@ fn r2o_ech_rx_ladder_candidate(
 fn r2o_discovery_remaining_probes(
     counts: &r2o_controller::r2o_fallback::ProbeCounts,
     cap: usize,
-    ordinary_tls: bool,
 ) -> usize {
-    if ordinary_tls {
-        cap.saturating_sub(counts.total())
-    } else {
-        counts.remaining(cap)
-    }
+    cap.saturating_sub(counts.total())
 }
 
 #[cfg(unix)]
@@ -36494,7 +36585,7 @@ fn r2o_discovery_volume_recovery(
     network_whitelist_updates: &std::sync::Mutex<VecDeque<R2oNetworkWhitelistUpdate>>,
     candidate_catalog: Option<&Catalog>,
     suspect_fingerprint: &r2o_controller::catalog::Fingerprint,
-    tried_hashes: &[u64],
+    tried_hashes: &mut Vec<u64>,
     prior_candidate_probes: usize,
     white_name: &str,
     send_cap: &AtomicUsize,
@@ -36504,6 +36595,7 @@ fn r2o_discovery_volume_recovery(
     cancel: &AtomicBool,
     started: std::time::Instant,
     lifetime: std::time::Duration,
+    probe_cap: usize,
     classify_probes: usize,
     search_owned: bool,
     owned_fallback: bool,
@@ -36591,13 +36683,7 @@ fn r2o_discovery_volume_recovery(
     if search.key.network_probe != network_probe {
         search.key.network_probe = network_probe;
         search.next_candidate = 0;
-        search.tried_plans.clear();
     }
-    let probe_cap = R2O_DISCOVERY_PROBE_CAP.saturating_add(if network_probe {
-        r2o_controller::r2o_rx_volume::r2o_rx_volume_name_count()
-    } else {
-        0
-    });
 
     if !r2o_discovery_volume_cut(&search.tx, &search.rx) {
         r2o_discovery_settle_direct_http(outcome, Some(&search.rx), Some(&search.key.probe_path));
@@ -36674,7 +36760,7 @@ fn r2o_discovery_volume_recovery(
     if rx_body_cut
         && r2o_control_wire() == control::WireProfile::V48
         && !cancel.load(Ordering::Relaxed)
-        && probe_counts.remaining(probe_cap) > 0
+        && r2o_discovery_remaining_probes(&probe_counts, probe_cap) > 0
         && r2o_discovery_trial_time_available(started.elapsed(), lifetime)
         && let Some(candidate) =
             r2o_controller::discovery::generated_recipe::GeneratedRecipe::TlsRecord(1)
@@ -36693,7 +36779,7 @@ fn r2o_discovery_volume_recovery(
             Some(target.tcp_profile() == control::TCP_PROFILE_TS),
             None,
             resource_memory,
-            probe_counts.remaining(probe_cap),
+            r2o_discovery_remaining_probes(&probe_counts, probe_cap),
             None,
             candidate_request_encoding,
             trial_policy,
@@ -36755,7 +36841,15 @@ fn r2o_discovery_volume_recovery(
         outcome.detail.push_str(&format!(
             "; разбиение записи TLS: {application}, {last_result}"
         ));
-        search.tried_plans.push(candidate);
+        if trial.probes > 0 {
+            let tried = r2o_controller::r2o_fallback::tried_key(&candidate);
+            if !tried_hashes.contains(&tried) {
+                tried_hashes.push(tried);
+            }
+            if !search.tried_plans.contains(&candidate) {
+                search.tried_plans.push(candidate);
+            }
+        }
     }
     let known_plans = r2o_discovery_volume_known_plans(
         candidate_catalog,
@@ -36772,7 +36866,7 @@ fn r2o_discovery_volume_recovery(
     let mut known_probe_incomplete = false;
     for (box_id, candidate) in &pending_known_plans {
         if cancel.load(Ordering::Relaxed)
-            || probe_counts.remaining(probe_cap) == 0
+            || r2o_discovery_remaining_probes(&probe_counts, probe_cap) == 0
             || !r2o_discovery_trial_time_available(started.elapsed(), lifetime)
         {
             break;
@@ -36802,7 +36896,7 @@ fn r2o_discovery_volume_recovery(
             Some(client_has_tcp_timestamps),
             None,
             resource_memory,
-            probe_counts.remaining(probe_cap),
+            r2o_discovery_remaining_probes(&probe_counts, probe_cap),
             None,
             candidate_request_encoding,
             trial_policy,
@@ -36861,7 +36955,15 @@ fn r2o_discovery_volume_recovery(
             r2o_discovery_stop_volume_search_for_challenge(outcome, target, searches);
             return true;
         }
-        search.tried_plans.push(candidate.clone());
+        if attempts > 0 {
+            let tried = r2o_controller::r2o_fallback::tried_key(candidate);
+            if !tried_hashes.contains(&tried) {
+                tried_hashes.push(tried);
+            }
+            if !search.tried_plans.iter().any(|known| known == candidate) {
+                search.tried_plans.push(candidate.clone());
+            }
+        }
         if !applied {
             outcome
                 .detail
@@ -36918,7 +37020,7 @@ fn r2o_discovery_volume_recovery(
             Some(client_has_tcp_timestamps),
             None,
             resource_memory,
-            probe_counts.remaining(probe_cap),
+            r2o_discovery_remaining_probes(&probe_counts, probe_cap),
             None,
             candidate_request_encoding,
             trial_policy,
@@ -36970,7 +37072,15 @@ fn r2o_discovery_volume_recovery(
             r2o_discovery_stop_volume_search_for_challenge(outcome, target, searches);
             return true;
         }
-        search.tried_plans.push(candidate.to_owned());
+        if attempts > 0 {
+            let tried = r2o_controller::r2o_fallback::tried_key(candidate);
+            if !tried_hashes.contains(&tried) {
+                tried_hashes.push(tried);
+            }
+            if !search.tried_plans.iter().any(|known| known == candidate) {
+                search.tried_plans.push(candidate.to_owned());
+            }
+        }
         if !applied {
             outcome
                 .detail
@@ -37040,7 +37150,7 @@ fn r2o_discovery_volume_recovery(
     let first_candidate = next_candidate;
     let mut attempted = 0_usize;
     while attempted < R2O_VOLUME_LADDER_BATCH
-        && probe_counts.remaining(probe_cap) > 0
+        && r2o_discovery_remaining_probes(&probe_counts, probe_cap) > 0
         && !cancel.load(Ordering::Relaxed)
         && r2o_discovery_trial_time_available(started.elapsed(), lifetime)
         && next_candidate < candidate_count
@@ -37096,7 +37206,7 @@ fn r2o_discovery_volume_recovery(
             Some(client_has_tcp_timestamps),
             None,
             resource_memory,
-            probe_counts.remaining(probe_cap),
+            r2o_discovery_remaining_probes(&probe_counts, probe_cap),
             tx_ladder_requires_packet_budget.then_some(task_budget),
             candidate_request_encoding,
             trial_policy,
@@ -37211,6 +37321,15 @@ fn r2o_discovery_volume_recovery(
                 "; проба объёмного плана {index} не получила точное применение; повторю её"
             ));
             break;
+        }
+        if attempts > 0 {
+            let tried = r2o_controller::r2o_fallback::tried_key(&candidate);
+            if !tried_hashes.contains(&tried) {
+                tried_hashes.push(tried);
+            }
+            if !search.tried_plans.iter().any(|known| known == &candidate) {
+                search.tried_plans.push(candidate.clone());
+            }
         }
         next_candidate = index + 1;
     }
@@ -76091,12 +76210,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn volume_raw_measurements_do_not_spend_candidate_budget() {
+    fn volume_recovery_shares_the_remaining_probe_budget() {
         use r2o_controller::fetch::{R2oFetchVolumeTxResult, R2oFetchVolumeTxVerdict};
         use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
 
         for raw in [0, 5, 67, 100] {
+            let expected_installs = usize::from(raw < super::R2O_DISCOVERY_PROBE_CAP);
             let target = DiscoveryTarget {
                 tcp_profile: 0,
                 host: "media.example".into(),
@@ -76182,7 +76302,7 @@ mod tests {
                 &Mutex::new(VecDeque::new()),
                 None,
                 &r2o_controller::catalog::Fingerprint::default(),
-                &[],
+                &mut Vec::new(),
                 0,
                 "hcaptcha.com",
                 &AtomicUsize::new(1492),
@@ -76192,6 +76312,7 @@ mod tests {
                 &cancel,
                 now,
                 super::r2o_tls_search_lifetime(&target),
+                super::R2O_DISCOVERY_PROBE_CAP,
                 raw,
                 false,
                 false,
@@ -76201,8 +76322,8 @@ mod tests {
             drop(commands);
             assert_eq!(
                 controller.join().unwrap(),
-                1,
-                "raw={raw} consumed candidate budget"
+                expected_installs,
+                "raw={raw} must share the remaining probe budget"
             );
         }
     }
@@ -78823,6 +78944,16 @@ group_block_proven: false,
                 ("same".to_string(), same_bucket.text.to_string()),
                 ("near".to_string(), near_bucket.text.to_string())
             ]
+        );
+        assert_eq!(
+            super::r2o_discovery_volume_known_plans(
+                Some(&catalog),
+                &target,
+                &observed,
+                &[r2o_controller::r2o_fallback::tried_key(&same_bucket.text)],
+            ),
+            [("near".to_string(), near_bucket.text.to_string())],
+            "ранее проверенный план не предлагается повторно"
         );
     }
 
@@ -85462,7 +85593,7 @@ group_block_proven: false,
         let cap = super::R2O_DISCOVERY_PROBE_CAP;
         let mut counts = super::r2o_full_search_probe_counts(3, cap - 14, 7);
         let remaining = |counts: &r2o_controller::r2o_fallback::ProbeCounts| {
-            super::r2o_discovery_remaining_probes(counts, cap, true)
+            super::r2o_discovery_remaining_probes(counts, cap)
         };
 
         assert_eq!(remaining(&counts), 4);

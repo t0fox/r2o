@@ -1313,7 +1313,6 @@ impl R2oVolumeNetworkHistory {
         };
         observation.checked = now_secs.max(1);
         observation.searches = observation.searches.saturating_add(1);
-        observation.cursor = observation.cursor.wrapping_add(1);
         true
     }
 
@@ -1337,6 +1336,9 @@ impl R2oVolumeNetworkHistory {
             .failures
             .saturating_add(1)
             .min(R2O_VOLUME_NETWORK_OBSERVATION_MAX_FAILURES);
+        // Курсор следующего поиска сдвигается только после фактически
+        // выполненной проверки, а не в момент постановки задачи в очередь.
+        observation.cursor = observation.cursor.wrapping_add(1);
         true
     }
 
@@ -1922,7 +1924,10 @@ mod tests {
             control::SHAPE_ECH_TS,
             now + 6,
         ));
-        assert_eq!(history.observations[0].cursor, 1);
+        assert_eq!(
+            history.observations[0].cursor, 0,
+            "постановка задачи не сдвигает курсор до фактической проверки"
+        );
         let plans = r2o_volume_network_plan_candidates(4, control::SHAPE_ECH_TS, 2, 1492);
         assert!(!plans.is_empty());
         let (plan_id, plan_text) = &plans[0];
@@ -1980,6 +1985,10 @@ mod tests {
             control::SHAPE_MODERN,
             now + 2,
         ));
+        assert_eq!(
+            history.observations[0].cursor, 1,
+            "фактически выполненная неуспешная проверка сдвигает курсор"
+        );
         assert!(history.pending_observations(now + 61).is_empty());
         assert_eq!(history.pending_observations(now + 62).len(), 1);
         for attempt in 1..R2O_VOLUME_NETWORK_OBSERVATION_MAX_FAILURES {
