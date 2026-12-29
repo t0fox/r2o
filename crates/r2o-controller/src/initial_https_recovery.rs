@@ -3,11 +3,13 @@ use std::net::SocketAddr;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use r2o_controller::direct_protection;
 use r2o_controller::discovery::DiscoveryTarget;
 use r2o_controller::ech::{R2oEchDnsAnswer, resolve_recovery_ech_dns};
 use r2o_controller::fetch::{FetchOptions, FetchResult, verify_initial_https};
 use r2o_controller::r2o_resource_limit::R2oMeasurementGate;
-use r2o_core::control::{self, R2oTcpExchangeEvent};
+use r2o_core::control::{self, KEY_LEN, R2oTcpExchangeEvent};
+use r2o_core::direct_guard::DirectClass;
 
 use super::{ControlClient, R2O_SYN_PROBE_TTL, R2oSynProbe, R2oTcpHelloCache};
 
@@ -22,14 +24,13 @@ struct Target {
 }
 
 impl Target {
-    fn from_flow(target: DiscoveryTarget, probe: &R2oSynProbe) -> Option<Self> {
+    fn from_discovery(target: &DiscoveryTarget) -> Option<Self> {
         let endpoint = target.endpoint.parse::<SocketAddr>().ok()?;
         let shape = control::r2o_link_shape_tcp_context(
             control::r2o_link_shape_tcp_base(target.shape),
             target.tcp_profile(),
         );
         if target.is_excluded()
-            || probe.host != target.endpoint
             || endpoint.port() != 443
             || !super::r2o_public_resource_ip(endpoint.ip())
             || !control::is_tcp_context_shape(shape)
@@ -42,6 +43,79 @@ impl Target {
             endpoint,
             shape,
         })
+    }
+
+    fn from_flow(target: DiscoveryTarget, probe: &R2oSynProbe) -> Option<Self> {
+        if probe.host != target.endpoint {
+            return None;
+        }
+        Self::from_discovery(&target)
+    }
+
+    /// Проверка прямого HTTPS с классификацией исхода этапа 2.
+    /// Одиночная сетевая ошибка не считается подтверждённой блокировкой.
+    fn verify_class(&self, mark: u32) -> (DirectClass, Option<Instant>, u8) {
+        let shape = control::r2o_link_shape_tcp_base(self.shape);
+        let deadline = if shape == control::SHAPE_ECH_TCP {
+            let Ok(answer) = resolve_recovery_ech_dns(&self.name, mark) else {
+                return (DirectClass::Inconclusive, None, self.shape);
+            };
+            let R2oEchDnsAnswer::NoConfig { ttl } = answer else {
+                return (DirectClass::Inconclusive, None, self.shape);
+            };
+            Some(Instant::now() + ttl.min(control::initial_https_lease(self.shape)))
+        } else {
+            None
+        };
+        let options = FetchOptions {
+            name: self.name.clone(),
+            ip: Some(self.endpoint.ip()),
+            port: self.endpoint.port(),
+            path: "/".into(),
+            deadline: Duration::from_secs(3),
+            tls12: shape == control::SHAPE_LEGACY,
+            wire_len: None,
+            mark: Some(mark),
+        };
+        match verify_initial_https(&options, self.shape) {
+            Ok((result, measured_shape)) => {
+                if result.address != self.endpoint {
+                    return (DirectClass::Inconclusive, None, measured_shape);
+                }
+                let mut class = direct_protection::classify_fetch_result(&result);
+                if result.peer_name_ok != Some(true) && class == DirectClass::Working {
+                    class = DirectClass::TlsOnly;
+                }
+                let expires = (class == DirectClass::Working).then(|| {
+                    deadline.unwrap_or_else(|| {
+                        Instant::now() + control::initial_https_lease(measured_shape)
+                    })
+                });
+                (class, expires, measured_shape)
+            }
+            Err(error) => (
+                direct_protection::classify_fetch_error(&error),
+                None,
+                self.shape,
+            ),
+        }
+    }
+
+    /// Сравнение прямого пути с планом: при сетевой/TLS-ошибке без
+    /// локальной/DNS/тайм-аут причины делается вторая попытка, чтобы
+    /// одиночный сбой не считался подтверждённой блокировкой.
+    fn verify_comparison(&self, mark: u32) -> (DirectClass, Option<Instant>, u8) {
+        let (first, expires, measured_shape) = self.verify_class(mark);
+        if first != DirectClass::Inconclusive {
+            return (first, expires, measured_shape);
+        }
+        let (second, second_expires, second_shape) = self.verify_class(mark);
+        match second {
+            DirectClass::Inconclusive | DirectClass::Blocked => {
+                (DirectClass::Blocked, None, second_shape)
+            }
+            other => (other, second_expires, second_shape),
+        }
     }
 
     fn verify(&self, mark: u32) -> Option<(Instant, u8)> {
@@ -220,15 +294,81 @@ mod tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ComparisonKind {
+    SynCandidate,
+    OldBinding,
+}
+
+#[derive(Clone)]
+struct ComparisonRequest {
+    target: DiscoveryTarget,
+    check: Target,
+    flow_key: Option<[u8; KEY_LEN]>,
+    plan_id: Option<[u8; 16]>,
+    kind: ComparisonKind,
+}
+
+pub(super) struct ComparisonDone {
+    pub(super) target: DiscoveryTarget,
+    pub(super) flow_key: Option<[u8; KEY_LEN]>,
+    pub(super) plan_id: Option<[u8; 16]>,
+    pub(super) kind: ComparisonKind,
+    pub(super) class: DirectClass,
+}
+
+type DirectRecoveryJob = JoinHandle<Option<(Instant, u8)>>;
+type ComparisonJob = JoinHandle<(DirectClass, Option<Instant>, u8)>;
+
 #[derive(Default)]
 pub(super) struct Recovery {
     replies: Vec<(R2oTcpExchangeEvent, Instant)>,
     checks: VecDeque<(Target, Instant)>,
     attempted: VecDeque<(Target, Instant)>,
-    active: Option<(Target, JoinHandle<Option<(Instant, u8)>>)>,
+    active: Option<(Target, DirectRecoveryJob)>,
+    comparisons: VecDeque<ComparisonRequest>,
+    comparison_active: Option<(ComparisonRequest, ComparisonJob)>,
+    completed_comparisons: VecDeque<ComparisonDone>,
 }
 
 impl Recovery {
+    /// Поставить ограниченное сравнение прямого доступа с планом или
+    /// перепроверку сомнительной привязки старого каталога.
+    pub(super) fn queue_comparison(
+        &mut self,
+        target: DiscoveryTarget,
+        flow_key: Option<[u8; KEY_LEN]>,
+        plan_id: Option<[u8; 16]>,
+        kind: ComparisonKind,
+        now: Instant,
+    ) -> bool {
+        let Some(check) = Target::from_discovery(&target) else {
+            return false;
+        };
+        self.comparisons.retain(|request| {
+            request.flow_key != flow_key
+                || request.plan_id != plan_id
+                || request.target != target
+                || request.kind != kind
+        });
+        if self.comparisons.len() >= CAPACITY {
+            return false;
+        }
+        self.comparisons.push_back(ComparisonRequest {
+            target,
+            check,
+            flow_key,
+            plan_id,
+            kind,
+        });
+        let _ = now;
+        true
+    }
+
+    pub(super) fn take_comparison(&mut self) -> Option<ComparisonDone> {
+        self.completed_comparisons.pop_front()
+    }
+
     pub(super) fn observe(
         &mut self,
         event: R2oTcpExchangeEvent,
@@ -275,7 +415,35 @@ impl Recovery {
             target.shape = measured_shape;
             self.install(client, &target, expires);
         }
-        if self.replies.is_empty() && self.checks.is_empty() {
+        if self
+            .comparison_active
+            .as_ref()
+            .is_some_and(|(_, job)| job.is_finished())
+            && let Some((mut request, job)) = self.comparison_active.take()
+            && let Ok((class, expires, measured_shape)) = job.join()
+        {
+            request.check.shape = measured_shape;
+            if class == DirectClass::Working
+                && let Some(expires) = expires
+            {
+                self.install(client, &request.check, expires);
+            }
+            if self.completed_comparisons.len() >= CAPACITY {
+                self.completed_comparisons.pop_front();
+            }
+            self.completed_comparisons.push_back(ComparisonDone {
+                target: request.target,
+                flow_key: request.flow_key,
+                plan_id: request.plan_id,
+                kind: request.kind,
+                class,
+            });
+        }
+        if self.replies.is_empty()
+            && self.checks.is_empty()
+            && self.comparisons.is_empty()
+            && self.comparison_active.is_none()
+        {
             return;
         }
 
@@ -329,6 +497,22 @@ impl Recovery {
                 }
                 self.attempted.push_back((target.clone(), now));
                 self.active = Some((target, job));
+            }
+        }
+        if self.comparison_active.is_none()
+            && !self.comparisons.is_empty()
+            && let Some(permit) = gate.r2o_try_acquire_queued()
+            && let Some(request) = self.comparisons.pop_front()
+        {
+            let query = request.check.clone();
+            if let Ok(job) = std::thread::Builder::new()
+                .name("r2o-direct-compare".into())
+                .spawn(move || {
+                    let _permit = permit;
+                    query.verify_comparison(mark)
+                })
+            {
+                self.comparison_active = Some((request, job));
             }
         }
     }

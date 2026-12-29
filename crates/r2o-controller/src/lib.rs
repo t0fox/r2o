@@ -10,6 +10,7 @@ mod classify_measured;
 pub mod compose;
 pub mod detect_cli;
 pub mod diagnostics;
+pub mod direct_protection;
 pub mod discovery;
 pub mod dns_health;
 pub mod domain;

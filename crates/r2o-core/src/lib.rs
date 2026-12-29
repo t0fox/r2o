@@ -4,6 +4,7 @@ pub mod capacity;
 pub mod cidr;
 pub mod control;
 pub mod cpu;
+pub mod direct_guard;
 pub mod dns;
 pub mod dns_config;
 pub mod dns_probe;

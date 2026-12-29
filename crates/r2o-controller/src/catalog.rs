@@ -625,6 +625,15 @@ impl GroupKey {
         {
             return true;
         }
+        // ECH-контекст и обычный TLS 1.3 одной базовой формы совместимы, но
+        // cluster_id хеширует базовую форму (ECH_TCP/MODERN). Не считаем это
+        // различием CDN: форма уже проверена shape_fits.
+        if self.shape_fits(observed)
+            && r2o_core::control::r2o_link_shape_tcp_base(self.shape)
+                != r2o_core::control::r2o_link_shape_tcp_base(observed.shape)
+        {
+            return true;
+        }
         let legacy_matches = |legacy: u32, other: &Self| {
             legacy != 0
                 && (legacy == other.cluster_id
@@ -674,6 +683,14 @@ impl GroupKey {
 
     pub fn fits(&self, observed: &Self) -> bool {
         self.same_local_scope(observed) && self.cluster_fits(observed)
+    }
+
+    /// Совместимость области исполнения без привязки к пути ресурса.
+    /// Нужна защите прямого доступа: запись DIRECT_CLEAR или сомнительная
+    /// привязка относится к имени, форме, профилю, сети и CDN-кластеру, а
+    /// путь проверки не должен скрывать её от SYN/раннего выбора.
+    pub fn execution_scope_fits(&self, observed: &Self) -> bool {
+        self.base_scope_fits(observed) && self.cluster_fits(observed)
     }
 
     pub fn same_cluster(&self, observed: &Self) -> bool {

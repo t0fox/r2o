@@ -1956,6 +1956,11 @@ impl NamePlans {
             return if let Some(quic_host) = quic_host {
                 let host = canonical_name_cow(quic_host);
                 let host_str = host.as_deref();
+                if host_str.is_some_and(|host| {
+                    self.name_is_bypassed_for_shape(host, view.family, SHAPE_QUIC, 17)
+                }) {
+                    return None;
+                }
                 let plan = host_str
                     .and_then(|host| self.find_exact_host(host, view.family, SHAPE_QUIC))
                     .or_else(|| {
@@ -2003,6 +2008,9 @@ impl NamePlans {
                 return None;
             }
             let host = canonical_name_cow(host_bytes)?;
+            if self.name_is_bypassed_host(&host, view.family, SHAPE_HTTP, 6) {
+                return None;
+            }
             if tcp.destination_port == 80
                 && let Some(probe) =
                     self.probe_entry(&host, view.family, SHAPE_HTTP, tcp.source_port)
@@ -2035,6 +2043,15 @@ impl NamePlans {
             SHAPE_ECH_TS => Some(SHAPE_MODERN_TS),
             _ => None,
         };
+        // Подтверждённый прямой проход (`SET_BYPASS`) сильнее любых
+        // автоматических планов точного имени, суффикса, пробы и адреса.
+        // Статический/ручной план вне этого множества остаётся fallback
+        // главного цикла datapath и не отключается.
+        if let Some(host) = sni.and_then(canonical_name_cow)
+            && self.name_is_bypassed_for_shape(&host, view.family, shape, 6)
+        {
+            return None;
+        }
         // На дополнительных портах форма ANY относится только к полному
         // ClientHello распознанного RTC-узла `*.discord.media`: обычный TLS 1.3
         // там тоже блокируется, не только ECH-приветствие.
@@ -2425,6 +2442,13 @@ impl NamePlans {
         if address.family() != family || !matches!(family, 4 | 6) || destination_port == 0 {
             return false;
         }
+        if let Some(host) = name
+            .filter(|host| !host.is_empty())
+            .and_then(canonical_name_cow)
+            && self.name_is_bypassed_tls_any(&host, family)
+        {
+            return false;
+        }
         // RTC-узлы `*.discord.media` сначала проходят SYN endpoint-пробу:
         // ранний TCP-preflight не должен удерживать их SYN и отменять
         // controller-пробу с подтверждённым медиапланом.
@@ -2485,6 +2509,9 @@ impl NamePlans {
         if name.parse::<IpAddr>().is_ok() {
             return false;
         }
+        if self.name_is_bypassed_tls_any(name, family) {
+            return false;
+        }
         let Some(suffix) = r2o_suffix_two(name) else {
             return false;
         };
@@ -2541,6 +2568,9 @@ impl NamePlans {
         }
         let host = name.and_then(canonical_name_cow);
         let host_str = host.as_deref();
+        if host_str.is_some_and(|host| self.name_is_bypassed_tls_any(host, family)) {
+            return false;
+        }
         let scoped = self.has_tcp_order
             && address.zip(name).is_some_and(|(address, name)| {
                 control::tcp_order_plan_key(
@@ -4174,7 +4204,7 @@ impl NamePlans {
         }
         if let Some(host) = host_str {
             for shape in [SHAPE_ECH_TCP, SHAPE_ECH_NO_TS, SHAPE_ECH_TS] {
-                if !self.name_is_bypassed_host(host, family, shape, 6)
+                if !self.name_is_bypassed_for_shape(host, family, shape, 6)
                     && self.find_in_domain_host(host, family, shape, 6).is_some()
                 {
                     return true;
@@ -4852,17 +4882,17 @@ impl NamePlans {
 
     fn addr_fallback_blocked_host(&self, host: &str, family: u8, shape: u8, transport: u8) -> bool {
         self.name_has_transport_binding_host(host, family, transport)
-            || self.name_is_bypassed_host(host, family, shape, transport)
-            || shape == SHAPE_ECH_TCP
-                && self.name_is_bypassed_host(host, family, SHAPE_MODERN, transport)
+            || self.name_is_bypassed_for_shape(host, family, shape, transport)
             || !r2o_shape_is_udp(shape) && self.name_has_any_binding_host(host, family)
     }
 
     fn addr_fallback_blocked(&self, name: &[u8], family: u8, shape: u8, transport: u8) -> bool {
+        if let Some(host) = canonical_name_cow(name)
+            && self.name_is_bypassed_for_shape(&host, family, shape, transport)
+        {
+            return true;
+        }
         self.name_has_transport_binding(name, family, shape, transport)
-            || self.name_is_bypassed(name, family, shape, transport)
-            || shape == SHAPE_ECH_TCP
-                && self.name_is_bypassed(name, family, SHAPE_MODERN, transport)
             || !r2o_shape_is_udp(shape) && self.name_has_any_binding(name, family)
     }
 
@@ -4969,13 +4999,6 @@ impl NamePlans {
         })
     }
 
-    fn name_is_bypassed(&self, bytes: &[u8], family: u8, shape: u8, transport: u8) -> bool {
-        let Some(name) = canonical_name_cow(bytes) else {
-            return false;
-        };
-        self.name_is_bypassed_host(&name, family, shape, transport)
-    }
-
     fn name_is_bypassed_host(&self, name: &str, family: u8, shape: u8, transport: u8) -> bool {
         self.domain_bypasses.contains(&DomainBypassRef {
             name,
@@ -4983,6 +5006,46 @@ impl NamePlans {
             family,
             shape,
         })
+    }
+
+    /// Проверить `SET_BYPASS` с учётом базовой формы, TCP-контекста 8–13 и
+    /// пары ECH↔TLS 1.3. `SET_BYPASS` — подтверждённый прямой проход:
+    /// автоматический план имени/суффикса/адреса не должен его перекрывать.
+    /// Ручные/статические правила datapath остаются отдельным fallback в
+    /// главном цикле и этим множеством не отключаются.
+    fn name_is_bypassed_for_shape(&self, name: &str, family: u8, shape: u8, transport: u8) -> bool {
+        if self.domain_bypasses.is_empty() {
+            return false;
+        }
+        if shape == 0 {
+            return [0_u8, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13]
+                .iter()
+                .any(|&candidate| self.name_is_bypassed_host(name, family, candidate, transport));
+        }
+        let check = |candidate: u8| self.name_is_bypassed_host(name, family, candidate, transport);
+        let base = r2o_link_shape_tcp_base(shape);
+        if check(shape) || check(base) {
+            return true;
+        }
+        let paired = match shape {
+            SHAPE_ECH_TCP => Some(SHAPE_MODERN),
+            SHAPE_ECH_NO_TS => Some(SHAPE_MODERN_NO_TS),
+            SHAPE_ECH_TS => Some(SHAPE_MODERN_TS),
+            SHAPE_MODERN => Some(SHAPE_ECH_TCP),
+            SHAPE_MODERN_NO_TS => Some(SHAPE_ECH_NO_TS),
+            SHAPE_MODERN_TS => Some(SHAPE_ECH_TS),
+            _ => None,
+        };
+        paired.is_some_and(|paired| check(paired) || check(r2o_link_shape_tcp_base(paired)))
+    }
+
+    fn name_is_bypassed_tls_any(&self, name: &str, family: u8) -> bool {
+        if self.domain_bypasses.is_empty() {
+            return false;
+        }
+        [0_u8, 1, 2, 6, 8, 9, 10, 11, 12, 13]
+            .iter()
+            .any(|&shape| self.name_is_bypassed_host(name, family, shape, 6))
     }
 
     fn find_in_domain(
@@ -5003,12 +5066,7 @@ impl NamePlans {
         shape: u8,
         transport: u8,
     ) -> Option<SelectedPlan<'_>> {
-        if self.domain_bypasses.contains(&DomainBypassRef {
-            name: host,
-            transport,
-            family,
-            shape,
-        }) {
+        if self.name_is_bypassed_for_shape(host, family, shape, transport) {
             return None;
         }
         self.suffix_plans
@@ -12989,6 +13047,107 @@ mod tests {
             },
         );
         assert!(plans.has_tls_candidate_target(None, Some(address), 4, 0));
+    }
+
+    #[test]
+    fn set_bypass_overrides_exact_name_plan_and_keeps_profiles_separate() {
+        let mut plans = NamePlans::default();
+        assert!(
+            plans
+                .handle(&set_name_shape("direct.example", SHAPE_MODERN, [0x51; 16],))
+                .ok
+        );
+        assert!(
+            plans
+                .handle(&set_name_shape("profile.example", SHAPE_MODERN, [0x52; 16],))
+                .ok
+        );
+        assert!(
+            plans
+                .handle(&set_name_shape("ech.example", SHAPE_ECH_TCP, [0x53; 16],))
+                .ok
+        );
+        assert_eq!(
+            plans
+                .select(&tcp_tls_packet("direct.example"))
+                .map(|plan| plan.id),
+            Some([0x51; 16])
+        );
+
+        fn bypass_frame(host: &str, transport: u8, shape: u8, family: u8) -> Frame {
+            let mut body = vec![host.len() as u8];
+            body.extend_from_slice(host.as_bytes());
+            body.extend_from_slice(&[transport, shape, family]);
+            // Команды области каталога несут 16-байтовый area_id.
+            body.extend_from_slice(&[0xA6; 16]);
+            Frame {
+                kind: COMMAND_SET_BYPASS,
+                body: body.into(),
+            }
+        }
+        assert!(
+            plans
+                .handle(&bypass_frame("direct.example", 6, SHAPE_MODERN, 4))
+                .ok
+        );
+        // Точный именной план больше не выбирается, и ранний SYN не удерживается.
+        assert!(plans.select(&tcp_tls_packet("direct.example")).is_none());
+        assert!(!plans.has_tls_candidate_target(Some(b"direct.example"), None, 4, 0));
+        let address =
+            super::Address::new(super::IpAddr::V4(super::Ipv4Addr::new(198, 51, 100, 25)));
+        assert!(!plans.has_early_tcp_candidate(Some(b"direct.example"), address, 4, 50000, 443));
+
+        // Профиль TS и базовый MODERN не смешиваются: bypass только для
+        // MODERN_TS не снимает план с потока без timestamp.
+        let no_ts = tcp_tls_packet("profile.example");
+        let with_ts =
+            tcp_tls_packet_with_options("profile.example", &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0]);
+        assert!(
+            plans
+                .handle(&bypass_frame(
+                    "profile.example",
+                    6,
+                    r2o_core::control::SHAPE_MODERN_TS,
+                    4
+                ))
+                .ok
+        );
+        assert!(plans.select(&with_ts).is_none());
+        assert_eq!(
+            plans.select(&no_ts).map(|plan| plan.id),
+            Some([0x52; 16]),
+            "чужой TCP-профиль не наследует прямой проход"
+        );
+
+        // ECH-поток защищён базовым MODERN bypass той же формы TLS 1.3.
+        assert!(
+            plans
+                .select(&tcp_tls_packet_with_ech("ech.example", true))
+                .is_some()
+        );
+        assert!(
+            plans
+                .handle(&bypass_frame("ech.example", 6, SHAPE_MODERN, 4))
+                .ok
+        );
+        assert!(
+            plans
+                .select(&tcp_tls_packet_with_ech("ech.example", true))
+                .is_none()
+        );
+
+        // QUIC bypass матчится только в своём транспорте/форме.
+        assert!(
+            plans
+                .handle(&bypass_frame("quic.example", 17, SHAPE_QUIC, 4))
+                .ok
+        );
+        assert!(plans.name_is_bypassed_for_shape("quic.example", 4, SHAPE_QUIC, 17));
+        assert!(!plans.name_is_bypassed_for_shape("quic.example", 4, SHAPE_MODERN, 6));
+        // Неизвестная форма (0) и другое имя не наследуют чужой bypass.
+        assert!(plans.name_is_bypassed_for_shape("quic.example", 4, 0, 17));
+        assert!(!plans.name_is_bypassed_for_shape("other.example", 4, 0, 6));
+        assert!(!plans.name_is_bypassed_for_shape("other.example", 4, 0, 17));
     }
 
     #[test]
