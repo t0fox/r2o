@@ -1679,16 +1679,28 @@ fn simulate_discovery_batch(
         while next_arrival < arrivals.len() && arrivals[next_arrival].0 <= now {
             let (at, service) = arrivals[next_arrival];
             next_arrival += 1;
-            let inflight = pending.len() + running.iter().flatten().count();
-            if inflight >= queue_cap {
+            let running_count = running.iter().flatten().count();
+            // Очередь ограничивает ожидающие задачи (`queue_cap`), а не
+            // выполняющиеся: два воркера работают поверх очереди из восьми.
+            if pending.len() >= queue_cap
+                || pending.len() + running_count >= queue_cap + workers.max(1)
+            {
                 result.overflow += 1;
                 continue;
             }
             let deadline = at + budget_ms;
             let remaining = deadline.saturating_sub(at);
-            let busy = pending.len() + running.iter().flatten().count();
-            let batches = busy.div_ceil(workers.max(1)) as u64;
-            let required = estimate_ms.saturating_add(estimate_ms.saturating_mul(batches));
+            let busy = pending.len() + running_count;
+            let worker_count = workers.max(1);
+            let active = running_count.min(worker_count);
+            let free = worker_count.saturating_sub(active);
+            let queued = pending.len();
+            let batches = if queued < free {
+                0
+            } else {
+                1 + (queued - free) / worker_count
+            };
+            let required = estimate_ms.saturating_add(estimate_ms.saturating_mul(batches as u64));
             if !cold
                 && (remaining <= estimate_ms
                     || (busy > 0 && remaining <= required))
