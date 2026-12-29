@@ -9650,24 +9650,112 @@ impl ControlClient {
             .sum()
     }
 
-    fn push_deferred_command(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+    fn prune_expired_deferred_writes(&mut self) {
+        let now = std::time::Instant::now();
+        self.deferred_writes.retain(|pending| {
+            !(pending.offset == 0 && pending.expires_at.is_some_and(|deadline| now >= deadline))
+        });
+    }
+
+    fn push_deferred_write(
+        &mut self,
+        bytes: Vec<u8>,
+        expires_at: Option<std::time::Instant>,
+        cleanup: bool,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
         if bytes.is_empty() {
             return Ok(());
         }
-        if self.deferred_writes.len() >= R2O_CONTROL_DEFERRED_FRAMES
-            || self.deferred_write_bytes().saturating_add(bytes.len()) > R2O_CONTROL_DEFERRED_BYTES
+        if bytes.len() > R2O_CONTROL_DEFERRED_BYTES {
+            return Err(Error::other(
+                "управляющий кадр превышает предел очереди отложенной записи",
+            ));
+        }
+        let now = std::time::Instant::now();
+        if expires_at.is_some_and(|deadline| now >= deadline) {
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "срок отложенной установки истёк до постановки в очередь",
+            ));
+        }
+        self.prune_expired_deferred_writes();
+        if cleanup {
+            loop {
+                if self.deferred_write_bytes().saturating_add(bytes.len())
+                    > R2O_CONTROL_DEFERRED_BYTES
+                {
+                    return Err(Error::other(
+                        "очередь отложенных служебных кадров заполнена",
+                    ));
+                }
+                if self.deferred_writes.len() < R2O_CONTROL_DEFERRED_FRAMES {
+                    self.deferred_writes.push_back(DeferredControlWrite {
+                        bytes,
+                        offset: 0,
+                        expires_at: None,
+                        cleanup: true,
+                    });
+                    return Ok(());
+                }
+                if self
+                    .deferred_writes
+                    .back()
+                    .is_some_and(|pending| pending.cleanup)
+                {
+                    self.deferred_writes
+                        .back_mut()
+                        .expect("проверенный последний кадр")
+                        .bytes
+                        .extend_from_slice(&bytes);
+                    return Ok(());
+                }
+                let Some(index) = self.deferred_writes.iter().position(|pending| {
+                    pending.offset == 0 && !pending.cleanup && pending.expires_at.is_some()
+                }) else {
+                    return Err(Error::other(
+                        "очередь отложенных служебных кадров заполнена",
+                    ));
+                };
+                self.deferred_writes.remove(index);
+            }
+        }
+        let reserved = expires_at.is_some();
+        let frames_limit = if reserved {
+            R2O_CONTROL_DEFERRED_FRAMES.saturating_sub(R2O_CONTROL_DEFERRED_CLEANUP_FRAMES)
+        } else {
+            R2O_CONTROL_DEFERRED_FRAMES
+        };
+        let bytes_limit = if reserved {
+            R2O_CONTROL_DEFERRED_BYTES.saturating_sub(R2O_CONTROL_DEFERRED_CLEANUP_BYTES)
+        } else {
+            R2O_CONTROL_DEFERRED_BYTES
+        };
+        if self.deferred_writes.len() >= frames_limit
+            || self.deferred_write_bytes().saturating_add(bytes.len()) > bytes_limit
         {
-            return Err(std::io::Error::other(
+            return Err(Error::other(
                 "очередь отложенных управляющих кадров заполнена",
             ));
         }
-        self.deferred_writes
-            .push_back(DeferredControlWrite { bytes, offset: 0 });
+        self.deferred_writes.push_back(DeferredControlWrite {
+            bytes,
+            offset: 0,
+            expires_at,
+            cleanup: false,
+        });
         Ok(())
+    }
+
+    /// Низкоуровневая постановка без резерва очистки; сохраняет прежний
+    /// контракт тестов и служебных вызовов, не являющихся установкой пробы.
+    fn push_deferred_command(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.push_deferred_write(bytes, None, false)
     }
 
     fn flush_deferred_nonblocking(&mut self) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
+        self.prune_expired_deferred_writes();
         let fd = self.socket.as_raw_fd();
         while let Some(pending) = self.deferred_writes.front_mut() {
             if pending.offset >= pending.bytes.len() {
@@ -9705,46 +9793,31 @@ impl ControlClient {
         Ok(true)
     }
 
-    /// Отправить служебный/очищающий кадр без блокирующего ожидания. При
-    /// занятом сокете кадр остаётся в ограниченной очереди и дописывается
-    /// основным циклом; частично записанный кадр никогда не чередуется с
-    /// другими командами.
+    /// Поставить установку временной пробы с абсолютным сроком: после срока
+    /// кадр не ставится и не отправляется; при занятом сокете он остаётся в
+    /// очереди только до срока.
+    fn defer_command_until(
+        &mut self,
+        command: &[u8],
+        deadline: std::time::Instant,
+    ) -> std::io::Result<()> {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "срок установки временной пробы истёк",
+            ));
+        }
+        self.push_deferred_write(command.to_vec(), Some(deadline), false)?;
+        let _ = self.flush_deferred_nonblocking()?;
+        Ok(())
+    }
+
+    /// Отправить служебный/очищающий кадр без блокирующего ожидания. Команды
+    /// очистки имеют приоритет над ожидающими установками: при заполнении
+    /// очереди вытесняется ещё не начатая установка, а не очистка.
     fn defer_command(&mut self, command: &[u8]) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let empty = self.flush_deferred_nonblocking()?;
-        if !empty || !self.deferred_writes.is_empty() {
-            return self.push_deferred_command(command.to_vec());
-        }
-        let fd = self.socket.as_raw_fd();
-        let mut offset = 0usize;
-        while offset < command.len() {
-            let result = unsafe {
-                libc::send(
-                    fd,
-                    command[offset..].as_ptr().cast(),
-                    command.len() - offset,
-                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                )
-            };
-            if result > 0 {
-                offset += result as usize;
-                continue;
-            }
-            if result == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "нулевая запись в управляющий сокет",
-                ));
-            }
-            let error = std::io::Error::last_os_error();
-            match error.kind() {
-                std::io::ErrorKind::Interrupted => continue,
-                std::io::ErrorKind::WouldBlock => {
-                    return self.push_deferred_command(command[offset..].to_vec());
-                }
-                _ => return Err(error),
-            }
-        }
+        self.push_deferred_write(command.to_vec(), None, true)?;
+        let _ = self.flush_deferred_nonblocking()?;
         Ok(())
     }
 
@@ -9761,6 +9834,7 @@ impl ControlClient {
         command: &[u8],
         deadline: std::time::Instant,
     ) -> std::io::Result<()> {
+        self.prune_expired_deferred_writes();
         let previous_timeout = self.socket.write_timeout()?;
         let mut total_written = 0usize;
         let socket = &mut self.socket;
@@ -13523,7 +13597,7 @@ fn r2o_early_tcp_queue_install(
         r2o_early_tcp_release(client, &job.key, false, job.deadline);
         return false;
     }
-    if let Err(error) = client.defer_command(&command) {
+    if let Err(error) = client.defer_command_until(&command, deadline) {
         println!(
             "ранний TCP-preflight {} {}: SET_NAME_PROBE не отправлен: {error}",
             job.host, job.server
@@ -39658,11 +39732,19 @@ fn r2o_ru_skip_note_server(host: &str, ip: std::net::IpAddr) {
 const R2O_CONTROL_DEFERRED_FRAMES: usize = 64;
 #[cfg(unix)]
 const R2O_CONTROL_DEFERRED_BYTES: usize = 256 * 1024;
+/// Часть общего предела, зарезервированная для команд очистки: установки
+/// временных проб не могут занять её и вытеснить снятие пробы или SYN.
+#[cfg(unix)]
+const R2O_CONTROL_DEFERRED_CLEANUP_FRAMES: usize = 16;
+#[cfg(unix)]
+const R2O_CONTROL_DEFERRED_CLEANUP_BYTES: usize = 64 * 1024;
 
 #[cfg(unix)]
 struct DeferredControlWrite {
     bytes: Vec<u8>,
     offset: usize,
+    expires_at: Option<std::time::Instant>,
+    cleanup: bool,
 }
 
 #[cfg(unix)]
@@ -48048,9 +48130,9 @@ impl ControlClient {
             return Ok(None);
         }
         let delete = r2o_encode_owned_name_probe_delete(&host, shape, family, port, trial_id)?;
-        if let Err(error) = self.defer_command(&command) {
+        if let Err(error) = self.defer_command_until(&command, deadline) {
             let _ = reply.send(Err(error.to_string()));
-            return Err(error.into());
+            return Ok(None);
         }
         pending.insert(
             trial_id,
@@ -48114,13 +48196,21 @@ impl ControlClient {
         }
         let delete = r2o_encode_owned_name_probe_delete(&host, shape, family, port, trial_id)?;
         if std::time::Instant::now() >= deadline {
-            self.defer_command(&delete)?;
-            let _ = reply.send(Err(
-                "истёк срок ожидания удаления временной TCP-пробы".into()
-            ));
+            let cleanup = self.defer_command(&delete);
+            let _ = reply.send(Err(match cleanup {
+                Ok(()) => "истёк срок ожидания удаления временной TCP-пробы".into(),
+                Err(error) => format!(
+                    "истёк срок ожидания удаления временной TCP-пробы; очистка не поставлена: {error}"
+                ),
+            }));
             return Ok(None);
         }
-        self.defer_command(&delete)?;
+        if let Err(error) = self.defer_command(&delete) {
+            let _ = reply.send(Err(format!(
+                "не удалось поставить удаление временной TCP-пробы: {error}"
+            )));
+            return Ok(None);
+        }
         pending.insert(
             trial_id,
             PendingNameProbeDeleteAck {
@@ -48199,7 +48289,15 @@ impl ControlClient {
                 .send(Err("истёк срок отправки команды адресной пробы".into()));
             return Ok(None);
         }
-        self.defer_command(&command)?;
+        let deferred = if kind == COMMAND_DEL_ADDR_PROBE {
+            self.defer_command(&command)
+        } else {
+            self.defer_command_until(&command, ack.deadline)
+        };
+        if let Err(error) = deferred {
+            let _ = ack.reply.send(Err(error.to_string()));
+            return Ok(None);
+        }
         pending.insert(key, ack);
         Ok(None)
     }
@@ -97034,6 +97132,92 @@ mod control_deferred_write_tests {
         let mut expected = first;
         expected.extend_from_slice(&second);
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn expired_deferred_install_is_not_sent_and_cleanup_survives_full_install_queue() {
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = test_client(socket);
+        let stale_deadline = Instant::now() + Duration::from_millis(15);
+        let stale = encode_frame(0x1234, b"stale-install").unwrap();
+        let cleanup = encode_frame(0x1235, b"cleanup").unwrap();
+        client
+            .push_deferred_write(stale.clone(), Some(stale_deadline), false)
+            .unwrap();
+        assert!(matches!(
+            client.defer_command_until(&stale, Instant::now() - Duration::from_millis(1)),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut
+        ));
+        std::thread::sleep(Duration::from_millis(30));
+        client
+            .push_deferred_write(cleanup.clone(), None, true)
+            .unwrap();
+        assert_eq!(
+            client.deferred_writes.len(),
+            1,
+            "просроченная установка удалена"
+        );
+        let total = cleanup.len();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::with_capacity(total);
+            let mut buffer = [0u8; 256];
+            while got.len() < total {
+                let length = peer.read(&mut buffer).unwrap();
+                assert_ne!(length, 0);
+                got.extend_from_slice(&buffer[..length]);
+            }
+            got
+        });
+        client.flush_deferred_nonblocking().unwrap();
+        assert!(client.deferred_writes.is_empty());
+        assert_eq!(reader.join().unwrap(), cleanup);
+
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = test_client(socket);
+        let future = Instant::now() + Duration::from_secs(30);
+        let install = encode_frame(0x1236, &vec![0x5a; 128]).unwrap();
+        let cleanup = encode_frame(0x1237, b"delete-probe").unwrap();
+        let mut expected = Vec::new();
+        let limit = R2O_CONTROL_DEFERRED_FRAMES - R2O_CONTROL_DEFERRED_CLEANUP_FRAMES;
+        for _ in 0..limit {
+            client
+                .push_deferred_write(install.clone(), Some(future), false)
+                .unwrap();
+            expected.extend_from_slice(&install);
+        }
+        assert!(
+            client
+                .push_deferred_write(install.clone(), Some(future), false)
+                .is_err(),
+            "установки не занимают резерв очистки"
+        );
+        client
+            .push_deferred_write(cleanup.clone(), None, true)
+            .unwrap();
+        expected.extend_from_slice(&cleanup);
+        assert!(
+            client
+                .deferred_writes
+                .iter()
+                .any(|pending| pending.cleanup && pending.bytes == cleanup),
+            "команда очистки остаётся в очереди при заполненных установках"
+        );
+        let total = expected.len();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::with_capacity(total);
+            let mut buffer = [0u8; 4096];
+            while got.len() < total {
+                let length = peer.read(&mut buffer).unwrap();
+                assert_ne!(length, 0);
+                got.extend_from_slice(&buffer[..length]);
+            }
+            got
+        });
+        while !client.deferred_writes.is_empty() {
+            let _ = client.flush_deferred_nonblocking().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(reader.join().unwrap(), expected);
     }
 
     #[test]
