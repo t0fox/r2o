@@ -8246,6 +8246,12 @@ mod generic_recovery_tests {
             deadline: mode.deadline_from(queued_at),
             control_probe: false,
         };
+        let estimates = [
+            r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+            r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+            R2O_FAST_FAMILY_BUDGET / 4,
+            r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+        ];
         let mut pending = VecDeque::new();
         pending.push_back(task(
             "background.example",
@@ -8262,32 +8268,34 @@ mod generic_recovery_tests {
             now,
         ));
         assert_eq!(
-            r2o_family_recovery_pick_index(&pending, now, false, false),
+            r2o_family_recovery_pick_index(&pending, now, false, false, &estimates),
             Some(2)
         );
         // Пока выполняется фоновая задача, вторая фоновая не стартует,
         // но быстрая и полная проверки доступны.
         assert_eq!(
-            r2o_family_recovery_pick_index(&pending, now, true, false),
+            r2o_family_recovery_pick_index(&pending, now, true, false, &estimates),
             Some(2)
         );
         pending.remove(2);
         assert_eq!(
-            r2o_family_recovery_pick_index(&pending, now, true, false),
+            r2o_family_recovery_pick_index(&pending, now, true, false, &estimates),
             Some(1)
         );
         pending.remove(1);
         assert_eq!(
-            r2o_family_recovery_pick_index(&pending, now, true, false),
+            r2o_family_recovery_pick_index(&pending, now, true, false, &estimates),
             None
         );
         assert_eq!(
-            r2o_family_recovery_pick_index(&pending, now, false, false),
+            r2o_family_recovery_pick_index(&pending, now, false, false, &estimates),
             Some(0)
         );
-        // Реальный дедлайн фоновой задачи равен 15 с. Через 5 с ожидания
-        // фон уже обгоняет полный Discovery, но свежую быструю проверку
-        // (2,5 с на ступень, 4 ступени до 10 с) пока не вытесняет.
+        // Реальный дедлайн фоновой задачи равен 15 с. При стоимости пробы
+        // 5 с старение достигает максимума к 5 с, когда до дедлайна ещё 10 с
+        // (две пробы): фон обгоняет и полный Discovery, и свежую быструю
+        // проверку, и свежего активного клиента, не дожидаясь отклонения
+        // по остатку бюджета.
         let mid = now + std::time::Duration::from_secs(5);
         let middle = now + std::time::Duration::from_secs(11);
         let mut aged = VecDeque::new();
@@ -8302,7 +8310,7 @@ mod generic_recovery_tests {
             mid,
         ));
         assert_eq!(
-            r2o_family_recovery_pick_index(&aged, mid, false, false),
+            r2o_family_recovery_pick_index(&aged, mid, false, false, &estimates),
             Some(0)
         );
         let fast_mid = task(
@@ -8315,13 +8323,11 @@ mod generic_recovery_tests {
         );
         aged.push_back(fast_mid);
         assert_eq!(
-            r2o_family_recovery_pick_index(&aged, mid, false, false),
-            Some(2)
+            r2o_family_recovery_pick_index(&aged, mid, false, false, &estimates),
+            Some(0),
+            "к 5 с фон обгоняет свежую быструю проверку"
         );
-        // К 10 с остаётся ровно стоимость одной пробы (5 с), поэтому
-        // состарившийся фон обгоняет и свежие активные/быстрые запросы.
-        // Свежие задачи должны быть поставлены не раньше middle, иначе
-        // быстрая задача снимается как просроченная раньше сравнения.
+        // Свежие задачи, поставленные позже, также не вытесняют фон.
         aged[1] = task(
             "fresh-full.example",
             R2oFamilyRecoveryMode::Discovery,
@@ -8336,11 +8342,11 @@ mod generic_recovery_tests {
             middle,
         );
         assert_eq!(
-            r2o_family_recovery_pick_index(&aged, middle, false, false),
+            r2o_family_recovery_pick_index(&aged, middle, false, false, &estimates),
             Some(0)
         );
         assert_eq!(
-            r2o_family_recovery_pick_index(&aged, middle, false, true),
+            r2o_family_recovery_pick_index(&aged, middle, false, true, &estimates),
             Some(2),
             "при перегрузке фон приостановлен в пользу срочных задач"
         );
@@ -8351,11 +8357,11 @@ mod generic_recovery_tests {
             now,
         )]);
         assert_eq!(
-            r2o_family_recovery_pick_index(&expired, now, true, false),
+            r2o_family_recovery_pick_index(&expired, now, true, false, &estimates),
             Some(0)
         );
         assert_eq!(
-            r2o_family_recovery_pick_index(&expired, now, false, true),
+            r2o_family_recovery_pick_index(&expired, now, false, true, &estimates),
             None,
             "приостановленный фон не снимается с очереди по истечении срока"
         );
@@ -12009,15 +12015,23 @@ impl R2oFamilyRecoveryMode {
     }
 }
 
-/// Ступени старения ограничены реальным сроком фоновой задачи: к моменту,
-/// когда до дедлайна остаётся стоимость одной пробы (`R2O_VERIFY_STEP_TIMEOUT`),
-/// фон уже должен обгонять свежие активные запросы, иначе задача истечёт,
-/// так и не получив слот. Без этого 15-секундный бюджет несовместим с
-/// прежним 20-секундным порогом старения.
+/// Ступени старения согласованы с оценкой стоимости пробы и бюджетом задачи:
+/// максимальный приоритет достигается к моменту, когда до дедлайна остаётся
+/// две оценки пробы. Одной хватает на саму пробу, вторая покрывает ожидание
+/// освобождения воркера, поэтому фон успевает получить слот до строгого
+/// отклонения `remaining <= estimate`, даже когда оба воркера заняты активными
+/// запросами. Без этого 15-секундный бюджет и проба 5 с несовместимы:
+/// старение на 10-й секунде совпадало с отклонением по остатку.
 #[cfg(unix)]
-fn r2o_family_recovery_aging_boost(age: std::time::Duration) -> u8 {
-    let span =
-        R2O_FAMILY_RECOVERY_BUDGET.saturating_sub(r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT);
+fn r2o_family_recovery_aging_boost(
+    age: std::time::Duration,
+    total_budget: std::time::Duration,
+    estimate: std::time::Duration,
+) -> u8 {
+    let span = total_budget.saturating_sub(estimate.saturating_mul(2));
+    if span.is_zero() {
+        return 4;
+    }
     let span_ms = span.as_millis().max(1);
     let age_ms = age.as_millis();
     ((age_ms.saturating_mul(4) / span_ms).min(4)) as u8
@@ -12027,8 +12041,14 @@ fn r2o_family_recovery_aging_boost(age: std::time::Duration) -> u8 {
 fn r2o_family_recovery_effective_priority(
     task: &R2oFamilyRecoveryTask,
     now: std::time::Instant,
+    estimate: std::time::Duration,
 ) -> u8 {
-    let aging = r2o_family_recovery_aging_boost(now.saturating_duration_since(task.queued_at));
+    let total_budget = task.deadline.saturating_duration_since(task.queued_at);
+    let aging = r2o_family_recovery_aging_boost(
+        now.saturating_duration_since(task.queued_at),
+        total_budget,
+        estimate,
+    );
     (task.mode.priority() as u8).saturating_add(aging)
 }
 
@@ -12044,6 +12064,7 @@ fn r2o_family_recovery_pick_index(
     now: std::time::Instant,
     background_busy: bool,
     background_paused: bool,
+    estimates: &[std::time::Duration; 4],
 ) -> Option<usize> {
     // Просроченные задачи снимаются первыми: они быстро завершаются ошибкой
     // срока и освобождают слот, не занимая очередь. Приостановленные
@@ -12069,14 +12090,14 @@ fn r2o_family_recovery_pick_index(
         if background_paused && r2o_family_recovery_resource_paused(task.mode) {
             continue;
         }
-        // Старение ускоряется по мере приближения к сроку задачи (2,5 с на
-        // ступень при бюджете 15 с и цене шага 5 с): через 10 с фон получает
-        // эффективный приоритет выше ActiveClient и успевает выполнить пробу
-        // до дедлайна, не голодая под непрерывным потоком клиентов. При
+        // Старение ускоряется по мере приближения к сроку задачи с учётом
+        // фактической оценки пробы: при бюджете 15 с и пробе 5 с максимум
+        // достигается к 5 с, когда до дедлайна ещё 10 с (две пробы). При
         // равных эффективных значениях выше базовая ступень, затем более
         // ранний дедлайн.
         let base = priority as u8;
-        let effective = r2o_family_recovery_effective_priority(task, now);
+        let estimate = estimates[priority as usize];
+        let effective = r2o_family_recovery_effective_priority(task, now, estimate);
         if best.is_none_or(|(best_effective, best_base, best_deadline, _)| {
             (effective, base, std::cmp::Reverse(task.deadline))
                 > (best_effective, best_base, std::cmp::Reverse(best_deadline))
@@ -12234,6 +12255,22 @@ impl R2oFamilyProbeStats {
         *slot = Some(now);
         true
     }
+}
+
+#[cfg(unix)]
+fn r2o_family_probe_estimates(
+    stats: &R2oFamilyProbeStats,
+    now: std::time::Instant,
+) -> [std::time::Duration; 4] {
+    std::array::from_fn(|index| {
+        let priority = match index {
+            0 => R2oFamilyRecoveryPriority::Background,
+            1 => R2oFamilyRecoveryPriority::FullDiscovery,
+            2 => R2oFamilyRecoveryPriority::Fast,
+            _ => R2oFamilyRecoveryPriority::ActiveClient,
+        };
+        stats.estimate_at(priority, now)
+    })
 }
 
 #[cfg(unix)]
@@ -15734,7 +15771,9 @@ impl R2oFamilyRecoveryWorker {
         let probe_stats = Arc::clone(&self.probe_stats);
         let thread = std::thread::spawn(move || {
             loop {
-                let selected: Option<Result<R2oFamilyRecoveryTask, R2oFamilyRecoveryOutcome>> = {
+                let selected: Option<
+                    Result<(R2oFamilyRecoveryTask, u8), R2oFamilyRecoveryOutcome>,
+                > = {
                     let (pending, available) = &*jobs;
                     let mut pending = pending
                         .lock()
@@ -15757,11 +15796,18 @@ impl R2oFamilyRecoveryWorker {
                         let now = std::time::Instant::now();
                         let background_busy = background_active.load(Ordering::Acquire) != 0;
                         let background_paused = background_paused.load(Ordering::Acquire);
+                        let estimates = {
+                            let stats = probe_stats
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            r2o_family_probe_estimates(&stats, now)
+                        };
                         if let Some(index) = r2o_family_recovery_pick_index(
                             &pending,
                             now,
                             background_busy,
                             background_paused,
+                            &estimates,
                         ) {
                             let mut task = pending
                                 .remove(index)
@@ -15774,10 +15820,7 @@ impl R2oFamilyRecoveryWorker {
                                 )));
                             }
                             let priority = task.mode.priority();
-                            let estimate = probe_stats
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .estimate_at(priority, now);
+                            let estimate = estimates[priority as usize];
                             let mut remaining = task.deadline.saturating_duration_since(now);
                             if remaining <= estimate && !task.control_probe {
                                 if matches!(task.mode, R2oFamilyRecoveryMode::Discovery) {
@@ -15808,7 +15851,12 @@ impl R2oFamilyRecoveryWorker {
                             if priority == R2oFamilyRecoveryPriority::Background {
                                 background_active.fetch_add(1, Ordering::AcqRel);
                             }
-                            break Some(Ok(task));
+                            let effective_priority = r2o_family_recovery_effective_priority(
+                                &task,
+                                std::time::Instant::now(),
+                                estimate,
+                            );
+                            break Some(Ok((task, effective_priority)));
                         }
                         // Очередь содержит только приостановленную или фоновую
                         // задачу, пока другой worker её выполняет. Ждём
@@ -15834,7 +15882,7 @@ impl R2oFamilyRecoveryWorker {
                     life.finish();
                     break;
                 };
-                let task = match selected {
+                let (task, effective_priority) = match selected {
                     Ok(task) => task,
                     Err(outcome) => {
                         if outcome_sender.send(outcome).is_err() {
@@ -15847,8 +15895,6 @@ impl R2oFamilyRecoveryWorker {
                 let background = task.mode.priority() == R2oFamilyRecoveryPriority::Background;
                 let task_priority = task.mode.priority();
                 let task_control = task.control_probe;
-                let effective_priority =
-                    r2o_family_recovery_effective_priority(&task, std::time::Instant::now());
                 let task_cancel = Arc::clone(&task.cancel);
                 let outcome = {
                     if r2o_family_recovery_resource_paused(task.mode)
@@ -67284,6 +67330,13 @@ mod tests {
             worker.r2o_set_background_throttle(true, throttle_start + Duration::from_secs(3)),
             1
         );
+        let probe_cost = r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT;
+        let estimates = [
+            probe_cost,
+            probe_cost,
+            super::R2O_FAST_FAMILY_BUDGET / 4,
+            probe_cost,
+        ];
         {
             let (pending, _) = &*worker.jobs;
             let pending = pending.lock().unwrap();
@@ -67292,7 +67345,8 @@ mod tests {
                     &pending,
                     throttle_start + Duration::from_secs(3),
                     false,
-                    true
+                    true,
+                    &estimates
                 ),
                 None,
                 "полноценный Discovery приостановлен при нехватке ресурсов, а не потерян"
@@ -67310,7 +67364,8 @@ mod tests {
         assert_eq!(
             super::r2o_family_recovery_effective_priority(
                 task,
-                throttle_start + Duration::from_secs(5)
+                throttle_start + Duration::from_secs(5),
+                probe_cost,
             ),
             original_priority,
             "пауза не увеличивает возраст и не подменяет базовый приоритет"
@@ -67320,7 +67375,8 @@ mod tests {
                 &pending,
                 throttle_start + Duration::from_secs(5),
                 false,
-                false
+                false,
+                &estimates
             ),
             Some(0),
             "после снятия перегрузки полноценный Discovery возобновляется"
@@ -67368,17 +67424,53 @@ mod tests {
         let probe_cost = r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT;
         assert_eq!(budget, Duration::from_secs(15));
         assert_eq!(probe_cost, Duration::from_secs(5));
-        for (seconds, expected) in [(0, 0), (2, 0), (3, 1), (5, 2), (8, 3), (10, 4), (15, 4)] {
+        let estimates = [
+            probe_cost,
+            probe_cost,
+            super::R2O_FAST_FAMILY_BUDGET / 4,
+            probe_cost,
+        ];
+        // Максимум достигается к 5 с: до дедлайна остаётся 10 с, то есть
+        // две стоимости пробы. Запас в одну пробу нужен на ожидание
+        // освобождения воркера после строгого remaining <= estimate.
+        for (millis, expected) in [
+            (0, 0),
+            (1_000, 0),
+            (1_250, 1),
+            (2_500, 2),
+            (3_750, 3),
+            (4_999, 3),
+            (5_000, 4),
+            (10_000, 4),
+            (15_000, 4),
+        ] {
             assert_eq!(
-                super::r2o_family_recovery_aging_boost(Duration::from_secs(seconds)),
+                super::r2o_family_recovery_aging_boost(
+                    Duration::from_millis(millis),
+                    budget,
+                    probe_cost,
+                ),
                 expected,
-                "age={seconds}s"
+                "age={millis}ms"
             );
         }
         assert_eq!(
-            super::r2o_family_recovery_aging_boost(budget - probe_cost),
+            super::r2o_family_recovery_aging_boost(
+                Duration::from_secs(5),
+                budget,
+                Duration::from_secs(1),
+            ),
+            1,
+            "дешёвая проба сдвигает окно старения ближе к дедлайну"
+        );
+        assert_eq!(
+            super::r2o_family_recovery_aging_boost(
+                Duration::from_secs(13),
+                budget,
+                Duration::from_secs(1),
+            ),
             4,
-            "к сроку, когда остаётся стоимость одной пробы, фон обязан обгонять активных"
+            "к остатку в две оценки пробы фон уже обгоняет активных"
         );
         let pending_at = |age: Duration| {
             let mut pending = VecDeque::new();
@@ -67397,35 +67489,51 @@ mod tests {
             }
             pending
         };
-        let young = pending_at(Duration::from_secs(7));
+        let young = pending_at(Duration::from_secs(3));
         assert_eq!(
-            super::r2o_family_recovery_pick_index(&young, now, false, false),
+            super::r2o_family_recovery_pick_index(&young, now, false, false, &estimates),
             Some(1),
             "до окна старения свежий активный клиент сохраняет приоритет"
         );
         assert_eq!(
             young[0].deadline,
-            now + Duration::from_secs(8),
+            now + Duration::from_secs(12),
             "реальный дедлайн фоновой задачи не продлён искусственно"
         );
-        let aged = pending_at(budget - probe_cost);
+        let ready = pending_at(Duration::from_secs(5));
         assert_eq!(
-            aged[0].deadline,
-            now + probe_cost,
-            "к старению остаётся ровно одна проба"
+            ready[0].deadline,
+            now + Duration::from_secs(10),
+            "к максимуму старения остаётся две пробы"
+        );
+        assert!(
+            ready[0].deadline.saturating_duration_since(now) > probe_cost,
+            "фон получает слот до строгого отклонения по остатку бюджета"
         );
         assert_eq!(
-            super::r2o_family_recovery_pick_index(&aged, now, false, false),
+            super::r2o_family_recovery_effective_priority(&ready[0], now, probe_cost),
+            4,
+            "эффективный приоритет фона выше свежего ActiveClient (3)"
+        );
+        assert_eq!(
+            super::r2o_family_recovery_pick_index(&ready, now, false, false, &estimates),
             Some(0),
             "состарившийся фон обгоняет непрерывный поток активных клиентов"
         );
+        // Даже на границе latest start старый механизм уже не успевал:
+        // максимум достигался, когда остаток равнялся стоимости пробы и
+        // задача отклонялась. Теперь приоритет поднят заранее (с 5 с).
         assert_eq!(
-            super::r2o_family_recovery_pick_index(&aged, now, true, false),
+            super::r2o_family_recovery_aging_boost(Duration::from_secs(10), budget, probe_cost,),
+            4
+        );
+        assert_eq!(
+            super::r2o_family_recovery_pick_index(&ready, now, true, false, &estimates),
             Some(1),
             "второй фоновый поток не запускается, пока работает первый"
         );
         assert_eq!(
-            super::r2o_family_recovery_pick_index(&aged, now, false, true),
+            super::r2o_family_recovery_pick_index(&ready, now, false, true, &estimates),
             Some(1),
             "при перегрузке приостановленный фон не выбирается"
         );
@@ -67569,7 +67677,18 @@ mod tests {
             let (pending, _) = &*worker.jobs;
             let pending = pending.lock().unwrap();
             assert_eq!(
-                super::r2o_family_recovery_pick_index(&pending, throttle_start, false, true),
+                super::r2o_family_recovery_pick_index(
+                    &pending,
+                    throttle_start,
+                    false,
+                    true,
+                    &[
+                        r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                        r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                        super::R2O_FAST_FAMILY_BUDGET / 4,
+                        r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                    ]
+                ),
                 None
             );
             pending[0].deadline
@@ -67604,7 +67723,13 @@ mod tests {
                 &pending,
                 throttle_start + Duration::from_secs(6),
                 false,
-                false
+                false,
+                &[
+                    r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                    r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                    super::R2O_FAST_FAMILY_BUDGET / 4,
+                    r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+                ]
             ),
             Some(0),
             "после снятия перегрузки фон возобновляется"
