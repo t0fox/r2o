@@ -385,12 +385,167 @@ struct ClassifyCliOptions {
     modern: bool,
 }
 
+#[cfg(unix)]
+const R2O_CONTROLLER_HEALTH_INTERVAL_MS: u64 = 1000;
+#[cfg(unix)]
+const R2O_CONTROLLER_FAMILY_HEALTH_MAX_AGE_MS: u64 = 5000;
+
+/// Heartbeat основного цикла контроллера в формате R2OH1. S99r2o сверяет
+/// возраст, PID, start_ticks и boot_id, поэтому зависший цикл или чужой
+/// процесс не считаются готовыми.
+#[cfg(unix)]
+struct R2oControllerHealthFile {
+    path: PathBuf,
+    start_ticks: u64,
+    boot_id: String,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(unix)]
+fn r2o_controller_uptime_ms() -> u64 {
+    if let Ok(text) = std::fs::read_to_string("/proc/uptime")
+        && let Some(seconds) = text
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<f64>().ok())
+    {
+        return (seconds * 1000.0).round() as u64;
+    }
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return 0;
+    }
+    u64::try_from(time.tv_sec)
+        .unwrap_or_default()
+        .saturating_mul(1000)
+        .saturating_add(u64::try_from(time.tv_nsec).unwrap_or_default() / 1_000_000)
+}
+
+#[cfg(unix)]
+fn r2o_controller_start_ticks() -> u64 {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0;
+    };
+    let Some((_, fields)) = stat.rsplit_once(") ") else {
+        return 0;
+    };
+    fields
+        .split_ascii_whitespace()
+        .nth(19)
+        .and_then(|field| field.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn r2o_controller_boot_id() -> String {
+    match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        Ok(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                "local".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Err(_) => "local".to_owned(),
+    }
+}
+
+#[cfg(unix)]
+impl R2oControllerHealthFile {
+    fn new(path: PathBuf) -> Self {
+        let _ = std::fs::remove_file(&path);
+        Self {
+            path,
+            start_ticks: r2o_controller_start_ticks(),
+            boot_id: r2o_controller_boot_id(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn write_if_due(&self, connected: bool, ready: bool) -> std::io::Result<()> {
+        let now = r2o_controller_uptime_ms();
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if last != 0 && now >= last && now - last < R2O_CONTROLLER_HEALTH_INTERVAL_MS {
+            return Ok(());
+        }
+        self.write_now(now, connected, ready)
+    }
+
+    fn write_now(&self, now_ms: u64, connected: bool, ready: bool) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let body = format!(
+            "R2OH1 {} {} {} {} {} {} - {} {} 1\n",
+            std::process::id(),
+            self.start_ticks,
+            now_ms,
+            self.boot_id,
+            RELEASE_ID,
+            PROTOCOL_VERSION,
+            u8::from(connected),
+            u8::from(ready),
+        );
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temporary = PathBuf::from(format!(
+            "{}.tmp.{}",
+            self.path.display(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&temporary);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        if let Err(error) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&temporary, &self.path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        self.last_ms.store(now_ms, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn r2o_controller_family_health_ready(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let fields: Vec<&str> = text.split_ascii_whitespace().collect();
+    if fields.len() < 11
+        || fields[0] != "R2OH1"
+        || fields[1] != std::process::id().to_string()
+        || fields[2] != r2o_controller_start_ticks().to_string()
+        || fields[4] != r2o_controller_boot_id()
+        || fields[9] != "1"
+    {
+        return false;
+    }
+    let Ok(heartbeat_ms) = fields[3].parse::<u64>() else {
+        return false;
+    };
+    let now = r2o_controller_uptime_ms();
+    heartbeat_ms <= now && now - heartbeat_ms <= R2O_CONTROLLER_FAMILY_HEALTH_MAX_AGE_MS
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ServeCliOptions {
     discover: bool,
     mark: Option<u32>,
     measure_mark: Option<u32>,
     live_path: Option<PathBuf>,
+    health_path: Option<PathBuf>,
     no_diagnostics: bool,
 }
 
@@ -404,6 +559,7 @@ struct ServeBothOptions {
     measure_mark: Option<u32>,
     live4: Option<PathBuf>,
     live6: Option<PathBuf>,
+    health_path: Option<PathBuf>,
 }
 
 #[path = "bin/r2o-detect.rs"]
@@ -411,8 +567,36 @@ mod r2o_detect_applet;
 #[path = "bin/r2o-fetch.rs"]
 mod r2o_fetch_applet;
 
+#[cfg(unix)]
+fn r2o_install_panic_failure_marker(component: &'static str) {
+    let runtime = std::env::var_os("R2O_RUNTIME_DIR")
+        .or_else(|| std::env::var_os("R2O_RUN_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/r2o"));
+    let path = runtime.join(format!("{component}.failure"));
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let detail = format!("{info}")
+            .chars()
+            .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
+            .take(240)
+            .collect::<String>();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let body = format!("utc={now}\nreason=panic\ndetail={detail}\n");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, body);
+        previous(info);
+    }));
+}
+
 fn main() {
     r2o_core::memory_diagnostics::retain_build_identity();
+    #[cfg(unix)]
+    r2o_install_panic_failure_marker("r2o-controller");
     let program = std::env::args_os().next().unwrap_or_default();
     let filename = std::path::Path::new(&program)
         .file_name()
@@ -2012,6 +2196,7 @@ fn parse_serve_options(arguments: &[std::ffi::OsString]) -> Result<ServeCliOptio
         mark: None,
         measure_mark: None,
         live_path: None,
+        health_path: None,
         no_diagnostics: false,
     };
     let mut index = 0;
@@ -2042,6 +2227,14 @@ fn parse_serve_options(arguments: &[std::ffi::OsString]) -> Result<ServeCliOptio
                     .ok_or("--live требует путь")?;
                 options.live_path = Some(PathBuf::from(value));
             }
+            Some("--health-file") if options.health_path.is_none() => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .and_then(|value| value.to_str())
+                    .ok_or("--health-file требует путь")?;
+                options.health_path = Some(PathBuf::from(value));
+            }
             Some("--no-diagnostics") if !options.no_diagnostics => {
                 options.no_diagnostics = true;
             }
@@ -2065,6 +2258,7 @@ fn parse_serve_both_options(arguments: &[std::ffi::OsString]) -> Result<ServeBot
     let mut measure_mark = None;
     let mut live4 = None;
     let mut live6 = None;
+    let mut health_path = None;
     let mut index = 1;
     while index < arguments.len() {
         let option = arguments[index]
@@ -2083,6 +2277,7 @@ fn parse_serve_both_options(arguments: &[std::ffi::OsString]) -> Result<ServeBot
             "--serve6" if serve6.is_none() => serve6 = Some(value("--serve6")?),
             "--live4" if live4.is_none() => live4 = Some(value("--live4")?),
             "--live6" if live6.is_none() => live6 = Some(value("--live6")?),
+            "--health-file" if health_path.is_none() => health_path = Some(value("--health-file")?),
             "--discover" if !discover => discover = true,
             "--mark" if mark.is_none() => {
                 let value = arguments
@@ -2119,6 +2314,7 @@ fn parse_serve_both_options(arguments: &[std::ffi::OsString]) -> Result<ServeBot
         measure_mark,
         live4,
         live6,
+        health_path,
     })
 }
 
@@ -2681,8 +2877,10 @@ fn serve_catalog_prepared(
         mark,
         measure_mark,
         live_path,
+        health_path,
         no_diagnostics,
     } = options;
+    let health = health_path.map(R2oControllerHealthFile::new);
     let catalog_path = prepared.catalog_path.clone();
     let (mark, measure_mark) = r2o_serve_probe_marks(mark, measure_mark);
     let dns_endpoints = if discover {
@@ -2742,7 +2940,7 @@ fn serve_catalog_prepared(
         mark.unwrap_or(0x2d)
     );
     std::io::stdout().flush()?;
-    let result = client.watch_events(
+    let result = client.watch_events_with_health(
         discover.then(|| (Arc::clone(&catalog), catalog_path.clone(), measure_mark)),
         Some(https_cache_path),
         measure_mark,
@@ -2756,6 +2954,7 @@ fn serve_catalog_prepared(
         dns_endpoints,
         ipv6,
         first_syn_candidate,
+        health.as_ref(),
     );
     println!("r2o-controller: останавливаюсь");
     result
@@ -2764,19 +2963,49 @@ fn serve_catalog_prepared(
 #[cfg(unix)]
 type FamilyHandler = std::thread::JoinHandle<(&'static str, Result<(), String>)>;
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn r2o_supervise_family_handlers(
     handles: Vec<FamilyHandler>,
     stop: &AtomicBool,
+) -> Result<(), Box<dyn Error>> {
+    r2o_supervise_family_handlers_with_health(handles, stop, None, &[])
+}
+
+#[cfg(unix)]
+fn r2o_supervise_family_handlers_with_health(
+    handles: Vec<FamilyHandler>,
+    stop: &AtomicBool,
+    health_path: Option<&Path>,
+    family_health_paths: &[PathBuf],
 ) -> Result<(), Box<dyn Error>> {
     if handles.is_empty() {
         return Err("нет семейных обработчиков".into());
     }
     let total = handles.len();
+    let combined_health = health_path.map(|path| R2oControllerHealthFile::new(path.to_path_buf()));
+    if let Some(health) = combined_health.as_ref() {
+        let ready = !family_health_paths.is_empty()
+            && family_health_paths
+                .iter()
+                .all(|path| r2o_controller_family_health_ready(path));
+        let _ = health.write_if_due(true, ready);
+    }
+    let mut last_family_check = std::time::Instant::now();
     // Любой завершившийся обработчик (ошибка, паника или закрытие
     // управляющего сокета) должен остановить второй и завершить процесс,
     // чтобы служба перезапустила контроллер, а не оставляла его без IPv4/IPv6.
     while !handles.iter().any(std::thread::JoinHandle::is_finished) {
+        if let Some(health) = combined_health.as_ref()
+            && last_family_check.elapsed()
+                >= std::time::Duration::from_millis(R2O_CONTROLLER_HEALTH_INTERVAL_MS)
+        {
+            last_family_check = std::time::Instant::now();
+            let ready = !family_health_paths.is_empty()
+                && family_health_paths
+                    .iter()
+                    .all(|path| r2o_controller_family_health_ready(path));
+            let _ = health.write_if_due(true, ready);
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let requested_stop = stop.load(Ordering::Relaxed);
@@ -2833,13 +3062,18 @@ fn serve_catalog_both(options: ServeBothOptions) -> Result<(), Box<dyn Error>> {
         measure_mark,
         live4,
         live6,
+        health_path,
     } = options;
     let dual_stack = serve4.is_some() && serve6.is_some();
     let families = usize::from(serve4.is_some()) + usize::from(serve6.is_some());
     let gate = r2o_new_measurement_gate();
+    if let Some(path) = health_path.as_deref() {
+        let _ = std::fs::remove_file(path);
+    }
     // Общий каталог готовится один раз до запуска семейных обработчиков:
     // при первом изменении каждое семейство получит свою COW-копию.
     let prepared = Arc::new(r2o_prepare_serve_catalog(&catalog_path, families)?);
+    let mut family_health_paths = Vec::new();
     let handles: Vec<_> = [
         ("IPv4", serve4, live4, false),
         ("IPv6", serve6, live6, dual_stack),
@@ -2848,11 +3082,19 @@ fn serve_catalog_both(options: ServeBothOptions) -> Result<(), Box<dyn Error>> {
     .filter_map(|(name, socket, live_path, no_diagnostics)| {
         let socket = socket?;
         let prepared = Arc::clone(&prepared);
+        let family_health_path = health_path.as_ref().map(|main| {
+            let suffix = if name == "IPv4" { 4 } else { 6 };
+            let side = PathBuf::from(format!("{}.{suffix}", main.display()));
+            let _ = std::fs::remove_file(&side);
+            family_health_paths.push(side.clone());
+            side
+        });
         let opts = ServeCliOptions {
             discover,
             mark,
             measure_mark,
             live_path,
+            health_path: family_health_path,
             no_diagnostics,
         };
         let gate = if dual_stack {
@@ -2868,7 +3110,19 @@ fn serve_catalog_both(options: ServeBothOptions) -> Result<(), Box<dyn Error>> {
         }))
     })
     .collect();
-    r2o_supervise_family_handlers(handles, &R2O_CONTROLLER_STOP)
+    let result = r2o_supervise_family_handlers_with_health(
+        handles,
+        &R2O_CONTROLLER_STOP,
+        health_path.as_deref(),
+        &family_health_paths,
+    );
+    if let Some(path) = health_path.as_deref() {
+        let _ = std::fs::remove_file(path);
+    }
+    for path in &family_health_paths {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -42513,7 +42767,45 @@ impl ControlClient {
         self.remove_plain_dns_route(endpoint)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn watch_events(
+        &mut self,
+        discovery: Option<(Arc<Catalog>, PathBuf, Option<u32>)>,
+        https_cache_path: Option<PathBuf>,
+        https_probe_mark: Option<u32>,
+        // CLI `--mark`: метка verifier-зондов (C `s->mark`). Не путать с
+        // measurement-меткой из `discovery.2`.
+        confirm_mark: Option<u32>,
+        live_catalog: Option<(Arc<Catalog>, PathBuf)>,
+        explicit_live_path: Option<PathBuf>,
+        active_groups: HashSet<r2o_controller::live::LiveGroupKey>,
+        initial_catalog_sync: Option<Arc<CompiledCatalog>>,
+        no_diagnostics: bool,
+        measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
+        plain_dns_endpoints: Vec<PlainDnsEndpoint>,
+        ipv6: Option<bool>,
+        first_syn_candidate: Option<PreparedCandidate>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.watch_events_with_health(
+            discovery,
+            https_cache_path,
+            https_probe_mark,
+            confirm_mark,
+            live_catalog,
+            explicit_live_path,
+            active_groups,
+            initial_catalog_sync,
+            no_diagnostics,
+            measurement_gate,
+            plain_dns_endpoints,
+            ipv6,
+            first_syn_candidate,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn watch_events_with_health(
         &mut self,
         discovery: Option<(Arc<Catalog>, PathBuf, Option<u32>)>,
         https_cache_path: Option<PathBuf>,
@@ -42530,6 +42822,7 @@ impl ControlClient {
         plain_dns_endpoints: Vec<PlainDnsEndpoint>,
         ipv6: Option<bool>,
         first_syn_candidate: Option<PreparedCandidate>,
+        health: Option<&R2oControllerHealthFile>,
     ) -> Result<(), Box<dyn Error>> {
         use std::io::Write;
 
@@ -42976,6 +43269,9 @@ impl ControlClient {
         let mut pending_addr_acks: HashMap<(u16, [u8; 16]), PendingAddrProbeAck> = HashMap::new();
         let run_result = (|| -> Result<(), Box<dyn Error>> {
             loop {
+                if let Some(health) = health {
+                    let _ = health.write_if_due(true, true);
+                }
                 if R2O_CONTROLLER_STOP.load(Ordering::Relaxed) {
                     break Ok(());
                 }
@@ -46319,6 +46615,11 @@ impl ControlClient {
                             }
                         } else {
                             R2O_EVENT_IDLE_FALLBACK
+                        };
+                        let fallback = if health.is_some() {
+                            fallback.min(std::time::Duration::from_secs(1))
+                        } else {
+                            fallback
                         };
                         r2o_event_wait_duration(now, next_deadline, fallback)
                     };
@@ -95972,6 +96273,7 @@ group_block_proven: false,
                 mark: Some(77),
                 measure_mark: Some(47),
                 live_path: Some(PathBuf::from("/tmp/live6.json")),
+                health_path: None,
                 no_diagnostics: false,
             }
         );
@@ -96031,6 +96333,36 @@ group_block_proven: false,
         assert!(parse(&"192.0.2.53:53 ".repeat(17), None).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn controller_heartbeat_file_is_atomic_and_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "r2o-controller-health-{}-{}.health",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let health = super::R2oControllerHealthFile::new(path.clone());
+        health.write_now(1_000, true, true).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        let fields: Vec<&str> = body.split_whitespace().collect();
+        assert_eq!(fields.len(), 11, "{body}");
+        assert_eq!(fields[0], "R2OH1");
+        assert_eq!(fields[1], std::process::id().to_string());
+        assert_eq!(fields[3], "1000");
+        assert_eq!(fields[8], "1");
+        assert_eq!(fields[9], "1");
+        assert_eq!(fields[10], "1");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        health.write_now(2_000, true, false).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        let fields: Vec<&str> = body.split_whitespace().collect();
+        assert_eq!(fields[9], "0");
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn serve_both_accepts_separate_family_sockets_and_live_paths() {
         let options = super::parse_serve_both_options(&[
@@ -96048,9 +96380,15 @@ group_block_proven: false,
             OsString::from("46"),
             OsString::from("--measure-mark"),
             OsString::from("45"),
+            OsString::from("--health-file"),
+            OsString::from("/run/controller.health"),
             OsString::from("/state/catalog.json"),
         ])
         .unwrap();
+        assert_eq!(
+            options.health_path,
+            Some(PathBuf::from("/run/controller.health"))
+        );
         assert_eq!(options.serve4, Some(PathBuf::from("/run/dp4.sock")));
         assert_eq!(options.serve6, Some(PathBuf::from("/run/dp6.sock")));
         assert_eq!(options.live4, Some(PathBuf::from("/state/live4.json")));

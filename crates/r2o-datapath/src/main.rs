@@ -1476,14 +1476,22 @@ mod app {
     /// Разобрать общие аргументы `--both` и собрать независимые наборы для
     /// каждого семейства. Чистая функция: её проверяют unit-тесты, а потоки
     /// получают уже готовые аргументы.
+    #[cfg(test)]
     fn r2o_both_family_arguments(
         arguments: &[String],
     ) -> Result<Vec<(&'static str, Vec<String>)>, String> {
+        r2o_both_family_arguments_with_health(arguments).map(|(jobs, _)| jobs)
+    }
+
+    fn r2o_both_family_arguments_with_health(
+        arguments: &[String],
+    ) -> Result<(Vec<(&'static str, Vec<String>)>, Option<String>), String> {
         let mut common = Vec::new();
         let mut queue4 = None;
         let mut queue6 = None;
         let mut control4 = None;
         let mut control6 = None;
+        let mut health_file = None;
         let mut cursor = 0;
         while cursor < arguments.len() {
             let option = arguments[cursor].as_str();
@@ -1501,6 +1509,9 @@ mod app {
                 "--queue6" => queue6 = Some(next("--queue6")?),
                 "--control4" => control4 = Some(next("--control4")?),
                 "--control6" => control6 = Some(next("--control6")?),
+                "--health-file" if health_file.is_none() => {
+                    health_file = Some(next("--health-file")?)
+                }
                 "--queue" | "--control" | "--family" => {
                     return Err(format!(
                         "{option} несовместим с --both; используйте --queue4/--queue6 и --control4/--control6"
@@ -1516,6 +1527,9 @@ mod app {
             if let Some(control) = control4 {
                 family.extend(["--control".into(), control]);
             }
+            if let Some(path) = &health_file {
+                family.extend(["--health-file".into(), format!("{path}.4")]);
+            }
             jobs.push(("IPv4", family));
         }
         if let Some(queue) = queue6 {
@@ -1524,16 +1538,37 @@ mod app {
             if let Some(control) = control6 {
                 family.extend(["--control".into(), control]);
             }
+            if let Some(path) = &health_file {
+                family.extend(["--health-file".into(), format!("{path}.6")]);
+            }
             jobs.push(("IPv6", family));
         }
         if jobs.is_empty() {
             return Err("--both требует --queue4 и/или --queue6".into());
         }
-        Ok(jobs)
+        Ok((jobs, health_file))
     }
 
     fn run_both(arguments: &[String]) -> Result<(), Box<dyn Error>> {
-        let jobs = r2o_both_family_arguments(arguments).map_err(|error| invalid(error))?;
+        let (jobs, health_path) =
+            r2o_both_family_arguments_with_health(arguments).map_err(|error| invalid(error))?;
+        let side_health_paths: Vec<std::path::PathBuf> = health_path
+            .as_ref()
+            .map(|path| {
+                jobs.iter()
+                    .map(|(name, _)| {
+                        let suffix = if *name == "IPv4" { 4 } else { 6 };
+                        std::path::PathBuf::from(format!("{path}.{suffix}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(path) = health_path.as_deref() {
+            let _ = std::fs::remove_file(path);
+            for side in &side_health_paths {
+                let _ = std::fs::remove_file(side);
+            }
+        }
         let handles: Vec<_> = jobs
             .into_iter()
             .map(|(name, arguments)| {
@@ -1546,6 +1581,39 @@ mod app {
                 })
             })
             .collect();
+        let mut last_health_check = 0_u64;
+        while !handles
+            .iter()
+            .any(|handle: &std::thread::JoinHandle<_>| handle.is_finished())
+        {
+            if let Some(path) = health_path.as_deref() {
+                let now_ms = r2o_now_ns() / 1_000_000;
+                if now_ms.saturating_sub(last_health_check) >= 1_000 {
+                    last_health_check = now_ms;
+                    let ready = !side_health_paths.is_empty()
+                        && side_health_paths
+                            .iter()
+                            .all(|side| r2o_datapath_health_file_ready(side));
+                    let mut packets = 0_u64;
+                    let mut accepted = 0_u64;
+                    let mut dropped = 0_u64;
+                    for side in &side_health_paths {
+                        let (side_packets, side_accepted, side_dropped) =
+                            r2o_datapath_health_progress(side);
+                        packets = packets.saturating_add(side_packets);
+                        accepted = accepted.saturating_add(side_accepted);
+                        dropped = dropped.saturating_add(side_dropped);
+                    }
+                    r2o_write_heartbeat_progress(
+                        std::path::Path::new(path),
+                        true,
+                        ready,
+                        Some((packets, accepted, dropped)),
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let mut succeeded = 0_usize;
         let mut first_error = None;
         for handle in handles {
@@ -1566,6 +1634,12 @@ mod app {
                     }
                 }
             }
+        }
+        if let Some(path) = health_path.as_deref() {
+            let _ = std::fs::remove_file(path);
+        }
+        for side in &side_health_paths {
+            let _ = std::fs::remove_file(side);
         }
         if succeeded == 0 {
             Err(first_error
@@ -2086,9 +2160,16 @@ mod app {
         install_signal_handlers()?;
         loop {
             if let Some(path) = options.health_path.as_deref() {
-                r2o_write_heartbeat(
+                let packet_stats = socket.stats();
+                r2o_write_heartbeat_progress(
                     path,
                     control.as_ref().is_some_and(ControlServer::is_connected),
+                    true,
+                    Some((
+                        packet_stats.packets,
+                        packet_stats.accepted,
+                        packet_stats.dropped,
+                    )),
                 );
             }
             let duration_done = options
@@ -5576,7 +5657,9 @@ mod app {
         Ok(())
     }
 
-    static R2O_HEALTH_LAST_MS: R2oAtomicU64 = R2oAtomicU64::new(0);
+    thread_local! {
+        static R2O_HEALTH_LAST_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 
     /// Поле 22
     /// `/proc/self/stat` после закрывающей скобки comm.
@@ -5630,14 +5713,24 @@ mod app {
         )
     }
 
+    #[cfg(test)]
     fn r2o_write_heartbeat(path: &std::path::Path, connected: bool) {
+        r2o_write_heartbeat_progress(path, connected, true, None);
+    }
+
+    fn r2o_write_heartbeat_progress(
+        path: &std::path::Path,
+        connected: bool,
+        ready: bool,
+        progress: Option<(u64, u64, u64)>,
+    ) {
         let now_ms = r2o_now_ns() / 1_000_000;
-        let last = R2O_HEALTH_LAST_MS.load(Ordering::Relaxed);
+        let last = R2O_HEALTH_LAST_MS.with(std::cell::Cell::get);
         if last != 0 && now_ms >= last && now_ms - last < 1000 {
             return;
         }
         let release_id = r2o_core::control::RELEASE_ID;
-        let body = r2o_heartbeat_body(
+        let mut body = r2o_heartbeat_body(
             std::process::id(),
             r2o_proc_start_ticks(),
             now_ms,
@@ -5646,14 +5739,21 @@ mod app {
             r2o_core::control::PROTOCOL_VERSION,
             "-",
             connected,
-            true,
+            ready,
             true,
         );
+        if let Some((packets, accepted, dropped)) = progress {
+            if body.ends_with('\n') {
+                body.pop();
+            }
+            body.push_str(&format!(" {packets} {accepted} {dropped}\n"));
+        }
         let mut temporary = path.as_os_str().to_owned();
         temporary.push(format!(".tmp.{}", std::process::id()));
         let temporary = std::path::PathBuf::from(temporary);
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(&temporary);
         let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -5671,7 +5771,44 @@ mod app {
             let _ = std::fs::remove_file(&temporary);
             return;
         }
-        R2O_HEALTH_LAST_MS.store(now_ms, Ordering::Relaxed);
+        R2O_HEALTH_LAST_MS.with(|last| last.set(now_ms));
+    }
+
+    fn r2o_datapath_health_fields(path: &std::path::Path) -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let fields: Vec<&str> = text.split_ascii_whitespace().collect();
+        if fields.len() < 11
+            || fields[0] != "R2OH1"
+            || fields[1] != std::process::id().to_string()
+            || fields[2] != r2o_proc_start_ticks().to_string()
+            || fields[4] != r2o_boot_id()
+        {
+            return None;
+        }
+        let heartbeat_ms = fields[3].parse::<u64>().ok()?;
+        let now_ms = r2o_now_ns() / 1_000_000;
+        if heartbeat_ms > now_ms || now_ms - heartbeat_ms > 5000 {
+            return None;
+        }
+        Some(fields.into_iter().map(str::to_owned).collect())
+    }
+
+    fn r2o_datapath_health_file_ready(path: &std::path::Path) -> bool {
+        r2o_datapath_health_fields(path)
+            .is_some_and(|fields| fields.get(9).is_some_and(|ready| ready == "1"))
+    }
+
+    fn r2o_datapath_health_progress(path: &std::path::Path) -> (u64, u64, u64) {
+        let Some(fields) = r2o_datapath_health_fields(path) else {
+            return (0, 0, 0);
+        };
+        let value = |index: usize| {
+            fields
+                .get(index)
+                .and_then(|field| field.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        (value(11), value(12), value(13))
     }
 
     fn r2o_conntrack_observations<I>(
@@ -8537,14 +8674,14 @@ mod app {
             format_journal_details, format_journal_key, format_journal_line_c,
             handle_control_command, load_plan, needs_raw_socket, observe_quic_packet,
             observe_stun_packet, parse_options, r2o_both_family_arguments,
-            r2o_clean_handshake_event, r2o_datapath_payload, r2o_execution_is_damaged,
-            r2o_fail_pending_applied, r2o_finish_tcp_execution, r2o_first_oversized_emit,
-            r2o_is_controller_probe, r2o_packet_route_skip, r2o_release_delayed_udp_batch_with,
-            r2o_tcp_early_rst_event, r2o_tcp_rst_cut_signal_event, r2o_udp_decide_once,
-            r2o_udp_hold_ready, r2o_udp_mark_plain_pass, r2o_udp_mark_planned,
-            r2o_udp_packet_admitted_at_hook, r2o_udp_packet_admitted_for_mode, release_many_with,
-            release_with, send_applied_event, send_hello_event, send_journal_snapshot,
-            send_journal_updates, udp_packet_admitted,
+            r2o_both_family_arguments_with_health, r2o_clean_handshake_event, r2o_datapath_payload,
+            r2o_execution_is_damaged, r2o_fail_pending_applied, r2o_finish_tcp_execution,
+            r2o_first_oversized_emit, r2o_is_controller_probe, r2o_packet_route_skip,
+            r2o_release_delayed_udp_batch_with, r2o_tcp_early_rst_event,
+            r2o_tcp_rst_cut_signal_event, r2o_udp_decide_once, r2o_udp_hold_ready,
+            r2o_udp_mark_plain_pass, r2o_udp_mark_planned, r2o_udp_packet_admitted_at_hook,
+            r2o_udp_packet_admitted_for_mode, release_many_with, release_with, send_applied_event,
+            send_hello_event, send_journal_snapshot, send_journal_updates, udp_packet_admitted,
         };
         use r2o_core::control::{
             KEY_LEN, R2oTcpCleanHandshakeEvent, R2oTcpEarlyRstEvent, R2oTcpRstCutSignalEvent,
@@ -10771,6 +10908,24 @@ mod app {
         }
 
         #[test]
+        fn heartbeat_progress_appends_packet_counters() {
+            let path = std::env::temp_dir().join(format!(
+                "r2o-heartbeat-progress-{}-{}.health",
+                std::process::id(),
+                line!()
+            ));
+            let _ = std::fs::remove_file(&path);
+            super::r2o_write_heartbeat_progress(&path, true, true, Some((70, 60, 10)));
+            let body = std::fs::read_to_string(&path).expect("heartbeat file");
+            let fields: Vec<&str> = body.split_whitespace().collect();
+            assert_eq!(fields.len(), 14, "{body}");
+            assert_eq!(&fields[11..14], &["70", "60", "10"]);
+            assert!(super::r2o_datapath_health_file_ready(&path));
+            assert_eq!(super::r2o_datapath_health_progress(&path), (70, 60, 10));
+            let _ = std::fs::remove_file(&path);
+        }
+
+        #[test]
         fn r2o_журнал_печатает_ipv4_и_ipv6_ключи_потоков() {
             let mut ipv4 = [0; r2o_core::control::KEY_LEN];
             ipv4[0] = 4;
@@ -12252,6 +12407,36 @@ mod app {
         }
 
         #[test]
+        fn both_mode_moves_shared_health_file_into_family_sidecars() {
+            let arguments: Vec<String> = [
+                "--both",
+                "--queue4",
+                "2000",
+                "--queue6",
+                "2001",
+                "--health-file",
+                "/run/datapath.health",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            let (jobs, health) = r2o_both_family_arguments_with_health(&arguments).unwrap();
+            assert_eq!(health.as_deref(), Some("/run/datapath.health"));
+            assert!(
+                jobs[0]
+                    .1
+                    .windows(2)
+                    .any(|pair| { pair == ["--health-file", "/run/datapath.health.4"] })
+            );
+            assert!(
+                jobs[1]
+                    .1
+                    .windows(2)
+                    .any(|pair| { pair == ["--health-file", "/run/datapath.health.6"] })
+            );
+        }
+
+        #[test]
         fn both_mode_allows_ipv4_only_and_rejects_single_family_flags() {
             let ipv4_only: Vec<String> = ["--both", "--queue4", "2000"]
                 .into_iter()
@@ -12777,8 +12962,35 @@ mod app {
 }
 
 #[cfg(target_os = "linux")]
+fn r2o_install_panic_failure_marker() {
+    let runtime = std::env::var_os("R2O_RUNTIME_DIR")
+        .or_else(|| std::env::var_os("R2O_RUN_DIR"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/r2o"));
+    let path = runtime.join("r2o-datapath.failure");
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let detail = format!("{info}")
+            .chars()
+            .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
+            .take(240)
+            .collect::<String>();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let body = format!("utc={now}\nreason=panic\ndetail={detail}\n");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, body);
+        previous(info);
+    }));
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     r2o_core::memory_diagnostics::retain_build_identity();
+    r2o_install_panic_failure_marker();
     if let Err(error) = app::run() {
         eprintln!("r2o-datapath: {error}");
         std::process::exit(1);

@@ -580,6 +580,20 @@ nftables сохраняет `MEASURE_MARK` в conntrack и исключает о
 
 [Воспроизведения, формулы и проверки](evidence.md#ev-ipc-volume-fast-1230)
 
+<a id="supervisor-health-1230"></a>
+
+### SUPERVISOR-HEALTH-1230 · Восстановление супервизора, heartbeat основных циклов и контроль NFQUEUE
+
+**Реализовано 30 декабря.** Исправлены пять отказов эксплуатации супервизора и диагностики.
+
+- **Супервизор после обновления и отката.** `r2o-manager` после удаления `update-pending.json` вызывает новый action `S99r2o update-finish` (с fallback на идемпотентный `update-start` для старых адаптеров). `update-finish` отказывается запускать супервизор при незавершённом журнале, а после его удаления поднимает standalone-супервизор на Entware/Keenetic и проверяет procd-экземпляр на OpenWrt; ошибки запуска больше не проглатываются.
+- **Отзывчивость controller и datapath.** Оба процесса пишут `R2OH1`-heartbeat основного цикла раз в секунду; в объединённом режиме семейные heartbeat `.4`/`.6` агрегируются, поэтому зависание одного семейства не маскируется вторым. `S99r2o` проверяет PID, `start_ticks`, `boot_id`, `ready=1` и возраст по `/proc/uptime`; устаревший или отсутствующий heartbeat у процесса с `--health-file` даёт `ipc_hang`. `update-health`, `boot-recover`, `status` и `recover-controller` используют эту проверку, а восстановление controller не перезапускает здоровый datapath.
+- **Прогресс NFQUEUE.** `S99r2o` хранит снимок глубины, kernel/userspace drops и sequence обеих очередей вместе со счётчиком обработанных пакетов из heartbeat datapath. Рост потерь сохраняется как `queue_overflow`, а глубина без продвижения счётчика при трафике дольше порога — как `nfqueue_stalled`; оба случая перезапускают datapath и зависимый controller. Состояние прогресса сбрасывается при старте нового поколения datapath, чтобы старые счётчики не давали ложный застой.
+- **Лимит и точечное восстановление.** Для `r2o-datapath` и `r2o-controller` ведётся история перезапусков (по умолчанию 3 за 900 с, настраивается `R2O_RESTART_MAX`/`R2O_RESTART_WINDOW_SEC`). При исчерпании лимита супервизор получает `restart_limited` и не трогает компоненты; холодный старт лимит не расходует. Неисправный controller останавливается и поднимается заново без замены datapath; при падении datapath перезапускается движок целиком.
+- **Причина последнего сбоя.** `state/last-failure.json` и `runtime/last-failure.json` сохраняют компонент, причину, детали и время. Причины: `panic` (Rust panic-hook пишет маркер), `oom` (dmesg/logread), `ipc_hang`, `queue_overflow`, `nfqueue_stalled`, `process_exit`, `unresponsive`. Маркер panic сохраняется до фактической попытки перезапуска, поэтому ограничение частоты не затирает причину. `S99r2o status` показывает последний сбой и проверяет живость супервизора по PID/boot_id/командной строке, помечая устаревший `boot-status.json` как `stale`; `r2o-manager boot-status` включает объект `last_failure`.
+
+**Проверки.** Rust-тесты: heartbeat контроллера и datapath (включая progress-поля), `boot-status` с `last_failure`; `r2o-controller` bin — 706 passed, `r2o-datapath` bin — 106 passed, целевой менеджер-тест обновления/отката с проверкой `update-finish` — passed. Новый `scripts/test-router-supervisor-health.sh` в QEMU проверяет `update-finish`, устаревший `boot-status`, `ipc_hang` и перезапуск только controller, `update-health` при stale heartbeat, `queue_overflow`, `nfqueue_stalled`, лимит перезапусков, сохранение `panic` и `oom`. [Подробности](evidence.md#ev-supervisor-health-1230)
+
 <a id="status-verify"></a>
 
 ## Требует проверки

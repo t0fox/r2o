@@ -865,6 +865,7 @@ case "$1" in
         fi
         ;;
     update-health) ;;
+    update-finish) ;;
     *) exit 2 ;;
 esac
 "#,
@@ -957,6 +958,13 @@ esac
         "r2o-next"
     );
     assert!(!root.join("state/update-pending.json").exists());
+    let committed_events = fs::read_to_string(temp.0.join("events")).unwrap();
+    assert!(
+        committed_events
+            .lines()
+            .any(|line| line == "update-finish r2o-next"),
+        "после отката супервизор должен быть запущен явно: {committed_events}"
+    );
 
     assert_eq!(fs::read_to_string(&user_list).unwrap(), exclusions);
     fs::create_dir_all(root.join("log")).unwrap();
@@ -984,6 +992,13 @@ esac
             .unwrap()
             .current,
         "r2o-base"
+    );
+    let committed_events = fs::read_to_string(temp.0.join("events")).unwrap();
+    assert!(
+        committed_events
+            .lines()
+            .any(|line| line == "update-finish r2o-base"),
+        "после успешного отката супервизор должен быть запущен явно: {committed_events}"
     );
     let slots = r2o_manager::read_install_slots(&root).unwrap().unwrap();
     assert_eq!(fs::read_to_string(&user_list).unwrap(), exclusions);

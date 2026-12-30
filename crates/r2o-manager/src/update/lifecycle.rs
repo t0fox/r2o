@@ -401,6 +401,19 @@ pub fn watch_router_update(root: &Path, adapter: &Path) -> Result<(), UpdateErro
     )
 }
 
+fn finish_update_services(root: &Path, adapter: &Path) {
+    // Новый адаптер запускает/проверяет супервизор после удаления журнала
+    // обновления. Старый адаптер не знает update-finish, но его идемпотентный
+    // update-start после очистки журнала сам поднимает супервизор (включая
+    // откат на прежний выпуск).
+    if service(root, adapter, "update-finish").is_ok() {
+        return;
+    }
+    if let Err(error) = service(root, adapter, "update-start") {
+        eprintln!("r2o-manager: не удалось запустить супервизор после обновления: {error}");
+    }
+}
+
 fn recover_running(
     root: &Path,
     adapter: &Path,
@@ -419,6 +432,7 @@ fn recover_running(
     if recovery.is_ok() || read_install_slots(root)?.is_some_and(|slots| slots.current == *expected)
     {
         service(root, adapter, "update-start")?;
+        finish_update_services(root, adapter);
     }
     recovery
 }
@@ -530,6 +544,7 @@ pub fn run_router_update(
         tx.committed = true;
         save(root, &tx)?;
         finalize(root, &tx)?;
+        finish_update_services(root, adapter);
         let mut result = activated;
         result["previous"] = Value::Null;
         Ok(result)

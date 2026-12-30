@@ -69,6 +69,13 @@ DP4_PID=$RUN/r2o-datapath4.pid
 DP6_PID=$RUN/r2o-datapath6.pid
 CT4_PID=$RUN/r2o-controller4.pid
 CT6_PID=$RUN/r2o-controller6.pid
+DP_HEALTH=$RUNTIME/r2o-datapath.health
+DP4_HEALTH=$RUNTIME/r2o-datapath4.health
+DP6_HEALTH=$RUNTIME/r2o-datapath6.health
+CT_HEALTH=$RUNTIME/r2o-controller.health
+CT4_HEALTH=$RUNTIME/r2o-controller4.health
+CT6_HEALTH=$RUNTIME/r2o-controller6.health
+NFQUEUE_PROGRESS_STATE=$RUNTIME/nfqueue-health.state
 PN_PID=$RUN/r2o-panel.pid
 QUEUE4=${QUEUE_NUM:-2000}
 QUEUE6=${QUEUE_NUM6:-2001}
@@ -410,7 +417,7 @@ fi
 
 skip_runtime_probe=0
 case "$r2o_action:$MODE" in
-    start:off|update-start:off|supervise:off) skip_runtime_probe=1 ;;
+    start:off|update-start:off|supervise:off|update-finish:off) skip_runtime_probe=1 ;;
 esac
 if [ "$skip_runtime_probe" = 0 ]; then
     if [ "$r2o_action" = boot-recover ]; then
@@ -495,8 +502,10 @@ ensure_openwrt_supervisor() (
     [ "${MODE:-apply}" != off ] || return 0
     service=${R2O_OPENWRT_INIT_DIR:-/etc/init.d}/r2o
     [ -x "$service" ] && [ ! -L "$service" ] && "$service" enabled >/dev/null 2>&1 || return 0
-    "$service" running boot >/dev/null 2>&1 || "$service" start ||
-        say "не удалось запустить супервизор OpenWrt" >&2
+    if "$service" running boot >/dev/null 2>&1; then
+        return 0
+    fi
+    "$service" start || { say "не удалось запустить супервизор OpenWrt" >&2; return 1; }
 )
 
 # После обновления openwrt-init procd-экземпляр обязан перечитать новый скрипт:
@@ -518,7 +527,7 @@ restart_openwrt_supervisor() (
         wait_tick || break
         openwrt_wait=$((openwrt_wait + 1))
     done
-    "$service" start || say "не удалось перезапустить супервизор OpenWrt" >&2
+    "$service" start || { say "не удалось перезапустить супервизор OpenWrt" >&2; return 1; }
 )
 
 # На Entware/Keenetic нет procd: единственный супервизор запускает сам адаптер.
@@ -535,7 +544,7 @@ boot_supervisor_pid() {
     [ -s "$BOOT_SUP_PID" ] || return 1
     boot_sup_pid=$(cat "$BOOT_SUP_PID" 2>/dev/null) || return 1
     case "$boot_sup_pid" in ''|0|*[!0-9]*) return 1 ;; esac
-    kill -0 "$boot_sup_pid" 2>/dev/null || return 1
+    service_pid_alive "$boot_sup_pid" || return 1
     boot_sup_cmdline=$(tr '\000' ' ' < "$PROC/$boot_sup_pid/cmdline" 2>/dev/null) || return 1
     case " $boot_sup_cmdline " in
         *" boot-supervise "*) ;;
@@ -649,7 +658,7 @@ process_path() {
     pidfile=$1
     pid=$(cat "$pidfile" 2>/dev/null) || return 1
     case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-    kill -0 "$pid" 2>/dev/null || return 1
+    service_pid_alive "$pid" || return 1
     readlink "$PROC/$pid/exe" 2>/dev/null
 }
 
@@ -710,9 +719,11 @@ stop_component_processes() {
             esac
             pid=${link#"$PROC"/}
             pid=${pid%/exe}
+            service_pid_alive "$pid" || continue
             if [ "$component" = r2o-telegram ] && telegram_auxiliary_process "$pid"; then continue; fi
             if [ "$attempt" -eq 0 ]; then
                 kill -TERM "$pid" 2>/dev/null || true
+                kill -CONT "$pid" 2>/dev/null || true
             fi
             alive=1
         done
@@ -727,6 +738,7 @@ stop_component_processes() {
                 esac
                 pid=${link#"$PROC"/}
                 pid=${pid%/exe}
+                service_pid_alive "$pid" || continue
                 if [ "$component" = r2o-telegram ] && telegram_auxiliary_process "$pid"; then continue; fi
                 kill -KILL "$pid" 2>/dev/null || true
             done
@@ -737,12 +749,27 @@ stop_component_processes() {
     return 0
 }
 
+remove_component_health() {
+    rh_pidfile=$2
+    case "$rh_pidfile" in
+        "$DP_PID") rm -f "$DP_HEALTH" "$DP_HEALTH.4" "$DP_HEALTH.6" ;;
+        "$DP4_PID") rm -f "$DP4_HEALTH" ;;
+        "$DP6_PID") rm -f "$DP6_HEALTH" ;;
+        "$CT_PID") rm -f "$CT_HEALTH" "$CT_HEALTH.4" "$CT_HEALTH.6" ;;
+        "$CT4_PID") rm -f "$CT4_HEALTH" ;;
+        "$CT6_PID") rm -f "$CT6_HEALTH" ;;
+    esac
+    return 0
+}
+
 stop_component() {
     component=$1
     pidfile=$2
     if component_running "$component" "$pidfile"; then
         pid=$(cat "$pidfile")
         kill -TERM "$pid" 2>/dev/null || true
+        # Остановленный через SIGSTOP процесс не обработает TERM до SIGCONT.
+        kill -CONT "$pid" 2>/dev/null || true
         attempt=0
         while service_pid_alive "$pid" && [ "$attempt" -lt 50 ]; do
             wait_tick || break
@@ -754,6 +781,8 @@ stop_component() {
         fi
     fi
     stop_component_processes "$component"
+    remove_component_health "$component" "$pidfile"
+    rm -f "$RUNTIME/$component.failure" "$RUNTIME/$component.panic" 2>/dev/null || true
     rm -f "$pidfile"
 }
 
@@ -800,8 +829,15 @@ start_datapath() {
     r2o_dp_pid=$3
     r2o_dp_log=$4
     r2o_dp_control=$5
+    r2o_dp_health=$DP_HEALTH
+    case "$r2o_dp_family" in
+        ipv4) r2o_dp_health=$DP4_HEALTH ;;
+        ipv6) r2o_dp_health=$DP6_HEALTH ;;
+    esac
+    rm -f "$r2o_dp_health" "$NFQUEUE_PROGRESS_STATE"
     set -- --queue "$r2o_dp_queue" --family "$r2o_dp_family" --mode "$MODE" --mark "$MARK" \
-        --r2o-flow-capacity "$R2O_FLOW_CAPACITY" --stats "${STATS_SEC:-900}"
+        --r2o-flow-capacity "$R2O_FLOW_CAPACITY" --stats "${STATS_SEC:-900}" \
+        --health-file "$r2o_dp_health"
     [ "$PROBE_MARK" = 0 ] || set -- "$@" --probe-mark "$PROBE_MARK"
     [ -z "$ONLY_MARK" ] || set -- "$@" --only-mark "$ONLY_MARK"
     set -- "$@" --controller-only --control "$r2o_dp_control" --r2o-udp-reverse-visible
@@ -811,8 +847,10 @@ start_datapath() {
 # Один процесс датапата обслуживает обе очереди. Семейные обработчики
 # внутри процесса независимы: свои сокеты управления, потоки и состояние.
 start_datapath_both() {
+    rm -f "$DP_HEALTH" "$DP_HEALTH.4" "$DP_HEALTH.6" "$NFQUEUE_PROGRESS_STATE"
     set -- --both --queue4 "$QUEUE4" --control4 "$SOCK4" --mode "$MODE" --mark "$MARK" \
-        --r2o-flow-capacity "$R2O_FLOW_CAPACITY" --stats "${STATS_SEC:-900}"
+        --r2o-flow-capacity "$R2O_FLOW_CAPACITY" --stats "${STATS_SEC:-900}" \
+        --health-file "$DP_HEALTH"
     if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
         set -- "$@" --queue6 "$QUEUE6" --control6 "$SOCK6"
     fi
@@ -826,8 +864,9 @@ start_datapath_both() {
 # раздельные журналы диагностики, системный снимок собирается один раз.
 start_controller_both() {
     r2o_ct_mark=$1
+    rm -f "$CT_HEALTH" "$CT_HEALTH.4" "$CT_HEALTH.6"
     set -- --serve-both --serve4 "$SOCK4" "$CATALOG" --discover --mark "$r2o_ct_mark" \
-        --measure-mark "$MEASURE_MARK" --live4 "$RUNTIME/live4.json"
+        --measure-mark "$MEASURE_MARK" --live4 "$RUNTIME/live4.json" --health-file "$CT_HEALTH"
     r2o_ct_dns_family=${R2O_CONTROLLER_DNS_FAMILY:-}
     if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
         set -- "$@" --serve6 "$SOCK6" --live6 "$RUNTIME/live6.json"
@@ -856,11 +895,13 @@ start_engine_merged() {
 
 start_controllers_split() {
     r2o_split_mark=$1
+    rm -f "$CT4_HEALTH"
     R2O_CONTROLLER_DNS_FAMILY=4 R2O_DNS_DISCOVERY_FAMILY=4 spawn_component r2o-controller "$CT4_PID" "$LOG/r2o-controller4.log" \
-        --serve "$SOCK4" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live4.json" || return 1
+        --serve "$SOCK4" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live4.json" --health-file "$CT4_HEALTH" || return 1
     if [ "$IPV6_ENABLED_RUNTIME" = 1 ]; then
+        rm -f "$CT6_HEALTH"
         R2O_CONTROLLER_DNS_FAMILY=6 R2O_DNS_DISCOVERY_FAMILY=6 spawn_component r2o-controller "$CT6_PID" "$LOG/r2o-controller6.log" \
-            --serve "$SOCK6" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live6.json" || return 1
+            --serve "$SOCK6" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live6.json" --health-file "$CT6_HEALTH" || return 1
     fi
 }
 
@@ -891,6 +932,479 @@ engine_components_running() {
     merged_components_running || split_components_running
 }
 
+component_cmdline_expects_heartbeat() {
+    ceh_pid=$1
+    [ -r "$PROC/$ceh_pid/cmdline" ] || return 1
+    ceh_cmdline=$(tr '\000' ' ' < "$PROC/$ceh_pid/cmdline" 2>/dev/null) || return 1
+    case " $ceh_cmdline " in
+        *" --health-file "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+engine_health_max_age() {
+    ehma_value=${R2O_ENGINE_HEALTH_MAX_AGE_MS:-5000}
+    case "$ehma_value" in ''|*[!0-9]*) ehma_value=5000 ;; esac
+    if [ "$ehma_value" -lt 1000 ] || [ "$ehma_value" -gt 60000 ]; then
+        ehma_value=5000
+    fi
+    printf '%s\n' "$ehma_value"
+}
+
+engine_failure_context() {
+    ENGINE_FAILURE_COMPONENT=$1
+    ENGINE_FAILURE_PID_FILE=$2
+    ENGINE_FAILURE_HEALTH_FILE=$3
+    ENGINE_FAILURE_FALLBACK=$4
+    ENGINE_FAILURE_REASON=
+    ENGINE_FAILURE_DETAIL=
+    ENGINE_FAILURE_PRESENT=0
+    if [ -e "$2" ] || [ -e "$3" ] || [ -e "$RUNTIME/$1.failure" ] || [ -e "$RUNTIME/$1.panic" ]; then
+        ENGINE_FAILURE_PRESENT=1
+    fi
+    return 0
+}
+
+# 0 — процесс и heartbeat свежи (или совместимый компонент без heartbeat);
+# 1 — компонент не отвечает; причина остаётся в HEALTH_STATE.
+component_health_check() {
+    hc_component=$1
+    hc_pidfile=$2
+    hc_file=$3
+    hc_max_age=$4
+    HEALTH_STATE=
+    engine_failure_context "$hc_component" "$hc_pidfile" "$hc_file" ""
+    component_running "$hc_component" "$hc_pidfile" || {
+        HEALTH_STATE=not_running
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    }
+    hc_pid=$(cat "$hc_pidfile" 2>/dev/null || true)
+    case "$hc_pid" in
+        ''|*[!0-9]*)
+            HEALTH_STATE=invalid_pid
+            ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+            return 1
+            ;;
+    esac
+    if [ ! -e "$hc_file" ] && [ ! -L "$hc_file" ]; then
+        if component_cmdline_expects_heartbeat "$hc_pid"; then
+            HEALTH_STATE=heartbeat_missing
+            ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+            return 1
+        fi
+        HEALTH_STATE=legacy_ok
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 0
+    fi
+    if [ ! -f "$hc_file" ] || [ -L "$hc_file" ] || [ ! -r "$hc_file" ]; then
+        HEALTH_STATE=heartbeat_invalid
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    IFS=' ' read -r hc_magic hc_hb_pid hc_ticks hc_heartbeat hc_boot _hc_release _hc_wire _hc_peer _hc_connected hc_ready _hc_external _hc_packets _hc_accepted _hc_dropped _hc_tail < "$hc_file" || true
+    if [ "$hc_magic" != R2OH1 ]; then
+        HEALTH_STATE=heartbeat_invalid
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    case "$hc_hb_pid:$hc_ticks:$hc_heartbeat" in
+        *[!0-9:]*|:*|*:|*::*)
+            HEALTH_STATE=heartbeat_invalid
+            ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+            return 1
+            ;;
+    esac
+    if [ -z "$hc_boot" ]; then
+        HEALTH_STATE=heartbeat_invalid
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    if [ "$hc_ready" != 1 ]; then
+        HEALTH_STATE=heartbeat_not_ready
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    if [ "$hc_hb_pid" != "$hc_pid" ]; then
+        HEALTH_STATE=heartbeat_foreign
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    if [ -r "$PROC/$hc_pid/stat" ]; then
+        hc_current_ticks=$(service_process_ticks "$hc_pid" 2>/dev/null || true)
+    elif [ "$PROC" != /proc ] && [ -r "/proc/$hc_pid/stat" ]; then
+        hc_current_ticks=$(awk '{ sub(/^.*\) /, ""); if (NF >= 20) print $20 }' "/proc/$hc_pid/stat" 2>/dev/null || true)
+    else
+        hc_current_ticks=
+    fi
+    if [ -z "$hc_current_ticks" ] || [ "$hc_current_ticks" != "$hc_ticks" ]; then
+        HEALTH_STATE=heartbeat_foreign
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    if [ -r "$PROC/sys/kernel/random/boot_id" ]; then
+        hc_current_boot=$(service_boot_id 2>/dev/null || true)
+    elif [ -r /proc/sys/kernel/random/boot_id ]; then
+        hc_current_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    else
+        hc_current_boot=
+    fi
+    if [ -z "$hc_current_boot" ] || [ "$hc_current_boot" != "$hc_boot" ]; then
+        HEALTH_STATE=heartbeat_foreign
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    hc_uptime=$PROC/uptime
+    [ -r "$hc_uptime" ] || hc_uptime=/proc/uptime
+    if [ ! -r "$hc_uptime" ]; then
+        HEALTH_STATE=heartbeat_invalid
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    if ! awk -v heartbeat="$hc_heartbeat" -v max_age="$hc_max_age" '
+        BEGIN {
+            if ((getline line) <= 0) exit 1
+            split(line, values)
+            age = values[1] * 1000 - heartbeat
+            exit !(age >= 0 && age <= max_age)
+        }
+    ' "$hc_uptime"; then
+        HEALTH_STATE=heartbeat_stale
+        ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+        return 1
+    fi
+    HEALTH_STATE=ok
+    ENGINE_FAILURE_FALLBACK=ok
+    return 0
+}
+
+nfqueue_queue_field() {
+    nqf_queue=$1
+    nqf_field=$2
+    [ -r "$NFQUEUE_STATUS" ] || return 1
+    nqf_value=$(awk -v q="$nqf_queue" -v f="$nqf_field" \
+        '$1 == q && $2 != 0 { print $f; found=1; exit } END { exit !found }' \
+        "$NFQUEUE_STATUS" 2>/dev/null) || return 1
+    case "$nqf_value" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$nqf_value"
+}
+
+nfqueue_queue_field_or_zero() {
+    nqfz_value=$(nfqueue_queue_field "$1" "$2" 2>/dev/null || true)
+    case "$nqfz_value" in ''|*[!0-9]*) nqfz_value=0 ;; esac
+    printf '%s\n' "$nqfz_value"
+}
+
+health_progress_field() {
+    hp_file=$1
+    hp_index=$2
+    [ -r "$hp_file" ] || { printf '0\n'; return 0; }
+    hp_value=$(awk -v idx="$hp_index" \
+        'NR == 1 && $1 == "R2OH1" { print $idx; exit }' "$hp_file" 2>/dev/null || true)
+    case "$hp_value" in ''|*[!0-9]*) hp_value=0 ;; esac
+    printf '%s\n' "$hp_value"
+}
+
+save_nfqueue_progress() {
+    nqs_tmp=$NFQUEUE_PROGRESS_STATE.tmp.$$
+    mkdir -p "$RUNTIME" 2>/dev/null || true
+    if (umask 077; printf '%s %s %s %s %s %s %s %s %s %s %s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" > "$nqs_tmp") 2>/dev/null &&
+        mv -f "$nqs_tmp" "$NFQUEUE_PROGRESS_STATE" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$nqs_tmp" 2>/dev/null || true
+    return 0
+}
+
+# При наличии трафика в NFQUEUE (глубина/поступления/потери) требует, чтобы
+# datapath продвигал счётчик обработанных пакетов. Переполнение очередей
+# фиксируется отдельной причиной queue_overflow.
+engine_nfqueue_progress() {
+    ENGINE_FAILURE_REASON=
+    ENGINE_FAILURE_DETAIL=
+    nqp_now=$(awk 'NR == 1 { printf "%.0f", $1 * 1000 }' "$PROC/uptime" 2>/dev/null || true)
+    if [ -z "$nqp_now" ] && [ -r /proc/uptime ]; then
+        nqp_now=$(awk 'NR == 1 { printf "%.0f", $1 * 1000 }' /proc/uptime 2>/dev/null || true)
+    fi
+    case "$nqp_now" in ''|*[!0-9]*) nqp_now=0 ;; esac
+    nqp_d4=$(nfqueue_queue_field_or_zero "$QUEUE4" 3)
+    nqp_kd4=$(nfqueue_queue_field_or_zero "$QUEUE4" 6)
+    nqp_ud4=$(nfqueue_queue_field_or_zero "$QUEUE4" 7)
+    nqp_seq4=$(nfqueue_queue_field_or_zero "$QUEUE4" 8)
+    nqp_d6=0
+    nqp_kd6=0
+    nqp_ud6=0
+    nqp_seq6=0
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        nqp_d6=$(nfqueue_queue_field_or_zero "$QUEUE6" 3)
+        nqp_kd6=$(nfqueue_queue_field_or_zero "$QUEUE6" 6)
+        nqp_ud6=$(nfqueue_queue_field_or_zero "$QUEUE6" 7)
+        nqp_seq6=$(nfqueue_queue_field_or_zero "$QUEUE6" 8)
+    fi
+    nqp_packets=0
+    if component_running r2o-datapath "$DP_PID"; then
+        nqp_packets=$(health_progress_field "$DP_HEALTH" 12)
+    else
+        nqp_p4=$(health_progress_field "$DP4_HEALTH" 12)
+        nqp_p6=0
+        [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" != 1 ] || nqp_p6=$(health_progress_field "$DP6_HEALTH" 12)
+        nqp_packets=$((nqp_p4 + nqp_p6))
+    fi
+    nqp_prev=0
+    nqp_pms=0
+    nqp_pd4=0
+    nqp_pkd4=0
+    nqp_pud4=0
+    nqp_pseq4=0
+    nqp_pd6=0
+    nqp_pkd6=0
+    nqp_pud6=0
+    nqp_pseq6=0
+    nqp_ppackets=0
+    nqp_stall=0
+    if [ -r "$NFQUEUE_PROGRESS_STATE" ] && [ ! -L "$NFQUEUE_PROGRESS_STATE" ]; then
+        if read -r nqp_pms nqp_pd4 nqp_pkd4 nqp_pud4 nqp_pseq4 \
+            nqp_pd6 nqp_pkd6 nqp_pud6 nqp_pseq6 nqp_ppackets nqp_stall \
+            < "$NFQUEUE_PROGRESS_STATE" 2>/dev/null; then
+            case "$nqp_pms:$nqp_pd4:$nqp_pkd4:$nqp_pud4:$nqp_pseq4:$nqp_pd6:$nqp_pkd6:$nqp_pud6:$nqp_pseq6:$nqp_ppackets:$nqp_stall" in
+                *[!0-9:]*)
+                    nqp_pms=0; nqp_pd4=0; nqp_pkd4=0; nqp_pud4=0; nqp_pseq4=0
+                    nqp_pd6=0; nqp_pkd6=0; nqp_pud6=0; nqp_pseq6=0
+                    nqp_ppackets=0; nqp_stall=0
+                    ;;
+                *) nqp_prev=1 ;;
+            esac
+        fi
+    fi
+    nqp_cur_depth=$((nqp_d4 + nqp_d6))
+    if [ "$nqp_prev" = 1 ]; then
+        nqp_elapsed=$((nqp_now - nqp_pms))
+        [ "$nqp_elapsed" -ge 0 ] || nqp_elapsed=0
+        if [ "$nqp_kd4" -gt "$nqp_pkd4" ] || [ "$nqp_ud4" -gt "$nqp_pud4" ] ||
+            [ "$nqp_kd6" -gt "$nqp_pkd6" ] || [ "$nqp_ud6" -gt "$nqp_pud6" ]; then
+            ENGINE_FAILURE_REASON=queue_overflow
+            ENGINE_FAILURE_DETAIL="NFQUEUE drops increased (queues $QUEUE4/$QUEUE6)"
+            save_nfqueue_progress "$nqp_now" "$nqp_d4" "$nqp_kd4" "$nqp_ud4" "$nqp_seq4" \
+                "$nqp_d6" "$nqp_kd6" "$nqp_ud6" "$nqp_seq6" "$nqp_packets" 0
+            return 1
+        fi
+        nqp_prev_depth=$((nqp_pd4 + nqp_pd6))
+        nqp_traffic=0
+        if [ "$nqp_cur_depth" -gt 0 ] || [ "$nqp_prev_depth" -gt 0 ] ||
+            [ "$nqp_seq4" -gt "$nqp_pseq4" ] || [ "$nqp_seq6" -gt "$nqp_pseq6" ]; then
+            nqp_traffic=1
+        fi
+        if [ "$nqp_packets" -gt "$nqp_ppackets" ]; then
+            nqp_stall=0
+        elif [ "$nqp_traffic" = 1 ] && [ "$nqp_cur_depth" -gt 0 ]; then
+            nqp_stall=$((nqp_stall + nqp_elapsed))
+        elif [ "$nqp_cur_depth" -eq 0 ]; then
+            nqp_stall=0
+        fi
+    fi
+    nqp_limit=${R2O_NFQUEUE_STALL_MS:-5000}
+    case "$nqp_limit" in ''|*[!0-9]*) nqp_limit=5000 ;; esac
+    if [ "$nqp_stall" -ge "$nqp_limit" ] && [ "$nqp_cur_depth" -gt 0 ]; then
+        ENGINE_FAILURE_REASON=nfqueue_stalled
+        ENGINE_FAILURE_DETAIL="NFQUEUE did not drain for ${nqp_stall}ms (depth $nqp_cur_depth)"
+        save_nfqueue_progress "$nqp_now" "$nqp_d4" "$nqp_kd4" "$nqp_ud4" "$nqp_seq4" \
+            "$nqp_d6" "$nqp_kd6" "$nqp_ud6" "$nqp_seq6" "$nqp_packets" "$nqp_stall"
+        return 1
+    fi
+    save_nfqueue_progress "$nqp_now" "$nqp_d4" "$nqp_kd4" "$nqp_ud4" "$nqp_seq4" \
+        "$nqp_d6" "$nqp_kd6" "$nqp_ud6" "$nqp_seq6" "$nqp_packets" "$nqp_stall"
+    return 0
+}
+
+sanitize_failure_token() {
+    sft_value=$(printf '%s' "$1" | tr -cd 'A-Za-z0-9_.-')
+    [ -n "$sft_value" ] || sft_value=unknown
+    printf '%s\n' "$sft_value"
+}
+
+sanitize_failure_detail() {
+    sfd_value=$(printf '%s' "$1" | tr '\r\n\t' '   ' | tr -cd 'A-Za-z0-9._: /=-' | sed 's/^  *//; s/  *$//' | cut -c1-160)
+    [ -n "$sfd_value" ] || sfd_value=$(sanitize_failure_token "${2:-unknown}")
+    printf '%s\n' "$sfd_value"
+}
+
+record_last_failure() {
+    rlf_component=$(sanitize_failure_token "$1")
+    rlf_reason=$(sanitize_failure_token "$2")
+    rlf_detail=$(sanitize_failure_detail "$3" "$rlf_reason")
+    rlf_now=$(date +%s 2>/dev/null || echo 0)
+    case "$rlf_now" in ''|*[!0-9]*) rlf_now=0 ;; esac
+    rlf_json=$(printf '{"utc":%s,"component":"%s","reason":"%s","detail":"%s"}\n' \
+        "$rlf_now" "$rlf_component" "$rlf_reason" "$rlf_detail")
+    for rlf_dir in "$RUNTIME" "$STATE"; do
+        [ -d "$rlf_dir" ] || mkdir -p "$rlf_dir" 2>/dev/null || continue
+        rlf_file=$rlf_dir/last-failure.json
+        [ ! -L "$rlf_file" ] || continue
+        rlf_tmp=$rlf_dir/.last-failure.$$.tmp
+        if (umask 077; printf '%s' "$rlf_json" > "$rlf_tmp" 2>/dev/null) &&
+            mv -f "$rlf_tmp" "$rlf_file" 2>/dev/null; then
+            :
+        else
+            rm -f "$rlf_tmp" 2>/dev/null || true
+        fi
+    done
+    say "последний сбой: $rlf_component: $rlf_reason ($rlf_detail)" >&2
+}
+
+read_component_failure_marker() {
+    rcm_component=$1
+    DETECTED_REASON=
+    DETECTED_DETAIL=
+    for rcm_ext in failure panic; do
+        rcm_file=$RUNTIME/$rcm_component.$rcm_ext
+        [ -f "$rcm_file" ] && [ ! -L "$rcm_file" ] && [ -r "$rcm_file" ] || continue
+        while IFS='=' read -r rcm_key rcm_value; do
+            case "$rcm_key" in
+                reason) DETECTED_REASON=$rcm_value ;;
+                detail) DETECTED_DETAIL=$rcm_value ;;
+            esac
+        done < "$rcm_file"
+        [ -n "$DETECTED_REASON" ] || continue
+        return 0
+    done
+    DETECTED_REASON=
+    DETECTED_DETAIL=
+    return 1
+}
+
+detect_oom_failure() {
+    dof_component=$1
+    dof_pid=$2
+    dof_line=
+    for dof_reader in dmesg logread; do
+        command -v "$dof_reader" >/dev/null 2>&1 || continue
+        dof_line=$("$dof_reader" 2>/dev/null | tail -n 200 |
+            grep -Ei 'out of memory|oom-kill|killed process|oom_reaper' |
+            grep -E "(^|[^0-9a-z])(r2o(-[a-z]+)?|$dof_component)([^0-9a-z]|$)|Killed process +$dof_pid( |$)|pid=$dof_pid( |,|$)" |
+            tail -n 1) || dof_line=
+        [ -n "$dof_line" ] && break
+    done
+    [ -n "$dof_line" ] || return 1
+    DETECTED_REASON=oom
+    DETECTED_DETAIL=$dof_line
+    return 0
+}
+
+resolve_failure_reason() {
+    rfr_component=$1
+    rfr_pidfile=$2
+    rfr_health=$3
+    rfr_fallback=$4
+    DETECTED_REASON=
+    DETECTED_DETAIL=
+    if read_component_failure_marker "$rfr_component"; then
+        return 0
+    fi
+    rfr_pid=$(cat "$rfr_pidfile" 2>/dev/null || true)
+    case "$rfr_pid" in ''|*[!0-9]*) rfr_pid= ;; esac
+    if [ -n "$rfr_pid" ] && detect_oom_failure "$rfr_component" "$rfr_pid"; then
+        return 0
+    fi
+    if [ -n "$rfr_pid" ] && component_running "$rfr_component" "$rfr_pidfile"; then
+        case "$rfr_fallback" in
+            queue_overflow|nfqueue_stalled)
+                DETECTED_REASON=$rfr_fallback
+                DETECTED_DETAIL=${ENGINE_FAILURE_DETAIL:-$rfr_fallback}
+                ;;
+            heartbeat_*)
+                DETECTED_REASON=ipc_hang
+                DETECTED_DETAIL="IPC heartbeat: $rfr_fallback"
+                ;;
+            *)
+                DETECTED_REASON=unresponsive
+                DETECTED_DETAIL=${ENGINE_FAILURE_DETAIL:-${rfr_fallback:-health_failed}}
+                ;;
+        esac
+        return 0
+    fi
+    if [ -e "$rfr_health" ] || [ -e "$rfr_pidfile" ] || [ -n "$rfr_pid" ]; then
+        case "$rfr_fallback" in
+            ipc_hang|queue_overflow|nfqueue_stalled)
+                DETECTED_REASON=$rfr_fallback
+                DETECTED_DETAIL=${ENGINE_FAILURE_DETAIL:-$rfr_fallback}
+                ;;
+            *)
+                DETECTED_REASON=process_exit
+                DETECTED_DETAIL=${rfr_fallback:-process_missing}
+                ;;
+        esac
+        return 0
+    fi
+    return 1
+}
+
+record_current_engine_failure() {
+    [ "${ENGINE_FAILURE_PRESENT:-0}" = 1 ] || return 0
+    if [ -n "${ENGINE_FAILURE_REASON:-}" ]; then
+        record_last_failure "${ENGINE_FAILURE_COMPONENT:-r2o-datapath}" \
+            "$ENGINE_FAILURE_REASON" "${ENGINE_FAILURE_DETAIL:-$ENGINE_FAILURE_REASON}"
+        ENGINE_FAILURE_REASON=
+        ENGINE_FAILURE_DETAIL=
+        return 0
+    fi
+    if resolve_failure_reason "${ENGINE_FAILURE_COMPONENT:-r2o-datapath}" \
+        "${ENGINE_FAILURE_PID_FILE:-}" "${ENGINE_FAILURE_HEALTH_FILE:-}" \
+        "${ENGINE_FAILURE_FALLBACK:-health_failed}"; then
+        record_last_failure "${ENGINE_FAILURE_COMPONENT:-r2o-datapath}" \
+            "$DETECTED_REASON" "$DETECTED_DETAIL"
+    fi
+    return 0
+}
+
+record_engine_failure() {
+    ref_component=$1
+    ref_pidfile=$2
+    ref_health=$3
+    ref_present=$4
+    ref_fallback=$5
+    [ "$ref_present" = 1 ] || return 0
+    if resolve_failure_reason "$ref_component" "$ref_pidfile" "$ref_health" "$ref_fallback"; then
+        record_last_failure "$ref_component" "$DETECTED_REASON" "$DETECTED_DETAIL"
+    fi
+    return 0
+}
+
+component_restart_allowed() {
+    cra_component=$1
+    case "${R2O_RESTART_LIMIT:-1}" in
+        0|no|off) return 0 ;;
+    esac
+    cra_max=${R2O_RESTART_MAX:-3}
+    cra_window=${R2O_RESTART_WINDOW_SEC:-900}
+    case "$cra_max" in ''|*[!0-9]*|0) cra_max=3 ;; esac
+    case "$cra_window" in ''|*[!0-9]*|0) cra_window=900 ;; esac
+    cra_now=$(date +%s 2>/dev/null || echo 0)
+    case "$cra_now" in ''|*[!0-9]*) cra_now=0 ;; esac
+    cra_file=$RUNTIME/restart-history-$(sanitize_failure_token "$cra_component")
+    cra_tmp=$cra_file.tmp.$$
+    mkdir -p "$RUNTIME" 2>/dev/null || return 0
+    : > "$cra_tmp" 2>/dev/null || return 0
+    cra_count=0
+    if [ -r "$cra_file" ]; then
+        while IFS= read -r cra_stamp; do
+            case "$cra_stamp" in ''|*[!0-9]*) continue ;; esac
+            cra_age=$((cra_now - cra_stamp))
+            if [ "$cra_age" -ge 0 ] && [ "$cra_age" -lt "$cra_window" ]; then
+                printf '%s\n' "$cra_stamp" >> "$cra_tmp" || continue
+                cra_count=$((cra_count + 1))
+            fi
+        done < "$cra_file"
+    fi
+    if [ "$cra_count" -ge "$cra_max" ]; then
+        rm -f "$cra_tmp" 2>/dev/null || true
+        return 1
+    fi
+    printf '%s\n' "$cra_now" >> "$cra_tmp" &&
+        mv -f "$cra_tmp" "$cra_file" || rm -f "$cra_tmp" 2>/dev/null || true
+    return 0
+}
+
 queue_bound() {
     queue=$1
     [ -r "$NFQUEUE_STATUS" ] || return 1
@@ -919,35 +1433,73 @@ firewall_ready() {
     "$FIREWALL" status >/dev/null 2>&1
 }
 
-datapath_ready() {
+datapath_queue_failure() {
+    HEALTH_STATE=nfqueue_not_ready
+    ENGINE_FAILURE_FALLBACK=$HEALTH_STATE
+    ENGINE_FAILURE_PRESENT=1
+    return 1
+}
+
+datapath_components_ready() {
+    dp_max_age=$(engine_health_max_age)
     if component_running r2o-datapath "$DP_PID"; then
-        queue_ready "$QUEUE4" "$SOCK4" || return 1
+        component_health_check r2o-datapath "$DP_PID" "$DP_HEALTH" "$dp_max_age" || return 1
+        queue_ready "$QUEUE4" "$SOCK4" || { datapath_queue_failure; return 1; }
         if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
-            queue_ready "$QUEUE6" "$SOCK6" || return 1
+            queue_ready "$QUEUE6" "$SOCK6" || { datapath_queue_failure; return 1; }
         fi
         return 0
     fi
-    component_running r2o-datapath "$DP4_PID" || return 1
-    queue_ready "$QUEUE4" "$SOCK4" || return 1
-    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
-        component_running r2o-datapath "$DP6_PID" || return 1
-        queue_ready "$QUEUE6" "$SOCK6" || return 1
+    if component_running r2o-datapath "$DP4_PID"; then
+        component_health_check r2o-datapath "$DP4_PID" "$DP4_HEALTH" "$dp_max_age" || return 1
+        queue_ready "$QUEUE4" "$SOCK4" || { datapath_queue_failure; return 1; }
+        if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+            component_health_check r2o-datapath "$DP6_PID" "$DP6_HEALTH" "$dp_max_age" || return 1
+            queue_ready "$QUEUE6" "$SOCK6" || { datapath_queue_failure; return 1; }
+        fi
+        return 0
     fi
+    if [ -e "$DP_PID" ] || [ -e "$DP_HEALTH" ]; then
+        component_health_check r2o-datapath "$DP_PID" "$DP_HEALTH" "$dp_max_age"
+    elif [ -e "$DP4_PID" ] || [ -e "$DP4_HEALTH" ]; then
+        component_health_check r2o-datapath "$DP4_PID" "$DP4_HEALTH" "$dp_max_age"
+    elif [ -e "$DP6_PID" ] || [ -e "$DP6_HEALTH" ]; then
+        component_health_check r2o-datapath "$DP6_PID" "$DP6_HEALTH" "$dp_max_age"
+    else
+        component_health_check r2o-datapath "$DP_PID" "$DP_HEALTH" "$dp_max_age"
+    fi
+    return 1
+}
+
+datapath_ready() {
+    datapath_components_ready || return 1
+    engine_nfqueue_progress || return 1
     return 0
 }
 
 controller_ready() {
+    ct_max_age=$(engine_health_max_age)
     if component_running r2o-datapath "$DP_PID"; then
-        component_running r2o-controller "$CT_PID"
-    elif component_running r2o-datapath "$DP4_PID"; then
-        component_running r2o-controller "$CT4_PID" || return 1
+        component_health_check r2o-controller "$CT_PID" "$CT_HEALTH" "$ct_max_age"
+        return $?
+    fi
+    if component_running r2o-datapath "$DP4_PID"; then
+        component_health_check r2o-controller "$CT4_PID" "$CT4_HEALTH" "$ct_max_age" || return 1
         if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
-            component_running r2o-controller "$CT6_PID" || return 1
+            component_health_check r2o-controller "$CT6_PID" "$CT6_HEALTH" "$ct_max_age" || return 1
         fi
         return 0
-    else
-        return 1
     fi
+    if [ -e "$CT_PID" ] || [ -e "$CT_HEALTH" ]; then
+        component_health_check r2o-controller "$CT_PID" "$CT_HEALTH" "$ct_max_age"
+    elif [ -e "$CT4_PID" ] || [ -e "$CT4_HEALTH" ]; then
+        component_health_check r2o-controller "$CT4_PID" "$CT4_HEALTH" "$ct_max_age"
+    elif [ -e "$CT6_PID" ] || [ -e "$CT6_HEALTH" ]; then
+        component_health_check r2o-controller "$CT6_PID" "$CT6_HEALTH" "$ct_max_age"
+    else
+        component_health_check r2o-controller "$CT_PID" "$CT_HEALTH" "$ct_max_age"
+    fi
+    return 1
 }
 
 engine_stop_locked() {
@@ -962,7 +1514,7 @@ engine_stop_locked() {
     stop_component r2o-datapath "$DP_PID"
     stop_component r2o-datapath "$DP4_PID"
     stop_component r2o-datapath "$DP6_PID"
-    rm -f "$SOCK4" "$SOCK6"
+    rm -f "$SOCK4" "$SOCK6" "$NFQUEUE_PROGRESS_STATE"
     say "datapath остановлен"
     return "$firewall_rc"
 }
@@ -1013,16 +1565,14 @@ start_datapath_runtime() {
             start_datapath "$QUEUE6" ipv6 "$DP6_PID" "$LOG/r2o-datapath6.log" "$SOCK6" || return 1
         fi
         DATAPATH_FAILURE_STAGE=nfqueue
-        wait_queue "$QUEUE4" "$SOCK4" || return 1
-        if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
-            wait_queue "$QUEUE6" "$SOCK6" || return 1
-        fi
+        wait_until 50 datapath_components_ready || return 1
+        engine_nfqueue_progress || return 1
         return 0
     fi
     if start_datapath_both; then
         DATAPATH_FAILURE_STAGE=nfqueue
-        if wait_queue "$QUEUE4" "$SOCK4" &&
-            { [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" != 1 ] || wait_queue "$QUEUE6" "$SOCK6"; }; then
+        if wait_until 50 datapath_components_ready; then
+            engine_nfqueue_progress || return 1
             return 0
         fi
         stop_component r2o-datapath "$DP_PID" >/dev/null 2>&1 || true
@@ -1038,10 +1588,8 @@ start_datapath_runtime() {
         start_datapath "$QUEUE6" ipv6 "$DP6_PID" "$LOG/r2o-datapath6.log" "$SOCK6" || return 1
     fi
     DATAPATH_FAILURE_STAGE=nfqueue
-    wait_queue "$QUEUE4" "$SOCK4" || return 1
-    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
-        wait_queue "$QUEUE6" "$SOCK6" || return 1
-    fi
+    wait_until 50 datapath_components_ready || return 1
+    engine_nfqueue_progress || return 1
     return 0
 }
 
@@ -1071,6 +1619,13 @@ engine_reconcile_locked() {
     fi
     datapath_restarted=0
     if ! datapath_ready; then
+        record_current_engine_failure
+        if [ "${ENGINE_FAILURE_PRESENT:-0}" = 1 ] &&
+            ! component_restart_allowed r2o-datapath; then
+            RECOVERY_STAGE=datapath
+            RECOVERY_REASON=restart_limited
+            return 1
+        fi
         stop_component r2o-controller "$CT_PID" >/dev/null 2>&1 || true
         stop_component r2o-controller "$CT4_PID" >/dev/null 2>&1 || true
         stop_component r2o-controller "$CT6_PID" >/dev/null 2>&1 || true
@@ -1079,6 +1634,7 @@ engine_reconcile_locked() {
         stop_component r2o-datapath "$DP6_PID" >/dev/null 2>&1 || true
         rm -f "$SOCK4" "$SOCK6"
         if ! start_datapath_runtime; then
+            record_current_engine_failure
             stop_component r2o-datapath "$DP_PID" >/dev/null 2>&1 || true
             stop_component r2o-datapath "$DP4_PID" >/dev/null 2>&1 || true
             stop_component r2o-datapath "$DP6_PID" >/dev/null 2>&1 || true
@@ -1105,12 +1661,24 @@ engine_reconcile_locked() {
         fi
     fi
     if ! controller_ready; then
+        record_current_engine_failure
+        if [ "${ENGINE_FAILURE_PRESENT:-0}" = 1 ] &&
+            ! component_restart_allowed r2o-controller; then
+            RECOVERY_STAGE=controller
+            RECOVERY_REASON=restart_limited
+            return 1
+        fi
+        stop_component r2o-controller "$CT_PID" >/dev/null 2>&1 || true
+        stop_component r2o-controller "$CT4_PID" >/dev/null 2>&1 || true
+        stop_component r2o-controller "$CT6_PID" >/dev/null 2>&1 || true
         if ! start_controller_runtime; then
+            record_current_engine_failure
             RECOVERY_STAGE=controller
             RECOVERY_REASON=start
             return 1
         fi
-        if ! controller_ready; then
+        if ! wait_until 300 controller_ready; then
+            record_current_engine_failure
             RECOVERY_STAGE=controller
             RECOVERY_REASON=verify
             return 1
@@ -2269,17 +2837,27 @@ stop_failure() {
 }
 
 update_health() {
-    if ! engine_components_running; then
-        say 'проверка готовности: движок R2O не запущен' >&2
+    if ! datapath_components_ready; then
+        record_current_engine_failure
+        say "проверка готовности: datapath не отвечает (${HEALTH_STATE:-unknown})" >&2
         return 1
     fi
-    if ! queue_bound "$QUEUE4" || [ ! -S "$SOCK4" ] || [ ! -s "$RUNTIME/live4.json" ]; then
-        say 'проверка готовности: IPv4 очередь, сокет или live-файл не готовы' >&2
+    if ! engine_nfqueue_progress; then
+        record_current_engine_failure
+        say "проверка готовности: ${ENGINE_FAILURE_REASON:-nfqueue} (${ENGINE_FAILURE_DETAIL:-unknown})" >&2
         return 1
     fi
-    if [ "$IPV6_ENABLED_RUNTIME" != 0 ] &&
-        { ! queue_bound "$QUEUE6" || [ ! -S "$SOCK6" ] || [ ! -s "$RUNTIME/live6.json" ]; }; then
-        say 'проверка готовности: IPv6 очередь, сокет или live-файл не готовы' >&2
+    if ! controller_ready; then
+        record_current_engine_failure
+        say "проверка готовности: controller не отвечает (${HEALTH_STATE:-unknown})" >&2
+        return 1
+    fi
+    if [ ! -s "$RUNTIME/live4.json" ]; then
+        say 'проверка готовности: IPv4 live-файл не готов' >&2
+        return 1
+    fi
+    if [ "$IPV6_ENABLED_RUNTIME" != 0 ] && [ ! -s "$RUNTIME/live6.json" ]; then
+        say 'проверка готовности: IPv6 live-файл не готов' >&2
         return 1
     fi
     firewall_status=$("$FIREWALL" status 2>&1) || {
@@ -2307,15 +2885,99 @@ update_health() {
     return 0
 }
 
+supervisor_status_line() {
+    ssl_file=$RUNTIME/boot-status.json
+    [ -f "$ssl_file" ] && [ ! -L "$ssl_file" ] && [ -r "$ssl_file" ] || return 0
+    ssl_line=$(cat "$ssl_file" 2>/dev/null || true)
+    [ -n "$ssl_line" ] || { echo "  автозапуск: устарел (stale), файл состояния повреждён; супервизор не работает"; return 0; }
+    ssl_state=$(printf '%s\n' "$ssl_line" | sed -n 's/.*"state":"\([^"]*\)".*/\1/p')
+    ssl_stage=$(printf '%s\n' "$ssl_line" | sed -n 's/.*"stage":"\([^"]*\)".*/\1/p')
+    ssl_reason=$(printf '%s\n' "$ssl_line" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')
+    ssl_pid=$(printf '%s\n' "$ssl_line" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p')
+    ssl_boot=$(printf '%s\n' "$ssl_line" | sed -n 's/.*"boot_id":"\([^"]*\)".*/\1/p')
+    [ -n "$ssl_state" ] || ssl_state=unknown
+    [ -n "$ssl_stage" ] || ssl_stage=unknown
+    [ -n "$ssl_reason" ] || ssl_reason=unknown
+    ssl_alive=0
+    case "$ssl_pid" in
+        ''|0|*[!0-9]*) ;;
+        *)
+            if service_pid_alive "$ssl_pid"; then
+                ssl_current_boot=$(service_boot_id 2>/dev/null || true)
+                if [ -z "$ssl_current_boot" ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+                    ssl_current_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+                fi
+                ssl_cmdline=$(tr '\000' ' ' < "$PROC/$ssl_pid/cmdline" 2>/dev/null || true)
+                if [ -n "$ssl_current_boot" ] && [ "$ssl_current_boot" = "$ssl_boot" ]; then
+                    case " $ssl_cmdline " in
+                        *" boot-supervise "*) ssl_alive=1 ;;
+                    esac
+                    case " $ssl_cmdline " in
+                        *" --root $ROOT "*) ;;
+                        *) ssl_alive=0 ;;
+                    esac
+                fi
+            fi
+            ;;
+    esac
+    if [ "$ssl_alive" = 1 ]; then
+        echo "  автозапуск: $ssl_state, этап $ssl_stage, причина $ssl_reason (супервизор работает)"
+    else
+        echo "  автозапуск: устарел (stale), state=$ssl_state, этап $ssl_stage, причина $ssl_reason; супервизор не работает"
+    fi
+}
+
+last_failure_status_line() {
+    lfs_file=
+    for lfs_candidate in "$STATE/last-failure.json" "$RUNTIME/last-failure.json"; do
+        if [ -f "$lfs_candidate" ] && [ ! -L "$lfs_candidate" ] && [ -r "$lfs_candidate" ]; then
+            lfs_file=$lfs_candidate
+            break
+        fi
+    done
+    [ -n "$lfs_file" ] || return 0
+    lfs_line=$(cat "$lfs_file" 2>/dev/null || true)
+    [ -n "$lfs_line" ] || return 0
+    lfs_component=$(printf '%s\n' "$lfs_line" | sed -n 's/.*"component":"\([^"]*\)".*/\1/p')
+    lfs_reason=$(printf '%s\n' "$lfs_line" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')
+    lfs_detail=$(printf '%s\n' "$lfs_line" | sed -n 's/.*"detail":"\([^"]*\)".*/\1/p')
+    if [ -n "$lfs_component" ] && [ -n "$lfs_reason" ]; then
+        if [ -n "$lfs_detail" ]; then
+            echo "  последний сбой: $lfs_component, причина $lfs_reason, подробности: $lfs_detail"
+        else
+            echo "  последний сбой: $lfs_component, причина $lfs_reason"
+        fi
+    else
+        echo "  последний сбой: повреждённый файл $lfs_file"
+    fi
+}
+
 status() {
     ppe_target_ip=${1:-}
+    status_health_age=$(engine_health_max_age)
     echo "r2o"
     if component_running r2o-datapath "$DP_PID"; then
-        echo "  r2o-datapath: работает (IPv4+IPv6, pid $(cat "$DP_PID"))"
+        if component_health_check r2o-datapath "$DP_PID" "$DP_HEALTH" "$status_health_age"; then
+            echo "  r2o-datapath: работает (IPv4+IPv6, pid $(cat "$DP_PID"))"
+        else
+            echo "  r2o-datapath: не отвечает (pid $(cat "$DP_PID"), $HEALTH_STATE)"
+        fi
     elif component_running r2o-datapath "$DP4_PID"; then
-        echo "  r2o-datapath IPv4: работает (раздельный режим)"
+        if component_health_check r2o-datapath "$DP4_PID" "$DP4_HEALTH" "$status_health_age"; then
+            echo "  r2o-datapath IPv4: работает (раздельный режим)"
+        else
+            echo "  r2o-datapath IPv4: не отвечает (pid $(cat "$DP4_PID"), $HEALTH_STATE)"
+        fi
         if [ "$IPV6_ENABLED" = 1 ]; then
-            component_running r2o-datapath "$DP6_PID" && echo "  r2o-datapath IPv6: работает (раздельный режим)" || echo "  r2o-datapath IPv6: не работает"
+            if component_running r2o-datapath "$DP6_PID"; then
+                if component_health_check r2o-datapath "$DP6_PID" "$DP6_HEALTH" "$status_health_age"; then
+                    echo "  r2o-datapath IPv6: работает (раздельный режим)"
+                else
+                    echo "  r2o-datapath IPv6: не отвечает (pid $(cat "$DP6_PID"), $HEALTH_STATE)"
+                fi
+            else
+                echo "  r2o-datapath IPv6: не работает"
+            fi
         else
             echo "  r2o-datapath IPv6: выключен конфигурацией"
         fi
@@ -2326,11 +2988,27 @@ status() {
         echo "  IPv6: не обслуживается — нет ip6tables mangle, работа только по IPv4"
     fi
     if component_running r2o-controller "$CT_PID"; then
-        echo "  r2o-controller: работает (IPv4+IPv6, pid $(cat "$CT_PID"))"
+        if component_health_check r2o-controller "$CT_PID" "$CT_HEALTH" "$status_health_age"; then
+            echo "  r2o-controller: работает (IPv4+IPv6, pid $(cat "$CT_PID"))"
+        else
+            echo "  r2o-controller: не отвечает (pid $(cat "$CT_PID"), $HEALTH_STATE)"
+        fi
     elif component_running r2o-controller "$CT4_PID"; then
-        echo "  r2o-controller IPv4: работает (раздельный режим)"
+        if component_health_check r2o-controller "$CT4_PID" "$CT4_HEALTH" "$status_health_age"; then
+            echo "  r2o-controller IPv4: работает (раздельный режим)"
+        else
+            echo "  r2o-controller IPv4: не отвечает (pid $(cat "$CT4_PID"), $HEALTH_STATE)"
+        fi
         if [ "$IPV6_ENABLED" = 1 ]; then
-            component_running r2o-controller "$CT6_PID" && echo "  r2o-controller IPv6: работает (раздельный режим)" || echo "  r2o-controller IPv6: не работает"
+            if component_running r2o-controller "$CT6_PID"; then
+                if component_health_check r2o-controller "$CT6_PID" "$CT6_HEALTH" "$status_health_age"; then
+                    echo "  r2o-controller IPv6: работает (раздельный режим)"
+                else
+                    echo "  r2o-controller IPv6: не отвечает (pid $(cat "$CT6_PID"), $HEALTH_STATE)"
+                fi
+            else
+                echo "  r2o-controller IPv6: не работает"
+            fi
         fi
     else
         echo "  r2o-controller: не работает"
@@ -2355,11 +3033,8 @@ status() {
         queue_bound "$QUEUE6" && echo "  очередь IPv6 $QUEUE6: привязана" || echo "  очередь IPv6 $QUEUE6: не привязана"
     fi
     "$FIREWALL" status || echo "  firewall: текущее состояние не подтверждено"
-    if [ -r "$RUNTIME/boot-status.json" ] && [ ! -L "$RUNTIME/boot-status.json" ]; then
-        recovery_line=$(sed -n 's/^{"format":[0-9][0-9]*,"state":"\([^"]*\)","stage":"\([^"]*\)","reason":"\([^"]*\)".*/\1, этап \2, причина \3/p' \
-            "$RUNTIME/boot-status.json" 2>/dev/null)
-        [ -z "$recovery_line" ] || echo "  автозапуск: $recovery_line"
-    fi
+    supervisor_status_line
+    last_failure_status_line
     [ -z "$ppe_target_ip" ] || ppe_status "$ppe_target_ip"
 }
 
@@ -2442,12 +3117,30 @@ refresh_integration() {
 
 restart_boot_services() {
     recovery_wake || true
-    boot_supervisor_start || say "не удалось запустить супервизор восстановления" >&2
-    ensure_openwrt_supervisor
+    restart_boot_rc=0
+    boot_supervisor_start || {
+        say "не удалось запустить супервизор восстановления" >&2
+        restart_boot_rc=1
+    }
+    ensure_openwrt_supervisor || {
+        restart_boot_rc=1
+    }
+    return "$restart_boot_rc"
+}
+
+# Вызывается manager после удаления update-pending.json: именно этот шаг
+# поднимает супервизор на Entware/Keenetic и перезапускает procd-экземпляр
+# на OpenWrt после успешного обновления или отката.
+update_finish() {
+    if [ -e "$ROOT/state/update-pending.json" ] || [ -L "$ROOT/state/update-pending.json" ]; then
+        say "обновление ещё не завершено; супервизор не запускается" >&2
+        return 1
+    fi
+    restart_boot_services
 }
 
 case "${1:-}" in
-    "") echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|update-window|log-tick}" >&2; exit 2 ;;
+    "") echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|update-window|update-finish|log-tick}" >&2; exit 2 ;;
     boot-recover)
         boot_recover_run
         boot_rc=$?
@@ -2506,6 +3199,7 @@ case "${1:-}" in
         ;;
     update-stop) stop ;;
     update-health) update_health ;;
+    update-finish) update_finish ;;
     stop) stop ;;
     uninstall-stop) stop uninstall ;;
     restart)
@@ -2520,7 +3214,7 @@ case "${1:-}" in
         exit 1
         ;;
     supervise) supervise ;;
-    recover-controller) engine_components_running || engine_action recover_controller_locked ;;
+    recover-controller) engine_action recover_controller_locked ;;
     status)
         shift
         [ "$#" -le 1 ] || die "использование: $0 status [IPv4-address]"
@@ -2614,5 +3308,5 @@ case "${1:-}" in
     heal) heal ;;
     tg-heal) telegram_reapply ;;
     tg-stop-rules) "$TG_FIREWALL" stop ;;
-    *) echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|update-window|log-tick}" >&2; exit 2 ;;
+    *) echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|update-window|update-finish|log-tick}" >&2; exit 2 ;;
 esac

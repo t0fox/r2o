@@ -305,9 +305,13 @@ pub fn status(runtime: &Path) -> io::Result<Value> {
     let file = match options.open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(
-                json!({"format": STATUS_FORMAT, "state": "unknown", "stage": "boot", "reason": "not_started"}),
-            );
+            let mut value = json!({"format": STATUS_FORMAT, "state": "unknown", "stage": "boot", "reason": "not_started"});
+            if let Some(failure) = read_last_failure(runtime)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("last_failure".into(), failure);
+            }
+            return Ok(value);
         }
         Err(error) => return Err(error),
     };
@@ -341,8 +345,33 @@ pub fn status(runtime: &Path) -> io::Result<Value> {
         let alive = boot_matches && supervisor_alive(pid);
         object.insert("supervisor_alive".into(), json!(alive));
         object.insert("stale".into(), json!(!boot_matches || !alive));
+        if let Some(failure) = read_last_failure(runtime) {
+            object.insert("last_failure".into(), failure);
+        }
     }
     Ok(value)
+}
+
+fn read_last_failure(runtime: &Path) -> Option<Value> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(runtime.join("last-failure.json")).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.is_object().then_some(value)
 }
 
 fn supervisor_alive(pid: u32) -> bool {
@@ -1413,6 +1442,44 @@ mod tests {
             watcher.wait(Some(Duration::from_secs(1))),
             EventKind::ConfigChanged
         );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn boot_status_includes_persisted_last_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "r2o-boot-failure-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let runtime = base.join("runtime");
+        ensure_runtime_dir(&runtime).unwrap();
+        fs::write(
+            runtime.join("last-failure.json"),
+            r#"{"utc":7,"component":"r2o-controller","reason":"oom","detail":"test"}"#,
+        )
+        .unwrap();
+        let record = StatusRecord {
+            format: STATUS_FORMAT,
+            state: "retrying",
+            stage: "controller",
+            reason: "restart_limited",
+            attempt: 2,
+            backoff_seconds: Some(2),
+            attempts_total: 3,
+            optional: &[],
+            boot_id: "test-boot",
+            pid: 1234,
+            release: Some("r2o-test"),
+            updated_utc: 1,
+        };
+        write_status(&runtime, &record).unwrap();
+        let value = status(&runtime).unwrap();
+        assert_eq!(value["last_failure"]["component"], "r2o-controller");
+        assert_eq!(value["last_failure"]["reason"], "oom");
+        fs::write(runtime.join("last-failure.json"), b"not json").unwrap();
+        let value = status(&runtime).unwrap();
+        assert!(value.get("last_failure").is_none());
         let _ = fs::remove_dir_all(base);
     }
 }
