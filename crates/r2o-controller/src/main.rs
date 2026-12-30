@@ -15553,7 +15553,8 @@ mod early_tcp_preflight_tests {
             target,
             candidates: vec![candidate],
             measure_mark: None,
-            confirm_mark: Some(0x2d),
+            // Нулевая метка не требует CAP_NET_ADMIN в CI; проверяется отказ ACK.
+            confirm_mark: Some(0),
             client_hello: None,
             bootstrap: false,
             mode: super::R2oFamilyRecoveryMode::VolumeNetworkSearch(
