@@ -8986,10 +8986,29 @@ impl CatalogAreaAction {
 }
 
 #[cfg(unix)]
+const R2O_CATALOG_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(unix)]
+struct PendingDeferredCatalogCommand {
+    command: Vec<u8>,
+    group: Option<r2o_controller::live::LiveGroupKey>,
+    stall_budgets: Option<Vec<u16>>,
+    counts_toward_chunk: bool,
+}
+
+#[cfg(unix)]
+struct QueuedCatalogBindingWrite {
+    command: Vec<u8>,
+    deadline: std::time::Instant,
+}
+
+#[cfg(unix)]
 struct CatalogSyncCursor {
     pending: VecDeque<PendingCatalogSyncCommand>,
     pending_area_ack: Option<PendingCatalogAreaAck>,
     binding: Option<PendingCatalogBindingAck>,
+    deferred_command: Option<PendingDeferredCatalogCommand>,
+    queued_binding: Option<QueuedCatalogBindingWrite>,
     sent: usize,
     skipped: usize,
     areas_failed: bool,
@@ -9008,8 +9027,7 @@ struct PendingCatalogBindingAck {
 #[cfg(unix)]
 impl PendingCatalogBindingAck {
     fn deadline(&self) -> Option<std::time::Instant> {
-        self.sent_at
-            .map(|at| at + std::time::Duration::from_secs(5))
+        self.sent_at.map(|at| at + R2O_CATALOG_ACK_TIMEOUT)
     }
 
     fn outcome(
@@ -9035,6 +9053,8 @@ struct PendingCatalogAreaAck {
     area_id: [u8; 16],
     action: CatalogAreaAction,
     deadline: std::time::Instant,
+    command: Vec<u8>,
+    sent_at: Option<std::time::Instant>,
 }
 
 #[cfg(unix)]
@@ -9374,6 +9394,8 @@ impl CatalogSyncCursor {
             pending,
             pending_area_ack: None,
             binding: None,
+            deferred_command: None,
+            queued_binding: None,
             sent: 0,
             skipped: compiled.skipped,
             areas_failed: false,
@@ -9443,10 +9465,70 @@ impl CatalogSyncCursor {
 
     fn waiting_for_ack(&self) -> bool {
         self.pending_area_ack.is_some()
+            || self.queued_binding.is_some()
+            || self.deferred_command.is_some()
             || self
                 .binding
                 .as_ref()
                 .is_some_and(|binding| binding.sent_at.is_some())
+    }
+
+    fn reconcile_deferred_writes(
+        &mut self,
+        client: &mut ControlClient,
+        active_groups: &mut HashSet<r2o_controller::live::LiveGroupKey>,
+        now: std::time::Instant,
+    ) -> usize {
+        let mut completed_chunked = 0;
+        if let Some(pending) = self.deferred_command.as_ref()
+            && client.deferred_write_state(&pending.command).is_none()
+        {
+            let pending = self
+                .deferred_command
+                .take()
+                .expect("проверенная отложенная команда каталога");
+            self.sent += 1;
+            if let Some(stall_budgets) = pending.stall_budgets {
+                self.stall_budgets_sent = stall_budgets;
+            }
+            if pending.counts_toward_chunk {
+                completed_chunked += 1;
+            }
+            if let Some(group) = pending.group {
+                active_groups.insert(group);
+            }
+        }
+        if let Some(ack) = self.pending_area_ack.as_mut()
+            && ack.sent_at.is_none()
+        {
+            if now >= ack.deadline {
+                if client.deferred_write_state(&ack.command) == Some(false) {
+                    client.remove_unsent_deferred_write(&ack.command);
+                }
+            } else if client.deferred_write_state(&ack.command).is_none() {
+                // Срок ACK отсчитывается от фактической записи кадра в сокет,
+                // а не от постановки в очередь при переполненном сокете.
+                ack.sent_at = Some(now);
+                ack.deadline = now + R2O_CATALOG_ACK_TIMEOUT;
+            }
+        }
+        if let Some(queued) = self.queued_binding.take() {
+            if now >= queued.deadline {
+                if client.deferred_write_state(&queued.command) == Some(false) {
+                    client.remove_unsent_deferred_write(&queued.command);
+                }
+                if let Some(binding) = self.binding.as_mut() {
+                    binding.sent_at = Some(now.checked_sub(R2O_CATALOG_ACK_TIMEOUT).unwrap_or(now));
+                }
+            } else if client.deferred_write_state(&queued.command).is_none() {
+                if let Some(binding) = self.binding.as_mut() {
+                    binding.sent_at = Some(now);
+                }
+            } else {
+                self.queued_binding = Some(queued);
+            }
+        }
+        completed_chunked
     }
 
     fn observe_binding_ack(&mut self, ack: control::Ack) -> Option<PendingCatalogBindingAck> {
@@ -9454,10 +9536,11 @@ impl CatalogSyncCursor {
             || !self
                 .binding
                 .as_ref()
-                .is_some_and(|binding| binding.sent_at.is_some() && ack.area_id == Some(binding.id))
+                .is_some_and(|binding| ack.area_id == Some(binding.id))
         {
             return None;
         }
+        self.queued_binding = None;
         if ack.ok {
             self.sent += 1;
         } else {
@@ -9485,10 +9568,11 @@ impl CatalogSyncCursor {
         active_groups: &mut HashSet<r2o_controller::live::LiveGroupKey>,
         installed_areas: &mut Vec<InstalledCatalogArea>,
     ) -> Result<bool, Box<dyn Error>> {
+        let now = std::time::Instant::now();
+        let mut sent_now = self.reconcile_deferred_writes(client, active_groups, now);
         if self.waiting_for_ack() {
             return Ok(true);
         }
-        let mut sent_now = 0;
         while sent_now < CATALOG_SYNC_CHUNK {
             let Some(operation) = self.pending.pop_front() else {
                 break;
@@ -9496,12 +9580,23 @@ impl CatalogSyncCursor {
             if operation.command.get(4..6)
                 == Some(&control::COMMAND_INSTALL_CATALOG_BINDING.to_be_bytes())
             {
+                let deadline = std::time::Instant::now() + R2O_CATALOG_ACK_TIMEOUT;
+                client.write_command_with_expiry(&operation.command, Some(deadline))?;
+                let queued = client.deferred_write_state(&operation.command);
                 let binding = self
                     .binding
                     .as_mut()
                     .ok_or("у команды установки отсутствует запрос")?;
-                client.write_command(&operation.command)?;
-                binding.sent_at = Some(std::time::Instant::now());
+                if queued.is_none() {
+                    binding.sent_at = Some(std::time::Instant::now());
+                    self.queued_binding = None;
+                } else {
+                    binding.sent_at = None;
+                    self.queued_binding = Some(QueuedCatalogBindingWrite {
+                        command: operation.command,
+                        deadline,
+                    });
+                }
                 return Ok(true);
             }
             if let Some(expected) = operation.expected_ack {
@@ -9512,7 +9607,10 @@ impl CatalogSyncCursor {
                 let area_id = operation
                     .expected_area_id
                     .ok_or("команда области каталога не имеет area ID")?;
-                if let Err(error) = client.write_command(&operation.command) {
+                let deadline = std::time::Instant::now() + R2O_CATALOG_ACK_TIMEOUT;
+                if let Err(error) =
+                    client.write_command_with_expiry(&operation.command, Some(deadline))
+                {
                     eprintln!(
                         "каталог: команда для {} не подтверждена: {error}",
                         operation.host
@@ -9530,6 +9628,10 @@ impl CatalogSyncCursor {
                     self.areas_failed = true;
                     continue;
                 }
+                let sent_at = client
+                    .deferred_write_state(&operation.command)
+                    .is_none()
+                    .then(std::time::Instant::now);
                 self.pending_area_ack = Some(PendingCatalogAreaAck {
                     host: operation.host,
                     expected,
@@ -9537,7 +9639,9 @@ impl CatalogSyncCursor {
                     action: operation
                         .area_action
                         .ok_or("команда области каталога не имеет действия")?,
-                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    deadline,
+                    command: operation.command,
+                    sent_at,
                 });
                 return Ok(true);
             }
@@ -9548,6 +9652,17 @@ impl CatalogSyncCursor {
                 );
                 self.skipped += 1;
                 continue;
+            }
+            if client.deferred_write_state(&operation.command).is_some() {
+                // Кадр лишь поставлен в очередь: засчитываем отправку только
+                // после фактической записи в сокет.
+                self.deferred_command = Some(PendingDeferredCatalogCommand {
+                    command: operation.command,
+                    group: operation.group,
+                    stall_budgets: operation.stall_budgets,
+                    counts_toward_chunk: operation.counts_toward_chunk,
+                });
+                return Ok(true);
             }
             self.sent += 1;
             if let Some(stall_budgets) = operation.stall_budgets {
@@ -9561,7 +9676,7 @@ impl CatalogSyncCursor {
                 active_groups.insert(group);
             }
         }
-        Ok(!self.pending.is_empty() || self.pending_area_ack.is_some())
+        Ok(!self.pending.is_empty() || self.waiting_for_ack())
     }
 
     fn observe_area_ack(
@@ -9741,6 +9856,17 @@ fn r2o_control_wait_writable(
 #[cfg(unix)]
 impl ControlClient {
     fn write_command(&mut self, command: &[u8]) -> Result<(), Box<dyn Error>> {
+        self.write_command_with_expiry(command, None)
+    }
+
+    /// Неблокирующая отправка/постановка команды в очередь. Если сокет
+    /// переполнен и кадр не начат, `expires_at` ограничивает время его
+    /// нахождения в очереди: после срока такой кадр не отправляется.
+    fn write_command_with_expiry(
+        &mut self,
+        command: &[u8],
+        expires_at: Option<std::time::Instant>,
+    ) -> Result<(), Box<dyn Error>> {
         use std::io::{Error, ErrorKind};
         use std::os::fd::AsRawFd;
 
@@ -9796,7 +9922,7 @@ impl ControlClient {
         }
         if offset < command.len()
             && let Err(error) =
-                self.push_deferred_write_from(command.to_vec(), offset, None, false, false)
+                self.push_deferred_write_from(command.to_vec(), offset, expires_at, false, true)
         {
             if offset > 0 {
                 let _ = self.socket.shutdown(std::net::Shutdown::Both);
@@ -9804,6 +9930,30 @@ impl ControlClient {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// `None` — кадр уже полностью записан в сокет; `Some(false)` — стоит
+    /// в очереди целиком; `Some(true)` — начат частичной записью.
+    fn deferred_write_state(&self, command: &[u8]) -> Option<bool> {
+        self.deferred_writes
+            .iter()
+            .find(|pending| pending.bytes == command)
+            .map(|pending| pending.offset > 0)
+    }
+
+    /// Удалить ещё не начатый кадр из очереди, не трогая частично
+    /// записанные кадры и границы следующих кадров.
+    fn remove_unsent_deferred_write(&mut self, command: &[u8]) -> bool {
+        if let Some(index) = self
+            .deferred_writes
+            .iter()
+            .position(|pending| pending.bytes == command && pending.offset == 0)
+        {
+            self.deferred_writes.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     fn deferred_write_bytes(&self) -> usize {
@@ -9826,7 +9976,9 @@ impl ControlClient {
         expires_at: Option<std::time::Instant>,
         cleanup: bool,
     ) -> std::io::Result<()> {
-        let reserve_cleanup = expires_at.is_some();
+        // Резерв очистки неприкосновенен для любых обычных кадров, включая
+        // команды без срока и частично начатые записи.
+        let reserve_cleanup = !cleanup;
         self.push_deferred_write_from(bytes, 0, expires_at, cleanup, reserve_cleanup)
     }
 
@@ -9864,37 +10016,36 @@ impl ControlClient {
         self.prune_expired_deferred_writes();
         if cleanup && offset == 0 {
             loop {
-                if self.deferred_write_bytes().saturating_add(remaining_bytes)
-                    > R2O_CONTROL_DEFERRED_BYTES
-                {
-                    return Err(Error::other(
-                        "очередь отложенных служебных кадров заполнена",
-                    ));
+                let bytes_fit = self.deferred_write_bytes().saturating_add(remaining_bytes)
+                    <= R2O_CONTROL_DEFERRED_BYTES;
+                if bytes_fit {
+                    if self.deferred_writes.len() < R2O_CONTROL_DEFERRED_FRAMES {
+                        self.deferred_writes.push_back(DeferredControlWrite {
+                            bytes,
+                            offset,
+                            expires_at: None,
+                            cleanup: true,
+                        });
+                        return Ok(());
+                    }
+                    if self
+                        .deferred_writes
+                        .back()
+                        .is_some_and(|pending| pending.cleanup)
+                    {
+                        self.deferred_writes
+                            .back_mut()
+                            .expect("проверенный последний кадр")
+                            .bytes
+                            .extend_from_slice(&bytes);
+                        return Ok(());
+                    }
                 }
-                if self.deferred_writes.len() < R2O_CONTROL_DEFERRED_FRAMES {
-                    self.deferred_writes.push_back(DeferredControlWrite {
-                        bytes,
-                        offset,
-                        expires_at: None,
-                        cleanup: true,
-                    });
-                    return Ok(());
-                }
-                if self
+                let Some(index) = self
                     .deferred_writes
-                    .back()
-                    .is_some_and(|pending| pending.cleanup)
-                {
-                    self.deferred_writes
-                        .back_mut()
-                        .expect("проверенный последний кадр")
-                        .bytes
-                        .extend_from_slice(&bytes);
-                    return Ok(());
-                }
-                let Some(index) = self.deferred_writes.iter().position(|pending| {
-                    pending.offset == 0 && !pending.cleanup && pending.expires_at.is_some()
-                }) else {
+                    .iter()
+                    .position(|pending| pending.offset == 0 && !pending.cleanup)
+                else {
                     return Err(Error::other(
                         "очередь отложенных служебных кадров заполнена",
                     ));
@@ -9912,8 +10063,23 @@ impl ControlClient {
         } else {
             R2O_CONTROL_DEFERRED_BYTES
         };
-        if self.deferred_writes.len() >= frames_limit
-            || self.deferred_write_bytes().saturating_add(remaining_bytes) > bytes_limit
+        let ordinary_frames = self
+            .deferred_writes
+            .iter()
+            .filter(|pending| !pending.cleanup)
+            .count();
+        let ordinary_bytes: usize = self
+            .deferred_writes
+            .iter()
+            .filter(|pending| !pending.cleanup)
+            .map(|pending| pending.bytes.len().saturating_sub(pending.offset))
+            .sum();
+        if self.deferred_writes.len() >= R2O_CONTROL_DEFERRED_FRAMES
+            || self.deferred_write_bytes().saturating_add(remaining_bytes)
+                > R2O_CONTROL_DEFERRED_BYTES
+            || (reserve_cleanup
+                && (ordinary_frames >= frames_limit
+                    || ordinary_bytes.saturating_add(remaining_bytes) > bytes_limit))
         {
             return Err(Error::other(
                 "очередь отложенных управляющих кадров заполнена",
@@ -9936,6 +10102,7 @@ impl ControlClient {
 
     fn flush_deferred_nonblocking(&mut self) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
+        self.prune_expired_deferred_writes();
         let fd = self.socket.as_raw_fd();
         loop {
             let Some(pending) = self.deferred_writes.front() else {
@@ -10028,6 +10195,7 @@ impl ControlClient {
         use std::io::{Error, ErrorKind};
         use std::os::fd::AsRawFd;
 
+        self.prune_expired_deferred_writes();
         let fd = self.socket.as_raw_fd();
         let mut command_offset = 0usize;
         let result: std::io::Result<()> = (|| loop {
@@ -12311,7 +12479,9 @@ fn r2o_family_recovery_aging_boost(
 ) -> u8 {
     // Свежая задача никогда не получает возрастную надбавку мгновенно.
     // Если на две оценки пробы бюджет не рассчитан, окно старения сжимается
-    // до половины допустимого времени ожидания, но остаётся ненулевым.
+    // до половины допустимого времени ожидания. Берём максимум двух окон:
+    // переход через границу `budget == 2 * estimate` не должен схлопывать
+    // окно почти в ноль и давать скачок приоритета (499 → 500 мс).
     if age.is_zero() || estimate.is_zero() {
         return 0;
     }
@@ -12319,12 +12489,9 @@ fn r2o_family_recovery_aging_boost(
     if usable.is_zero() {
         return 0;
     }
-    let reserve = estimate.saturating_mul(2);
-    let span = if total_budget > reserve {
-        total_budget - reserve
-    } else {
-        usable / 2
-    };
+    let full_span = total_budget.saturating_sub(estimate.saturating_mul(2));
+    let compressed_span = usable / 2;
+    let span = full_span.max(compressed_span);
     let span_ms = span.as_millis().max(1);
     let age_ms = age.as_millis();
     ((age_ms.saturating_mul(4) / span_ms).min(4)) as u8
@@ -12406,6 +12573,18 @@ fn r2o_family_recovery_wait_duration(
         wait = Some(wait.map_or(duration, |current| current.min(duration)));
     }
     wait
+}
+
+#[cfg(unix)]
+fn r2o_family_recovery_runnable_pending(
+    pending: &VecDeque<R2oFamilyRecoveryTask>,
+    background_busy: bool,
+    background_paused: bool,
+) -> usize {
+    pending
+        .iter()
+        .filter(|task| r2o_family_recovery_task_available(task, background_busy, background_paused))
+        .count()
 }
 
 #[cfg(unix)]
@@ -15041,6 +15220,124 @@ mod early_tcp_preflight_tests {
     }
 
     #[test]
+    fn volume_negative_install_ack_does_not_count_candidate_or_advance_cursor() {
+        use r2o_controller::discovery::DiscoveryTarget;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        struct NegativeAckSink;
+        impl super::HttpSearchCommandSink for NegativeAckSink {
+            fn try_send(
+                &self,
+                command: super::HttpSearchCommand,
+            ) -> Result<(), std::sync::mpsc::TrySendError<super::HttpSearchCommand>> {
+                match command {
+                    super::HttpSearchCommand::InstallProbe {
+                        trial_id, reply, ..
+                    } => {
+                        let _ = reply.send(Ok(Some(r2o_core::control::Ack {
+                            command: r2o_core::control::COMMAND_SET_NAME_PROBE,
+                            ok: false,
+                            reason: r2o_core::control::ACK_BAD_PLAN,
+                            trial_id: Some(trial_id),
+                            area_id: None,
+                            binding_context: None,
+                        })));
+                        Ok(())
+                    }
+                    super::HttpSearchCommand::DeleteProbe { reply, .. } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                        Ok(())
+                    }
+                    other => Err(std::sync::mpsc::TrySendError::Full(other)),
+                }
+            }
+        }
+
+        const PLAN: &str = "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n";
+        let prepared = super::PreparedCandidate::new(PLAN).expect("валидный план");
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x1234_5678_9abc_def1,
+        ));
+        let now_wall = r2o_wall_now_unix().unwrap_or(1);
+        let endpoint = "198.51.100.10:443".parse().unwrap();
+        let host = "volume-ack.example";
+        let mut history = R2oVolumeNetworkHistory::default();
+        assert!(history.observe_volume_evidence(
+            host,
+            endpoint,
+            SHAPE_MODERN,
+            2,
+            "/asset.css",
+            16,
+            now_wall,
+        ));
+        assert!(history.begin_observation_search(host, endpoint, SHAPE_MODERN, now_wall + 1));
+        let target = DiscoveryTarget {
+            host: host.into(),
+            endpoint: endpoint.to_string().into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = super::R2oFamilyRecoveryCandidate {
+            prepared: Some(prepared),
+            plan_id: [
+                0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
+                0x42, 0x42,
+            ],
+            plan_text: PLAN.into(),
+            group_plan: false,
+            probe_path: "/asset.css".into(),
+            origin: super::R2oFamilyCandidateOrigin::VolumeGenerated,
+            generator_index: Some(1),
+            generator_len: 10,
+        };
+        let queued_at = Instant::now();
+        let task = super::R2oFamilyRecoveryTask {
+            target,
+            candidates: vec![candidate],
+            measure_mark: None,
+            confirm_mark: Some(0x2d),
+            client_hello: None,
+            bootstrap: false,
+            mode: super::R2oFamilyRecoveryMode::VolumeNetworkSearch(
+                queued_at + Duration::from_secs(15),
+            ),
+            volume_boundary: None,
+            route: None,
+            route_generation: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            queued_at,
+            deadline: queued_at + Duration::from_secs(15),
+            control_probe: false,
+        };
+        super::r2o_force_mark_failure(false);
+        let outcome = super::r2o_family_recovery_run(
+            task,
+            &NegativeAckSink,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+        assert_eq!(
+            outcome.failure,
+            Some(super::discovery_outcomes::ProbeFailureKind::Refused)
+        );
+        assert!(outcome.neutral_for_history());
+        assert_eq!(outcome.attempted_candidates, 0);
+        assert_eq!(outcome.probed_generated_count, 0);
+        assert!(!super::r2o_volume_search_record_progress(
+            &mut history,
+            &outcome
+        ));
+        assert_eq!(
+            history.observations[0].cursor, 0,
+            "отказ установки плана до сетевой пробы не двигает курсор"
+        );
+    }
+
+    #[test]
     fn volume_network_search_rotates_candidates_and_checks_ech_record() {
         r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
             0x1234_5678_9abc_def1,
@@ -17116,10 +17413,17 @@ impl R2oFamilyRecoveryWorker {
             .len()
             .saturating_sub(pending.len())
             .min(R2O_FAMILY_RECOVERY_WORKERS);
+        // Приостановленные фоновые задачи и фон, заблокированный уже
+        // выполняющимся фоном, не могут занять воркер и не должны учитываться
+        // как ожидающая работа перед новой пробой.
+        let background_busy = self.background_active.load(Ordering::Acquire) != 0;
+        let background_paused = self.background_paused.load(Ordering::Acquire);
+        let queued_runnable =
+            r2o_family_recovery_runnable_pending(&pending, background_busy, background_paused);
         if !control_probe
             && !matches!(mode, R2oFamilyRecoveryMode::Discovery)
             && priority != R2oFamilyRecoveryPriority::ActiveClient
-            && remaining <= r2o_family_admission_required(estimate, pending.len(), running)
+            && remaining <= r2o_family_admission_required(estimate, queued_runnable, running)
         {
             return false;
         }
@@ -17762,6 +18066,8 @@ struct TrialEvidence {
     status: Option<u16>,
     failure: Option<discovery_outcomes::ProbeFailureKind>,
     refusal: Option<u8>,
+    /// Сетевой зонд действительно начат после принятой установки плана.
+    network_started: bool,
 }
 
 #[cfg(unix)]
@@ -18250,6 +18556,7 @@ fn r2o_family_recovery_fetch(
         wire_len,
         mark: confirm_mark,
     };
+    evidence.network_started = true;
     if rtc_transport != R2oRtcProbe::Disabled {
         r2o_controller::fetch::r2o_fetch_rtc_transport_detailed(&options, rtc_transport)
     } else {
@@ -18665,7 +18972,7 @@ fn r2o_family_recovery_run(
         outcome.result = trial.0;
         outcome.applied = trial.1;
         outcome.failure = evidence.failure;
-        if !evidence.is_local_failure() {
+        if evidence.network_started && !evidence.is_local_failure() {
             if !candidate.group_plan {
                 outcome.attempted_candidates = outcome.attempted_candidates.saturating_add(1);
             }
@@ -19205,6 +19512,10 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         // C `T_TRIAL_SETTLE`: план уже записан/принят, сетевой зонд ещё не
         // вернулся. Guard снимает метку на любом выходе.
         let _trial_settle = R2oDnsTrialSettleGuard::new(target);
+        // Сетевой зонд считается начатым только после принятой установки
+        // временного плана; отказ datapath по ACK до connect не тратит
+        // кандидат и не двигает курсор объёмного поиска.
+        evidence.network_started = true;
         let connected = bound.connect(destination, remaining(step_timeout));
         let connect_timeout = connected
             .as_ref()
@@ -43337,14 +43648,16 @@ impl ControlClient {
                     }
                 }
                 if let Some(cursor) = catalog_sync.as_mut() {
-                    if let Some(pending) = cursor.expire_binding_ack(now) {
+                    let cursor_now = std::time::Instant::now();
+                    let _ = cursor.reconcile_deferred_writes(self, &mut active_groups, cursor_now);
+                    if let Some(pending) = cursor.expire_binding_ack(cursor_now) {
                         if let Some((worker, _, _, _)) = discovery.as_ref() {
                             worker.finish_panel_install(
                                 &pending.confirmation,
                                 pending.sent_at,
                                 None,
                                 Err("датапат не подтвердил установку за 5 секунд"),
-                                now,
+                                cursor_now,
                             );
                         }
                         eprintln!(
@@ -43355,10 +43668,14 @@ impl ControlClient {
                     if cursor
                         .pending_area_ack
                         .as_ref()
-                        .is_some_and(|ack| now >= ack.deadline)
+                        .is_some_and(|ack| cursor_now >= ack.deadline)
                     {
                         let previous_groups = active_groups.clone();
-                        cursor.expire_area_ack(now, &mut active_groups, &mut installed_areas);
+                        cursor.expire_area_ack(
+                            cursor_now,
+                            &mut active_groups,
+                            &mut installed_areas,
+                        );
                         if previous_groups != active_groups
                             && let Some((worker, catalog, _, _)) = discovery.as_mut()
                         {
@@ -45846,10 +46163,17 @@ impl ControlClient {
                             continue;
                         }
                     }
+                    self.flush_deferred_writes()?;
+                    if let Some(cursor) = catalog_sync.as_mut() {
+                        let _ = cursor.reconcile_deferred_writes(
+                            self,
+                            &mut active_groups,
+                            std::time::Instant::now(),
+                        );
+                    }
                     let sync_can_send = catalog_sync
                         .as_ref()
                         .is_some_and(|cursor| !cursor.waiting_for_ack());
-                    self.flush_deferred_writes()?;
                     let wait = if sync_can_send
                         || (catalog_sync.is_none() && pending_catalog_sync.is_some())
                     {
@@ -45880,6 +46204,12 @@ impl ControlClient {
                                     .as_ref()
                                     .and_then(|cursor| cursor.pending_area_ack.as_ref())
                                     .map(|ack| ack.deadline),
+                            )
+                            .chain(
+                                catalog_sync
+                                    .as_ref()
+                                    .and_then(|cursor| cursor.queued_binding.as_ref())
+                                    .map(|queued| queued.deadline),
                             )
                             .chain(
                                 catalog_sync
@@ -68306,6 +68636,95 @@ mod tests {
             super::r2o_family_recovery_pick_index(&pending, now, false, false, &estimates),
             Some(1),
             "свежий ActiveClient (3) остаётся выше свежего Fast (2)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_admission_ignores_paused_background_tasks_and_aging_is_smooth() {
+        use super::{
+            R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode,
+            R2oFamilyRecoveryPriority as Priority,
+        };
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let budget = Duration::from_millis(1000);
+        for age_ms in [0, 100, 249, 250, 500] {
+            let age = Duration::from_millis(age_ms);
+            assert_eq!(
+                super::r2o_family_recovery_aging_boost(age, budget, Duration::from_millis(499)),
+                super::r2o_family_recovery_aging_boost(age, budget, Duration::from_millis(500)),
+                "при переходе оценки 499→500 мс не должно быть скачка (age={age_ms}ms)"
+            );
+        }
+
+        let estimate = Duration::from_millis(510);
+        let mut worker = r2o_test_family_worker_without_threads();
+        let now = Instant::now();
+        worker
+            .probe_stats
+            .lock()
+            .unwrap()
+            .observe_at(Priority::Fast, estimate, false, false, now);
+        let target = |host: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.78:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let candidate = |id: u8| R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [id; 16],
+            plan_text: format!(
+                "r2o-plan 1 11\nid {}\nproto tcp tls\nsplit sni_middle +0\n",
+                super::r2o_plan_id_text(&[id; 16])
+            ),
+            group_plan: false,
+            probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
+        };
+        for (index, host) in ["paused-bg-1.example", "paused-bg-2.example"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(worker.queue_task(
+                target(host),
+                vec![candidate(0x80 + index as u8)],
+                None,
+                false,
+                None,
+                Mode::PlanNews(Instant::now() + Duration::from_secs(15)),
+            ));
+        }
+        assert_eq!(worker.r2o_set_background_throttle(true, Instant::now()), 0);
+        assert!(worker.background_paused.load(Ordering::Acquire));
+        let pending_runnable = {
+            let (pending, _) = &*worker.jobs;
+            let pending = pending.lock().unwrap();
+            assert_eq!(pending.len(), 2);
+            super::r2o_family_recovery_runnable_pending(&pending, false, true)
+        };
+        assert_eq!(
+            pending_runnable, 0,
+            "приостановленные фоновые задачи не могут занять воркер"
+        );
+        assert!(
+            worker.queue_task(
+                target("fast-with-paused-background.example"),
+                vec![candidate(0x82)],
+                None,
+                false,
+                None,
+                Mode::Fast {
+                    deadline: Instant::now() + Duration::from_millis(1000),
+                    saved_probes: 0,
+                },
+            ),
+            "Fast с бюджетом 1000 мс и оценкой 510 мс принимается, когда оба воркера свободны, а фон приостановлен"
         );
     }
 
@@ -99660,11 +100079,23 @@ mod control_deferred_write_tests {
     fn deferred_write_queue_rejects_overflow_without_growth() {
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut client = test_client(socket);
-        for _ in 0..R2O_CONTROL_DEFERRED_FRAMES {
+        let ordinary_limit = R2O_CONTROL_DEFERRED_FRAMES - R2O_CONTROL_DEFERRED_CLEANUP_FRAMES;
+        for _ in 0..ordinary_limit {
             client.push_deferred_command(vec![1]).unwrap();
         }
         assert!(client.push_deferred_command(vec![1]).is_err());
-        assert_eq!(client.deferred_writes.len(), R2O_CONTROL_DEFERRED_FRAMES);
+        assert_eq!(client.deferred_writes.len(), ordinary_limit);
+        let cleanup = encode_frame(0x1234, b"cleanup-after-ordinary").unwrap();
+        client
+            .push_deferred_write(cleanup.clone(), None, true)
+            .unwrap();
+        assert!(
+            client
+                .deferred_writes
+                .iter()
+                .any(|pending| pending.cleanup && pending.bytes == cleanup),
+            "команда очистки помещается в зарезервированные слоты"
+        );
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut client = test_client(socket);
         assert!(
@@ -99673,6 +100104,239 @@ mod control_deferred_write_tests {
                 .is_err()
         );
         assert!(client.deferred_writes.is_empty());
+    }
+
+    #[test]
+    fn expired_unstarted_command_is_dropped_and_cleanup_evicts_unsent_ordinary() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let (mut socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        small_send_buffer(&socket);
+        socket.set_nonblocking(true).unwrap();
+        let filler = vec![0xA5_u8; 64 * 1024];
+        let mut filler_written = 0usize;
+        loop {
+            match socket.write(&filler) {
+                Ok(0) => break,
+                Ok(length) => filler_written += length,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("заполнение буфера сокета: {error}"),
+            }
+        }
+        assert!(filler_written > 0);
+        socket.set_nonblocking(false).unwrap();
+        let mut client = test_client(socket);
+        let command = encode_frame(0x1234, b"expired-send").unwrap();
+        let deadline = Instant::now() + Duration::from_millis(40);
+        client
+            .write_command_with_expiry(&command, Some(deadline))
+            .unwrap();
+        assert_eq!(
+            client.deferred_write_state(&command),
+            Some(false),
+            "кадр стоит в очереди целиком"
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        client.flush_deferred_nonblocking().unwrap();
+        assert!(
+            client.deferred_writes.is_empty(),
+            "просроченный неначатый кадр удалён при освобождении сокета"
+        );
+        let reader = std::thread::spawn(move || {
+            let mut discard = [0_u8; 8192];
+            let mut left = filler_written;
+            while left > 0 {
+                let want = left.min(discard.len());
+                let length = peer.read(&mut discard[..want]).unwrap();
+                assert_ne!(length, 0);
+                left -= length;
+            }
+            peer.set_nonblocking(true).unwrap();
+            let mut tail = [0_u8; 256];
+            match peer.read(&mut tail) {
+                Ok(0) => Vec::new(),
+                Ok(length) => tail[..length].to_vec(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Vec::new(),
+                Err(error) => panic!("чтение хвоста сокета: {error}"),
+            }
+        });
+        let tail = reader.join().unwrap();
+        assert!(
+            tail.is_empty(),
+            "просроченная команда не должна уйти после освобождения сокета"
+        );
+
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = test_client(socket);
+        let ordinary = encode_frame(0x1235, b"ordinary").unwrap();
+        for _ in 0..(R2O_CONTROL_DEFERRED_FRAMES - R2O_CONTROL_DEFERRED_CLEANUP_FRAMES) {
+            client
+                .push_deferred_write(ordinary.clone(), None, false)
+                .unwrap();
+        }
+        let cleanup = encode_frame(0x1236, b"cleanup").unwrap();
+        client
+            .push_deferred_write(cleanup.clone(), None, true)
+            .unwrap();
+        assert!(
+            client
+                .deferred_writes
+                .iter()
+                .any(|pending| pending.cleanup && pending.bytes == cleanup)
+        );
+    }
+
+    #[test]
+    fn catalog_queued_area_command_expires_unsent_and_is_not_counted_as_sent() {
+        use r2o_controller::catalog::Catalog;
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let (mut socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        small_send_buffer(&socket);
+        socket.set_nonblocking(true).unwrap();
+        let filler = vec![0xA5_u8; 64 * 1024];
+        let mut filler_written = 0usize;
+        loop {
+            match socket.write(&filler) {
+                Ok(0) => break,
+                Ok(length) => filler_written += length,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("заполнение буфера сокета: {error}"),
+            }
+        }
+        assert!(filler_written > 0);
+        socket.set_nonblocking(false).unwrap();
+        let mut client = test_client(socket);
+        let mut catalog = Catalog::parse(include_bytes!(
+            "../tests/fixtures/catalog_sync_area_pending.json"
+        ))
+        .unwrap();
+        let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 1).unwrap();
+        let mut sequence = 0;
+        let mut areas = Vec::new();
+        let mut cursor =
+            super::CatalogSyncCursor::from_compiled(compiled, &mut sequence, &mut areas).unwrap();
+        let mut groups = std::collections::HashSet::new();
+        assert!(
+            cursor
+                .send_step(&mut client, &mut groups, &mut areas)
+                .unwrap()
+        );
+        assert_eq!(cursor.sent, 0, "команда в очереди ещё не отправлена");
+        let ack = cursor.pending_area_ack.as_ref().unwrap();
+        assert!(
+            ack.sent_at.is_none(),
+            "постановка SET_BYPASS в очередь не считается фактической отправкой"
+        );
+        assert_eq!(client.deferred_writes.len(), 1);
+        let short = Instant::now() + Duration::from_millis(30);
+        client.deferred_writes.front_mut().unwrap().expires_at = Some(short);
+        cursor.pending_area_ack.as_mut().unwrap().deadline = short;
+        std::thread::sleep(Duration::from_millis(50));
+        client.flush_deferred_nonblocking().unwrap();
+        assert!(
+            client.deferred_writes.is_empty(),
+            "просроченный неначатый SET_BYPASS удалён из очереди"
+        );
+        cursor.expire_area_ack(short, &mut groups, &mut areas);
+        assert_eq!(cursor.skipped, 1);
+        assert!(cursor.areas_failed);
+        let reader = std::thread::spawn(move || {
+            let mut discard = [0_u8; 8192];
+            let mut left = filler_written;
+            while left > 0 {
+                let want = left.min(discard.len());
+                let length = peer.read(&mut discard[..want]).unwrap();
+                assert_ne!(length, 0);
+                left -= length;
+            }
+            peer.set_nonblocking(true).unwrap();
+            let mut tail = [0_u8; 512];
+            match peer.read(&mut tail) {
+                Ok(0) => Vec::new(),
+                Ok(length) => tail[..length].to_vec(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Vec::new(),
+                Err(error) => panic!("чтение хвоста сокета: {error}"),
+            }
+        });
+        assert!(
+            reader.join().unwrap().is_empty(),
+            "после истечения срока ACK просроченный SET_BYPASS не отправляется"
+        );
+    }
+
+    #[test]
+    fn catalog_queued_area_command_ack_deadline_starts_after_actual_send() {
+        use r2o_controller::catalog::Catalog;
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let (mut socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        small_send_buffer(&socket);
+        socket.set_nonblocking(true).unwrap();
+        let filler = vec![0x5A_u8; 64 * 1024];
+        let mut filler_written = 0usize;
+        loop {
+            match socket.write(&filler) {
+                Ok(0) => break,
+                Ok(length) => filler_written += length,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("заполнение буфера сокета: {error}"),
+            }
+        }
+        assert!(filler_written > 0);
+        socket.set_nonblocking(false).unwrap();
+        let mut client = test_client(socket);
+        let mut catalog = Catalog::parse(include_bytes!(
+            "../tests/fixtures/catalog_sync_area_pending.json"
+        ))
+        .unwrap();
+        let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 1).unwrap();
+        let mut sequence = 0;
+        let mut areas = Vec::new();
+        let mut cursor =
+            super::CatalogSyncCursor::from_compiled(compiled, &mut sequence, &mut areas).unwrap();
+        let mut groups = std::collections::HashSet::new();
+        assert!(
+            cursor
+                .send_step(&mut client, &mut groups, &mut areas)
+                .unwrap()
+        );
+        let queued_deadline = cursor.pending_area_ack.as_ref().unwrap().deadline;
+        assert!(cursor.pending_area_ack.as_ref().unwrap().sent_at.is_none());
+        let reader = std::thread::spawn(move || {
+            let mut discard = [0_u8; 8192];
+            let mut left = filler_written;
+            while left > 0 {
+                let want = left.min(discard.len());
+                let length = peer.read(&mut discard[..want]).unwrap();
+                assert_ne!(length, 0);
+                left -= length;
+            }
+            let frame = read_frame(&mut peer).unwrap();
+            frame.kind
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let wait = Instant::now() + Duration::from_secs(2);
+        while cursor.pending_area_ack.as_ref().unwrap().sent_at.is_none() && Instant::now() < wait {
+            client.flush_deferred_nonblocking().unwrap();
+            cursor
+                .send_step(&mut client, &mut groups, &mut areas)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ack = cursor.pending_area_ack.as_ref().unwrap();
+        assert!(ack.sent_at.is_some(), "фактическая отправка учтена");
+        assert!(
+            ack.deadline >= queued_deadline,
+            "срок ACK отсчитывается после записи в сокет"
+        );
+        assert_eq!(
+            reader.join().unwrap(),
+            r2o_core::control::COMMAND_SET_BYPASS
+        );
     }
 
     #[test]
