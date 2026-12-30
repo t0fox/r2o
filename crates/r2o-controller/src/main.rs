@@ -398,7 +398,7 @@ struct R2oControllerHealthFile {
     path: PathBuf,
     start_ticks: u64,
     boot_id: String,
-    last_ms: std::sync::atomic::AtomicU64,
+    last_ms: R2oAtomicU64,
 }
 
 #[cfg(unix)]
@@ -462,7 +462,7 @@ impl R2oControllerHealthFile {
             path,
             start_ticks: r2o_controller_start_ticks(),
             boot_id: r2o_controller_boot_id(),
-            last_ms: std::sync::atomic::AtomicU64::new(0),
+            last_ms: R2oAtomicU64::new(0),
         }
     }
 
