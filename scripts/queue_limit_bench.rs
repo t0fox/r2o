@@ -28,7 +28,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -595,19 +595,9 @@ fn simulate_pending_confirmations(
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Priority {
-    Background = 0,
-    FullDiscovery = 1,
-    Fast = 2,
-    ActiveClient = 3,
-}
-
-impl Priority {
-    fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
+#[path = "../crates/r2o-controller/src/family_scheduler.rs"]
+mod family_scheduler;
+use family_scheduler::Priority;
 
 fn priority_baseline_ms(
     priority: Priority,
@@ -733,15 +723,14 @@ fn pick_family_index(
             SchedulerMode::After => {
                 let estimate = estimates[task.priority as usize];
                 let total_budget = task.deadline.saturating_sub(task.queued_at);
-                let span = total_budget.saturating_sub(estimate.saturating_mul(2));
-                if span == 0 {
-                    4
-                } else {
-                    ((age.saturating_mul(4)) / span).min(4) as u8
-                }
+                family_scheduler::aging_boost(
+                    Duration::from_millis(age),
+                    Duration::from_millis(total_budget),
+                    Duration::from_millis(estimate),
+                )
             }
         };
-        let base = task.priority.as_u8();
+        let base = task.priority as u8;
         let effective = base.saturating_add(aging);
         if best.is_none_or(|(be, bb, bd, _)| {
             (effective, base, u64::MAX - task.deadline) > (be, bb, u64::MAX - bd)
@@ -1023,10 +1012,17 @@ fn simulate_family(
                     && arrival.priority != Priority::FullDiscovery
                     && arrival.priority != Priority::ActiveClient
                 {
-                    let busy = pending.len().saturating_add(running_count);
-                    let batches = busy.div_ceil(workers.max(1)) as u64;
-                    let required = estimate.saturating_add(estimate.saturating_mul(batches));
-                    if remaining <= required {
+                    let background_busy = running.iter().flatten()
+                        .any(|task| task.priority == Priority::Background);
+                    let runnable = family_scheduler::runnable_pending(
+                        pending.iter().filter(|task| task.deadline > arrival.at).map(|task| task.priority),
+                        background_busy,
+                        pressure,
+                    );
+                    let required = runnable.required(
+                        arrival.priority, Duration::from_millis(estimate), running_count, workers,
+                    );
+                    if Duration::from_millis(remaining) <= required {
                         rejected_load += 1;
                         continue;
                     }
@@ -1459,18 +1455,6 @@ fn simulate_ipc_deferred(
                 expires_at: expires,
             });
             installs_queued += 1;
-        } else if reserved_cleanup && !queue.is_empty() {
-            // Вытесняем ещё не начатую установку, чтобы не отбрасывать поток.
-            if let Some(index) = queue.iter().position(|entry| !entry.cleanup) {
-                queue.remove(index);
-                installs_evicted += 1;
-                queue.push_back(Entry {
-                    bytes: install_bytes,
-                    cleanup: false,
-                    expires_at: expires,
-                });
-                installs_queued += 1;
-            }
         }
     }
     for _ in 0..cleanups {
@@ -1484,33 +1468,29 @@ fn simulate_ipc_deferred(
                     true
                 }
             });
-            if used_bytes(&queue).saturating_add(cleanup_bytes) <= bytes_cap {
-                if queue.len() < frames_cap {
-                    queue.push_back(Entry {
-                        bytes: cleanup_bytes,
-                        cleanup: true,
-                        expires_at: None,
-                    });
-                    cleanup_queued += 1;
-                } else if let Some(last) = queue.back_mut().filter(|entry| entry.cleanup) {
-                    last.bytes += cleanup_bytes;
-                    cleanup_queued += 1;
-                } else if let Some(index) =
-                    queue.iter().position(|entry| !entry.cleanup && entry.expires_at.is_some())
-                {
-                    queue.remove(index);
-                    installs_evicted += 1;
-                    queue.push_back(Entry {
-                        bytes: cleanup_bytes,
-                        cleanup: true,
-                        expires_at: None,
-                    });
-                    cleanup_queued += 1;
-                } else {
-                    cleanup_lost += 1;
+            loop {
+                if used_bytes(&queue).saturating_add(cleanup_bytes) <= bytes_cap {
+                    if queue.len() < frames_cap {
+                        queue.push_back(Entry {
+                            bytes: cleanup_bytes,
+                            cleanup: true,
+                            expires_at: None,
+                        });
+                        cleanup_queued += 1;
+                        break;
+                    }
+                    if let Some(last) = queue.back_mut().filter(|entry| entry.cleanup) {
+                        last.bytes += cleanup_bytes;
+                        cleanup_queued += 1;
+                        break;
+                    }
                 }
-            } else {
-                cleanup_lost += 1;
+                let Some(index) = queue.iter().position(|entry| !entry.cleanup) else {
+                    cleanup_lost += 1;
+                    break;
+                };
+                queue.remove(index);
+                installs_evicted += 1;
             }
         } else if queue.len() < frames_cap
             && used_bytes(&queue).saturating_add(cleanup_bytes) <= bytes_cap
@@ -2066,15 +2046,17 @@ fn main() {
     // событийным циклом по фактическим таймерам/событиям, а CPU/RSS/PSS и
     // аллокации измеряются процессными счётчиками вокруг выполнения модели.
     let before_idle_wakeups = simulate_timer_wakeups(3_600_000, &[250]);
-    let after_idle_diag_wakeups = simulate_timer_wakeups(3_600_000, &[1_000, event_idle_ms]);
+    let heartbeat_ms = const_usize(&main_source, "R2O_CONTROLLER_HEALTH_INTERVAL_MS") as u64;
+    let with_health = simulate_timer_wakeups(3_600_000, &[heartbeat_ms, event_idle_ms]);
+    let after_idle_diag_wakeups = simulate_timer_wakeups(3_600_000, &[1_000, heartbeat_ms, event_idle_ms]);
     let after_idle_fallback_wakeups = simulate_timer_wakeups(3_600_000, &[event_idle_ms]);
     let cold_burst_arrivals: Vec<(u64, u64)> = (0..8_u64)
         .map(|index| (index * 20, service_ms(&mut Rng::new(0x9e37_79b9_7f4a_7c15 + index))))
         .collect();
     let cold_early = run_early_trial(&cold_burst_arrivals, early_queue, early_fetch_ms);
-    let cold_timer_wakeups = simulate_timer_wakeups(5_000, &[1_000, event_idle_ms]);
+    let cold_timer_wakeups = simulate_timer_wakeups(5_000, &[1_000, heartbeat_ms, event_idle_ms]);
     println!(
-        "\nWAKEUPS horizon_s=3600 scenario=idle before_poll_250ms={} after_diagnostics_1s_coalesced={} after_fallback_{event_idle_ms}ms={} early_fallback_ms={early_wake_ms} failure_fallback_ms={event_failure_ms}",
+        "\nWAKEUPS horizon_s=3600 scenario=idle before_poll_250ms={} after_diagnostics_1s_coalesced={} with_heartbeat_{heartbeat_ms}ms={with_health} fallback_without_health_{event_idle_ms}ms={} early_fallback_ms={early_wake_ms} failure_fallback_ms={event_failure_ms}",
         before_idle_wakeups, after_idle_diag_wakeups, after_idle_fallback_wakeups
     );
     println!(
@@ -2139,7 +2121,7 @@ fn main() {
             total = total.wrapping_add(black_box(simulate_timer_wakeups(60_000, &[250])));
             total = total.wrapping_add(black_box(simulate_timer_wakeups(
                 60_000,
-                &[1_000, event_idle_ms],
+                &[1_000, heartbeat_ms, event_idle_ms],
             )));
         }
         black_box(total);
@@ -2247,4 +2229,28 @@ fn main() {
     println!(
         "model_note=baseline synchronous early probe blocked main loop for full probe service p50=120ms p95=700ms; current path submits non-blocking channel item ~{per_op:.2}ns"
     );
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+
+    #[test]
+    fn fresh_fast_does_not_preempt_active_client() {
+        let pending = [Priority::Fast, Priority::ActiveClient].map(|priority| FamilyTask {
+            priority, queued_at: 0, deadline: 1000, service_ms: 510,
+        }).into();
+        assert_eq!(
+            pick_family_index(&pending, 0, false, false, &[510; 4], SchedulerMode::After, 15_000, 5000),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn only_cleanup_can_evict_unsent_installs() {
+        let ordinary = simulate_ipc_deferred(4, 100, 1, 10, 4, 30, 0, 0, 0, true);
+        assert_eq!((ordinary.installs_queued, ordinary.installs_evicted), (3, 0));
+        let cleanup = simulate_ipc_deferred(4, 100, 1, 10, 4, 30, 1, 50, 0, true);
+        assert_eq!((cleanup.installs_evicted, cleanup.cleanup_lost, cleanup.queue_bytes), (2, 0, 80));
+    }
 }
