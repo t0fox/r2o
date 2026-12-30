@@ -1078,142 +1078,76 @@ component_health_check() {
     return 0
 }
 
-nfqueue_queue_field() {
-    nqf_queue=$1
-    nqf_field=$2
-    [ -r "$NFQUEUE_STATUS" ] || return 1
-    nqf_value=$(awk -v q="$nqf_queue" -v f="$nqf_field" \
-        '$1 == q && $2 != 0 { print $f; found=1; exit } END { exit !found }' \
-        "$NFQUEUE_STATUS" 2>/dev/null) || return 1
-    case "$nqf_value" in ''|*[!0-9]*) return 1 ;; esac
-    printf '%s\n' "$nqf_value"
-}
-
-nfqueue_queue_field_or_zero() {
-    nqfz_value=$(nfqueue_queue_field "$1" "$2" 2>/dev/null || true)
-    case "$nqfz_value" in ''|*[!0-9]*) nqfz_value=0 ;; esac
-    printf '%s\n' "$nqfz_value"
-}
-
-health_progress_field() {
-    hp_file=$1
-    hp_index=$2
-    [ -r "$hp_file" ] || { printf '0\n'; return 0; }
-    hp_value=$(awk -v idx="$hp_index" \
-        'NR == 1 && $1 == "R2OH1" { print $idx; exit }' "$hp_file" 2>/dev/null || true)
-    case "$hp_value" in ''|*[!0-9]*) hp_value=0 ;; esac
-    printf '%s\n' "$hp_value"
-}
-
-save_nfqueue_progress() {
-    nqs_tmp=$NFQUEUE_PROGRESS_STATE.tmp.$$
-    mkdir -p "$RUNTIME" 2>/dev/null || true
-    if (umask 077; printf '%s %s %s %s %s %s %s %s %s %s %s\n' \
-        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" > "$nqs_tmp") 2>/dev/null &&
-        mv -f "$nqs_tmp" "$NFQUEUE_PROGRESS_STATE" 2>/dev/null; then
-        return 0
-    fi
-    rm -f "$nqs_tmp" 2>/dev/null || true
-    return 0
-}
-
-# При наличии трафика в NFQUEUE (глубина/поступления/потери) требует, чтобы
-# datapath продвигал счётчик обработанных пакетов. Переполнение очередей
-# фиксируется отдельной причиной queue_overflow.
+# Один снимок обеих очередей. Потери сами по себе не доказывают зависание.
+# На первой непустой выборке только запоминаем поколение и начало наблюдения.
 engine_nfqueue_progress() {
     ENGINE_FAILURE_REASON=
     ENGINE_FAILURE_DETAIL=
-    nqp_now=$(awk 'NR == 1 { printf "%.0f", $1 * 1000 }' "$PROC/uptime" 2>/dev/null || true)
-    if [ -z "$nqp_now" ] && [ -r /proc/uptime ]; then
-        nqp_now=$(awk 'NR == 1 { printf "%.0f", $1 * 1000 }' /proc/uptime 2>/dev/null || true)
-    fi
-    case "$nqp_now" in ''|*[!0-9]*) nqp_now=0 ;; esac
-    nqp_d4=$(nfqueue_queue_field_or_zero "$QUEUE4" 3)
-    nqp_kd4=$(nfqueue_queue_field_or_zero "$QUEUE4" 6)
-    nqp_ud4=$(nfqueue_queue_field_or_zero "$QUEUE4" 7)
-    nqp_seq4=$(nfqueue_queue_field_or_zero "$QUEUE4" 8)
-    nqp_d6=0
-    nqp_kd6=0
-    nqp_ud6=0
-    nqp_seq6=0
-    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
-        nqp_d6=$(nfqueue_queue_field_or_zero "$QUEUE6" 3)
-        nqp_kd6=$(nfqueue_queue_field_or_zero "$QUEUE6" 6)
-        nqp_ud6=$(nfqueue_queue_field_or_zero "$QUEUE6" 7)
-        nqp_seq6=$(nfqueue_queue_field_or_zero "$QUEUE6" 8)
-    fi
-    nqp_packets=0
+    [ -r "$NFQUEUE_STATUS" ] && [ ! -L "$NFQUEUE_PROGRESS_STATE" ] || return 0
+    nqp_v6=${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}
+    nqp_4=$DP4_HEALTH
+    nqp_6=$DP6_HEALTH
     if component_running r2o-datapath "$DP_PID"; then
-        nqp_packets=$(health_progress_field "$DP_HEALTH" 12)
-    else
-        nqp_p4=$(health_progress_field "$DP4_HEALTH" 12)
-        nqp_p6=0
-        [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" != 1 ] || nqp_p6=$(health_progress_field "$DP6_HEALTH" 12)
-        nqp_packets=$((nqp_p4 + nqp_p6))
+        nqp_4=$DP_HEALTH.4
+        nqp_6=$DP_HEALTH.6
+        # Суммарный счётчик допустим только для единственной очереди.
+        if [ "$nqp_v6" != 1 ] && [ ! -r "$nqp_4" ]; then nqp_4=$DP_HEALTH; fi
     fi
-    nqp_prev=0
-    nqp_pms=0
-    nqp_pd4=0
-    nqp_pkd4=0
-    nqp_pud4=0
-    nqp_pseq4=0
-    nqp_pd6=0
-    nqp_pkd6=0
-    nqp_pud6=0
-    nqp_pseq6=0
-    nqp_ppackets=0
-    nqp_stall=0
-    if [ -r "$NFQUEUE_PROGRESS_STATE" ] && [ ! -L "$NFQUEUE_PROGRESS_STATE" ]; then
-        if read -r nqp_pms nqp_pd4 nqp_pkd4 nqp_pud4 nqp_pseq4 \
-            nqp_pd6 nqp_pkd6 nqp_pud6 nqp_pseq6 nqp_ppackets nqp_stall \
-            < "$NFQUEUE_PROGRESS_STATE" 2>/dev/null; then
-            case "$nqp_pms:$nqp_pd4:$nqp_pkd4:$nqp_pud4:$nqp_pseq4:$nqp_pd6:$nqp_pkd6:$nqp_pud6:$nqp_pseq6:$nqp_ppackets:$nqp_stall" in
-                *[!0-9:]*)
-                    nqp_pms=0; nqp_pd4=0; nqp_pkd4=0; nqp_pud4=0; nqp_pseq4=0
-                    nqp_pd6=0; nqp_pkd6=0; nqp_pud6=0; nqp_pseq6=0
-                    nqp_ppackets=0; nqp_stall=0
-                    ;;
-                *) nqp_prev=1 ;;
-            esac
-        fi
-    fi
-    nqp_cur_depth=$((nqp_d4 + nqp_d6))
-    if [ "$nqp_prev" = 1 ]; then
-        nqp_elapsed=$((nqp_now - nqp_pms))
-        [ "$nqp_elapsed" -ge 0 ] || nqp_elapsed=0
-        if [ "$nqp_kd4" -gt "$nqp_pkd4" ] || [ "$nqp_ud4" -gt "$nqp_pud4" ] ||
-            [ "$nqp_kd6" -gt "$nqp_pkd6" ] || [ "$nqp_ud6" -gt "$nqp_pud6" ]; then
-            ENGINE_FAILURE_REASON=queue_overflow
-            ENGINE_FAILURE_DETAIL="NFQUEUE drops increased (queues $QUEUE4/$QUEUE6)"
-            save_nfqueue_progress "$nqp_now" "$nqp_d4" "$nqp_kd4" "$nqp_ud4" "$nqp_seq4" \
-                "$nqp_d6" "$nqp_kd6" "$nqp_ud6" "$nqp_seq6" "$nqp_packets" 0
-            return 1
-        fi
-        nqp_prev_depth=$((nqp_pd4 + nqp_pd6))
-        nqp_traffic=0
-        if [ "$nqp_cur_depth" -gt 0 ] || [ "$nqp_prev_depth" -gt 0 ] ||
-            [ "$nqp_seq4" -gt "$nqp_pseq4" ] || [ "$nqp_seq6" -gt "$nqp_pseq6" ]; then
-            nqp_traffic=1
-        fi
-        if [ "$nqp_packets" -gt "$nqp_ppackets" ]; then
-            nqp_stall=0
-        elif [ "$nqp_traffic" = 1 ] && [ "$nqp_cur_depth" -gt 0 ]; then
-            nqp_stall=$((nqp_stall + nqp_elapsed))
-        elif [ "$nqp_cur_depth" -eq 0 ]; then
-            nqp_stall=0
-        fi
-    fi
-    nqp_limit=${R2O_NFQUEUE_STALL_MS:-5000}
-    case "$nqp_limit" in ''|*[!0-9]*) nqp_limit=5000 ;; esac
-    if [ "$nqp_stall" -ge "$nqp_limit" ] && [ "$nqp_cur_depth" -gt 0 ]; then
-        ENGINE_FAILURE_REASON=nfqueue_stalled
-        ENGINE_FAILURE_DETAIL="NFQUEUE did not drain for ${nqp_stall}ms (depth $nqp_cur_depth)"
-        save_nfqueue_progress "$nqp_now" "$nqp_d4" "$nqp_kd4" "$nqp_ud4" "$nqp_seq4" \
-            "$nqp_d6" "$nqp_kd6" "$nqp_ud6" "$nqp_seq6" "$nqp_packets" "$nqp_stall"
-        return 1
-    fi
-    save_nfqueue_progress "$nqp_now" "$nqp_d4" "$nqp_kd4" "$nqp_ud4" "$nqp_seq4" \
-        "$nqp_d6" "$nqp_kd6" "$nqp_ud6" "$nqp_seq6" "$nqp_packets" "$nqp_stall"
+    nqp_tmp=$NFQUEUE_PROGRESS_STATE.tmp.$$
+    [ ! -L "$nqp_tmp" ] || return 0
+    nqp_clock=$PROC/uptime
+    [ -r "$nqp_clock" ] || nqp_clock=/proc/uptime
+    nqp_result=$(umask 077; awk -v q4="$QUEUE4" -v q6="$QUEUE6" -v v6="$nqp_v6" \
+        -v f4="$nqp_4" -v f6="$nqp_6" -v prev="$NFQUEUE_PROGRESS_STATE" \
+        -v out="$nqp_tmp" -v clock="$nqp_clock" -v limit="${R2O_NFQUEUE_STALL_MS:-5000}" '
+        function sample(f, file,    line,h,g,start,reason) {
+            if (!(f in depth) || (getline line < file) <= 0) return
+            close(file)
+            if (split(line,h) < 12 || h[1]!="R2OH1" || h[10]!=1 ||
+                h[4]!~/^[0-9]+$/ || h[12]!~/^[0-9]+$/) return
+            g=h[2] ":" h[3] ":" h[5] ":" port[f]
+            start=now
+            if (generation[f]==g && olddepth[f]>0 && depth[f]>=olddepth[f] &&
+                h[4]>=stamp[f] && h[12]==packets[f] && seq[f]>=oldseq[f] &&
+                seq[f]-oldseq[f]<=depth[f]-olddepth[f]+ud[f]-oldud[f]) {
+                start=since[f]
+                if (h[4]>stamp[f] && h[4]-start>=limit) {
+                    reason=(kd[f]>oldkd[f] || ud[f]>oldud[f]) ? "queue_overflow" : "nfqueue_stalled"
+                    printf "%s IPv%d depth=%s stalled_ms=%.0f\n",reason,f,depth[f],h[4]-start
+                }
+            }
+            print "NQ2",f,g,h[4],h[12],depth[f],seq[f],kd[f],ud[f],start > out
+        }
+        BEGIN {
+            if ((getline line < clock)<=0) exit 1
+            close(clock)
+            now=sprintf("%.0f",line*1000)
+            if (limit !~ /^[1-9][0-9]*$/) limit=5000
+            while ((getline line < prev)>0) {
+                if (split(line,a)!=10 || a[1]!="NQ2" || a[2]!~/^[46]$/) continue
+                if (a[10]!~/^[0-9]+$/ || a[10]>now) continue
+                f=a[2]; generation[f]=a[3]; stamp[f]=a[4]; packets[f]=a[5]
+                olddepth[f]=a[6]; oldseq[f]=a[7]; oldkd[f]=a[8]; oldud[f]=a[9]; since[f]=a[10]
+            }
+            close(prev)
+            print "NQ2" > out
+        }
+        NF>=8 && $2!=0 && ($1==q4 || (v6==1 && $1==q6)) {
+            f=($1==q4 ? 4 : 6)
+            port[f]=$2; depth[f]=$3; kd[f]=$6; ud[f]=$7; seq[f]=$8
+        }
+        END {
+            sample(4,f4)
+            if (v6==1) sample(6,f6)
+        }
+    ' "$NFQUEUE_STATUS" 2>/dev/null) || { rm -f "$nqp_tmp"; return 0; }
+    mv -f "$nqp_tmp" "$NFQUEUE_PROGRESS_STATE" 2>/dev/null || rm -f "$nqp_tmp"
+    case "$nqp_result" in
+        nfqueue_stalled*|queue_overflow*)
+            ENGINE_FAILURE_REASON=${nqp_result%% *}
+            ENGINE_FAILURE_DETAIL=$nqp_result
+            return 1 ;;
+    esac
     return 0
 }
 
@@ -1276,19 +1210,32 @@ read_component_failure_marker() {
 detect_oom_failure() {
     dof_component=$1
     dof_pid=$2
-    dof_line=
+    dof_health=$3
+    [ -f "$dof_health" ] && [ ! -L "$dof_health" ] || return 1
+    read -r dof_magic dof_owner _ticks dof_last dof_boot _rest < "$dof_health" || return 1
+    [ "$dof_magic" = R2OH1 ] && [ "$dof_owner" = "$dof_pid" ] &&
+        [ "$dof_boot" = "$(service_boot_id)" ] || return 1
+    case "$dof_last" in ''|*[!0-9]*) return 1 ;; esac
+    # Событие ядра должно относиться к тому же PID после последнего heartbeat.
+    # Без монотонной метки нет оснований приписывать старый OOM новому процессу.
     for dof_reader in dmesg logread; do
         command -v "$dof_reader" >/dev/null 2>&1 || continue
         dof_line=$("$dof_reader" 2>/dev/null | tail -n 200 |
-            grep -Ei 'out of memory|oom-kill|killed process|oom_reaper' |
-            grep -E "(^|[^0-9a-z])(r2o(-[a-z]+)?|$dof_component)([^0-9a-z]|$)|Killed process +$dof_pid( |$)|pid=$dof_pid( |,|$)" |
-            tail -n 1) || dof_line=
-        [ -n "$dof_line" ] && break
+            awk -v pid="$dof_pid" -v name="$dof_component" -v last="$dof_last" '
+                match($0, /\[ *[0-9]+([.][0-9]+)?\]/) {
+                    if (substr($0,RSTART+1,RLENGTH-2)*1000 < last) next
+                    if ($0 ~ ("Killed process +" pid " +\\(" name "\\)") ||
+                        ($0 ~ /oom-kill:/ && $0 ~ ("task=" name ",pid=" pid "([, ]|$)")))
+                        found=$0
+                }
+                END { if (found) print found }') || dof_line=
+        if [ -n "$dof_line" ]; then
+            DETECTED_REASON=oom
+            DETECTED_DETAIL=$dof_line
+            return 0
+        fi
     done
-    [ -n "$dof_line" ] || return 1
-    DETECTED_REASON=oom
-    DETECTED_DETAIL=$dof_line
-    return 0
+    return 1
 }
 
 resolve_failure_reason() {
@@ -1303,9 +1250,6 @@ resolve_failure_reason() {
     fi
     rfr_pid=$(cat "$rfr_pidfile" 2>/dev/null || true)
     case "$rfr_pid" in ''|*[!0-9]*) rfr_pid= ;; esac
-    if [ -n "$rfr_pid" ] && detect_oom_failure "$rfr_component" "$rfr_pid"; then
-        return 0
-    fi
     if [ -n "$rfr_pid" ] && component_running "$rfr_component" "$rfr_pidfile"; then
         case "$rfr_fallback" in
             queue_overflow|nfqueue_stalled)
@@ -1321,6 +1265,9 @@ resolve_failure_reason() {
                 DETECTED_DETAIL=${ENGINE_FAILURE_DETAIL:-${rfr_fallback:-health_failed}}
                 ;;
         esac
+        return 0
+    fi
+    if [ -n "$rfr_pid" ] && detect_oom_failure "$rfr_component" "$rfr_pid" "$rfr_health"; then
         return 0
     fi
     if [ -e "$rfr_health" ] || [ -e "$rfr_pidfile" ] || [ -n "$rfr_pid" ]; then
@@ -3136,7 +3083,8 @@ update_finish() {
         say "обновление ещё не завершено; супервизор не запускается" >&2
         return 1
     fi
-    restart_boot_services
+    restart_boot_services || return 1
+    rm -f "$RUNTIME/update-supervisor.pending"
 }
 
 case "${1:-}" in
@@ -3177,6 +3125,13 @@ case "${1:-}" in
             say "не удалось обновить файлы интеграции активного выпуска" >&2
             exit 1
         fi
+        # При переходе со старого manager планировщик текущего выпуска
+        # завершит запуск после снятия update-router.lock, даже при AUTOUPDATE=0.
+        if boot_supervisor_platform_supported && [ -f "$ROOT/state/update-pending.json" ]; then
+            prepare_dirs || exit 1
+            [ ! -L "$RUNTIME/update-supervisor.pending" ] || exit 1
+            (umask 077; : > "$RUNTIME/update-supervisor.pending") || exit 1
+        fi
         start
         start_rc=$?
         if [ "$MODE" != off ] && [ ! -e "$ROOT/.integration/stopped" ]; then
@@ -3187,6 +3142,9 @@ case "${1:-}" in
         exit "$start_rc"
         ;;
     update-save-recovery)
+        if [ -f "$RUNTIME/update-supervisor.pending" ]; then
+            update_finish || exit 1
+        fi
         if [ -f "$SCRIPT_DIR/integration.sh" ] && [ ! -L "$SCRIPT_DIR/integration.sh" ]; then
             (
                 # shellcheck source=router/integration.sh

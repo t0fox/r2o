@@ -174,6 +174,9 @@ fn service(root: &Path, adapter: &Path, action: &str) -> Result<(), UpdateError>
         if let Some(status) = child.try_wait()? {
             return if status.success() {
                 Ok(())
+            } else if action == "update-finish" && status.code() == Some(2) {
+                // Старый S99r2o возвращает 2 для неизвестной команды.
+                service(root, adapter, "update-start")
             } else {
                 Err(io::Error::other(format!("{action}: {status}")).into())
             };
@@ -401,19 +404,6 @@ pub fn watch_router_update(root: &Path, adapter: &Path) -> Result<(), UpdateErro
     )
 }
 
-fn finish_update_services(root: &Path, adapter: &Path) {
-    // Новый адаптер запускает/проверяет супервизор после удаления журнала
-    // обновления. Старый адаптер не знает update-finish, но его идемпотентный
-    // update-start после очистки журнала сам поднимает супервизор (включая
-    // откат на прежний выпуск).
-    if service(root, adapter, "update-finish").is_ok() {
-        return;
-    }
-    if let Err(error) = service(root, adapter, "update-start") {
-        eprintln!("r2o-manager: не удалось запустить супервизор после обновления: {error}");
-    }
-}
-
 fn recover_running(
     root: &Path,
     adapter: &Path,
@@ -432,7 +422,7 @@ fn recover_running(
     if recovery.is_ok() || read_install_slots(root)?.is_some_and(|slots| slots.current == *expected)
     {
         service(root, adapter, "update-start")?;
-        finish_update_services(root, adapter);
+        service(root, adapter, "update-finish")?;
     }
     recovery
 }
@@ -544,7 +534,7 @@ pub fn run_router_update(
         tx.committed = true;
         save(root, &tx)?;
         finalize(root, &tx)?;
-        finish_update_services(root, adapter);
+        service(root, adapter, "update-finish")?;
         let mut result = activated;
         result["previous"] = Value::Null;
         Ok(result)
@@ -809,6 +799,20 @@ mod tests {
             fs::read_to_string(action).unwrap(),
             "update-save-recovery\n"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_legacy_adapter_repeats_start_after_finish() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = super::super::tests::TestDir::new();
+        let root = &temp.0;
+        let adapter = root.join("adapter");
+        for (code, expected) in [(1, false), (2, true)] {
+            fs::write(&adapter, format!("#!/bin/sh\ncase \"$1\" in update-finish) exit {code};; update-start) exit 0;; *) exit 99;; esac\n")).unwrap();
+            fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(service(root, &adapter, "update-finish").is_ok(), expected);
+        }
     }
 
     #[test]

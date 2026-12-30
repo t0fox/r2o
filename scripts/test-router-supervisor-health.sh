@@ -78,7 +78,7 @@ set -eu
 state=${R2O_TEST_FW_STATE:?}
 case "${1:-}" in
     backend) echo iptables ;;
-    ipv6-enabled) echo 0 ;;
+    ipv6-enabled) echo "${R2O_TEST_IPV6:-0}" ;;
     status) grep -qx up "$state" 2>/dev/null ;;
     up) printf 'up\n' > "$state" ;;
     down|rst-down) printf 'down\n' > "$state" ;;
@@ -384,30 +384,81 @@ sh "$R2O_INIT" status >"$WORK/status-failure.out" 2>&1 || true
 grep -Fq 'последний сбой: r2o-controller, причина ipc_hang' "$WORK/status-failure.out" ||
     fail "status не показал последний сбой IPC: $(cat "$WORK/status-failure.out")"
 
-# 3. Переполнение NFQUEUE и отсутствие прогресса при глубине очереди
-# приводят к перезапуску datapath и сохраняются отдельными причинами.
+# Старый manager не вызывает update-finish. После снятия блокировки
+# планировщик нового выпуска вызывает update-save-recovery ровно один раз.
 fresh_work
-run_boot_recover || fail "начальный boot-recover для NFQUEUE не прошёл: $(cat "$WORK/boot.out") $(cat "$WORK/boot.err")"
-dp_before=$(live_pid "$RUN/r2o-datapath.pid") || fail "datapath не запущен для NFQUEUE"
-[ -s "$RUNTIME/nfqueue-health.state" ] || fail "состояние прогресса NFQUEUE не сохранено"
-printf '2000 42 0 2 65535 1 0 2\n' > "$R2O_NFQUEUE_STATUS"
-run_boot_recover || fail "boot-recover не обработал переполнение NFQUEUE: $(cat "$WORK/boot.out") $(cat "$WORK/boot.err")"
-dp_after=$(live_pid "$RUN/r2o-datapath.pid") || fail "datapath не перезапущен после переполнения NFQUEUE"
-[ "$dp_after" != "$dp_before" ] || fail "переполнение NFQUEUE не перезапустило datapath"
-[ "$(failure_reason)" = queue_overflow ] ||
-    fail "переполнение NFQUEUE не сохранено как причина: $(cat "$STATE/last-failure.json")"
+printf '{}\n' > "$STATE/update-pending.json"
+sh "$R2O_INIT" update-start >"$WORK/legacy.out" 2>&1 || fail "update-start: $(cat "$WORK/legacy.out")"
+[ ! -s "$RUN/boot-supervisor.pid" ] || fail "супервизор запущен до commit"
+printf "%s\n" "{}" > "$RUNTIME/live4.json"
+for n in 1 2 3; do
+    sh "$R2O_INIT" update-health >/dev/null || fail "legacy update-health, проверка $n"
+done
+rm -f "$STATE/update-pending.json"
+sh "$R2O_INIT" update-save-recovery || fail "продолжение после commit"
+sup=$(live_pid "$RUN/boot-supervisor.pid") || fail "старый manager оставил выпуск без супервизора"
+sh "$R2O_INIT" update-finish || fail "повторное завершение"
+[ "$sup" = "$(live_pid "$RUN/boot-supervisor.pid")" ] || fail "дублирование супервизора"
 
-dp_before=$dp_after
-printf '107.00 107.00\n' > "$PROC/uptime"
-printf '0\n' > "$R2O_TEST_DP_PACKETS"
-write_component_health r2o-datapath "$RUN/r2o-datapath.pid" \
-    "$RUNTIME/r2o-datapath.health" 107000 0 1
-printf '2000 42 5 2 65535 1 0 9\n' > "$R2O_NFQUEUE_STATUS"
-run_boot_recover || fail "boot-recover не обработал застой NFQUEUE: $(cat "$WORK/boot.out") $(cat "$WORK/boot.err")"
-dp_after=$(live_pid "$RUN/r2o-datapath.pid") || fail "datapath не перезапущен после застоя NFQUEUE"
-[ "$dp_after" != "$dp_before" ] || fail "застой NFQUEUE не перезапустил datapath"
-[ "$(failure_reason)" = nfqueue_stalled ] ||
-    fail "застой NFQUEUE не сохранён как причина: $(cat "$STATE/last-failure.json")"
+# 3. Потери без застоя и первый пакет после простоя безопасны.
+fresh_work
+run_boot_recover || fail "запуск для NFQUEUE"
+dp_before=$(live_pid "$RUN/r2o-datapath.pid")
+ct_before=$(live_pid "$RUN/r2o-controller.pid")
+sample_health() {
+    printf '%s.00 0.00\n' "$1" > "$PROC/uptime"
+    write_component_health r2o-datapath "$RUN/r2o-datapath.pid" "$RUNTIME/r2o-datapath.health" "$1""000" "$2"
+    write_component_health r2o-controller "$RUN/r2o-controller.pid" "$RUNTIME/r2o-controller.health" "$1""000"
+}
+sample_health 102 25000
+printf '2000 42 0 2 65535 1 0 25001\n' > "$R2O_NFQUEUE_STATUS"
+run_boot_recover || fail "потеря пакета"
+[ "$dp_before" = "$(live_pid "$RUN/r2o-datapath.pid")" ] || fail "рестарт из-за потери"
+sample_health 162 25000
+printf '2000 42 1 2 65535 1 0 25002\n' > "$R2O_NFQUEUE_STATUS"
+run_boot_recover || fail "первый пакет после простоя"
+[ "$dp_before" = "$(live_pid "$RUN/r2o-datapath.pid")" ] &&
+    [ "$ct_before" = "$(live_pid "$RUN/r2o-controller.pid")" ] || fail "простой зачтён за зависание"
+sample_health 168 25001
+printf '2000 42 1 2 65535 1 1 25003\n' > "$R2O_NFQUEUE_STATUS"
+run_boot_recover || fail "продолжающийся обмен"
+[ "$dp_before" = "$(live_pid "$RUN/r2o-datapath.pid")" ] || fail "рестарт при прогрессе"
+sample_health 174 25001
+run_boot_recover || fail "восстановление после застоя"
+[ "$dp_before" != "$(live_pid "$RUN/r2o-datapath.pid")" ] || fail "очередь не восстановлена"
+[ "$(failure_reason)" = nfqueue_stalled ] || fail "нет причины nfqueue_stalled"
+
+# Рост потерь на уже неподвижной непустой очереди подтверждает переполнение.
+dp_before=$(live_pid "$RUN/r2o-datapath.pid")
+sample_health 180 0
+printf '2000 42 1 2 65535 2 1 25003\n' > "$R2O_NFQUEUE_STATUS"
+run_boot_recover || fail "восстановление при переполнении"
+[ "$dp_before" != "$(live_pid "$RUN/r2o-datapath.pid")" ] || fail "пропущено переполнение"
+[ "$(failure_reason)" = queue_overflow ] || fail "нет причины queue_overflow"
+
+# Живая IPv4 не скрывает зависание IPv6. Новый порт очереди сбрасывает историю.
+fresh_work
+export R2O_TEST_IPV6=1
+sed -i 's/^IPV6_ENABLED=0/IPV6_ENABLED=1/' "$R2O_CONFIG"
+printf '2001 43 0 2 65535 0 0 0\n' >> "$R2O_NFQUEUE_STATUS"
+run_boot_recover || fail "запуск IPv6"
+dp_before=$(live_pid "$RUN/r2o-datapath.pid")
+for step in 102 108 114; do
+    port=43
+    [ "$step" = 102 ] || port=44
+    sample_health "$step" "$step"
+    write_component_health r2o-datapath "$RUN/r2o-datapath.pid" "$RUNTIME/r2o-datapath.health.4" "$step""000" "$step"
+    write_component_health r2o-datapath "$RUN/r2o-datapath.pid" "$RUNTIME/r2o-datapath.health.6" "$step""000" 0
+    printf '2000 42 0 2 65535 0 0 %s\n2001 %s 250 2 65535 0 0 251\n' "$step" "$port" > "$R2O_NFQUEUE_STATUS"
+    run_boot_recover || fail "IPv6, шаг $step"
+    if [ "$step" = 114 ]; then
+        [ "$dp_before" != "$(live_pid "$RUN/r2o-datapath.pid")" ] || fail "пропущен застой IPv6"
+        grep -q 'IPv6' "$STATE/last-failure.json" || fail "не указано семейство"
+    else
+        [ "$dp_before" = "$(live_pid "$RUN/r2o-datapath.pid")" ] || fail "рестарт нового поколения"
+    fi
+done
+unset R2O_TEST_IPV6
 
 # 4. Лимит перезапусков останавливает серию падений, а причина panic
 # сохраняется, пока восстановление ограничено.
@@ -436,7 +487,14 @@ unset R2O_RESTART_MAX R2O_RESTART_WINDOW_SEC
 # 5. OOM определяется по журналу ядра и сохраняется как причина сбоя.
 fresh_work
 run_boot_recover || fail "начальный boot-recover для OOM не прошёл: $(cat "$WORK/boot.out")"
-printf 'Out of memory: Killed process 4242 (r2o-controller)\n' > "$R2O_TEST_OOM_FLAG"
+ct=$(live_pid "$RUN/r2o-controller.pid")
+printf '[ 99.000] Out of memory: Killed process %s (r2o-controller)\n[ 100.222] Out of memory: Killed process 4242 (r2o-telegram)\n' "$ct" > "$R2O_TEST_OOM_FLAG"
+kill_component "$RUN/r2o-controller.pid"
+sleep 0.1
+run_boot_recover || fail "перезапуск после выхода"
+[ "$(failure_reason)" = process_exit ] || fail "чужой или старый OOM присвоен controller"
+ct=$(live_pid "$RUN/r2o-controller.pid")
+printf '[ 100.500] Out of memory: Killed process %s (r2o-controller)\n' "$ct" > "$R2O_TEST_OOM_FLAG"
 kill_component "$RUN/r2o-controller.pid"
 sleep 0.1
 run_boot_recover || fail "boot-recover не восстановил controller после OOM: $(cat "$WORK/boot.out") $(cat "$WORK/boot.err")"
