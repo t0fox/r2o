@@ -2429,10 +2429,52 @@ fn r2o_new_measurement_gate() -> r2o_controller::r2o_resource_limit::R2oMeasurem
 }
 
 #[cfg(unix)]
+fn r2o_purge_stale_direct_clear_observations(
+    catalog: &mut Catalog,
+) -> Result<usize, r2o_controller::catalog::CatalogError> {
+    let Some(state) = catalog.domain_state.as_mut() else {
+        return Ok(0);
+    };
+    let before = state.observations.len();
+    // Ошибочные DIRECT_CLEAR от прежней редакции блокировали автоматические
+    // планы и ставили SET_BYPASS, из-за чего сайты перестали открываться.
+    state
+        .observations
+        .retain(|observation| observation.evidence & DOMAIN_DIRECT_CLEAR == 0);
+    if state.observations.len() == before {
+        return Ok(0);
+    }
+    state.restore()?;
+    Ok(before - state.observations.len())
+}
+
+#[cfg(unix)]
+fn r2o_direct_clear_regression_marker(catalog_path: &Path) -> PathBuf {
+    catalog_path.with_file_name(".r2o-direct-clear-regression-88c94d7")
+}
+
+#[cfg(unix)]
+fn r2o_write_direct_clear_regression_marker(catalog_path: &Path) {
+    let marker = r2o_direct_clear_regression_marker(catalog_path);
+    if let Err(error) = std::fs::write(&marker, b"1\n") {
+        eprintln!(
+            "Не удалось сохранить отметку очистки DIRECT_CLEAR {}: {error}",
+            marker.display()
+        );
+    }
+}
+
+#[cfg(unix)]
 fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::catalog::CatalogError> {
     let lock = CatalogLock::acquire(path);
     let mut catalog = Catalog::load(path)?;
     let excluded_count = prune_excluded(&mut catalog)?;
+    let direct_clear_migration_pending = !r2o_direct_clear_regression_marker(path).exists();
+    let purged_direct_clears = if direct_clear_migration_pending {
+        r2o_purge_stale_direct_clear_observations(&mut catalog)?
+    } else {
+        0
+    };
     let Ok(_lock) = lock else {
         return Ok(catalog);
     };
@@ -2443,7 +2485,10 @@ fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::cata
         r2o_write_http_plans(path, &catalog, now);
     }
     let removed = catalog.fold_equivalent_plans();
-    if removed == 0 && excluded_count == 0 {
+    if removed == 0 && excluded_count == 0 && purged_direct_clears == 0 {
+        if direct_clear_migration_pending {
+            r2o_write_direct_clear_regression_marker(path);
+        }
         return Ok(catalog);
     }
     if let Err(error) = catalog.save_atomic(path, now) {
@@ -2451,10 +2496,16 @@ fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::cata
         // После ошибки перечитываем последний доступный целостный снимок.
         let mut previous = Catalog::load(path)?;
         prune_excluded(&mut previous)?;
+        if direct_clear_migration_pending {
+            r2o_purge_stale_direct_clear_observations(&mut previous)?;
+        }
         return Ok(previous);
     }
+    if direct_clear_migration_pending {
+        r2o_write_direct_clear_regression_marker(path);
+    }
     println!(
-        "Discovery: удалено повторяющихся записей плана: {removed}, исключённых привязок: {excluded_count}"
+        "Discovery: удалено повторяющихся записей плана: {removed}, исключённых привязок: {excluded_count}, устаревших прямых отметок: {purged_direct_clears}"
     );
     Ok(catalog)
 }
@@ -4973,50 +5024,6 @@ const R2O_VERBY_PROBE_HANDSHAKE: u8 = 5;
 const R2O_VERBY_REPLAY_HANDSHAKE: u8 = 6;
 
 #[cfg(unix)]
-fn r2o_direct_target_protected(
-    catalog: &Catalog,
-    target: &r2o_controller::discovery::DiscoveryTarget,
-) -> bool {
-    r2o_controller::direct_protection::target_direct_protected(catalog, target)
-}
-
-#[cfg(unix)]
-fn r2o_direct_host_protected(
-    catalog: &Catalog,
-    host: &str,
-    family: u8,
-    transport: u8,
-    endpoint: &str,
-) -> bool {
-    r2o_controller::direct_protection::host_direct_protected(
-        catalog, host, family, transport, endpoint,
-    )
-}
-
-#[cfg(unix)]
-fn r2o_direct_runtime_protected(target: &r2o_controller::discovery::DiscoveryTarget) -> bool {
-    let scope = r2o_controller::direct_protection::guard_scope(target);
-    let now = r2o_controller::direct_protection::now_ms();
-    r2o_controller::direct_protection::with_runtime(|runtime| {
-        runtime.guard.direct_protected(&scope, now)
-    })
-}
-
-#[cfg(unix)]
-fn r2o_direct_plan_denied(
-    target: &r2o_controller::discovery::DiscoveryTarget,
-    plan_id: &str,
-) -> bool {
-    !plan_id.is_empty()
-        && r2o_controller::direct_protection::plan_denied_for_target(target, plan_id)
-}
-
-#[cfg(unix)]
-fn r2o_direct_plan_hex(plan_id: &[u8; 16]) -> String {
-    plan_id.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[cfg(unix)]
 fn r2o_catalog_budget_rank(budget: u8) -> u8 {
     // Соответствует core/sched.c::budget_rank: подтвержденный проход, непроверенный, затем
     // отрезанный.
@@ -5786,7 +5793,7 @@ fn r2o_discovery_delete_commands(
     Ok(commands)
 }
 
-#[cfg(all(unix, test))]
+#[cfg(unix)]
 fn r2o_catalog_mark_flow_unfit<C: R2oCatalogTarget + ?Sized>(
     catalog: &mut C,
     target: &r2o_controller::discovery::DiscoveryTarget,
@@ -6371,16 +6378,6 @@ fn r2o_quic_catalog_candidates(
     let family = if server.is_ipv4() { 4 } else { 6 };
     let port = server.port();
     let server_ip = server.ip().to_string();
-    let target = r2o_controller::discovery::DiscoveryTarget {
-        host: host.clone().into(),
-        endpoint: server.to_string().into(),
-        family,
-        shape: SHAPE_QUIC,
-        tcp_profile: 0,
-    };
-    if r2o_direct_target_protected(catalog, &target) {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
@@ -6399,9 +6396,6 @@ fn r2o_quic_catalog_candidates(
                 || (binding.port != 0 && binding.port != port)
                 || !(binding.shape == 0 || binding.shape == SHAPE_QUIC)
             {
-                continue;
-            }
-            if r2o_direct_plan_denied(&target, &binding.plan_id) {
                 continue;
             }
             let Some(plan) = box_record.plans.iter().find(|plan| {
@@ -7380,9 +7374,7 @@ fn matching_domain_recovery_candidates(
 ) -> Vec<R2oFamilyRecoveryCandidate> {
     const MAX_CANDIDATES: usize = 8;
 
-    if r2o_is_ru_target(&target.host, &target.endpoint)
-        || r2o_direct_target_protected(catalog, target)
-    {
+    if r2o_is_ru_target(&target.host, &target.endpoint) {
         return Vec::new();
     }
     let group = r2o_group_transfer_enabled()
@@ -7419,7 +7411,6 @@ fn matching_domain_recovery_candidates(
                 || observation.key != group.key
                 || !domain_member(&observation.name, &group.suffix)
                 || (observation.plan_id == group.plan_id) != group_pass
-                || r2o_direct_plan_denied(target, &observation.plan_id)
             {
                 continue;
             }
@@ -7518,7 +7509,7 @@ fn matching_saved_bootstrap_candidates(
     target: &r2o_controller::discovery::DiscoveryTarget,
     allow_other_family: bool,
 ) -> Vec<R2oFamilyRecoveryCandidate> {
-    if target.shape != SHAPE_MODERN || r2o_direct_target_protected(catalog, target) {
+    if target.shape != SHAPE_MODERN {
         return Vec::new();
     }
     let mut best: Option<(&Binding, &r2o_controller::catalog::Plan, PreparedCandidate)> = None;
@@ -7533,7 +7524,6 @@ fn matching_saved_bootstrap_candidates(
                 || binding.shape != SHAPE_MODERN
                 || r2o_catalog_binding_is_weak(binding)
                 || (family != target.family && (!allow_other_family || binding.level < 3))
-                || r2o_direct_plan_denied(target, &binding.plan_id)
             {
                 continue;
             }
@@ -7615,7 +7605,7 @@ fn matching_generic_recovery_candidates(
     catalog: &Catalog,
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> Vec<R2oFamilyRecoveryCandidate> {
-    if target.shape == SHAPE_QUIC || r2o_direct_target_protected(catalog, target) {
+    if target.shape == SHAPE_QUIC {
         return Vec::new();
     }
     let target_shape = control::r2o_link_shape_tcp_base(target.shape);
@@ -7681,7 +7671,6 @@ fn matching_generic_recovery_candidates(
                     rank > (*best_targets, *best_successes)
                 });
             if outranks
-                && !r2o_direct_plan_denied(target, &saved_plan.id)
                 && let Ok(prepared) =
                     PreparedCandidate::prepare(&saved_plan.text, Some(target_shape))
             {
@@ -8611,7 +8600,7 @@ fn select_sibling_recovery_candidates(
     if r2o_is_ru_target(&target.host, &target.endpoint) {
         return Vec::new();
     }
-    if target.shape == SHAPE_QUIC || r2o_direct_target_protected(catalog, target) {
+    if target.shape == SHAPE_QUIC {
         return Vec::new();
     }
     let suffix = r2o_controller::domain::registrable_domain(&target.host);
@@ -8734,9 +8723,6 @@ fn select_sibling_recovery_candidates(
             else {
                 continue;
             };
-            if r2o_direct_plan_denied(target, &r2o_direct_plan_hex(&prepared.plan_id)) {
-                continue;
-            }
             let observation = observations.iter().find(|observation| {
                 observation.name == name && observation.plan_id == binding.plan_id
             });
@@ -13989,7 +13975,7 @@ fn r2o_early_tcp_candidate_with_history(
 
 #[cfg(unix)]
 fn r2o_early_tcp_candidate_with_cache(
-    catalog: &Catalog,
+    _catalog: &Catalog,
     catalog_index: &R2oVolumeNetworkCatalogIndex,
     network_history: Option<&r2o_controller::volume_network::R2oVolumeNetworkHistory>,
     host: &str,
@@ -13999,17 +13985,13 @@ fn r2o_early_tcp_candidate_with_cache(
     if host.is_empty() {
         return None;
     }
-    let family = if endpoint.is_ipv4() { 4 } else { 6 };
-    let endpoint_text = endpoint.to_string();
-    // Подтверждённый прямой доступ сильнее раннего автоматического плана.
-    if r2o_direct_host_protected(catalog, host, family, 6, &endpoint_text) {
-        return None;
-    }
     // Точная привязка уже имеет быстрый путь S4/ClientHello и не должна
     // запускать ни sibling-перенос, ни HTTPS-пробу раннего preflight.
     if catalog_index.has_exact_binding(host, endpoint) {
         return None;
     }
+    let family = if endpoint.is_ipv4() { 4 } else { 6 };
+    let endpoint_text = endpoint.to_string();
     let host_lower = host.to_ascii_lowercase();
     let early = catalog_index.early_catalog();
     let network_id = r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint_text);
@@ -14042,16 +14024,6 @@ fn r2o_early_tcp_candidate_with_cache(
         let Some((prepared, scoped)) = plans.prepare(&binding.plan_text, binding.shape) else {
             continue;
         };
-        let denial_target = r2o_controller::discovery::DiscoveryTarget {
-            host: host.to_owned().into(),
-            endpoint: endpoint_text.clone().into(),
-            family,
-            shape: binding.shape,
-            tcp_profile: binding.tcp_profile,
-        };
-        if r2o_direct_plan_denied(&denial_target, &r2o_direct_plan_hex(&prepared.plan_id)) {
-            continue;
-        }
         let target_shape_fits = group_shape_fits(
             control::r2o_link_shape_tcp_base(target_observation.shape),
             control::SHAPE_MODERN,
@@ -14109,16 +14081,6 @@ fn r2o_early_tcp_candidate_with_cache(
         now,
         false,
     )?;
-    let denial_target = r2o_controller::discovery::DiscoveryTarget {
-        host: host.to_owned().into(),
-        endpoint: endpoint_text.clone().into(),
-        family,
-        shape: plan.shape,
-        tcp_profile: plan.tcp_profile,
-    };
-    if r2o_direct_plan_denied(&denial_target, &plan.plan_id) {
-        return None;
-    }
     let (prepared, scoped) = plans.prepare(&plan.plan_text, plan.shape)?;
     let volume_boundary = R2oVolumeBoundary::from_volume_network_plan(&plan);
     let probe_path = if plan.probe_path.is_empty() {
@@ -14386,15 +14348,6 @@ fn r2o_early_tcp_start(
         return;
     }
     if r2o_ru_ip(server.ip()) {
-        r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
-        return;
-    }
-    let family = if server.is_ipv4() { 4 } else { 6 };
-    if r2o_direct_host_protected(catalog, &host, family, 6, &server.to_string()) {
-        println!(
-            "ранний TCP-preflight {} {}: прямой доступ подтверждён — SYN не удерживается автоматическим планом",
-            host, server
-        );
         r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
     }
@@ -17781,46 +17734,6 @@ fn r2o_named_https_verified(fetch: &r2o_controller::fetch::FetchResult) -> bool 
         && r2o_verified_http_response(fetch)
 }
 
-/// Кандидат плана может стать постоянной привязкой только после полного
-/// полезного прикладного обмена и точного APPLIED. TLS-рукопожатие/ServerHello,
-/// replay либо полный протокольный ответ 4xx/5xx/CAPTCHA сами по себе
-/// недостаточны (этапы 2 и 3), включая адресные цели без SNI.
-#[cfg(unix)]
-fn r2o_application_exchange_verified(
-    result: &Result<r2o_controller::fetch::FetchResult, String>,
-) -> bool {
-    result.as_ref().is_ok_and(|fetch| {
-        r2o_named_https_verified(fetch)
-            || (fetch.peer_name_ok.is_none()
-                && fetch.application_verified
-                && fetch.complete
-                && fetch.r2o_volume_observation.body_framing_valid
-                && !fetch.r2o_volume_observation.resource_mismatch
-                && !fetch.cloudflare_challenge
-                && !matches!(
-                    fetch.http_outcome,
-                    r2o_controller::fetch::R2oFetchHttpOutcome::Blocked
-                        | r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
-                )
-                && (fetch.status == 101 || (200..400).contains(&fetch.status)))
-    })
-}
-
-#[cfg(unix)]
-fn r2o_plan_verified_for_save(
-    _target: &r2o_controller::discovery::DiscoveryTarget,
-    result: &Result<r2o_controller::fetch::FetchResult, String>,
-    applied: bool,
-) -> bool {
-    if r2o_family_recovery_decision(result, applied) != R2oFamilyRecoveryDecision::Verified {
-        return false;
-    }
-    r2o_application_exchange_verified(result)
-        || result
-            .as_ref()
-            .is_ok_and(|fetch| fetch.verified_dns_reply())
-}
-
 #[cfg(unix)]
 fn r2o_discovery_verifies_ranged_transfer(
     fetch: &r2o_controller::fetch::FetchResult,
@@ -18146,51 +18059,6 @@ fn r2o_confirmed_proof_take(target: &r2o_controller::discovery::DiscoveryTarget)
 #[cfg(unix)]
 fn r2o_confirmed_proof_forget(target: &r2o_controller::discovery::DiscoveryTarget) {
     let _ = r2o_confirmed_proof_take(target);
-    let _ = r2o_confirmed_application_take(target);
-}
-
-/// Был ли замер подтверждён полным полезным прикладным обменом, а не только
-/// TLS-рукопожатием/ServerHello или протокольным ответом 4xx/5xx. Отдельная
-/// карта нужна потому, что `verified_by` различает только replay/handshake/
-/// обычный зонд, а постоянная привязка и групповое обучение требуют
-/// прикладного обмена и доказанной нужды в плане (этап 3).
-#[cfg(unix)]
-fn r2o_confirmed_application_map()
--> &'static std::sync::Mutex<HashMap<r2o_controller::discovery::DiscoveryTarget, bool>> {
-    static APPLICATION: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<r2o_controller::discovery::DiscoveryTarget, bool>>,
-    > = std::sync::OnceLock::new();
-    APPLICATION.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-#[cfg(unix)]
-fn r2o_confirmed_application_set(
-    target: &r2o_controller::discovery::DiscoveryTarget,
-    verified: bool,
-) {
-    r2o_confirmed_application_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(target.clone(), verified);
-}
-
-#[cfg(unix)]
-fn r2o_confirmed_application_take(
-    target: &r2o_controller::discovery::DiscoveryTarget,
-) -> Option<bool> {
-    r2o_confirmed_application_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(target)
-}
-
-#[cfg(unix)]
-fn r2o_confirmed_proof_note(
-    target: &r2o_controller::discovery::DiscoveryTarget,
-    result: &Result<r2o_controller::fetch::FetchResult, String>,
-) {
-    r2o_confirmed_proof_set(target, r2o_confirmed_verified_by(result));
-    r2o_confirmed_application_set(target, r2o_application_exchange_verified(result));
 }
 
 /// C `verify_confirm`: `replay_proof` → REPLAY_HANDSHAKE,
@@ -18238,6 +18106,7 @@ fn r2o_confirm_discovery_outcome(
         return outcome;
     }
     outcome.budget_mark = r2o_budget_mark_from_result(&result);
+    let verified_by = r2o_confirmed_verified_by(&result);
     // C `T_VERIFY_WAIT`: `ver.level == APPLICATION && ver.budget == CUT` —
     // поток оборван посреди повторов при полном ответе приложения. Это не
     // подтверждение плана, а частичный обход: кандидат отклоняется, привязка
@@ -18287,7 +18156,7 @@ fn r2o_confirm_discovery_outcome(
         // по `t->ver.replay_proof`/`handshake_proof`. Признак остаётся в
         // результате зонда, поэтому передаётся записи привязки по цели.
         if outcome.plan_text.is_some() {
-            r2o_confirmed_proof_note(&outcome.target, &result);
+            r2o_confirmed_proof_set(&outcome.target, verified_by);
         } else {
             r2o_confirmed_proof_forget(&outcome.target);
         }
@@ -23118,19 +22987,6 @@ struct R2oSynChoice {
     next: usize,
 }
 
-/// Временный кандидат холодной SYN-пробы. APPLIED и ServerHello только
-/// создают эту запись в памяти; постоянная привязка и групповое обучение
-/// появляются лишь после полезного обмена и подтверждённой нужды в плане.
-#[cfg(target_os = "linux")]
-struct R2oSynProvisional {
-    flow_key: [u8; r2o_core::control::KEY_LEN],
-    trial_id: [u8; 16],
-    plan_id: [u8; 16],
-    target: r2o_controller::discovery::DiscoveryTarget,
-    plan_text: String,
-    deadline: std::time::Instant,
-}
-
 #[cfg(unix)]
 fn r2o_syn_probe_plan(index: usize, id: [u8; 16]) -> Option<PreparedCandidate> {
     let text = r2o_controller::r2o_fallback::plan(index, SHAPE_MODERN, 0)?;
@@ -23264,74 +23120,62 @@ fn r2o_syn_probe_candidate_text(index: usize, google: bool) -> Option<String> {
     }
 }
 
-/// Повысить временный кандидат холодной SYN-пробы в постоянную привязку
-/// только после доказанного полезного обмена и подтверждённой нужды в плане
-/// (прямой доступ заблокирован). Групповое обучение выполняется здесь же
-/// только по подтверждённой блокировке; цель берётся из точного потока
-/// `flow_key`, а не из последнего ClientHello на endpoint (этап 5).
+/// Сохранить подтверждённый холодный кандидат как предварительную
+/// именную привязку с endpoint. После перезапуска первый SYN этого
+/// адреса сразу получает рабочий план, не проходя лестницу заново.
 #[cfg(unix)]
-fn r2o_promote_syn_probe_binding<C: R2oCatalogTarget + ?Sized>(
-    target: &r2o_controller::discovery::DiscoveryTarget,
-    plan_text: &str,
-    group_block_proven: bool,
+fn r2o_save_syn_probe_binding<C: R2oCatalogTarget + ?Sized>(
+    probe: &R2oSynProbe,
+    hello_cache: &R2oTcpHelloCache,
     catalog: &mut C,
     persistence: Option<&mut R2oCatalogPersistence>,
     now: i64,
-) -> bool {
-    if target.is_excluded() || r2o_direct_target_protected(catalog.r2o_catalog(), target) {
-        return false;
+) {
+    let Some(server) = probe
+        .host
+        .split('|')
+        .next()
+        .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
+    else {
+        return;
+    };
+    let Some(target) = hello_cache.target_for_endpoint(server, std::time::Instant::now()) else {
+        return;
+    };
+    if target.is_excluded() {
+        return;
     }
-    let previous = r2o_controller::direct_protection::existing_binding_for_target(
-        catalog.r2o_catalog(),
-        target,
-    );
-    r2o_controller::direct_protection::remember_last_working(target, previous);
-    let plan_id =
-        match r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
-            catalog.r2o_catalog_mut(),
-            target,
-            plan_text,
-            now,
-            r2o_controller::discovery::R2O_INPUT_CLIENT,
-            None,
-            None,
-        ) {
-            Ok(plan_id) => plan_id,
-            Err(error) => {
-                eprintln!(
-                    "SYN {}: временный кандидат не сохранён: {error}",
-                    target.host
-                );
-                return false;
-            }
-        };
-    r2o_controller::direct_protection::clear_plan_denial(target, &plan_id);
-    if group_block_proven
-        && target.host.parse::<std::net::IpAddr>().is_err()
-        && let Err(error) = r2o_group_record_confirmed(
-            catalog.r2o_catalog_mut(),
-            target,
-            &plan_id,
-            target.shape,
-            "/",
-            "",
-            now,
-            R2O_VERBY_PROBE,
-        )
+    let google = r2o_first_syn_google(server.ip());
+    let plan_id: String = probe
+        .plan_id
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let plan_text = catalog
+        .r2o_catalog()
+        .boxes
+        .iter()
+        .flat_map(|record| &record.plans)
+        .find(|plan| plan.enabled && plan.id.eq_ignore_ascii_case(&plan_id))
+        .map(|plan| plan.text.to_string())
+        .or_else(|| r2o_syn_probe_candidate_text(probe.candidate, google));
+    let Some(plan_text) = plan_text else {
+        return;
+    };
+    if r2o_controller::discovery::add_measured_binding_with_input(
+        catalog.r2o_catalog_mut(),
+        &target,
+        &plan_text,
+        now,
+        2,
+    )
+    .is_err()
     {
-        eprintln!(
-            "SYN {}: группа для подтверждённого плана не записана: {error}",
-            target.host
-        );
+        return;
     }
     if let Some(persistence) = persistence {
         persistence.mark_dirty();
     }
-    println!(
-        "SYN {}: временный кандидат подтверждён полезным обменом и нуждой в плане; сохранена привязка {plan_id}",
-        target.host
-    );
-    true
 }
 
 /// Подтверждённый групповой план для endpoint, у которого уже наблюдался
@@ -23344,14 +23188,10 @@ fn r2o_group_syn_candidate(
 ) -> Option<PreparedCandidate> {
     if target.host.parse::<std::net::IpAddr>().is_ok()
         || r2o_is_ru_target(&target.host, &target.endpoint)
-        || r2o_direct_target_protected(catalog, target)
     {
         return None;
     }
     let group = matching_domain_group(catalog, target)?;
-    if r2o_direct_plan_denied(target, &group.plan_id) {
-        return None;
-    }
     let saved_plan = catalog
         .boxes
         .iter()
@@ -23366,16 +23206,11 @@ fn r2o_sibling_syn_candidate(
     catalog: &Catalog,
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> Option<PreparedCandidate> {
-    if r2o_is_ru_target(&target.host, &target.endpoint)
-        || r2o_direct_target_protected(catalog, target)
-    {
+    if r2o_is_ru_target(&target.host, &target.endpoint) {
         return None;
     }
     matching_sibling_recovery_candidates(catalog, target)
         .into_iter()
-        .filter(|candidate| {
-            !r2o_direct_plan_denied(target, &r2o_direct_plan_hex(&candidate.plan_id))
-        })
         .find_map(|candidate| candidate.prepared)
 }
 
@@ -23464,9 +23299,6 @@ fn r2o_video_cdn_syn_candidate(
     catalog: &Catalog,
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> Option<PreparedCandidate> {
-    if r2o_direct_target_protected(catalog, target) {
-        return None;
-    }
     let target_cluster = r2o_cdn_node_cluster(&target.host)?;
     let target_shape = control::r2o_link_shape_tcp_base(target.shape);
     let target_profile = target.tcp_profile();
@@ -23511,7 +23343,6 @@ fn r2o_video_cdn_syn_candidate(
                     && plan.id == binding.plan_id
                     && plan.proto == "tls"
                     && plan.text.len() < 4096
-                    && !r2o_direct_plan_denied(target, &plan.id)
             }) else {
                 continue;
             };
@@ -32282,7 +32113,8 @@ impl DiscoveryWorker {
                             }
                             own_probes = own_probes.saturating_add(attempts);
                             let candidate_verified = !candidate_evidence.layered_rx_handled
-                                && r2o_plan_verified_for_save(&target, &result, applied);
+                                && r2o_family_recovery_decision(&result, applied)
+                                    == R2oFamilyRecoveryDecision::Verified;
                             let cloudflare_challenge = result
                                 .as_ref()
                                 .is_ok_and(|fetch| fetch.cloudflare_challenge);
@@ -32392,7 +32224,12 @@ impl DiscoveryWorker {
                                     );
                                     break;
                                 }
-                                r2o_confirmed_proof_note(&target, &result);
+                                if target.address_key().is_some() {
+                                    r2o_confirmed_proof_set(
+                                        &target,
+                                        r2o_confirmed_verified_by(&result),
+                                    );
+                                }
                                 {
                                     let mut searches = runner_searches
                                         .lock()
@@ -32556,7 +32393,10 @@ group_block_proven: false,
                             )
                         });
                         let verified = match early_result {
-                            None => r2o_plan_verified_for_save(&target, &result, applied),
+                            None => {
+                                r2o_family_recovery_decision(&result, applied)
+                                    == R2oFamilyRecoveryDecision::Verified
+                            }
                             Some(ResultKind::Application) => true,
                             // Для уже захваченного ECH-приветствия штатный
                             // верификатор может подтвердить только рукопожатие.
@@ -32826,7 +32666,8 @@ group_block_proven: false,
                             &mut progress,
                         );
                         full_counts.candidates = full_counts.candidates.saturating_add(attempts);
-                        let verified = r2o_plan_verified_for_save(&target, &result, applied);
+                        let verified = r2o_family_recovery_decision(&result, applied)
+                            == R2oFamilyRecoveryDecision::Verified;
                         if let Some(id) = r2o_catalog_plan_id(plan) {
                             record_attempt(
                                 &id,
@@ -32858,7 +32699,12 @@ group_block_proven: false,
                                 "вопросы о свойствах прошли; план из свойств подтверждён (вариантов {})",
                                 plans.len()
                             );
-                            r2o_confirmed_proof_note(&target, &result);
+                            if target.address_key().is_some() {
+                                r2o_confirmed_proof_set(
+                                    &target,
+                                    r2o_confirmed_verified_by(&result),
+                                );
+                            }
                             return outcome;
                         }
                     }
@@ -32996,7 +32842,8 @@ group_block_proven: false,
                             discovery_tried.push(tried);
                         }
                     }
-                    let verified = r2o_plan_verified_for_save(&target, &result, applied);
+                    let verified = r2o_family_recovery_decision(&result, applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     if let Some(id) = r2o_catalog_plan_id(&candidate.text) {
                         record_attempt(
                             &id,
@@ -33043,7 +32890,9 @@ group_block_proven: false,
                         &last_result,
                     );
                     if verified {
-                        r2o_confirmed_proof_note(&target, &result);
+                        if target.address_key().is_some() {
+                            r2o_confirmed_proof_set(&target, r2o_confirmed_verified_by(&result));
+                        }
                         return DiscoveryOutcome {
                             target: target.clone(),
                             plan_text: Some(candidate.text.to_string()),
@@ -33330,7 +33179,8 @@ group_block_proven: false,
             } else {
                 None
             };
-            let primary_verified = r2o_plan_verified_for_save(&target, &result, applied);
+            let primary_verified = r2o_family_recovery_decision(&result, applied)
+                == R2oFamilyRecoveryDecision::Verified;
             if let Some(id) = r2o_catalog_plan_id(plan_text) {
                 record_attempt(
                     &id,
@@ -34085,7 +33935,8 @@ group_block_proven: false,
                     );
                     let saved_elapsed = preferred_recipe.map(|_| attempt_started.elapsed());
                     probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
-                    let verified = r2o_plan_verified_for_save(&target, &result, applied);
+                    let verified = r2o_family_recovery_decision(&result, applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     if let Some(id) = r2o_catalog_plan_id(&candidate) {
                         record_attempt(
                             &id,
@@ -34247,7 +34098,8 @@ group_block_proven: false,
                         );
                         let id = r2o_catalog_plan_id(retry_plan)
                             .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
-                        let verified = r2o_plan_verified_for_save(&target, &result, applied);
+                        let verified = r2o_family_recovery_decision(&result, applied)
+                            == R2oFamilyRecoveryDecision::Verified;
                         record_attempt(
                             &id,
                             retry_plan,
@@ -34368,8 +34220,8 @@ group_block_proven: false,
                     );
                     let id = r2o_catalog_plan_id(&candidate)
                         .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
-                    let trial_verified =
-                        r2o_plan_verified_for_save(&target, &trial.result, trial.applied);
+                    let trial_verified = r2o_family_recovery_decision(&trial.result, trial.applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     record_attempt(
                         &id,
                         &candidate,
@@ -34395,7 +34247,8 @@ group_block_proven: false,
                     scan_index = scan_index.max(index.saturating_add(1));
                     result = trial.result;
                     applied = trial.applied;
-                    let verified = r2o_plan_verified_for_save(&target, &result, applied);
+                    let verified = r2o_family_recovery_decision(&result, applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     let (application, last_result) =
                         r2o_discovery_plan_result(&result, applied, verified);
                     r2o_discovery_record_plan_progress(
@@ -34555,8 +34408,8 @@ group_block_proven: false,
                         None,
                         trial_policy,
                     );
-                    let first_verified =
-                        r2o_plan_verified_for_save(&target, &first_result, first_applied);
+                    let first_verified = r2o_family_recovery_decision(&first_result, first_applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     record_attempt(
                         &candidate_id,
                         &candidate,
@@ -34645,8 +34498,8 @@ group_block_proven: false,
                                     r2o_catalog_plan_id(retry_plan).unwrap_or_else(|| {
                                         "00000000000000000000000000000000".to_owned()
                                     });
-                                let retry_verified =
-                                    r2o_plan_verified_for_save(&target, &result, applied);
+                                let retry_verified = r2o_family_recovery_decision(&result, applied)
+                                    == R2oFamilyRecoveryDecision::Verified;
                                 record_attempt(
                                     &retry_id,
                                     retry_plan,
@@ -34668,7 +34521,8 @@ group_block_proven: false,
                     rejected_witnesses.extend(newly_rejected);
                     result = candidate_result;
                     applied = candidate_applied;
-                    let verified = r2o_plan_verified_for_save(&target, &result, applied);
+                    let verified = r2o_family_recovery_decision(&result, applied)
+                        == R2oFamilyRecoveryDecision::Verified;
                     let (application, last_result) =
                         r2o_discovery_plan_result(&result, applied, verified);
                     r2o_discovery_record_plan_progress(
@@ -34695,7 +34549,8 @@ group_block_proven: false,
                     cache.record(witness, expires, now);
                 }
             }
-            let final_verified = r2o_plan_verified_for_save(&target, &result, applied);
+            let final_verified = r2o_family_recovery_decision(&result, applied)
+                == R2oFamilyRecoveryDecision::Verified;
             let (application, last_result) =
                 r2o_discovery_plan_result(&result, applied, final_verified);
             let selected_rx_ladder = rx_ladder_plan.is_some();
@@ -38798,29 +38653,6 @@ fn r2o_discovery_content_bypass_allowed(verdict: Verdict) -> bool {
     )
 }
 
-/// Большинство базовых проб прошло, но серия неполная (например, 2 из 3
-/// из-за одиночного тайм-аута/сетевого сбоя). Это прямой рабочий путь, а не
-/// повод запускать перебор содержимого и сохранять план (этапы 2 и 4).
-#[cfg(unix)]
-fn r2o_discovery_base_direct_majority_counts(verdict: Verdict, pass: usize, fail: usize) -> bool {
-    if verdict != Verdict::Flaky {
-        return false;
-    }
-    let observed = pass.saturating_add(fail);
-    pass >= 2 && pass.saturating_mul(2) > observed
-}
-
-#[cfg(unix)]
-fn r2o_discovery_base_direct_majority(result: &r2o_controller::classify::ClassifyResult) -> bool {
-    result
-        .trace
-        .iter()
-        .find(|observation| observation.probe == "whole")
-        .is_some_and(|base| {
-            r2o_discovery_base_direct_majority_counts(result.verdict, base.pass, base.fail)
-        })
-}
-
 #[cfg(unix)]
 fn r2o_discovery_retry_after(
     timed_out: bool,
@@ -39298,7 +39130,7 @@ fn r2o_discovery_volume_recovery(
         if search.rx.evidence.is_some() {
             return false;
         }
-        r2o_plan_verified_for_save(target, result, applied)
+        r2o_family_recovery_decision(result, applied) == R2oFamilyRecoveryDecision::Verified
     };
     outcome.direct_clear = false;
     outcome.volume_recovery = true;
@@ -39395,7 +39227,7 @@ fn r2o_discovery_volume_recovery(
             outcome.group_block_proven = false;
             outcome.volume_fingerprint = Some(observed_fingerprint);
             outcome.retry_after = None;
-            r2o_confirmed_proof_note(target, &trial.result);
+            r2o_confirmed_proof_set(target, r2o_confirmed_verified_by(&trial.result));
             outcome.detail.push_str(
                 "; изменение границы записи TLS подтверждено точным APPLIED и полным HTTPS-ответом",
             );
@@ -40447,7 +40279,6 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
         result.rst_rule_failures,
         measured_arm,
     );
-    let direct_base_majority = !timed_out && r2o_discovery_base_direct_majority(&result);
     let plan_text = if timed_out {
         None
     } else {
@@ -40479,14 +40310,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
     } else {
         result.reason
     };
-    if direct_base_majority || result.verdict == Verdict::Clear {
-        r2o_controller::direct_protection::note_direct_target(
-            &target,
-            r2o_core::direct_guard::DirectClass::Reachable,
-        );
-    }
-    let known_plans_allowed =
-        r2o_discovery_content_bypass_allowed(result.verdict) && !direct_base_majority;
+    let known_plans_allowed = r2o_discovery_content_bypass_allowed(result.verdict);
     // Property-вопросы дешевле generic-лестницы и полезны и при доступном
     // raw. `search_owned` означает лишь, что запасной перебор разрешён, а не
     // что свойства коробки уже известны.
@@ -40503,7 +40327,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             address_failure: !timed_out && result.verdict == Verdict::Address,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
-            direct_clear: !timed_out && (result.verdict == Verdict::Clear || direct_base_majority),
+            direct_clear: !timed_out && result.verdict == Verdict::Clear,
             direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
@@ -42568,8 +42392,6 @@ impl ControlClient {
         });
         let mut syn_probes: Vec<R2oSynProbe> = Vec::new();
         #[cfg(target_os = "linux")]
-        let mut syn_provisional: VecDeque<R2oSynProvisional> = VecDeque::new();
-        #[cfg(target_os = "linux")]
         let mut initial_https_recovery = initial_https_recovery::Recovery::default();
         let mut syn_choices: HashMap<String, R2oSynChoice> = HashMap::new();
         let mut syn_candidates: Vec<Option<PreparedCandidate>> =
@@ -42906,148 +42728,6 @@ impl ControlClient {
                         &measurement_gate,
                         mark,
                     );
-                }
-                #[cfg(target_os = "linux")]
-                while let Some(done) = initial_https_recovery.take_comparison() {
-                    let initial_https_recovery::ComparisonDone {
-                        target,
-                        flow_key,
-                        plan_id,
-                        kind,
-                        class,
-                    } = done;
-                    match kind {
-                        initial_https_recovery::ComparisonKind::SynCandidate => {
-                            let Some(index) = syn_provisional.iter().position(|entry| {
-                                Some(entry.flow_key) == flow_key
-                                    && Some(entry.plan_id) == plan_id
-                                    && entry.target == target
-                            }) else {
-                                continue;
-                            };
-                            if class.protects_direct() {
-                                let _entry = syn_provisional.remove(index);
-                                if let Some((_, catalog, path, _)) = discovery.as_mut() {
-                                    match self.r2o_apply_direct_reachability(
-                                        &target,
-                                        class,
-                                        catalog,
-                                        path,
-                                        catalog_persistence.as_mut(),
-                                    ) {
-                                        Ok(changed) => {
-                                            if changed {
-                                                pending_catalog_sync =
-                                                    Some(CatalogSyncRequest::Rebuild);
-                                            }
-                                            println!(
-                                                "SYN {}: прямое соединение работает ({class:?}) — план предпочтительно не сохранять",
-                                                target.host
-                                            );
-                                        }
-                                        Err(error) => eprintln!(
-                                            "{}: прямая защита после сравнения не записана: {error}",
-                                            target.host
-                                        ),
-                                    }
-                                }
-                            } else if class == r2o_core::direct_guard::DirectClass::Blocked {
-                                // Прямое соединение подтверждённо не работает.
-                                // Постоянная привязка всё ещё требует полного
-                                // прикладного ответа под планом (этап 3):
-                                // проверяем кандидат тем же семейным HTTPS-сбором
-                                // в фоне, не блокируя главный цикл.
-                                let now_instant = std::time::Instant::now();
-                                let entry = &syn_provisional[index];
-                                let plan_id_hex = r2o_direct_plan_hex(&entry.plan_id);
-                                let plan_matches =
-                                    r2o_controller::discovery::plan_ident(&entry.plan_text)
-                                        .ok()
-                                        .is_some_and(|(_, wire)| wire == entry.plan_id);
-                                let client_hello =
-                                    discovery.as_ref().and_then(|(worker, _, _, _)| {
-                                        r2o_is_ech_shape(target.shape)
-                                            .then(|| worker.family_client_hello(&target))
-                                            .flatten()
-                                    });
-                                let mark = discovery.as_ref().and_then(|(_, _, _, mark)| *mark);
-                                let candidate = R2oFamilyRecoveryCandidate {
-                                    prepared: None,
-                                    plan_id: entry.plan_id,
-                                    plan_text: entry.plan_text.clone(),
-                                    group_plan: false,
-                                    probe_path: "/".into(),
-                                    origin: R2oFamilyCandidateOrigin::Catalog,
-                                    generator_index: None,
-                                    generator_len: 0,
-                                };
-                                let queued = plan_matches
-                                    && family_recovery.as_mut().is_some_and(|family| {
-                                        family.queue_task(
-                                            target.clone(),
-                                            vec![candidate],
-                                            mark,
-                                            false,
-                                            client_hello,
-                                            R2oFamilyRecoveryMode::HttpRecheck(
-                                                now_instant + R2O_FAMILY_RECOVERY_BUDGET,
-                                            ),
-                                        )
-                                    });
-                                if queued {
-                                    println!(
-                                        "SYN {}: прямой доступ заблокирован — проверяю полный HTTPS-ответ под планом {}",
-                                        target.host, plan_id_hex
-                                    );
-                                } else {
-                                    let _entry = syn_provisional.remove(index);
-                                    println!(
-                                        "SYN {}: не удалось поставить проверку плана {} — временный кандидат снят",
-                                        target.host, plan_id_hex
-                                    );
-                                }
-                            } else {
-                                let _entry = syn_provisional.remove(index);
-                                println!(
-                                    "SYN {}: сравнение прямого пути и плана не подтвердило нужду в плане ({class:?}) — временный кандидат снят",
-                                    target.host
-                                );
-                            }
-                        }
-                        initial_https_recovery::ComparisonKind::OldBinding => {
-                            if class.protects_direct() {
-                                if let Some((_, catalog, path, _)) = discovery.as_mut() {
-                                    match self.r2o_apply_direct_reachability(
-                                        &target,
-                                        class,
-                                        catalog,
-                                        path,
-                                        catalog_persistence.as_mut(),
-                                    ) {
-                                        Ok(changed) => {
-                                            if changed {
-                                                pending_catalog_sync =
-                                                    Some(CatalogSyncRequest::Rebuild);
-                                            }
-                                            println!(
-                                                "{}: сомнительная привязка старого каталога снята — прямой доступ работает ({class:?})",
-                                                target.host
-                                            );
-                                        }
-                                        Err(error) => eprintln!(
-                                            "{}: перепроверка старой привязки не применена: {error}",
-                                            target.host
-                                        ),
-                                    }
-                                }
-                            } else {
-                                println!(
-                                    "{}: перепроверка сомнительной привязки: прямой доступ не подтверждён ({class:?})",
-                                    target.host
-                                );
-                            }
-                        }
-                    }
                 }
                 if r2o_early_tcp_enabled {
                     early_tcp_state.sweep(now);
@@ -43808,40 +43488,25 @@ impl ControlClient {
                             {
                                 let host = record.host.clone();
                                 let endpoint = record.endpoint.clone();
-                                if r2o_direct_runtime_protected(&target)
-                                    || catalog_for_network.as_deref().is_some_and(|catalog| {
-                                        r2o_direct_target_protected(catalog, &target)
-                                    })
-                                {
-                                    let _ = volume_network_history.finish_check(
-                                        &record.endpoint,
-                                        &record.plan_id,
-                                        wall_now.max(1),
-                                        false,
+                                let boundary =
+                                    R2oVolumeBoundary::from_volume_network_record(&record);
+                                if family.queue_task_with_boundary(
+                                    target,
+                                    vec![candidate],
+                                    None,
+                                    false,
+                                    None,
+                                    R2oFamilyRecoveryMode::VolumeNetwork(
+                                        r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
+                                    ),
+                                    boundary,
+                                ) {
+                                    next_delay = Some(std::time::Duration::from_secs(5));
+                                    println!(
+                                        "фоновая проверка сетевого плана небольших обрывов: {host} {endpoint}"
                                     );
-                                    volume_network_dirty = true;
-                                    next_delay = Some(std::time::Duration::from_secs(10));
                                 } else {
-                                    let boundary =
-                                        R2oVolumeBoundary::from_volume_network_record(&record);
-                                    if family.queue_task_with_boundary(
-                                        target,
-                                        vec![candidate],
-                                        None,
-                                        false,
-                                        None,
-                                        R2oFamilyRecoveryMode::VolumeNetwork(
-                                            r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
-                                        ),
-                                        boundary,
-                                    ) {
-                                        next_delay = Some(std::time::Duration::from_secs(5));
-                                        println!(
-                                            "фоновая проверка сетевого плана небольших обрывов: {host} {endpoint}"
-                                        );
-                                    } else {
-                                        next_delay = Some(std::time::Duration::from_secs(5));
-                                    }
+                                    next_delay = Some(std::time::Duration::from_secs(5));
                                 }
                             } else {
                                 let _ = volume_network_history.finish_check(
@@ -43865,53 +43530,36 @@ impl ControlClient {
                             ) && let Ok(endpoint) =
                                 observation.endpoint.parse::<std::net::SocketAddr>()
                             {
-                                if r2o_direct_runtime_protected(&target)
-                                    || catalog_for_network.as_deref().is_some_and(|catalog| {
-                                        r2o_direct_target_protected(catalog, &target)
-                                    })
-                                {
-                                    let _ = volume_network_history.skip_observation_search(
+                                let boundary = R2oVolumeBoundary::from_volume_network_observation(
+                                    &observation,
+                                );
+                                if family.queue_task_with_boundary(
+                                    target,
+                                    candidates,
+                                    None,
+                                    false,
+                                    None,
+                                    R2oFamilyRecoveryMode::VolumeNetworkSearch(
+                                        r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
+                                    ),
+                                    boundary,
+                                ) {
+                                    let changed = volume_network_history.begin_observation_search(
                                         &observation.host,
                                         endpoint,
                                         observation.shape,
-                                        wall_now.max(1),
+                                        wall_now,
                                     );
-                                    volume_network_dirty = true;
-                                    next_delay = Some(std::time::Duration::from_secs(10));
-                                } else {
-                                    let boundary =
-                                        R2oVolumeBoundary::from_volume_network_observation(
-                                            &observation,
-                                        );
-                                    if family.queue_task_with_boundary(
-                                        target,
-                                        candidates,
-                                        None,
-                                        false,
-                                        None,
-                                        R2oFamilyRecoveryMode::VolumeNetworkSearch(
-                                            r2o_now + R2O_FAMILY_RECOVERY_BUDGET,
-                                        ),
-                                        boundary,
-                                    ) {
-                                        let changed = volume_network_history
-                                            .begin_observation_search(
-                                                &observation.host,
-                                                endpoint,
-                                                observation.shape,
-                                                wall_now,
-                                            );
-                                        if changed {
-                                            volume_network_dirty = true;
-                                        }
-                                        println!(
-                                            "фоновая проверка/поиск сетевого плана небольших обрывов: {} {}",
-                                            observation.host, observation.endpoint
-                                        );
-                                        next_delay = Some(std::time::Duration::from_secs(5));
-                                    } else {
-                                        next_delay = Some(std::time::Duration::from_secs(5));
+                                    if changed {
+                                        volume_network_dirty = true;
                                     }
+                                    println!(
+                                        "фоновая проверка/поиск сетевого плана небольших обрывов: {} {}",
+                                        observation.host, observation.endpoint
+                                    );
+                                    next_delay = Some(std::time::Duration::from_secs(5));
+                                } else {
+                                    next_delay = Some(std::time::Duration::from_secs(5));
                                 }
                             } else if let Ok(endpoint) =
                                 observation.endpoint.parse::<std::net::SocketAddr>()
@@ -44536,45 +44184,6 @@ impl ControlClient {
                     }
                     let outcome_reason = outcome.detail.clone();
                     let direct_http = outcome.direct_http;
-                    // Полный ответ сервера (403/404/5xx/CAPTCHA/иной полный
-                    // HTTP без application_verified) — это не блокировка, а
-                    // прямой доступ. Защищаем его от автоматических планов,
-                    // снимаем ошибочные привязки и не сохраняем план.
-                    let direct_reachable = direct_http.is_some_and(|http| {
-                        http.complete
-                            && matches!(
-                                http.kind,
-                                HttpDisposition::ApplicationRefused
-                                    | HttpDisposition::ProtocolOnly
-                                    | HttpDisposition::Challenge
-                            )
-                    });
-                    if direct_reachable && !outcome.direct_clear {
-                        let class = r2o_core::direct_guard::DirectClass::Reachable;
-                        match self.r2o_apply_direct_reachability(
-                            &target,
-                            class,
-                            catalog,
-                            path,
-                            catalog_persistence.as_mut(),
-                        ) {
-                            Ok(changed) => {
-                                if changed {
-                                    pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
-                                }
-                                worker.catalog_changed(catalog, &active_groups);
-                            }
-                            Err(error) => {
-                                eprintln!("{}: прямой доступ не защищён: {error}", target.host)
-                            }
-                        }
-                        if outcome.plan_text.is_some() {
-                            outcome.plan_text = None;
-                            outcome.detail.push_str(
-                                "; полный прямой ответ получен — автоматический план не сохраняется",
-                            );
-                        }
-                    }
                     if let Some(diagnostics) =
                         diagnostics.as_mut().filter(|recorder| recorder.enabled())
                     {
@@ -44794,53 +44403,6 @@ impl ControlClient {
                             "результат семейной проверки {} отброшен: маршрут изменился",
                             outcome.target.host
                         );
-                        std::io::stdout().flush()?;
-                        continue;
-                    }
-                    // Проверка полного HTTPS-обмена под временным SYN-кандидатом
-                    // (этап 3): постоянная привязка и групповое обучение только
-                    // после 2xx/3xx прикладного ответа и точного APPLIED.
-                    #[cfg(target_os = "linux")]
-                    if matches!(outcome.mode, R2oFamilyRecoveryMode::HttpRecheck(_))
-                        && let Some(index) = syn_provisional.iter().position(|entry| {
-                            entry.target == outcome.target && entry.plan_id == outcome.plan_id
-                        })
-                    {
-                        let entry = syn_provisional.remove(index).expect("индекс проверен");
-                        if let Some(worker) = family_recovery.as_mut() {
-                            worker.complete(&outcome.target);
-                        }
-                        let verified = outcome.decision() == R2oFamilyRecoveryDecision::Verified
-                            && r2o_application_exchange_verified(&outcome.result);
-                        if verified {
-                            if let Some((worker, catalog, _path, _)) = discovery.as_mut() {
-                                if r2o_direct_target_protected(catalog, &entry.target) {
-                                    println!(
-                                        "SYN {}: прямой доступ подтверждён во время проверки плана — привязка не сохраняется",
-                                        entry.target.host
-                                    );
-                                } else {
-                                    let wall = r2o_wall_now_unix().unwrap_or(0);
-                                    if r2o_promote_syn_probe_binding(
-                                        &entry.target,
-                                        &entry.plan_text,
-                                        true,
-                                        catalog,
-                                        catalog_persistence.as_mut(),
-                                        wall,
-                                    ) {
-                                        pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
-                                        worker.catalog_changed(catalog, &active_groups);
-                                    }
-                                }
-                            }
-                        } else {
-                            println!(
-                                "SYN {}: полный прикладной ответ под планом {} не подтверждён — временный кандидат удалён",
-                                entry.target.host,
-                                r2o_direct_plan_hex(&entry.plan_id)
-                            );
-                        }
                         std::io::stdout().flush()?;
                         continue;
                     }
@@ -45894,39 +45456,6 @@ impl ControlClient {
                                 }
                             }
                             Ok(None) => {
-                                if outcome.signals.direct_clear {
-                                    let target = r2o_controller::discovery::DiscoveryTarget {
-                                        host: outcome.host.clone().into(),
-                                        endpoint: outcome.server.to_string().into(),
-                                        family,
-                                        shape: SHAPE_QUIC,
-                                        tcp_profile: 0,
-                                    };
-                                    if let Some((_, catalog, path, _)) = discovery.as_mut() {
-                                        match self.r2o_apply_direct_reachability(
-                                            &target,
-                                            r2o_core::direct_guard::DirectClass::Working,
-                                            catalog,
-                                            path,
-                                            catalog_persistence.as_mut(),
-                                        ) {
-                                            Ok(changed) => {
-                                                if changed {
-                                                    pending_catalog_sync =
-                                                        Some(CatalogSyncRequest::Rebuild);
-                                                }
-                                                println!(
-                                                    "QUIC {}: прямой HTTP/3 проходит — автоматический план не нужен",
-                                                    outcome.host
-                                                );
-                                            }
-                                            Err(error) => eprintln!(
-                                                "QUIC {}: прямая защита не записана: {error}",
-                                                outcome.host
-                                            ),
-                                        }
-                                    }
-                                }
                                 if let Some(outcomes) = outcome_stats.as_ref() {
                                     // Проба выполнена, но ни прикладного ответа,
                                     // ни подтверждённого транспортного обрыва нет.
@@ -47296,20 +46825,6 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     }
-                    let quic_family = if server.is_ipv4() { 4 } else { 6 };
-                    if r2o_direct_host_protected(
-                        catalog,
-                        &host,
-                        quic_family,
-                        17,
-                        &server.to_string(),
-                    ) {
-                        println!(
-                            "QUIC {host} {server}: прямой доступ подтверждён — автоматическая QUIC-проба не ставится"
-                        );
-                        std::io::stdout().flush()?;
-                        continue;
-                    }
                     let cooldown_key =
                         r2o_quic_cooldown_key(server, host, *r2o_mark, event.planned);
                     if quic_discovery.as_mut().is_some_and(|worker| {
@@ -48497,94 +48012,20 @@ impl ControlClient {
                                         .unwrap_or_default()
                                         .as_secs()
                                         as i64;
-                                    let mut rollback_target = target.clone();
-                                    rollback_target.tcp_profile = tcp_profile;
-                                    let bad_plan = refused
-                                        .plan_id
-                                        .iter()
-                                        .any(|byte| *byte != 0)
-                                        .then(|| r2o_direct_plan_hex(&refused.plan_id));
-                                    let previous =
-                                        r2o_controller::direct_protection::last_working_for(
-                                            &rollback_target,
-                                        )
-                                        .flatten();
-                                    let scope = r2o_controller::direct_protection::guard_scope(
-                                        &rollback_target,
+                                    let (marked, waiting) = r2o_catalog_mark_flow_unfit(
+                                        catalog,
+                                        &target,
+                                        &refused.plan_id,
+                                        tcp_profile,
+                                        wall_now,
                                     );
-                                    let update = r2o_controller::direct_protection::with_runtime(
-                                        |runtime| {
-                                            r2o_controller::direct_protection::rollback_automatic_bindings(
-                                                catalog.r2o_catalog_mut(),
-                                                &rollback_target,
-                                                bad_plan.as_deref(),
-                                                previous.as_ref(),
-                                                wall_now,
-                                                std::time::Instant::now(),
-                                                &mut runtime.guard,
-                                                &scope,
-                                                r2o_controller::direct_protection::now_ms(),
-                                            )
-                                        },
-                                    );
-                                    let marked = update.marked;
-                                    let waiting = update.waiting;
-                                    if update.restored_plan.is_none() {
-                                        let _ = r2o_exclude_failed_group(
-                                            catalog.r2o_catalog_mut(),
-                                            &rollback_target,
-                                            wall_now,
-                                        );
-                                    }
-                                    if update.any_change() || marked > 0 || waiting > 0 {
+                                    if marked > 0 {
                                         persist_catalog_update(
                                             catalog,
                                             catalog_path,
                                             wall_now,
                                             catalog_persistence.as_mut(),
                                         )?;
-                                    }
-                                    if update.any_change() {
-                                        pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
-                                        if let Ok(commands) =
-                                            r2o_controller::direct_protection::rollback_delete_commands(
-                                                &rollback_target,
-                                                &update,
-                                            )
-                                        {
-                                            for (command, kind) in commands {
-                                                if let Err(error) = self.send_command(&command, kind)
-                                                {
-                                                    eprintln!(
-                                                        "FLOW_UNFIT {}: снятие плана из runtime не подтверждено: {error}",
-                                                        target.host
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        let bypass_shape =
-                                            r2o_controller::discovery::r2o_binding_wire_shape(
-                                                target.shape,
-                                                6,
-                                                target.tcp_profile(),
-                                            );
-                                        if update.restored_plan.is_none()
-                                            && let Ok(command) = control::encode_set_bypass(
-                                                &target.host,
-                                                6,
-                                                bypass_shape,
-                                                target.family,
-                                            )
-                                            && let Ok(command) =
-                                                control_frame_with_area_id(&command, [0; 16])
-                                            && let Err(error) = self
-                                                .send_command(&command, control::COMMAND_SET_BYPASS)
-                                        {
-                                            eprintln!(
-                                                "FLOW_UNFIT {}: SET_BYPASS не подтверждён: {error}",
-                                                target.host
-                                            );
-                                        }
                                     }
                                     if waiting > 0 || worker.is_active(&target) {
                                         println!(
@@ -48954,107 +48395,25 @@ impl ControlClient {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .props_observe_exchange(&event);
                     }
-                    let probe_info =
-                        self.r2o_executed_syn_probe(&event.key, &syn_probes)
-                            .map(|probe| {
-                                (
-                                    probe.trial_id,
-                                    probe.plan_id,
-                                    probe.flow_key,
-                                    probe.probe_host.clone(),
-                                    probe.candidate,
-                                    probe.rtc_only,
-                                )
-                            });
+                    let confirmed_before = self
+                        .r2o_executed_syn_probe(&event.key, &syn_probes)
+                        .and_then(|probe| syn_choices.get(&probe.host))
+                        .and_then(|choice| choice.confirmed);
                     self.r2o_note_syn_probe_exchange(&event, &syn_probes, &mut syn_choices);
-                    #[cfg(target_os = "linux")]
-                    if event.server_hello
-                        && event.planned
-                        && let Some((trial_id, plan_id, flow_key, probe_host, candidate, false)) =
-                            probe_info
+                    if confirmed_before.is_none()
+                        && let Some(probe) = self.r2o_executed_syn_probe(&event.key, &syn_probes)
+                        && syn_choices
+                            .get(&probe.host)
+                            .is_some_and(|choice| choice.confirmed == Some(probe.candidate))
+                        && let Some((_, catalog, _, _)) = &mut discovery
                     {
-                        let now_instant = std::time::Instant::now();
-                        syn_provisional.retain(|entry| now_instant < entry.deadline);
-                        if syn_provisional.len() >= 32 {
-                            syn_provisional.pop_front();
-                        }
-                        // Точная цель потока, а не последний ClientHello на endpoint.
-                        let target = tcp_hello_names
-                            .target_for_tcp_flow(&flow_key, now_instant)
-                            .filter(|target| target.endpoint == probe_host);
-                        if let Some(target) = target
-                            && !syn_provisional.iter().any(|entry| {
-                                entry.flow_key == flow_key
-                                    && entry.trial_id == trial_id
-                                    && entry.target == target
-                            })
-                            && let Some((_, catalog, _, _)) = discovery.as_ref()
-                        {
-                            if r2o_direct_target_protected(catalog, &target) {
-                                println!(
-                                    "SYN {}: прямой доступ уже подтверждён — временный кандидат {} не повышается",
-                                    target.host,
-                                    r2o_direct_plan_hex(&plan_id)
-                                );
-                            } else {
-                                let plan_id_hex = r2o_direct_plan_hex(&plan_id);
-                                let plan_text = catalog
-                                    .r2o_catalog()
-                                    .boxes
-                                    .iter()
-                                    .flat_map(|record| &record.plans)
-                                    .find(|plan| {
-                                        plan.enabled && plan.id.eq_ignore_ascii_case(&plan_id_hex)
-                                    })
-                                    .map(|plan| plan.text.to_string())
-                                    .or_else(|| {
-                                        let server =
-                                            probe_host.parse::<std::net::SocketAddr>().ok()?;
-                                        let google = r2o_first_syn_google(server.ip());
-                                        r2o_syn_probe_candidate_text(candidate, google)
-                                    });
-                                if let Some(plan_text) = plan_text {
-                                    // ServerHello только запускает сравнение; постоянная
-                                    // привязка требует подтверждённой нужды в плане
-                                    // (этап 4) и полного прикладного обмена под ним
-                                    // (этап 3), поэтому кандидат остаётся временным.
-                                    let scope =
-                                        r2o_controller::direct_protection::guard_scope(&target);
-                                    let now_ms = r2o_controller::direct_protection::now_ms();
-                                    let allowed = r2o_controller::direct_protection::with_runtime(
-                                        |runtime| runtime.guard.begin_comparison(&scope, now_ms),
-                                    );
-                                    if allowed
-                                        && initial_https_recovery.queue_comparison(
-                                            target.clone(),
-                                            Some(flow_key),
-                                            Some(plan_id),
-                                            initial_https_recovery::ComparisonKind::SynCandidate,
-                                            now_instant,
-                                        )
-                                    {
-                                        syn_provisional.push_back(R2oSynProvisional {
-                                            flow_key,
-                                            trial_id,
-                                            plan_id,
-                                            target: target.clone(),
-                                            plan_text,
-                                            deadline: now_instant + R2O_SYN_PROBE_TTL * 8,
-                                        });
-                                        println!(
-                                            "SYN {}: ServerHello под временным кандидатом — сравниваю прямой доступ и план",
-                                            target.host
-                                        );
-                                    } else {
-                                        println!(
-                                            "SYN {}: сравнение уже выполнялось недавно — временный кандидат {} не сохраняется",
-                                            target.host,
-                                            r2o_direct_plan_hex(&plan_id)
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                        r2o_save_syn_probe_binding(
+                            probe,
+                            &tcp_hello_names,
+                            catalog,
+                            catalog_persistence.as_mut(),
+                            r2o_outcome_wall_time() as i64,
+                        );
                     }
                     #[cfg(target_os = "linux")]
                     if discovery.is_some() {
@@ -49230,43 +48589,6 @@ impl ControlClient {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .note(&hello, now);
-                    #[cfg(target_os = "linux")]
-                    if let Some(target) = tcp_hello_names.target_for_tcp_flow(&hello.key, now)
-                        && let Some((_, catalog, _, _)) = discovery.as_ref()
-                        && !r2o_controller::direct_protection::catalog_direct_clear(
-                            catalog, &target,
-                        )
-                        && let Some((_, binding_key)) =
-                            r2o_controller::direct_protection::questionable_binding(
-                                catalog, &target,
-                            )
-                    {
-                        let now_ms = r2o_controller::direct_protection::now_ms();
-                        let scope = r2o_controller::direct_protection::guard_scope(&target);
-                        let allowed = r2o_controller::direct_protection::with_runtime(|runtime| {
-                            runtime.guard.begin_comparison(&scope, now_ms)
-                        });
-                        if allowed
-                            && r2o_controller::direct_protection::recheck_due(
-                                &target,
-                                binding_key,
-                                now_ms,
-                                r2o_core::direct_guard::RECHECK_TTL_MS,
-                            )
-                            && initial_https_recovery.queue_comparison(
-                                target.clone(),
-                                Some(hello.key),
-                                None,
-                                initial_https_recovery::ComparisonKind::OldBinding,
-                                now,
-                            )
-                        {
-                            println!(
-                                "{}: сомнительная привязка каталога перепроверяется прямым доступом",
-                                target.host
-                            );
-                        }
-                    }
                     if discovery.is_some()
                         && ipv6 != Some(true)
                         && let Some((client, server)) = r2o_rtc_websocket_peer(&hello)
@@ -49325,21 +48647,10 @@ impl ControlClient {
                             .as_deref()
                             .and_then(|host| std::str::from_utf8(host).ok())
                             .filter(|name| r2o_cdn_node_cluster(name).is_some())
-                        && let Some(quic_server) =
-                            quic_hello_server(&hello.key).filter(|server| server.port() == 443)
+                        && quic_hello_server(&hello.key).is_some_and(|server| server.port() == 443)
                     {
-                        let direct_protected =
+                        let catalog_has_plan =
                             discovery.as_ref().is_some_and(|(_, catalog, _, _)| {
-                                r2o_direct_host_protected(
-                                    catalog,
-                                    name,
-                                    family,
-                                    17,
-                                    &quic_server.to_string(),
-                                )
-                            });
-                        let catalog_has_plan = !direct_protected
-                            && discovery.as_ref().is_some_and(|(_, catalog, _, _)| {
                                 catalog.boxes.iter().any(|record| {
                                     record.bindings.iter().any(|binding| {
                                         binding.enabled
@@ -49354,16 +48665,8 @@ impl ControlClient {
                                     })
                                 })
                             });
-                        if direct_protected {
-                            println!(
-                                "QUIC {name}: прямой доступ подтверждён — быстрый прогрев Initial не ставится"
-                            );
-                        }
                         let key = (name.to_owned(), family);
-                        if !catalog_has_plan
-                            && !direct_protected
-                            && quic_clearance_installed.insert(key.clone())
-                        {
+                        if !catalog_has_plan && quic_clearance_installed.insert(key.clone()) {
                             let installed = (|| -> Result<(), Box<dyn Error>> {
                                 let plan_id = random_id()?;
                                 let plan_id_hex = plan_id
@@ -49427,7 +48730,7 @@ impl ControlClient {
                     }
                 }
                 if let Some(snapshot) = hello.quic_snapshot.as_ref()
-                    && let Some((worker, catalog, _, mark)) = &mut discovery
+                    && let Some((worker, _, _, mark)) = &mut discovery
                 {
                     let family = hello.key[0];
                     let snapshot_name = r2o_quic_snapshot_client_name(snapshot);
@@ -49451,14 +48754,6 @@ impl ControlClient {
                         else {
                             continue;
                         };
-                        if r2o_direct_target_protected(catalog, &wait.target) {
-                            println!(
-                                "QUIC {} {}: прямой доступ подтверждён — форма приветствия не запускает план",
-                                wait.target.host, server
-                            );
-                            std::io::stdout().flush()?;
-                            continue;
-                        }
                         if r2o_pending_quic_discovery.len() >= R2O_QUIC_TRIAL_QUEUE_CAPACITY {
                             worker
                                 .searches
@@ -50322,7 +49617,6 @@ impl ControlClient {
         server: std::net::SocketAddr,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
         let ru_endpoint = r2o_ru_ip(server.ip());
-        let direct_guard_catalog = catalog;
         let endpoint = server.to_string();
         let family = if server.is_ipv4() { 4 } else { 6 };
         let mut best: Option<(i32, i32, r2o_controller::discovery::DiscoveryTarget)> = None;
@@ -50350,18 +49644,6 @@ impl ControlClient {
                 else {
                     continue;
                 };
-                let target = r2o_controller::discovery::DiscoveryTarget {
-                    host: binding.target.clone(),
-                    endpoint: endpoint.clone().into(),
-                    family,
-                    shape: binding.shape,
-                    tcp_profile: binding.tcp_profile,
-                };
-                if r2o_direct_target_protected(direct_guard_catalog, &target)
-                    || r2o_direct_plan_denied(&target, &binding.plan_id)
-                {
-                    continue;
-                }
                 if PreparedCandidate::prepare(&plan.text, Some(binding.shape)).is_err() {
                     continue;
                 }
@@ -50392,9 +49674,7 @@ impl ControlClient {
         catalog: &Catalog,
         target: &r2o_controller::discovery::DiscoveryTarget,
     ) -> Option<PreparedCandidate> {
-        if r2o_is_ru_target(&target.host, &target.endpoint)
-            || r2o_direct_target_protected(catalog, target)
-        {
+        if r2o_is_ru_target(&target.host, &target.endpoint) {
             return None;
         }
         let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
@@ -50419,9 +49699,6 @@ impl ControlClient {
                         // кандидатом: план проверит реальный ClientHello.
                         || profile == 0))
                 {
-                    return None;
-                }
-                if r2o_direct_plan_denied(target, &binding.plan_id) {
                     return None;
                 }
                 let plan = box_record
@@ -50489,35 +49766,18 @@ impl ControlClient {
         let cached_target = hello_cache
             .target_for_endpoint(server, now)
             .or_else(|| Self::r2o_stored_endpoint_target(catalog_view, server));
-        if let Some(target) = cached_target.as_ref()
-            && r2o_direct_target_protected(catalog_view, target)
-        {
-            println!(
-                "SYN {server}: прямой доступ {} подтверждён — автоматическая SYN-проба не ставится",
-                target.host
-            );
-            return false;
-        }
         let google = r2o_first_syn_google(server.ip());
-        let plan_denied_for_cached = |candidate: &PreparedCandidate| {
-            cached_target.as_ref().is_some_and(|target| {
-                r2o_direct_plan_denied(target, &r2o_direct_plan_hex(&candidate.plan_id))
-            })
-        };
         let video_neighbor_candidate = (google || r2o_ru_ip(server.ip()))
             .then(|| r2o_video_neighbor_syn_candidate(catalog_view, server))
-            .flatten()
-            .filter(|candidate| !plan_denied_for_cached(candidate));
+            .flatten();
         let video_cdn_candidate = cached_target
             .as_ref()
             .filter(|target| r2o_cdn_node_cluster(&target.host).is_some())
-            .and_then(|target| r2o_video_cdn_syn_candidate(catalog_view, target))
-            .filter(|candidate| !plan_denied_for_cached(candidate));
+            .and_then(|target| r2o_video_cdn_syn_candidate(catalog_view, target));
         let video_network_candidate =
             (google && video_neighbor_candidate.is_none() && video_cdn_candidate.is_none())
                 .then(|| r2o_video_network_syn_candidate(catalog_view, server))
-                .flatten()
-                .filter(|candidate| !plan_denied_for_cached(candidate));
+                .flatten();
         let ru_video_bypass = r2o_ru_ip(server.ip())
             && (video_neighbor_candidate.is_some() || video_network_candidate.is_some());
         let cdn_node_target = cached_target
@@ -50612,7 +49872,6 @@ impl ControlClient {
             (!exact_selected && sibling_candidate.is_none() && group_candidate.is_none())
                 .then(|| r2o_rtc_media_syn_candidate(catalog_view, event.key[0], server.port()))
                 .flatten()
-                .filter(|candidate| !plan_denied_for_cached(candidate))
                 .filter(|_| {
                     video_neighbor_candidate.is_none()
                         && video_cdn_candidate.is_none()
@@ -54123,25 +53382,6 @@ impl ControlClient {
             .as_ref()
             .expect("проверен исход семейной пробы");
         let target = &outcome.target;
-        // Подтверждённый прямой доступ важнее семейного автоматического плана.
-        if r2o_direct_target_protected(catalog.r2o_catalog(), target) {
-            println!(
-                "семейный план {} не сохраняется: прямой доступ подтверждён",
-                target.host
-            );
-            return Ok(None);
-        }
-        // Постоянная привязка и групповое обучение требуют полезного
-        // прикладного обмена; TLS-рукопожатие/replay и ответ 4xx/5xx/CAPTCHA
-        // оставляют кандидат временным.
-        let application_verified = r2o_application_exchange_verified(&outcome.result);
-        if !application_verified && !fetch.verified_dns_reply() {
-            println!(
-                "семейный план {} не сохраняется: нет подтверждённого полезного обмена",
-                target.host
-            );
-            return Ok(None);
-        }
         let budget_mark = r2o_budget_mark_from_result(&outcome.result);
         let protocol_verified = match control::r2o_link_shape_tcp_base(target.shape) {
             SHAPE_MODERN => fetch.tls == Some("1.3"),
@@ -54165,9 +53405,6 @@ impl ControlClient {
         // покрытия. Если сохранение всё же не состоится, возвращаем каталог
         // без пометок, чтобы не снять рабочий план без замены.
         let backup = catalog.r2o_catalog().clone();
-        // `apply_confirmed_discovery_outcome` читает признак прикладного
-        // обмена по цели; для семейного кандидата он уже измерен на `fetch`.
-        r2o_confirmed_application_set(target, application_verified);
         let result = self.apply_confirmed_discovery_outcome(
             DiscoveryOutcome {
                 target: target.clone(),
@@ -54225,7 +53462,6 @@ impl ControlClient {
         // доказательства переносится рядом с исходом (см. `r2o_confirmed_proof_map`).
         let verified_by = r2o_confirmed_proof_take(&outcome.target);
         if outcome.direct_clear {
-            let _ = r2o_confirmed_application_take(&outcome.target);
             self.apply_discovery_direct_clear(&outcome.target, catalog, catalog_path, persistence)?;
             return Ok(None);
         }
@@ -54332,7 +53568,6 @@ impl ControlClient {
         if outcome.target.is_excluded() {
             return Ok(None);
         }
-        let application_verified = r2o_confirmed_application_take(&outcome.target);
         let confirmed_at = std::time::Instant::now();
         let group_block_proven = outcome.group_block_proven;
         let budget_mark = outcome.budget_mark;
@@ -54348,29 +53583,6 @@ impl ControlClient {
         };
         let mut binding_target = outcome.target.clone();
         binding_target.shape = r2o_plan_wire_shape(binding_target.shape, has_timestamp);
-        // Этап 2/3: протокольное подтверждение без полезного обмена
-        // (4xx/5xx/CAPTCHA, только рукопожатие, replay) не создаёт постоянную
-        // привязку и не запускает групповое обучение.
-        if application_verified == Some(false) && !outcome.volume_recovery {
-            println!(
-                "автопоиск не сохраняет план для {}: протокольный ответ или рукопожатие без полезного прикладного обмена",
-                outcome.target.host
-            );
-            return Ok(None);
-        }
-        // Этап 1/4: подтверждённый прямой доступ сильнее автоматического плана.
-        if r2o_direct_target_protected(catalog.r2o_catalog(), &binding_target) {
-            println!(
-                "автопоиск не сохраняет план для {}: прямой доступ уже подтверждён",
-                outcome.target.host
-            );
-            return Ok(None);
-        }
-        // Новое прикладное доказательство при подтверждённой нужде снимает
-        // запрет плохого плана, поставленный автооткатом.
-        let fresh_application_evidence = application_verified == Some(true)
-            || verified_by == Some(R2O_VERBY_CLIENT)
-            || (outcome.volume_recovery && outcome.volume_fingerprint.is_some());
         if transferred_own_plan
             && bound_plan_id.as_deref() == r2o_catalog_plan_id(&source_text).as_deref()
             && budget_mark != R2O_CAT_BUDGET_PASSED
@@ -54443,14 +53655,6 @@ impl ControlClient {
                 );
             }
         }
-        if r2o_direct_target_protected(&previous, &binding_target) {
-            catalog.r2o_catalog_replace(previous);
-            println!(
-                "автопоиск не сохраняет план для {}: прямой доступ уже подтверждён",
-                outcome.target.host
-            );
-            return Ok(None);
-        }
         if !replace_conflicting
             && r2o_discovery_existing_binding_blocks_outcome(
                 &previous,
@@ -54468,11 +53672,6 @@ impl ControlClient {
         }
 
         let mut updated = previous;
-        let previous_binding = r2o_controller::direct_protection::existing_binding_for_target(
-            &updated,
-            &binding_target,
-        );
-        r2o_controller::direct_protection::remember_last_working(&binding_target, previous_binding);
         let plan_id =
             r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
                 &mut updated,
@@ -54513,15 +53712,7 @@ impl ControlClient {
         if let Some(verified_by) = verified_by {
             r2o_store_confirmed_verified_by(&mut updated, &binding_target, &plan_id, verified_by);
         }
-        if fresh_application_evidence {
-            r2o_controller::direct_protection::clear_plan_denial(&binding_target, &plan_id);
-        }
         if group_block_proven
-            && application_verified != Some(false)
-            && !matches!(
-                verified_by,
-                Some(R2O_VERBY_REPLAY_HANDSHAKE) | Some(R2O_VERBY_PROBE_HANDSHAKE)
-            )
             && let Err(error) = r2o_group_record_confirmed(
                 &mut updated,
                 &binding_target,
@@ -54695,125 +53886,6 @@ impl ControlClient {
         Ok(true)
     }
 
-    /// Поставить `SET_BYPASS` для подтверждённого прямого прохода, чтобы
-    /// автоматические именные/суффиксные/адресные планы datapath не
-    /// перекрывали прямой ответ. Ручной/статический план остаётся fallback.
-    fn r2o_queue_direct_bypass(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
-        if target.host.parse::<std::net::IpAddr>().is_ok() {
-            return;
-        }
-        let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
-        let shape = r2o_controller::discovery::r2o_binding_wire_shape(
-            target.shape,
-            transport,
-            target.tcp_profile(),
-        );
-        let Ok(command) = control::encode_set_bypass(&target.host, transport, shape, target.family)
-        else {
-            return;
-        };
-        let Ok(command) = control_frame_with_area_id(&command, [0; 16]) else {
-            return;
-        };
-        if let Err(error) = self.defer_command(&command) {
-            eprintln!(
-                "{}: прямой SET_BYPASS не поставлен в очередь: {error}",
-                target.host
-            );
-        } else {
-            let _ = self.flush_deferred_writes();
-        }
-    }
-
-    /// Прямой доступ подтверждён полным ответом сервера (включая
-    /// 403/404/5xx/CAPTCHA или полезный 2xx/3xx). Записать ограниченную
-    /// защиту в памяти и `DIRECT_CLEAR`, снять автоматические привязки из
-    /// runtime и каталога, запретить их планы до новых доказательств и сразу
-    /// поставить `SET_BYPASS`.
-    fn r2o_apply_direct_reachability<C: R2oCatalogTarget + ?Sized>(
-        &mut self,
-        target: &r2o_controller::discovery::DiscoveryTarget,
-        class: r2o_core::direct_guard::DirectClass,
-        catalog: &mut C,
-        catalog_path: &std::path::Path,
-        persistence: Option<&mut R2oCatalogPersistence>,
-    ) -> Result<bool, Box<dyn Error>> {
-        if !class.protects_direct() || target.is_excluded() {
-            return Ok(false);
-        }
-        r2o_controller::direct_protection::note_direct_target(target, class);
-        let (_lock, previous) = locked_catalog_for_persistence(
-            catalog_path,
-            catalog.r2o_catalog(),
-            persistence.as_deref(),
-        )?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs() as i64;
-        let mut updated = previous.clone();
-        let scope = r2o_controller::direct_protection::guard_scope(target);
-        let update = r2o_controller::direct_protection::with_runtime(|runtime| {
-            r2o_controller::direct_protection::rollback_automatic_bindings(
-                &mut updated,
-                target,
-                None,
-                None,
-                now,
-                std::time::Instant::now(),
-                &mut runtime.guard,
-                &scope,
-                r2o_controller::direct_protection::now_ms(),
-            )
-        });
-        let observation_changed = if target.host.parse::<std::net::IpAddr>().is_err() {
-            r2o_controller::direct_protection::record_direct_clear_observation(
-                &mut updated,
-                target,
-                now,
-            )?
-        } else {
-            false
-        };
-        let changed = update.any_change() || observation_changed;
-        if changed {
-            persist_catalog_update(&updated, catalog_path, now, persistence)?;
-            catalog.r2o_catalog_replace(updated);
-        } else {
-            catalog.r2o_catalog_replace(previous);
-        }
-        if update.any_change() {
-            match r2o_controller::direct_protection::rollback_delete_commands(target, &update) {
-                Ok(commands) => {
-                    for (command, kind) in commands {
-                        if let Err(error) = self.send_command(&command, kind) {
-                            eprintln!(
-                                "{}: снятие автоматического плана из runtime не подтверждено: {error}",
-                                target.host
-                            );
-                        }
-                    }
-                }
-                Err(error) => eprintln!(
-                    "{}: команды снятия автоматической привязки не собраны: {error}",
-                    target.host
-                ),
-            }
-        }
-        self.r2o_queue_direct_bypass(target);
-        println!(
-            "{}: прямой доступ подтверждён ({}), автооткат: помечено {}, запрещено планов {}",
-            target.host,
-            if class == r2o_core::direct_guard::DirectClass::Working {
-                "полный прикладной обмен"
-            } else {
-                "полный ответ сервера без блокировки"
-            },
-            update.marked,
-            update.denied_plans.len()
-        );
-        Ok(changed)
-    }
-
     fn apply_discovery_direct_clear<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
@@ -54821,10 +53893,6 @@ impl ControlClient {
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
-        r2o_controller::direct_protection::note_direct_target(
-            target,
-            r2o_core::direct_guard::DirectClass::Working,
-        );
         let (_lock, previous) = locked_catalog_for_persistence(
             catalog_path,
             catalog.r2o_catalog(),
@@ -54862,7 +53930,6 @@ impl ControlClient {
         };
         if result.marked == 0 && result.removed == 0 && !group_recorded {
             catalog.r2o_catalog_replace(previous);
-            self.r2o_queue_direct_bypass(target);
             if result.waiting != 0 {
                 println!(
                     "{} напрямую проходит; привязка ждёт отдельной перепроверки",
@@ -54894,7 +53961,6 @@ impl ControlClient {
             }
         }
         catalog.r2o_catalog_replace(updated);
-        self.r2o_queue_direct_bypass(target);
 
         if result.marked != 0 {
             println!(
@@ -70739,51 +69805,6 @@ mod tests {
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn direct_clear_bypass_uses_wire_tcp_profile_shape() {
-        let mut catalog = Catalog {
-            domain_state: Some(r2o_controller::catalog::DomainState {
-                observations: vec![r2o_controller::catalog::DomainObservation {
-                    name: "bypass-shape.example".into(),
-                    plan_id: "".into(),
-                    key: r2o_controller::catalog::GroupKey {
-                        transport: 6,
-                        family: 4,
-                        shape: SHAPE_LEGACY,
-                        client_profile: u16::from(r2o_core::control::TCP_PROFILE_NO_TS),
-                        ..Default::default()
-                    },
-                    evidence: super::DOMAIN_DIRECT_CLEAR,
-                    at: 100,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 100)
-            .expect("каталог с DIRECT_CLEAR должен компилироваться");
-        let mut shape = None;
-        for (_, bytes) in &compiled.commands {
-            let frame = read_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap();
-            if frame.kind != r2o_core::control::COMMAND_SET_BYPASS {
-                continue;
-            }
-            let name_len = usize::from(frame.body[0]);
-            if frame.body.len() >= name_len + 4
-                && &frame.body[1..1 + name_len] == b"bypass-shape.example"
-            {
-                shape = Some(frame.body[2 + name_len]);
-            }
-        }
-        assert_eq!(
-            shape,
-            Some(r2o_core::control::SHAPE_LEGACY_NO_TS),
-            "SET_BYPASS обязан нести контекст профиля, а не базовую форму"
-        );
-    }
-
     #[test]
     fn recheck_name_rejects_invalid_family_and_shape_before_connecting() {
         for (family, shape) in [("5", "6"), ("4", "9")] {
@@ -81026,6 +80047,87 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn family_candidate_with_complete_protocol_response_saves_binding() {
+        let work =
+            std::env::temp_dir().join(format!("r2o-family-protocol-save-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let path = work.join("catalog.json");
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "protocol-save.example.com".into(),
+            endpoint: "198.51.100.22:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+        };
+        let candidate = super::R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [0x43; 16],
+            plan_text: "r2o-plan 1 1\nid 43434343434343434343434343434343\nproto tcp tls\nsplit sni_middle +0\n".into(),
+            group_plan: false,
+            probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
+        };
+        let mut fetch = r2o_test_fetch_result();
+        fetch.address = target.endpoint.parse().unwrap();
+        fetch.peer_name_ok = Some(true);
+        fetch.complete = true;
+        fetch.application_verified = false;
+        fetch.status = 403;
+        fetch.http_outcome = r2o_controller::fetch::R2oFetchHttpOutcome::Neutral;
+        fetch.cloudflare_challenge = false;
+        fetch.r2o_volume_observation.body_framing_valid = true;
+        fetch.r2o_volume_observation.resource_mismatch = false;
+        let outcome = super::R2oFamilyRecoveryOutcome {
+            route: None,
+            route_generation: None,
+            route_mark: None,
+            requeue: None,
+            target: target.clone(),
+            plan_id: candidate.plan_id,
+            result: Ok(fetch),
+            applied: true,
+            bootstrap: false,
+            mode: super::R2oFamilyRecoveryMode::Discovery,
+            rtc_recheck_confirmed: false,
+            temporary_candidate: Some(candidate),
+            client_input: false,
+            queue_expired: false,
+            failure: None,
+            attempted_candidates: 0,
+            probed_generated: [0; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+            probed_generated_count: 0,
+            generated_len: 0,
+        };
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: Default::default(),
+            pending_applied_events: Default::default(),
+            dropped_events: Default::default(),
+            http_search_started: Default::default(),
+            http_acknowledged_bindings: Default::default(),
+            deferred_writes: std::collections::VecDeque::new(),
+        };
+        let mut catalog = Catalog::default();
+        assert!(
+            client
+                .apply_family_recovery_candidate(&outcome, &mut catalog, &path, None)
+                .unwrap()
+                .is_some(),
+            "полный протокольный ответ 403 под планом должен сохранять привязку"
+        );
+        let saved = Catalog::load(&path).unwrap();
+        assert_eq!(saved.boxes[0].bindings[0].target, target.host);
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn при_отказе_семейных_проб_классификация_получает_точный_client_hello() {
         use r2o_core::control;
         use std::io::Write;
@@ -86640,581 +85742,6 @@ group_block_proven: false,
         let choice = &choices[&pending[0].host];
         assert_eq!(choice.confirmed, Some(1));
         assert_eq!(choice.next, 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn direct_access_blocks_automatic_syn_fast_group_and_sibling_candidates() {
-        use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan};
-
-        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(0x1234));
-        let host = "api16-normal-ycru.tiktokv.com";
-        let endpoint = "23.216.134.157:443";
-        let target = DiscoveryTarget {
-            host: host.into(),
-            endpoint: endpoint.into(),
-            family: 4,
-            shape: SHAPE_MODERN,
-            tcp_profile: 1,
-        };
-        let plan_id = "11111111111111111111111111111111";
-        let plan_text = "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n";
-        let mut catalog = Catalog {
-            boxes: vec![BoxRecord {
-                id: "box".into(),
-                plans: vec![Plan {
-                    id: plan_id.into(),
-                    proto: "tls".into(),
-                    text: plan_text.into(),
-                    enabled: true,
-                    ..Default::default()
-                }],
-                bindings: vec![Binding {
-                    kind: "name".into(),
-                    target: host.into(),
-                    plan_id: plan_id.into(),
-                    level: 3,
-                    enabled: true,
-                    transport: 6,
-                    family: 4,
-                    shape: SHAPE_MODERN,
-                    tcp_profile: 1,
-                    verified_by: 1,
-                    input: 2,
-                    endpoint: endpoint.into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let address: std::net::SocketAddr = endpoint.parse().unwrap();
-        let index =
-            r2o_controller::volume_network::R2oVolumeNetworkCatalogIndex::from_catalog(&catalog);
-        assert!(super::ControlClient::r2o_exact_name_syn_candidate(&catalog, &target).is_some());
-
-        r2o_controller::direct_protection::record_direct_clear_observation(
-            &mut catalog,
-            &target,
-            10,
-        )
-        .unwrap();
-        assert!(super::r2o_direct_target_protected(&catalog, &target));
-        assert!(
-            super::ControlClient::r2o_exact_name_syn_candidate(&catalog, &target).is_none(),
-            "подтверждённый прямой доступ сильнее точного автоматического плана"
-        );
-        assert!(
-            super::r2o_early_tcp_candidate_with_history(&catalog, &index, None, host, address)
-                .is_none(),
-            "ранний TCP-preflight не удерживает SYN прямого ресурса"
-        );
-        assert!(super::r2o_group_syn_candidate(&catalog, &target).is_none());
-        assert!(super::matching_domain_recovery_candidates(&catalog, &target, None).is_empty());
-
-        // Ранний TCP-preflight по сетевой истории: до прямого прохода кандидат
-        // есть, после подтверждённого прямого доступа того же имени и endpoint
-        // он не ставится.
-        let history_endpoint: std::net::SocketAddr = "198.51.100.20:443".parse().unwrap();
-        let observed_endpoint: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
-        let now = super::r2o_wall_now_unix().unwrap_or(1);
-        let mut history = super::R2oVolumeNetworkHistory::default();
-        assert!(history.observe_volume_evidence(
-            "observed.example.com",
-            observed_endpoint,
-            SHAPE_ECH_TS,
-            2,
-            "/asset.css",
-            16,
-            now,
-        ));
-        let empty_catalog = Catalog::default();
-        let empty_index =
-            r2o_controller::volume_network::R2oVolumeNetworkCatalogIndex::from_catalog(
-                &empty_catalog,
-            );
-        let observation = history
-            .pending_observations(now)
-            .into_iter()
-            .next()
-            .expect("наблюдение истории");
-        let (_, plans) =
-            super::r2o_volume_network_search_task(&observation, 1492, None).expect("план истории");
-        let plan_id: String = plans[0]
-            .plan_id
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        assert!(history.begin_observation_search(
-            "observed.example.com",
-            observed_endpoint,
-            SHAPE_ECH_TS,
-            now + 1,
-        ));
-        assert!(history.complete_observation_search(
-            "observed.example.com",
-            observed_endpoint,
-            SHAPE_ECH_TS,
-            2,
-            &plan_id,
-            &plans[0].plan_text,
-            now + 2,
-        ));
-        assert!(
-            super::r2o_early_tcp_candidate_with_history(
-                &empty_catalog,
-                &empty_index,
-                Some(&history),
-                "neighbour.example.com",
-                history_endpoint,
-            )
-            .is_some()
-        );
-        let early_target = DiscoveryTarget {
-            host: "neighbour.example.com".into(),
-            endpoint: history_endpoint.to_string().into(),
-            family: 4,
-            shape: SHAPE_ECH_TS,
-            tcp_profile: 0,
-        };
-        let mut early_catalog = Catalog::default();
-        r2o_controller::direct_protection::record_direct_clear_observation(
-            &mut early_catalog,
-            &early_target,
-            11,
-        )
-        .unwrap();
-        assert!(
-            super::r2o_early_tcp_candidate_with_history(
-                &early_catalog,
-                &empty_index,
-                Some(&history),
-                "neighbour.example.com",
-                history_endpoint,
-            )
-            .is_none(),
-            "подтверждённый прямой проход блокирует ранний TCP-preflight"
-        );
-        // Другой хост на том же общем CDN IP не наследует прямой проход.
-        let other = DiscoveryTarget {
-            host: "lf16-effectcdn-sg.tiktokcdn.com".into(),
-            ..target.clone()
-        };
-        assert!(!super::r2o_direct_target_protected(&catalog, &other));
-        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn syn_probe_promotion_saves_exact_target_and_requires_direct_block() {
-        use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan};
-
-        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(0x1234));
-        let plan_text = super::r2o_syn_probe_candidate_text(0, false).unwrap();
-        let mut target_a = DiscoveryTarget {
-            host: "api16-normal-ycru.tiktokv.com".into(),
-            endpoint: "23.216.134.157:443".into(),
-            family: 4,
-            shape: SHAPE_MODERN,
-            tcp_profile: 1,
-        };
-        let mut target_b = target_a.clone();
-        target_b.host = "lf16-effectcdn-sg.tiktokcdn.com".into();
-        let mut catalog = Catalog::default();
-        assert!(super::r2o_promote_syn_probe_binding(
-            &target_a,
-            &plan_text,
-            true,
-            &mut catalog,
-            None,
-            100,
-        ));
-        let binding = catalog
-            .boxes
-            .iter()
-            .flat_map(|record| &record.bindings)
-            .find(|binding| binding.target == target_a.host)
-            .expect("привязка точного потока");
-        assert_eq!(binding.plan_id.len(), 32);
-        assert!(binding.level >= 2);
-        let a_successes_before = binding.successes;
-        assert!(
-            catalog
-                .domain_state
-                .as_ref()
-                .is_some_and(|state| state.observations.iter().any(|observation| {
-                    observation.name == target_a.host && observation.evidence & 1 != 0
-                })),
-            "групповое наблюдение пишется только по подтверждённой блокировке"
-        );
-        // Тот же общий CDN IP, но другое имя: сохраняется своя привязка, чужая не меняется.
-        assert!(super::r2o_promote_syn_probe_binding(
-            &target_b,
-            &plan_text,
-            false,
-            &mut catalog,
-            None,
-            101,
-        ));
-        assert!(
-            catalog
-                .boxes
-                .iter()
-                .flat_map(|record| &record.bindings)
-                .any(|binding| binding.target == target_b.host)
-        );
-        let a_successes = catalog
-            .boxes
-            .iter()
-            .flat_map(|record| &record.bindings)
-            .find(|binding| binding.target == target_a.host)
-            .unwrap()
-            .successes;
-        assert_eq!(a_successes, a_successes_before);
-
-        // Подтверждённый прямой доступ не повышает временный кандидат.
-        target_a.host = "gecko-boot.tiktokv.com".into();
-        target_a.endpoint = "23.216.134.139:443".into();
-        r2o_controller::direct_protection::record_direct_clear_observation(
-            &mut catalog,
-            &target_a,
-            102,
-        )
-        .unwrap();
-        assert!(!super::r2o_promote_syn_probe_binding(
-            &target_a,
-            &plan_text,
-            true,
-            &mut catalog,
-            None,
-            103,
-        ));
-        assert!(
-            !catalog
-                .boxes
-                .iter()
-                .flat_map(|record| &record.bindings)
-                .any(|binding: &Binding| binding.target == target_a.host)
-        );
-        let _ = (BoxRecord::default(), Plan::default());
-        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn named_plan_save_requires_application_exchange_and_no_direct_clear() {
-        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(0x1234));
-        let work = std::env::temp_dir().join(format!(
-            "r2o-plan-proof-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&work).unwrap();
-        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut client = ControlClient {
-            socket,
-            send_maxlen: 0,
-            send_cap: Arc::new(AtomicUsize::new(0)),
-            input: Default::default(),
-            pending_events: VecDeque::new(),
-            pending_applied_events: VecDeque::new(),
-            dropped_events: Default::default(),
-            http_search_started: Default::default(),
-            http_acknowledged_bindings: std::collections::HashMap::new(),
-            deferred_writes: std::collections::VecDeque::new(),
-        };
-        let target = r2o_controller::discovery::DiscoveryTarget {
-            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
-            host: "app-proof.example.com".into(),
-            endpoint: "198.51.100.90:443".into(),
-            family: 4,
-            shape: SHAPE_MODERN,
-        };
-        let plan_id = "44".repeat(16);
-        let plan_text =
-            format!("r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +0\n");
-        let outcome =
-            |target: &r2o_controller::discovery::DiscoveryTarget| super::DiscoveryOutcome {
-                target: target.clone(),
-                plan_text: Some(plan_text.clone()),
-                detail: String::new(),
-                queue_expired: false,
-                address_failure: false,
-                address_recheck_acknowledged: false,
-                address_recheck_probes: 0,
-                direct_clear: false,
-                direct_http: None,
-                volume_recovery: false,
-                budget_mark: 0,
-                group_block_proven: true,
-                transferred_own_plan: false,
-                bound_plan_id: None,
-                ech_origin: None,
-                volume_fingerprint: None,
-                volume_box_id: None,
-                retry_after: None,
-            };
-
-        // Полный ответ 404 при заблокированном/неизвестном приложении:
-        // протокольное подтверждение есть, полезного обмена нет.
-        let mut not_found = r2o_test_fetch_result();
-        not_found.peer_name_ok = Some(true);
-        not_found.address = target.endpoint.parse().unwrap();
-        not_found.status = 404;
-        not_found.application_verified = false;
-        not_found.r2o_volume_observation.status = 404;
-        assert_eq!(
-            super::r2o_family_recovery_decision(&Ok(not_found.clone()), true),
-            super::R2oFamilyRecoveryDecision::Verified
-        );
-        assert!(!super::r2o_plan_verified_for_save(
-            &target,
-            &Ok(not_found.clone()),
-            true
-        ));
-        let mut catalog = Catalog::default();
-        let mut confirmed = false;
-        let confirmed_outcome =
-            super::r2o_confirm_discovery_outcome(outcome(&target), Ok(not_found.clone()), true);
-        let path = work.join("not-found.json");
-        client
-            .apply_discovery_outcome_with_input_and_persistence(
-                confirmed_outcome,
-                &mut catalog,
-                &path,
-                2,
-                Some(true),
-                None,
-                &mut confirmed,
-                None,
-            )
-            .unwrap();
-        assert!(catalog.boxes.is_empty());
-        assert!(!confirmed);
-
-        // TLS-рукопожатие без приложения (ложный TLS-успех) тоже не создаёт
-        // постоянную привязку и не голосует за группу.
-        let mut handshake = r2o_test_handshake_result();
-        handshake.peer_name_ok = Some(true);
-        handshake.address = target.endpoint.parse().unwrap();
-        assert_eq!(
-            super::r2o_family_recovery_decision(&Ok(handshake.clone()), true),
-            super::R2oFamilyRecoveryDecision::Verified
-        );
-        assert!(!super::r2o_plan_verified_for_save(
-            &target,
-            &Ok(handshake.clone()),
-            true
-        ));
-        let confirmed_outcome =
-            super::r2o_confirm_discovery_outcome(outcome(&target), Ok(handshake), true);
-        assert!(confirmed_outcome.plan_text.is_some());
-        let mut catalog = Catalog::default();
-        let path = work.join("handshake.json");
-        client
-            .apply_discovery_outcome_with_input_and_persistence(
-                confirmed_outcome,
-                &mut catalog,
-                &path,
-                2,
-                Some(true),
-                None,
-                &mut confirmed,
-                None,
-            )
-            .unwrap();
-        assert!(catalog.boxes.is_empty());
-        assert!(catalog.domain_state.is_none());
-
-        // Подтверждённый прямой доступ сильнее автоматического плана даже
-        // при полном полезном обмене под планом.
-        let mut full = r2o_test_fetch_result();
-        full.peer_name_ok = Some(true);
-        full.address = target.endpoint.parse().unwrap();
-        assert!(super::r2o_plan_verified_for_save(
-            &target,
-            &Ok(full.clone()),
-            true
-        ));
-        let mut direct = Catalog::default();
-        r2o_controller::direct_protection::record_direct_clear_observation(
-            &mut direct,
-            &target,
-            100,
-        )
-        .unwrap();
-        let confirmed_outcome =
-            super::r2o_confirm_discovery_outcome(outcome(&target), Ok(full.clone()), true);
-        let path = work.join("direct-protected.json");
-        client
-            .apply_discovery_outcome_with_input_and_persistence(
-                confirmed_outcome,
-                &mut direct,
-                &path,
-                2,
-                Some(true),
-                None,
-                &mut confirmed,
-                None,
-            )
-            .unwrap();
-        assert!(direct.boxes.is_empty());
-        assert!(super::r2o_direct_target_protected(&direct, &target));
-
-        // Без прямой защиты и с полным прикладным ответом привязка
-        // сохраняется и получает групповое наблюдение.
-        let mut saved = Catalog::default();
-        let confirmed_outcome =
-            super::r2o_confirm_discovery_outcome(outcome(&target), Ok(full), true);
-        let path = work.join("saved.json");
-        client
-            .apply_discovery_outcome_with_input_and_persistence(
-                confirmed_outcome,
-                &mut saved,
-                &path,
-                2,
-                Some(true),
-                None,
-                &mut confirmed,
-                None,
-            )
-            .unwrap();
-        assert!(!saved.boxes.is_empty());
-        assert_eq!(saved.boxes[0].bindings[0].target, target.host);
-        assert!(saved.domain_state.is_some());
-        std::fs::remove_dir_all(work).unwrap();
-        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn direct_reachability_rolls_back_old_binding_and_queues_bypass() {
-        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(0x1234));
-        let work = std::env::temp_dir().join(format!(
-            "r2o-direct-reach-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&work).unwrap();
-        let catalog_path = work.join("catalog.json");
-        let target = r2o_controller::discovery::DiscoveryTarget {
-            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
-            host: "legacy-direct.example.com".into(),
-            endpoint: "198.51.100.92:443".into(),
-            family: 4,
-            shape: SHAPE_MODERN,
-        };
-        let plan_id = "55".repeat(16);
-        let plan_text =
-            format!("r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +0\n");
-        let mut catalog = Catalog {
-            boxes: vec![BoxRecord {
-                id: "legacy-box".into(),
-                created: 100,
-                updated: 100,
-                plans: vec![r2o_controller::catalog::Plan {
-                    id: plan_id.clone().into(),
-                    proto: "tls".into(),
-                    text: plan_text.into(),
-                    enabled: true,
-                    ..Default::default()
-                }],
-                bindings: vec![Binding {
-                    kind: "name".into(),
-                    target: target.host.clone(),
-                    plan_id: plan_id.clone().into(),
-                    level: 3,
-                    confirmed: 100,
-                    successes: 2,
-                    enabled: true,
-                    transport: 6,
-                    family: 4,
-                    shape: SHAPE_MODERN,
-                    tcp_profile: r2o_core::control::TCP_PROFILE_TS,
-                    verified_by: 1,
-                    input: 2,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        catalog.save_atomic(&catalog_path, 100).unwrap();
-        let (client_stream, mut server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
-        let server = std::thread::spawn(move || {
-            let delete = read_frame(&mut server_stream).unwrap();
-            server_stream
-                .write_all(&encode_ack(delete.kind, true, 0).unwrap())
-                .unwrap();
-            let bypass = read_frame(&mut server_stream).unwrap();
-            (delete, bypass)
-        });
-        let mut client = ControlClient {
-            socket: client_stream,
-            send_maxlen: 0,
-            send_cap: Arc::new(AtomicUsize::new(0)),
-            input: Default::default(),
-            pending_events: VecDeque::new(),
-            pending_applied_events: VecDeque::new(),
-            dropped_events: Default::default(),
-            http_search_started: Default::default(),
-            http_acknowledged_bindings: std::collections::HashMap::new(),
-            deferred_writes: std::collections::VecDeque::new(),
-        };
-        let changed = client
-            .r2o_apply_direct_reachability(
-                &target,
-                r2o_core::direct_guard::DirectClass::Reachable,
-                &mut catalog,
-                &catalog_path,
-                None,
-            )
-            .unwrap();
-        let (delete, bypass) = server.join().unwrap();
-        assert!(changed);
-        assert_eq!(delete.kind, r2o_core::control::COMMAND_DEL_NAME);
-        assert_eq!(bypass.kind, r2o_core::control::COMMAND_SET_BYPASS);
-        let wire_shape = r2o_controller::discovery::r2o_binding_wire_shape(
-            target.shape,
-            6,
-            target.tcp_profile(),
-        );
-        let raw =
-            super::control::encode_set_bypass(&target.host, 6, wire_shape, target.family).unwrap();
-        let expected = read_frame(&mut std::io::Cursor::new(
-            super::control_frame_with_area_id(&raw, [0; 16]).unwrap(),
-        ))
-        .unwrap();
-        assert_eq!(bypass.body, expected.body);
-        assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
-        assert!(super::r2o_direct_plan_denied(&target, &plan_id));
-        assert!(super::r2o_direct_target_protected(&catalog, &target));
-        assert!(r2o_controller::direct_protection::catalog_direct_clear(
-            &catalog, &target
-        ));
-        let saved = Catalog::load(&catalog_path).unwrap();
-        assert!(
-            saved
-                .domain_state
-                .as_ref()
-                .is_some_and(|state| state.observations.iter().any(|observation| {
-                    observation.name == target.host
-                        && observation.evidence & super::DOMAIN_DIRECT_CLEAR != 0
-                }))
-        );
-        assert!(saved.boxes[0].bindings[0].recheck_since.is_some());
-        // Другой профиль не наследует ни прямой проход, ни запрет плана.
-        let mut other_profile = target.clone();
-        other_profile.tcp_profile = r2o_core::control::TCP_PROFILE_NO_TS;
-        assert!(!super::r2o_direct_plan_denied(&other_profile, &plan_id));
-        std::fs::remove_dir_all(work).unwrap();
-        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[cfg(unix)]
@@ -95078,51 +93605,6 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn flaky_base_direct_majority_blocks_content_bypass_and_plan_save() {
-        use r2o_controller::classify::Verdict;
-
-        // 2 из 3 базовых проб — большинство прямого пути после единичного
-        // тайм-аута/сбоя; это не повод для перебора содержимого и плана.
-        assert!(super::r2o_discovery_base_direct_majority_counts(
-            Verdict::Flaky,
-            2,
-            1
-        ));
-        assert!(super::r2o_discovery_base_direct_majority_counts(
-            Verdict::Flaky,
-            3,
-            0
-        ));
-        assert!(!super::r2o_discovery_base_direct_majority_counts(
-            Verdict::Flaky,
-            1,
-            2
-        ));
-        assert!(!super::r2o_discovery_base_direct_majority_counts(
-            Verdict::Flaky,
-            1,
-            1
-        ));
-        // Другие вердикты не подменяются этим правилом.
-        for verdict in [
-            Verdict::Clear,
-            Verdict::Prefix,
-            Verdict::Opaque,
-            Verdict::Inconclusive,
-        ] {
-            assert!(!super::r2o_discovery_base_direct_majority_counts(
-                verdict, 2, 1
-            ));
-        }
-        // Гейт перебора содержимого сам по себе разрешает Flaky, но
-        // классификатор дополнительно запрещает его при majority (см.
-        // r2o_classify_discovery_target_with_client_hello_and_ech_progress).
-        assert!(super::r2o_discovery_content_bypass_allowed(Verdict::Flaky));
-        assert!(!super::r2o_discovery_content_bypass_allowed(Verdict::Clear));
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn local_failure_has_no_incomplete_retry() {
         use r2o_controller::classify::Verdict;
         use std::time::Duration;
@@ -101352,5 +99834,176 @@ mod control_deferred_write_tests {
         assert_eq!(release.kind, control::COMMAND_EARLY_TCP_RELEASE);
         assert_eq!(state.pending.len(), 1);
         assert_eq!(state.pending[0].trial_id, trial_id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_clear_bypass_uses_wire_tcp_profile_shape() {
+        use r2o_controller::catalog::{Catalog, DomainObservation, DomainState, GroupKey};
+        use r2o_core::control::{SHAPE_LEGACY, SHAPE_LEGACY_NO_TS, TCP_PROFILE_NO_TS};
+        let mut catalog = Catalog {
+            domain_state: Some(DomainState {
+                observations: vec![DomainObservation {
+                    name: "bypass-shape.example".into(),
+                    plan_id: "".into(),
+                    key: GroupKey {
+                        transport: 6,
+                        family: 4,
+                        shape: SHAPE_LEGACY,
+                        client_profile: u16::from(TCP_PROFILE_NO_TS),
+                        ..Default::default()
+                    },
+                    evidence: super::DOMAIN_DIRECT_CLEAR,
+                    at: 100,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 100)
+            .expect("каталог с DIRECT_CLEAR должен компилироваться");
+        let mut shape = None;
+        for (_, bytes) in &compiled.commands {
+            let frame =
+                r2o_core::control::read_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap();
+            if frame.kind != r2o_core::control::COMMAND_SET_BYPASS {
+                continue;
+            }
+            let name_len = usize::from(frame.body[0]);
+            if frame.body.len() >= name_len + 4
+                && &frame.body[1..1 + name_len] == b"bypass-shape.example"
+            {
+                shape = Some(frame.body[2 + name_len]);
+            }
+        }
+        assert_eq!(
+            shape,
+            Some(SHAPE_LEGACY_NO_TS),
+            "SET_BYPASS обязан нести контекст профиля, а не базовую форму"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_purge_removes_legacy_direct_clear_observations() {
+        use r2o_controller::catalog::{Catalog, DomainObservation, DomainState, GroupKey};
+        use r2o_core::control::{SHAPE_LEGACY, TCP_PROFILE_NO_TS};
+        let observation = |name: &str, evidence: u8| DomainObservation {
+            name: name.into(),
+            plan_id: if evidence & 1 != 0 {
+                "plan-id".into()
+            } else {
+                "".into()
+            },
+            key: GroupKey {
+                transport: 6,
+                family: 4,
+                shape: SHAPE_LEGACY,
+                client_profile: u16::from(TCP_PROFILE_NO_TS),
+                ..Default::default()
+            },
+            evidence,
+            at: 100,
+            ..Default::default()
+        };
+        let mut catalog = Catalog {
+            domain_state: Some(DomainState {
+                observations: vec![
+                    observation("clear.example.com", super::DOMAIN_DIRECT_CLEAR),
+                    observation("blocked.example.com", 1),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::r2o_purge_stale_direct_clear_observations(&mut catalog).unwrap(),
+            1
+        );
+        let state = catalog.domain_state.as_ref().unwrap();
+        assert_eq!(state.observations.len(), 1);
+        assert_eq!(state.observations[0].name, "blocked.example.com");
+        assert_eq!(
+            super::r2o_purge_stale_direct_clear_observations(&mut catalog).unwrap(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_direct_clear_purge_runs_once_and_keeps_new_observations() {
+        use r2o_controller::catalog::{Catalog, DomainObservation, DomainState, GroupKey};
+        use r2o_core::control::{SHAPE_LEGACY, TCP_PROFILE_NO_TS};
+        let work =
+            std::env::temp_dir().join(format!("r2o-direct-clear-migration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let path = work.join("catalog.json");
+        let observation = |name: &str, evidence: u8| DomainObservation {
+            name: name.into(),
+            plan_id: if evidence & 1 != 0 {
+                "plan-id".into()
+            } else {
+                "".into()
+            },
+            key: GroupKey {
+                transport: 6,
+                family: 4,
+                shape: SHAPE_LEGACY,
+                client_profile: u16::from(TCP_PROFILE_NO_TS),
+                ..Default::default()
+            },
+            evidence,
+            at: 100,
+            ..Default::default()
+        };
+        let catalog = Catalog {
+            domain_state: Some(DomainState {
+                observations: vec![
+                    observation("clear.example.com", super::DOMAIN_DIRECT_CLEAR),
+                    observation("blocked.example.com", 1),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        catalog.save_atomic(&path, 100).unwrap();
+        let loaded = super::load_catalog_for_service(&path).unwrap();
+        assert_eq!(
+            loaded.domain_state.as_ref().unwrap().observations.len(),
+            1,
+            "при первой загрузке устаревший DIRECT_CLEAR удаляется"
+        );
+        assert!(super::r2o_direct_clear_regression_marker(&path).exists());
+        assert_eq!(
+            Catalog::load(&path)
+                .unwrap()
+                .domain_state
+                .as_ref()
+                .unwrap()
+                .observations
+                .len(),
+            1
+        );
+
+        let mut later = loaded;
+        later
+            .domain_state
+            .as_mut()
+            .unwrap()
+            .observations
+            .push(observation(
+                "direct-again.example.com",
+                super::DOMAIN_DIRECT_CLEAR,
+            ));
+        later.save_atomic(&path, 101).unwrap();
+        let reloaded = super::load_catalog_for_service(&path).unwrap();
+        assert_eq!(
+            reloaded.domain_state.as_ref().unwrap().observations.len(),
+            2,
+            "повторный запуск не удаляет новые наблюдения DIRECT_CLEAR"
+        );
+        std::fs::remove_dir_all(&work).unwrap();
     }
 }
