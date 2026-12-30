@@ -6,6 +6,7 @@ eval "$(sed -n '/^start_controller_both() {/,/^}/p' "$ROOT/router/S99r2o")"
 
 export SOCK4=/test/controller4.sock SOCK6=/test/controller6.sock CATALOG=/test/catalog.json
 export RUNTIME=/test/run LOG=/test/log CT_PID=/test/controller.pid MEASURE_MARK=0
+export CT_HEALTH=/test/controller.health
 unset R2O_CONTROLLER_DNS_FAMILY
 
 spawn_component() {
