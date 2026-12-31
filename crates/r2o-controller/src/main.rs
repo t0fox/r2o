@@ -14933,6 +14933,14 @@ fn r2o_early_tcp_release(
 }
 
 #[cfg(unix)]
+fn r2o_early_tcp_release_deferred(client: &mut ControlClient, key: &[u8; control::KEY_LEN]) {
+    let Ok(command) = control::encode_early_tcp_release(key, false) else {
+        return;
+    };
+    let _ = client.defer_command(&command);
+}
+
+#[cfg(unix)]
 fn r2o_early_tcp_drop(
     client: &mut ControlClient,
     key: &[u8; control::KEY_LEN],
@@ -14999,9 +15007,9 @@ fn r2o_early_tcp_discard_flight(
         .inflight
         .remove(&job.probe_cache_key)
         .expect("flight checked above");
-    r2o_early_tcp_release(client, &flight.leader.key, false, flight.leader.deadline);
+    r2o_early_tcp_release_deferred(client, &flight.leader.key);
     for waiter in flight.waiters {
-        r2o_early_tcp_release(client, &waiter.key, false, waiter.deadline);
+        r2o_early_tcp_release_deferred(client, &waiter.key);
     }
 }
 
@@ -15496,9 +15504,9 @@ fn r2o_early_tcp_finish(
             "ранний TCP-preflight {} {}: результат отброшен, контекст сети/маршрута/профиля изменился",
             job.host, job.server
         );
-        r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        r2o_early_tcp_release_deferred(client, &job.key);
         for waiter in waiters {
-            r2o_early_tcp_release(client, &waiter.key, false, waiter.deadline);
+            r2o_early_tcp_release_deferred(client, &waiter.key);
         }
         return;
     }
@@ -15541,9 +15549,9 @@ fn r2o_early_tcp_finish(
                 job.host, job.server
             );
         }
-        r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        r2o_early_tcp_release_deferred(client, &job.key);
         for waiter in waiters {
-            r2o_early_tcp_release(client, &waiter.key, false, waiter.deadline);
+            r2o_early_tcp_release_deferred(client, &waiter.key);
         }
         return;
     }
@@ -17037,7 +17045,7 @@ mod early_tcp_preflight_tests {
             probe_path: probe_cache_key.probe_path.clone(),
         };
         let mut key = [0u8; control::KEY_LEN];
-        key[0] = flow;
+        key[0] = 4;
         key[1..5].copy_from_slice(&[192, 0, 2, flow]);
         key[17..21].copy_from_slice(&[198, 51, 100, 20]);
         key[33..35].copy_from_slice(&(40_000 + u16::from(flow)).to_be_bytes());
@@ -17070,7 +17078,7 @@ mod early_tcp_preflight_tests {
             shape: control::SHAPE_MODERN,
             tcp_profile: 1,
             plan_id: [0x11; 16],
-            route: [0; 16],
+            route: [7; 16],
             network_generation: generation,
             probe_path: "/".into(),
             volume_domain: 0,
@@ -17103,7 +17111,8 @@ mod early_tcp_preflight_tests {
         let probe_key = early_test_probe_key(endpoint, generation);
         let now = std::time::Instant::now();
         let deadline = now + std::time::Duration::from_secs(2);
-        let leader = early_test_job(1, [1; 16], endpoint, probe_key.clone(), deadline);
+        let mut leader = early_test_job(1, [1; 16], endpoint, probe_key.clone(), deadline);
+        leader.probe_port = 40_001;
         let waiter = early_test_job(2, [0; 16], endpoint, probe_key.clone(), deadline);
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
@@ -17374,7 +17383,7 @@ mod early_tcp_preflight_tests {
         fetch.address = "198.51.100.20:443".parse().unwrap();
         fetch.peer_name_ok = Some(true);
         fetch.body_bytes = 128 * 1024;
-        fetch.body_expected = Some(256 * 1024);
+        fetch.body_expected = None;
         fetch.complete = false;
         let mut input = R2oLateRxInput {
             signal: r2o_controller::r2o_late_rx::LateRxSignal::Stall {
