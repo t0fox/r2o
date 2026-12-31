@@ -17,6 +17,7 @@ fn r2o_identity_cut(body_bytes: u64, data_packets: u32) -> R2oVolumeObservation 
         body_bytes,
         rx_tls_wire_bytes: body_bytes + 1200,
         data_packets,
+        validator_hash: 0x55aa,
         ..Default::default()
     }
 }
@@ -75,6 +76,32 @@ fn r2o_rx_вердикт_требует_двух_совпавших_обрыво
     assert_eq!(evidence.cut_kb, 20);
     assert_eq!(evidence.expected_kb, 40);
     assert!(evidence.compressed_complete);
+}
+
+#[test]
+fn r2o_rx_без_валидаторов_требует_совпадающий_отпечаток() {
+    let first = R2oVolumeObservation {
+        validator_hash: 0,
+        body_fingerprint: 0x1111,
+        body_digest: 0x1111,
+        ..r2o_identity_cut(20 * 1024, 25)
+    };
+    let second = R2oVolumeObservation {
+        body_bytes: 21 * 1024,
+        ..first
+    };
+    assert!(r2o_volume_rx_pair_agrees(&first, &second));
+    let different = R2oVolumeObservation {
+        body_fingerprint: 0x2222,
+        ..second
+    };
+    assert!(!r2o_volume_rx_pair_agrees(&first, &different));
+    let unknown = R2oVolumeObservation {
+        body_fingerprint: 0,
+        body_digest: 0,
+        ..first
+    };
+    assert!(!r2o_volume_rx_pair_agrees(&unknown, &unknown));
 }
 
 #[test]
