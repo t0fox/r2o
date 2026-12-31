@@ -8308,7 +8308,7 @@ mod generic_recovery_tests {
             route: Some([7; 16]),
             catalog_identity,
             send_cap: 1492,
-            client_hello_digest: 42,
+            client_profile_digest: 42,
             probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
         };
         let mut searches = R2oDiscoverySearches::default();
@@ -8394,7 +8394,7 @@ mod generic_recovery_tests {
             route: Some([7; 16]),
             catalog_identity: 5,
             send_cap: 1492,
-            client_hello_digest: 42,
+            client_profile_digest: 42,
             probe_budget: cap as u16,
         };
         let mut searches = R2oDiscoverySearches::default();
@@ -8445,7 +8445,7 @@ mod generic_recovery_tests {
             route: Some([7; 16]),
             catalog_identity: 99,
             send_cap: 1492,
-            client_hello_digest: 42,
+            client_profile_digest: 42,
             probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
         };
         let mut searches = R2oDiscoverySearches::default();
@@ -8471,7 +8471,7 @@ mod generic_recovery_tests {
                 route: Some([7; 16]),
                 catalog_identity: 99,
                 send_cap: 1492,
-                client_hello_digest: 42,
+                client_profile_digest: 42,
                 probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
             },
             stale_at + Duration::from_secs(3),
@@ -8480,6 +8480,86 @@ mod generic_recovery_tests {
             consumed.remaining_probes,
             R2O_DISCOVERY_RESUME_BUDGET.saturating_sub(7)
         );
+    }
+
+    #[test]
+    fn resumable_discovery_stalls_without_progress_and_resumes_without_budget_reset() {
+        use super::{R2O_DISCOVERY_RESUME_BUDGET, R2oDiscoveryResumeContext, R2oDiscoverySearches};
+        let target = DiscoveryTarget {
+            host: "stall.example".into(),
+            endpoint: "198.51.100.44:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            catalog_identity: 5,
+            send_cap: 1492,
+            client_profile_digest: 42,
+            probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
+        };
+        let mut searches = R2oDiscoverySearches::default();
+        let now = std::time::Instant::now();
+        let first = searches.resume_begin(context.clone(), now);
+        assert_eq!(first.remaining_probes, R2O_DISCOVERY_RESUME_BUDGET);
+        // Две попытки без единой пробы подряд не дают бесконечно переставлять задачу.
+        let second = searches.resume_begin(context.clone(), now + Duration::from_secs(1));
+        assert_eq!(second.remaining_probes, R2O_DISCOVERY_RESUME_BUDGET);
+        let stalled = searches.resume_begin(context.clone(), now + Duration::from_secs(2));
+        assert_eq!(stalled.remaining_probes, 0);
+
+        // Новое свидетельство сбоя (реальная проба) возобновляет поиск, но
+        // общий бюджет не сбрасывает.
+        searches.resume_consume(&target, 5, now + Duration::from_secs(3));
+        let resumed = searches.resume_begin(context, now + Duration::from_secs(4));
+        assert_eq!(
+            resumed.remaining_probes,
+            R2O_DISCOVERY_RESUME_BUDGET.saturating_sub(5)
+        );
+    }
+
+    #[test]
+    fn resumable_discovery_reuses_rejected_base_seed_and_keeps_checkpoint() {
+        use super::{R2O_DISCOVERY_RESUME_BUDGET, R2oDiscoveryResumeContext, R2oDiscoverySearches};
+        let target = DiscoveryTarget {
+            host: "seed.example".into(),
+            endpoint: "198.51.100.45:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            catalog_identity: 5,
+            send_cap: 1492,
+            client_profile_digest: 42,
+            probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
+        };
+        let seed = r2o_controller::classify::SeedWhole {
+            input: 1,
+            repeats: 3,
+            pass: 0,
+            fail: 3,
+            errors: 0,
+            unproven: 0,
+            marked: true,
+            error: None,
+        };
+        let mut searches = R2oDiscoverySearches::default();
+        let now = std::time::Instant::now();
+        searches.begin_ask_run(&target);
+        let _ = searches.resume_begin(context.clone(), now);
+        searches.resume_note_base(&target, Some(seed.clone()), now);
+        searches.resume_finish(&target);
+        // Завершение очищает контекст и чекпоинт.
+        let fresh = searches.resume_begin(context.clone(), now + Duration::from_secs(1));
+        assert!(fresh.seed_whole.is_none());
+        searches.resume_note_base(&target, Some(seed.clone()), now + Duration::from_secs(1));
+        let resumed = searches.resume_begin(context, now + Duration::from_secs(2));
+        assert_eq!(resumed.seed_whole, Some(seed));
     }
 
     #[test]
@@ -26485,7 +26565,9 @@ struct R2oDiscoveryResumeContext {
     route: Option<[u8; 16]>,
     catalog_identity: u64,
     send_cap: usize,
-    client_hello_digest: u64,
+    /// Стабильный профиль клиента (форма TLS, профиль TCP, SNI и границы
+    /// приветствия), а не случайные байты конкретного ClientHello.
+    client_profile_digest: u64,
     probe_budget: u16,
 }
 
@@ -26497,6 +26579,10 @@ struct R2oDiscoveryResume {
     resume_after: Option<u64>,
     position: u16,
     remaining_probes: u16,
+    seed_whole: Option<r2o_controller::classify::SeedWhole>,
+    attempted: bool,
+    progressed_this_attempt: bool,
+    attempts_without_progress: u8,
     expires_at: std::time::Instant,
     updated_at: std::time::Instant,
 }
@@ -26508,14 +26594,54 @@ struct R2oDiscoveryResumeView {
     resume_after: Option<u64>,
     position: u16,
     remaining_probes: u16,
+    seed_whole: Option<r2o_controller::classify::SeedWhole>,
 }
 
+/// Разделяет стабильный профиль клиента и уникальные данные ClientHello:
+/// для совместимости возобновления используются только форма TLS/ECH,
+/// профиль TCP, SNI и геометрия приветствия, но не случайные байты сеанса.
 #[cfg(unix)]
-fn r2o_resume_client_hello_digest(client_hello: Option<&[u8]>) -> u64 {
+fn r2o_resume_client_profile_digest(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    client_hello: Option<&[u8]>,
+) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in client_hello.unwrap_or(&[]) {
-        hash ^= u64::from(*byte);
+    let mut feed = |bytes: &[u8]| {
+        hash ^= u64::from(bytes.len() as u8);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&[target.shape, target.tcp_profile()]);
+    feed(target.host.as_bytes());
+    match client_hello {
+        Some(hello) => {
+            let parsed = r2o_core::tls::parse(hello);
+            if parsed.is_client_hello {
+                feed(&[
+                    u8::from(parsed.is_tls13),
+                    u8::from(parsed.ech_offer),
+                    u8::from(parsed.extensions_truncated),
+                ]);
+                feed(&(hello.len() as u64).to_be_bytes());
+                if let Some(range) = parsed.sni_range.as_ref() {
+                    feed(&(range.start as u64).to_be_bytes());
+                    feed(&(range.end as u64).to_be_bytes());
+                    if let Some(sni) = hello.get(range.clone()) {
+                        feed(sni.to_ascii_lowercase().as_slice());
+                    }
+                } else {
+                    feed(&[0]);
+                }
+            } else {
+                // Не-TLS триггер непереносим между разными байтами.
+                feed(&[1]);
+                feed(hello);
+            }
+        }
+        None => feed(&[2]),
     }
     hash
 }
@@ -26527,7 +26653,17 @@ impl R2oDiscoverySearches {
         context: R2oDiscoveryResumeContext,
         now: std::time::Instant,
     ) -> R2oDiscoveryResumeView {
+        let expired_targets: Vec<_> = self
+            .resume
+            .iter()
+            .filter(|entry| entry.expires_at <= now)
+            .map(|entry| entry.context.target.clone())
+            .collect();
         self.resume.retain(|entry| entry.expires_at > now);
+        for target in expired_targets {
+            self.run_checkpoints
+                .remove(&r2o_discovery_task_key(&target));
+        }
         if let Some(entry) = self
             .resume
             .iter_mut()
@@ -26536,15 +26672,33 @@ impl R2oDiscoverySearches {
             // Чтение возобновляемого контекста не продлевает TTL: иначе
             // повторные обращения к исчерпанному поиску никогда бы не
             // освобождали запись. TTL продлевает только реальная проба.
+            if entry.attempted && !entry.progressed_this_attempt {
+                entry.attempts_without_progress = entry.attempts_without_progress.saturating_add(1);
+            }
+            entry.attempted = true;
+            entry.progressed_this_attempt = false;
+            let stalled = entry.attempts_without_progress >= 2;
             return R2oDiscoveryResumeView {
                 tried: entry.tried.iter().copied().collect(),
                 resume_after: entry.resume_after,
                 position: entry.position,
-                remaining_probes: entry.remaining_probes,
+                remaining_probes: if stalled { 0 } else { entry.remaining_probes },
+                seed_whole: entry.seed_whole.clone(),
             };
         }
+        let replaced: Vec<_> = self
+            .resume
+            .iter()
+            .filter(|entry| entry.context.target == context.target)
+            .map(|entry| entry.context.target.clone())
+            .collect();
         self.resume
             .retain(|entry| entry.context.target != context.target);
+        for target in replaced {
+            self.run_checkpoints
+                .remove(&r2o_discovery_task_key(&target));
+        }
+        let mut evicted_target = None;
         if self.resume.len() >= R2O_DISCOVERY_RESUME_CAP
             && let Some((index, _)) = self
                 .resume
@@ -26552,7 +26706,11 @@ impl R2oDiscoverySearches {
                 .enumerate()
                 .min_by_key(|(index, entry)| (entry.updated_at, *index))
         {
-            self.resume.remove(index);
+            evicted_target = Some(self.resume.remove(index).context.target);
+        }
+        if let Some(target) = evicted_target {
+            self.run_checkpoints
+                .remove(&r2o_discovery_task_key(&target));
         }
         let remaining_probes = context.probe_budget;
         self.resume.push(R2oDiscoveryResume {
@@ -26561,6 +26719,10 @@ impl R2oDiscoverySearches {
             resume_after: None,
             position: 0,
             remaining_probes,
+            seed_whole: None,
+            attempted: true,
+            progressed_this_attempt: false,
+            attempts_without_progress: 0,
             expires_at: now + R2O_DISCOVERY_RESUME_TTL,
             updated_at: now,
         });
@@ -26585,12 +26747,14 @@ impl R2oDiscoverySearches {
         else {
             return;
         };
+        let mut progress = probes > 0;
         if !entry.tried.contains(&key) {
             if entry.tried.len() >= R2O_DISCOVERY_RESUME_TRIED_CAP {
                 entry.tried.pop_front();
             }
             entry.tried.push_back(key);
             entry.position = entry.position.saturating_add(1);
+            progress = true;
         }
         // Курсор продвигается по фактически проверенному кандидату, а не
         // по простому факту его появления в списке.
@@ -26598,6 +26762,10 @@ impl R2oDiscoverySearches {
         entry.remaining_probes = entry.remaining_probes.saturating_sub(probes.max(1));
         entry.updated_at = now;
         entry.expires_at = now + R2O_DISCOVERY_RESUME_TTL;
+        if progress {
+            entry.progressed_this_attempt = true;
+            entry.attempts_without_progress = 0;
+        }
     }
 
     fn resume_consume(
@@ -26620,10 +26788,35 @@ impl R2oDiscoverySearches {
         entry.remaining_probes = entry.remaining_probes.saturating_sub(probes);
         entry.updated_at = now;
         entry.expires_at = now + R2O_DISCOVERY_RESUME_TTL;
+        entry.progressed_this_attempt = true;
+        entry.attempts_without_progress = 0;
+    }
+
+    fn resume_note_base(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        seed: Option<r2o_controller::classify::SeedWhole>,
+        now: std::time::Instant,
+    ) {
+        let Some(entry) = self
+            .resume
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.context.target == *target && entry.expires_at > now)
+        else {
+            return;
+        };
+        // Свежий базовый замер заменяет прежнее свидетельство: успешный или
+        // неполный ответ не должен оставлять устаревший отказ для повторного
+        // использования на следующем этапе.
+        entry.seed_whole = seed.filter(|seed| seed.all_rejected());
+        entry.updated_at = now;
+        entry.expires_at = now + R2O_DISCOVERY_RESUME_TTL;
     }
 
     fn resume_finish(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
         self.resume.retain(|entry| entry.context.target != *target);
+        self.run_checkpoints.remove(&r2o_discovery_task_key(target));
     }
 
     #[cfg(test)]
@@ -27454,7 +27647,6 @@ impl R2oDiscoverySearches {
 
     fn set_asking(&mut self, target: &r2o_controller::discovery::DiscoveryTarget, asking: bool) {
         let key = r2o_discovery_task_key(target);
-        self.run_checkpoints.remove(&key);
         if asking {
             self.own_plan_history.remove(&key);
             self.asking.insert(key);
@@ -32647,7 +32839,10 @@ impl DiscoveryWorker {
                     .as_deref()
                     .map_or(0, r2o_controller::catalog::Catalog::discovery_identity),
                 send_cap: runner_send_cap.load(Ordering::Relaxed),
-                client_hello_digest: r2o_resume_client_hello_digest(client_hello.as_deref()),
+                client_profile_digest: r2o_resume_client_profile_digest(
+                    &target,
+                    client_hello.as_deref(),
+                ),
                 probe_budget: effective_probe_cap.min(u16::MAX as usize) as u16,
             };
             let (resume, video_cursor) = {
@@ -32818,7 +33013,10 @@ impl DiscoveryWorker {
                     client_has_tcp_timestamps,
                     target.tcp_profile(),
                     Arc::clone(&cancel),
-                    recent_base.as_ref().map(|base| base.seed.clone()),
+                    recent_base
+                        .as_ref()
+                        .map(|base| base.seed.clone())
+                        .or_else(|| resume.seed_whole.clone()),
                 );
                 // C `ask_settle`: старт отдельного базового прогона.
                 runner_searches
@@ -32858,6 +33056,10 @@ impl DiscoveryWorker {
                         std::time::Instant::now(),
                     );
                 seed_whole = base.seed_whole;
+                runner_searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .resume_note_base(&target, seed_whole.clone(), std::time::Instant::now());
                 if let Some(scope) = previous_scope
                     && !base_timeout
                     && !cancel.load(Ordering::Relaxed)

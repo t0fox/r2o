@@ -1361,9 +1361,106 @@ pub struct ClassifyCheckpoint {
 struct CheckpointContext {
     target: ProbeTarget,
     trigger: Trigger,
+    profile: TriggerProfile,
     control: Option<Trigger>,
     white: Option<Trigger>,
     route: (Option<u32>, Option<bool>, bool, bool),
+}
+
+/// Стабильная часть профиля клиента: версия/форма TLS и положение SNI, но не
+/// случайные байты конкретного ClientHello. Она позволяет переиспользовать
+/// независимые от сеанса ответы (например, whole), не смешивая разные формы.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TriggerProfile {
+    accept: Accept,
+    name: String,
+    payload_len: usize,
+    sni: String,
+    sni_range: Option<(usize, usize)>,
+    is_tls13: bool,
+    ech_offer: bool,
+    raw_payload_digest: Option<u64>,
+}
+
+fn trigger_payload_digest(payload: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in payload {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn trigger_profile_digest(trigger: &Trigger) -> u64 {
+    let profile = trigger_profile(trigger);
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut feed = |bytes: &[u8]| {
+        hash ^= u64::from(bytes.len() as u8);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&[match profile.accept {
+        Accept::Any => 0,
+        Accept::ServerHello => 1,
+        Accept::TlsRecord => 2,
+    }]);
+    feed(profile.name.as_bytes());
+    feed(&(profile.payload_len as u64).to_be_bytes());
+    feed(profile.sni.as_bytes());
+    match profile.sni_range {
+        Some((start, end)) => {
+            feed(&[1]);
+            feed(&(start as u64).to_be_bytes());
+            feed(&(end as u64).to_be_bytes());
+        }
+        None => feed(&[0]),
+    }
+    feed(&[
+        u8::from(profile.is_tls13),
+        u8::from(profile.ech_offer),
+        u8::from(profile.raw_payload_digest.is_some()),
+    ]);
+    if let Some(digest) = profile.raw_payload_digest {
+        feed(&digest.to_be_bytes());
+    }
+    hash
+}
+
+fn trigger_profile(trigger: &Trigger) -> TriggerProfile {
+    let parsed = r2o_core::tls::parse(&trigger.payload);
+    if parsed.is_client_hello {
+        TriggerProfile {
+            accept: trigger.accept,
+            name: trigger.name.clone(),
+            payload_len: trigger.payload.len(),
+            sni: trigger.sni().to_ascii_lowercase(),
+            sni_range: parsed
+                .sni_range
+                .as_ref()
+                .map(|range| (range.start, range.end)),
+            is_tls13: parsed.is_tls13,
+            ech_offer: parsed.ech_offer,
+            raw_payload_digest: None,
+        }
+    } else {
+        let mut profile = TriggerProfile {
+            accept: trigger.accept,
+            name: trigger.name.clone(),
+            payload_len: trigger.payload.len(),
+            sni: String::new(),
+            sni_range: None,
+            is_tls13: false,
+            ech_offer: false,
+            raw_payload_digest: Some(trigger_payload_digest(&trigger.payload)),
+        };
+        if !trigger.sni().is_empty() {
+            profile.sni = trigger.sni().to_ascii_lowercase();
+        }
+        profile
+    }
 }
 
 #[derive(Debug)]
@@ -1378,6 +1475,9 @@ struct CheckpointQuestion {
     pass: usize,
     fail: usize,
     raw_evidence: bool,
+    /// Ответ не зависит от случайных байтов конкретного ClientHello и может
+    /// переиспользоваться при совпадении стабильного профиля клиента.
+    session_independent: bool,
 }
 
 impl ClassifyCheckpoint {
@@ -1391,9 +1491,10 @@ impl ClassifyCheckpoint {
             options.no_raw,
             options.trigger_snapped,
         );
+        let profile = trigger_profile(trigger);
         if self.context.as_ref().is_some_and(|context| {
             context.target == *target
-                && context.trigger == *trigger
+                && context.profile == profile
                 && context.control == options.control
                 && context.white == options.white
                 && context.route == route
@@ -1416,6 +1517,7 @@ impl ClassifyCheckpoint {
             self.context = Some(CheckpointContext {
                 target: target.clone(),
                 trigger: trigger.clone(),
+                profile,
                 control: options.control.clone(),
                 white: options.white.clone(),
                 route,
@@ -1723,6 +1825,7 @@ struct Tally {
     error: Option<ProbeError>,
 }
 
+#[derive(Clone, Copy)]
 struct MeasureSpec<'a> {
     name: &'a str,
     cuts: &'a [usize],
@@ -1878,12 +1981,20 @@ fn add_observation(
 }
 
 fn seed_input(trigger: &Trigger, target: &ProbeTarget) -> u64 {
+    let profile = trigger_profile_digest(trigger);
     let mut hash = 1_469_598_103_934_665_603_u64;
-    for byte in trigger.payload.iter().chain(target.host.as_bytes()) {
-        hash = (hash ^ u64::from(*byte)).wrapping_mul(1_099_511_628_211);
+    // Для ClientHello вход зависит от стабильного профиля (форма, SNI,
+    // геометрия), но не от случайных байт конкретного сеанса. Не-TLS
+    // триггеры по-прежнему сравниваются по полным байтам полезной нагрузки.
+    for byte in profile
+        .to_be_bytes()
+        .into_iter()
+        .chain(target.host.as_bytes().iter().copied())
+    {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
     }
     hash = (hash ^ u64::from(target.port)).wrapping_mul(1_099_511_628_211);
-    hash ^ trigger.payload.len() as u64
+    hash ^ profile
 }
 
 /// C `progress_seen` (`detect/bridge.c:261-273`): seeded-«whole» несёт счёт
@@ -1959,12 +2070,21 @@ fn measure_series<B: ProbeBackend>(
         let checkpoint = checkpoint
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let alternate = checkpoint.alternate_trigger(target, trigger)?;
+        let context = checkpoint.context.as_ref()?;
+        if &context.target != target {
+            return None;
+        }
+        let alternate = (trigger != &context.trigger).then_some(trigger);
+        let profile_matches = context.profile == trigger_profile(trigger);
+        let session_independent =
+            spec.cuts.is_empty() && matches!(spec.name, "whole" | "whole-confirm");
         checkpoint.questions[..checkpoint.previous_questions]
             .iter()
             .find_map(|question| {
+                let trigger_matches = question.alternate_trigger.as_ref() == alternate
+                    || (question.session_independent && session_independent && profile_matches);
                 (question.name == spec.name
-                    && question.alternate_trigger.as_ref() == alternate
+                    && trigger_matches
                     && question.cuts == spec.cuts
                     && question.gap == spec.gap
                     && question.timeout == options.timeout
@@ -2196,6 +2316,8 @@ fn measure_series<B: ProbeBackend>(
                     pass: tally.pass,
                     fail: tally.fail,
                     raw_evidence: current_raw_dial_count() > raw_before,
+                    session_independent: spec.cuts.is_empty()
+                        && matches!(spec.name, "whole" | "whole-confirm"),
                 });
             }
         }
@@ -3317,6 +3439,231 @@ mod raw_connect_fallback_tests {
         assert_eq!(changed.verdict, Verdict::Clear);
         assert_eq!(changed.probes, 1);
         assert_eq!(changed.checkpoint_questions, 0);
+    }
+
+    #[test]
+    fn checkpoint_reuses_only_session_independent_questions_for_same_profile() {
+        use super::{
+            ClassifyCheckpoint, ClassifyOptions, ClassifyResult, MeasureSpec, ProbeOutcome,
+            Trigger, measure,
+        };
+        let target = super::parse_target("192.0.2.30:443").unwrap();
+        let first = crate::hello::modern_client_hello("profile.example").unwrap();
+        let mut second = first.clone();
+        for byte in &mut second[11..43] {
+            *byte ^= 0x5a;
+        }
+        let trigger_a = Trigger::tls_client_hello("profile.example", &first).unwrap();
+        let trigger_b = Trigger::tls_client_hello("profile.example", &second).unwrap();
+        let changed = crate::hello::modern_client_hello("other.example").unwrap();
+        let trigger_c = Trigger::tls_client_hello("other.example", &changed).unwrap();
+
+        let checkpoint = std::sync::Arc::new(std::sync::Mutex::new(ClassifyCheckpoint::default()));
+        let mut options = ClassifyOptions {
+            repeats: 1,
+            ..ClassifyOptions::default()
+        };
+        options.run_checkpoint = Some(std::sync::Arc::clone(&checkpoint));
+
+        let whole = MeasureSpec {
+            name: "whole",
+            cuts: &[],
+            gap: Duration::ZERO,
+            until_pass: false,
+        };
+        let mut backend = ScriptedBackend {
+            outcomes: [Ok(ProbeOutcome::Accepted)].into(),
+            control_results: VecDeque::new(),
+            targets: Vec::new(),
+            controls: Vec::new(),
+            cancel_after: None,
+        };
+        let mut result = ClassifyResult::new("192.0.2.30:443", 1);
+        checkpoint
+            .lock()
+            .unwrap()
+            .start(&target, &trigger_a, &options);
+        let tally = measure(
+            &mut backend,
+            &target,
+            &trigger_a,
+            &options,
+            &mut result,
+            whole,
+            &mut |_, _, _, _| {},
+        );
+        assert_eq!(tally.pass, 1);
+        assert_eq!(result.checkpoint_questions, 0);
+
+        // Тот же стабильный профиль с другими случайными байтами ClientHello
+        // переиспользует независимый от сеанса ответ whole.
+        let mut backend = ScriptedBackend {
+            outcomes: VecDeque::new(),
+            control_results: VecDeque::new(),
+            targets: Vec::new(),
+            controls: Vec::new(),
+            cancel_after: None,
+        };
+        let mut result = ClassifyResult::new("192.0.2.30:443", 1);
+        checkpoint
+            .lock()
+            .unwrap()
+            .start(&target, &trigger_b, &options);
+        let tally = measure(
+            &mut backend,
+            &target,
+            &trigger_b,
+            &options,
+            &mut result,
+            whole,
+            &mut |_, _, _, _| {},
+        );
+        assert_eq!(tally.pass, 1);
+        assert_eq!(result.probes, 0);
+        assert_eq!(result.checkpoint_questions, 1);
+        assert!(backend.targets.is_empty());
+
+        // Другое имя меняет профиль и сбрасывает совместимый чекпоинт.
+        let mut backend = ScriptedBackend {
+            outcomes: [Ok(ProbeOutcome::Rejected)].into(),
+            control_results: VecDeque::new(),
+            targets: Vec::new(),
+            controls: Vec::new(),
+            cancel_after: None,
+        };
+        let mut result = ClassifyResult::new("192.0.2.30:443", 1);
+        checkpoint
+            .lock()
+            .unwrap()
+            .start(&target, &trigger_c, &options);
+        let tally = measure(
+            &mut backend,
+            &target,
+            &trigger_c,
+            &options,
+            &mut result,
+            whole,
+            &mut |_, _, _, _| {},
+        );
+        assert_eq!(tally.fail, 1);
+        assert_eq!(result.probes, 1);
+        assert_eq!(result.checkpoint_questions, 0);
+
+        // Разрез зависит от конкретных байтов конкретного приветствия и не
+        // переиспользуется даже при совпадении стабильного профиля.
+        let split = MeasureSpec {
+            name: "split",
+            cuts: &[2],
+            gap: Duration::ZERO,
+            until_pass: false,
+        };
+        let checkpoint = std::sync::Arc::new(std::sync::Mutex::new(ClassifyCheckpoint::default()));
+        let options = ClassifyOptions {
+            repeats: 1,
+            run_checkpoint: Some(std::sync::Arc::clone(&checkpoint)),
+            ..ClassifyOptions::default()
+        };
+        let mut backend = ScriptedBackend {
+            outcomes: [Ok(ProbeOutcome::Accepted)].into(),
+            control_results: VecDeque::new(),
+            targets: Vec::new(),
+            controls: Vec::new(),
+            cancel_after: None,
+        };
+        let mut result = ClassifyResult::new("192.0.2.30:443", 1);
+        checkpoint
+            .lock()
+            .unwrap()
+            .start(&target, &trigger_a, &options);
+        let _ = measure(
+            &mut backend,
+            &target,
+            &trigger_a,
+            &options,
+            &mut result,
+            split,
+            &mut |_, _, _, _| {},
+        );
+        assert_eq!(result.probes, 1);
+        let mut backend = ScriptedBackend {
+            outcomes: [Ok(ProbeOutcome::Accepted)].into(),
+            control_results: VecDeque::new(),
+            targets: Vec::new(),
+            controls: Vec::new(),
+            cancel_after: None,
+        };
+        let mut result = ClassifyResult::new("192.0.2.30:443", 1);
+        checkpoint
+            .lock()
+            .unwrap()
+            .start(&target, &trigger_b, &options);
+        let tally = measure(
+            &mut backend,
+            &target,
+            &trigger_b,
+            &options,
+            &mut result,
+            split,
+            &mut |_, _, _, _| {},
+        );
+        assert_eq!(tally.pass, 1);
+        assert_eq!(result.probes, 1);
+        assert_eq!(result.checkpoint_questions, 0);
+    }
+
+    #[test]
+    fn rejected_whole_seed_reuses_same_tls_profile_but_not_changed_name_or_raw_trigger() {
+        use super::{ClassifyOptions, ProbeOutcome, Trigger};
+        let first = crate::hello::modern_client_hello("seed.example").unwrap();
+        let mut second = first.clone();
+        for byte in &mut second[11..43] {
+            *byte ^= 0x3c;
+        }
+        let trigger_a = Trigger::tls_client_hello("seed.example", &first).unwrap();
+        let trigger_b = Trigger::tls_client_hello("seed.example", &second).unwrap();
+        let other = crate::hello::modern_client_hello("other.example").unwrap();
+        let trigger_c = Trigger::tls_client_hello("other.example", &other).unwrap();
+        let raw_a = Trigger {
+            name: "raw".into(),
+            payload: b"ABCD".to_vec(),
+            accept: super::Accept::Any,
+        };
+        let raw_b = Trigger {
+            name: "raw".into(),
+            payload: b"ABCE".to_vec(),
+            accept: super::Accept::Any,
+        };
+        let run = |trigger: &Trigger, seed: Option<super::SeedWhole>, n: usize| {
+            let (mut backend, ..) = fixture(&vec![Ok(ProbeOutcome::Rejected); n], &[]);
+            let mut options = ClassifyOptions {
+                repeats: 3,
+                full_detect_semantics: false,
+                seed_whole: seed,
+                ..ClassifyOptions::default()
+            };
+            options.cancel = None;
+            let base = super::run_base_with_backend_progress(
+                "192.0.2.31:443",
+                trigger,
+                options,
+                &mut backend,
+                &mut |_, _, _, _| {},
+            );
+            (base, backend.targets.len())
+        };
+        let fresh = run(&trigger_a, None, 3);
+        assert!(fresh.0.blocked);
+        let seed = fresh.0.seed_whole.unwrap();
+        let warm = run(&trigger_b, Some(seed.clone()), 1);
+        assert_eq!(warm.0.probes, 1);
+        assert!(warm.0.blocked);
+        let changed = run(&trigger_c, Some(seed.clone()), 3);
+        assert_eq!(changed.0.probes, 3);
+        assert!(!changed.0.blocked);
+        let raw_fresh = run(&raw_a, None, 3);
+        let raw_seed = raw_fresh.0.seed_whole.unwrap();
+        let raw_changed = run(&raw_b, Some(raw_seed), 3);
+        assert_eq!(raw_changed.0.probes, 3);
     }
 
     #[test]
