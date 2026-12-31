@@ -86938,9 +86938,12 @@ group_block_proven: false,
         };
         let mut catalog = Catalog::default();
         // ECH-снимок без повтора пачки клиента — ECH-гейт не пускает.
+        let first_server: std::net::SocketAddr = "198.51.100.91:443".parse().unwrap();
+        let (first_route, first_generation) =
+            super::r2o_quic_proof_route("media.example.net", first_server, None);
         client
             .r2o_install_quic_candidate(
-                "198.51.100.91:443".parse().unwrap(),
+                first_server,
                 "media.example.net",
                 &r2o_test_quic_ech_snapshot(),
                 "/",
@@ -86949,9 +86952,9 @@ group_block_proven: false,
                 R2oQuicConfirmProof {
                     replay_proof: false,
                     evidence: super::Evidence::new(super::ResultKind::Application, true, true),
-                    probe_server: "198.51.100.91:443".parse().unwrap(),
-                    route: [0; 16],
-                    route_generation: super::r2o_current_route_generation(),
+                    probe_server: first_server,
+                    route: first_route,
+                    route_generation: first_generation,
                 },
                 None,
                 &mut catalog,
@@ -86962,9 +86965,12 @@ group_block_proven: false,
         assert!(catalog.boxes.is_empty(), "ECH без повтора записал план");
         // Разрез CRYPTO имени, чей ClientHello шире датаграммы, не ставится.
         super::r2o_quic_note_multi("wide.example", 4);
+        let second_server: std::net::SocketAddr = "198.51.100.92:443".parse().unwrap();
+        let (second_route, second_generation) =
+            super::r2o_quic_proof_route("wide.example", second_server, None);
         client
             .r2o_install_quic_candidate(
-                "198.51.100.92:443".parse().unwrap(),
+                second_server,
                 "wide.example",
                 &r2o_test_quic_ech_snapshot(),
                 "/",
@@ -86973,9 +86979,9 @@ group_block_proven: false,
                 R2oQuicConfirmProof {
                     replay_proof: true,
                     evidence: super::Evidence::new(super::ResultKind::Application, true, true),
-                    probe_server: "198.51.100.92:443".parse().unwrap(),
-                    route: [0; 16],
-                    route_generation: super::r2o_current_route_generation(),
+                    probe_server: second_server,
+                    route: second_route,
+                    route_generation: second_generation,
                 },
                 None,
                 &mut catalog,
@@ -90673,6 +90679,8 @@ group_block_proven: false,
         let path = work.join("каталог.json");
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let control_thread = std::thread::spawn(move || {
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
             let install = read_frame(&mut peer).unwrap();
             assert_eq!(install.kind, super::COMMAND_SET_ADDR);
             assert_eq!(install.body[0], 4);
@@ -90695,10 +90703,13 @@ group_block_proven: false,
             deferred_writes: std::collections::VecDeque::new(),
         };
         let mut catalog = Catalog::default();
+        let server: std::net::SocketAddr = "198.51.100.90:443".parse().unwrap();
+        let host = "media.example.net";
+        let (route, route_generation) = super::r2o_quic_proof_route(host, server, None);
         client
             .r2o_install_quic_candidate(
-                "198.51.100.90:443".parse().unwrap(),
-                "media.example.net",
+                server,
+                host,
                 &r2o_test_quic_ech_snapshot(),
                 "/static/app.css",
                 "r2o-plan 1 10\nid 00000000000000000000000000000000\nproto udp quic\nquicsplit 1\n",
@@ -90706,9 +90717,9 @@ group_block_proven: false,
                 super::R2oQuicConfirmProof {
                     replay_proof: true,
                     evidence: super::Evidence::new(super::ResultKind::Application, true, true),
-                    probe_server: "198.51.100.90:443".parse().unwrap(),
-                    route: [0; 16],
-                    route_generation: super::r2o_current_route_generation(),
+                    probe_server: server,
+                    route,
+                    route_generation,
                 },
                 None,
                 &mut catalog,
