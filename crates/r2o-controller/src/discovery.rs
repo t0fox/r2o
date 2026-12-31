@@ -3751,6 +3751,16 @@ mod tests {
         );
         let empty = resolve_unspecified_endpoint_with(&target, |_, _, _| Ok(Vec::new()));
         assert!(empty.is_err());
+        // DNS-заглушка (unspecified) и чужое семейство не тратят TLS-бюджет:
+        // решение принимается через r2o_context_dns_target_available.
+        let policy = resolve_unspecified_endpoint_with(&target, |_, _, _| {
+            Ok(vec![IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)])
+        });
+        assert!(policy.is_err());
+        let wrong_family = resolve_unspecified_endpoint_with(&target, |_, _, _| {
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        });
+        assert!(wrong_family.is_err());
     }
 
     #[test]
