@@ -529,10 +529,24 @@ fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
 }
 
 fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObservation) -> u32 {
-    let mut live = 0_u32;
-    let mut stale = 0_u32;
+    // Голос каждой независимой цели учитывается один раз, даже если та же
+    // цель подтверждена в нескольких совместимых формах (ECH и TLS 1.3).
+    let mut hosts: Vec<(&str, u8, u8)> = Vec::new();
+    let mut has_direct_clear = false;
     for observation in observations {
         if !observation.key.fits(&seed.key) || !member(&observation.name, suffix) {
+            continue;
+        }
+        if observation.evidence & DIRECT_CLEAR != 0
+            && observation.evidence & ADMITTED_EXCEPTION == 0
+        {
+            has_direct_clear = true;
+            continue;
+        }
+        if observation.evidence & BLOCKED == 0
+            || observation.name == suffix
+            || observation.plan_id != seed.plan_id
+        {
             continue;
         }
         let weight = match observation.source {
@@ -540,23 +554,37 @@ fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObser
             2 => 2,
             _ => 1,
         };
-        if observation.evidence & DIRECT_CLEAR != 0
-            && observation.evidence & ADMITTED_EXCEPTION == 0
+        let slot = match hosts
+            .iter_mut()
+            .find(|(name, _, _)| *name == observation.name.as_str())
         {
-            return 0;
-        }
-        if observation.evidence & BLOCKED != 0
-            && observation.name != suffix
-            && observation.plan_id == seed.plan_id
-        {
-            if observation.evidence & (PLAN_FAILED | DIRECT_CLEAR) != 0 {
-                stale += weight;
-            } else {
-                live += weight;
+            Some(slot) => slot,
+            None => {
+                hosts.push((observation.name.as_str(), 0, 0));
+                hosts.last_mut().expect("added host vote")
             }
+        };
+        if observation.evidence & (PLAN_FAILED | DIRECT_CLEAR) != 0 {
+            slot.2 = slot.2.max(weight);
+        } else {
+            slot.1 = slot.1.max(weight);
         }
     }
-    if live >= 2 && live > stale && live + stale >= 3 {
+    if has_direct_clear {
+        return 0;
+    }
+    let mut live_names = 0_u32;
+    let mut live = 0_u32;
+    let mut stale = 0_u32;
+    for (_, live_weight, stale_weight) in hosts {
+        if live_weight != 0 {
+            live_names = live_names.saturating_add(1);
+            live = live.saturating_add(u32::from(live_weight));
+        } else {
+            stale = stale.saturating_add(u32::from(stale_weight));
+        }
+    }
+    if live_names >= 2 && live > stale {
         live
     } else {
         0
@@ -1117,6 +1145,89 @@ mod tests {
         assert_eq!(failures(&s, "example.org", &k, "p2"), 1);
         assert_eq!(failures(&s, "sub.example.org", &k, "p1"), 1);
         assert_eq!(failures(&s, "example.org", &key(2), "p1"), 0);
+    }
+
+    #[test]
+    fn group_requires_two_independent_names_and_deduplicates_host_votes() {
+        let k = key(1);
+        let mut one_host = state(vec![DomainObservation {
+            name: "solo.example.org".into(),
+            plan_id: "p1".into(),
+            key: k.clone(),
+            evidence: BLOCKED,
+            at: 10,
+            source: 3,
+            ..Default::default()
+        }]);
+        rebuild(&mut one_host);
+        assert!(
+            one_host.groups.is_empty(),
+            "один хост даже с максимальным весом не образует группу"
+        );
+
+        // Та же цель в совместимых формах ECH/TLS 1.3 — всё ещё один голос.
+        let mut ech_key = k.clone();
+        ech_key.shape = 6;
+        let mut duplicate_host = state(vec![
+            observation("solo.example.org", "p1", BLOCKED, 10, &k),
+            DomainObservation {
+                name: "solo.example.org".into(),
+                plan_id: "p1".into(),
+                key: ech_key,
+                evidence: BLOCKED,
+                at: 11,
+                source: 3,
+                ..Default::default()
+            },
+        ]);
+        rebuild(&mut duplicate_host);
+        assert!(duplicate_host.groups.is_empty());
+
+        let mut two_names = state(vec![
+            observation("a.example.org", "p1", BLOCKED, 10, &k),
+            observation("b.example.org", "p1", BLOCKED, 11, &k),
+        ]);
+        rebuild(&mut two_names);
+        assert_eq!(two_names.groups.len(), 1);
+        assert_eq!(two_names.groups[0].suffix, "example.org");
+        assert_eq!(two_names.groups[0].evidence_count, 2);
+
+        // DIRECT_CLEAR в той же области сохраняет приоритет и не даёт группе
+        // перенести план на прямо работающий ресурс.
+        let mut direct = two_names.clone();
+        direct
+            .observations
+            .push(observation("c.example.org", "p1", DIRECT_CLEAR, 12, &k));
+        rebuild(&mut direct);
+        assert!(direct.groups.is_empty());
+
+        // Ошибка отдельного CDN-кластера не вытесняет группу другого узла.
+        let mut other_cluster = two_names.clone();
+        other_cluster.observations.push(observation(
+            "x.other.example.org",
+            "p1",
+            PLAN_FAILED,
+            12,
+            &k,
+        ));
+        let mut cluster7 = k.clone();
+        cluster7.cluster_id = 7;
+        let mut cluster8 = k.clone();
+        cluster8.cluster_id = 8;
+        let mut isolated = state(vec![
+            observation("a.example.org", "p1", BLOCKED, 10, &cluster7),
+            observation("b.example.org", "p1", BLOCKED, 11, &cluster7),
+            observation("c.example.org", "p1", BLOCKED | PLAN_FAILED, 12, &cluster8),
+        ]);
+        rebuild(&mut isolated);
+        assert!(
+            isolated
+                .groups
+                .iter()
+                .any(|group| group.key.cluster_id == 7)
+        );
+        assert!(match_domain(&isolated, "new.example.org", &cluster7).is_some());
+        assert!(match_domain(&isolated, "new.example.org", &cluster8).is_none());
     }
 
     #[test]
