@@ -5,7 +5,9 @@ use r2o_controller::discovery::DiscoveryTarget;
 use r2o_controller::fetch::{FetchOptions, R2oFetchHttpOutcome};
 use r2o_controller::r2o_late_rx::LateRxSignal;
 use r2o_core::control::{HelloEvent, KEY_LEN, R2oTcpExchangeEvent, SHAPE_LEGACY};
-use r2o_datapath::conntrack::{R2oConntrackClient, R2oConntrackTuple, tuple_from_socket_addrs};
+use r2o_datapath::conntrack::{
+    R2oConntrackClient, R2oConntrackTcpSample, R2oConntrackTuple, tuple_from_socket_addrs,
+};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,8 @@ struct Slot {
     until: Instant,
     threshold: u64,
     client_floor: Option<u64>,
+    known_cut_bytes: Option<u64>,
+    known_cut_domain: Option<r2o_controller::r2o_volume::R2oVolumeRxDomain>,
     state: State,
 }
 
@@ -34,6 +38,7 @@ enum State {
     Finished,
 }
 
+#[derive(Clone)]
 struct Transfer {
     key: [u8; KEY_LEN],
     tuple: R2oConntrackTuple,
@@ -41,6 +46,9 @@ struct Transfer {
     wire_len: usize,
     tls: bool,
     planned: bool,
+    handshake_seen: bool,
+    response_started: bool,
+    continuation_seen: bool,
     baseline: Option<Sample>,
     last_sent: u64,
     last_growth: Option<Instant>,
@@ -52,6 +60,11 @@ struct Sample {
     sent: u64,
     received: u64,
     at: Instant,
+    established: bool,
+    counters: bool,
+    client_finished: bool,
+    server_finished: bool,
+    client_reset: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -60,11 +73,32 @@ enum Verdict {
     Progress,
     Recheck,
     Lost,
+    ClientClosed,
+    Completed,
+    Inactive,
 }
 
 impl Transfer {
     fn observe(&mut self, sample: Sample, threshold: u64) -> Verdict {
+        if !sample.counters {
+            return Verdict::Inactive;
+        }
+        if !sample.established {
+            return if sample.client_finished {
+                Verdict::ClientClosed
+            } else if sample.server_finished {
+                Verdict::Completed
+            } else {
+                Verdict::Inactive
+            };
+        }
         let Some(base) = self.baseline else {
+            if sample.client_finished {
+                return Verdict::ClientClosed;
+            }
+            if sample.server_finished {
+                return Verdict::Completed;
+            }
             self.baseline = Some(sample);
             self.last_sent = sample.sent;
             return Verdict::Pending;
@@ -73,8 +107,16 @@ impl Transfer {
         if sample.id != base.id || reset {
             return Verdict::Lost;
         }
-        // Conntrack подсчитывает байты передачи, включая повторные передачи. Это свидетельствует
-        // только о трафике и никогда не должно подтверждать привязку каталога.
+        // Клиент закрыл или сбросил поток: это не признак обрыва сервера.
+        if sample.client_finished {
+            return Verdict::ClientClosed;
+        }
+        // Сервер штатно завершил передачу (FIN/RST после данных).
+        if sample.server_finished {
+            return Verdict::Completed;
+        }
+        // Conntrack подсчитывает байты передачи, включая повторы; это
+        // свидетельство только о трафике и не должно подтверждать привязку.
         if self.tls && sample.received >= threshold && sample.received > base.received {
             return Verdict::Progress;
         }
@@ -82,6 +124,10 @@ impl Transfer {
         if sample.received != base.received {
             self.last_growth = None;
             self.baseline = Some(sample);
+        } else if sample.sent == base.sent
+            && sample.at.saturating_duration_since(base.at) >= Duration::from_secs(5)
+        {
+            return Verdict::Inactive;
         } else if self.tls && sample.sent > sent {
             let previous = self.last_growth.replace(sample.at);
             let gap = Duration::from_secs(5);
@@ -109,14 +155,17 @@ impl Followups {
             });
         let margin = 16 * 1024;
         if let Some(cut) = &rx.evidence {
+            let cut_bytes = u64::from(cut.cut_kb).saturating_mul(1024);
             self.reserve(
                 &outcome.key,
-                u64::from(cut.cut_kb) * 1024 + margin,
+                cut_bytes + margin,
                 None,
+                Some(cut_bytes),
+                Some(cut.domain),
                 now,
             );
         } else if short {
-            self.reserve(&outcome.key, margin, None, now);
+            self.reserve(&outcome.key, margin, None, None, None, now);
         } else if !rx.direct_complete
             && (rx.rx_tls_unavailable || rx.rx_unmeasured)
             && outcome.key.signal == LateRxSignal::Reset
@@ -132,16 +181,19 @@ impl Followups {
                 &outcome.key,
                 bytes + margin,
                 Some(bytes.saturating_sub(margin).max(margin)),
+                Some(bytes),
+                None,
                 now,
             );
         }
     }
-
     fn reserve(
         &mut self,
         key: &R2oLateRxKey,
         threshold: u64,
         client_floor: Option<u64>,
+        known_cut_bytes: Option<u64>,
+        known_cut_domain: Option<r2o_controller::r2o_volume::R2oVolumeRxDomain>,
         now: Instant,
     ) {
         self.slots.retain(|slot| now < slot.until);
@@ -149,6 +201,7 @@ impl Followups {
             || self.slots.iter().any(|slot| {
                 slot.origin.client == key.client
                     && slot.origin.target.host == key.target.host
+                    && slot.origin.target.family == key.target.family
                     && slot.origin.target.shape == key.target.shape
                     && slot.origin.target.tcp_profile == key.target.tcp_profile
                     && slot.origin.mark == key.mark
@@ -162,10 +215,11 @@ impl Followups {
             until: now + LIFETIME,
             threshold,
             client_floor,
+            known_cut_bytes,
+            known_cut_domain,
             state: State::Waiting,
         });
     }
-
     pub(super) fn hello(&mut self, hello: &HelloEvent, mark: Option<u32>, now: Instant) {
         if self.slots.is_empty() || hello.key[37] != 6 {
             return;
@@ -217,6 +271,9 @@ impl Followups {
             wire_len,
             tls: false,
             planned: false,
+            handshake_seen: false,
+            response_started: false,
+            continuation_seen: false,
             baseline: None,
             last_sent: 0,
             last_growth: None,
@@ -228,6 +285,16 @@ impl Followups {
             if let State::Watching(flow) = &mut slot.state
                 && flow.key == event.key
             {
+                if event.server_hello {
+                    flow.handshake_seen = true;
+                }
+                if event.bytes_after_client_hello > 0 && event.first_record_type != 0 {
+                    if flow.response_started {
+                        flow.continuation_seen = true;
+                    } else {
+                        flow.response_started = true;
+                    }
+                }
                 flow.tls |= event.server_hello && event.record_types & 8 != 0;
                 flow.planned |= event.planned;
             }
@@ -248,7 +315,7 @@ impl Followups {
             if socket.is_none() {
                 *socket = R2oConntrackClient::open_unprobed();
             }
-            socket.as_mut()?.tcp_download(tuple)
+            socket.as_mut()?.tcp_download_sample(tuple)
         })
     }
 
@@ -256,7 +323,7 @@ impl Followups {
         slots: &mut [Slot],
         now: Instant,
         mark: Option<u32>,
-        mut read: impl FnMut(&R2oConntrackTuple) -> Option<(u32, u64, u64)>,
+        mut read: impl FnMut(&R2oConntrackTuple) -> Option<R2oConntrackTcpSample>,
     ) -> Option<R2oLateRxInput> {
         for slot in slots {
             let State::Watching(flow) = &mut slot.state else {
@@ -266,30 +333,68 @@ impl Followups {
                 slot.state = State::Finished;
                 continue;
             }
-            let Some((id, sent, received)) = read(&flow.tuple) else {
+            let Some(conntrack) = read(&flow.tuple) else {
                 slot.state = State::Finished;
                 continue;
             };
-            if slot.client_floor.is_some() && received >= slot.threshold {
+            let Some(id) = conntrack.id else {
+                slot.state = State::Finished;
+                continue;
+            };
+            if slot.client_floor.is_some() && conntrack.reply_bytes.unwrap_or(0) >= slot.threshold {
                 slot.state = State::Finished;
                 continue;
             }
             let sample = Sample {
                 id,
-                sent,
-                received,
+                sent: conntrack.original_packets,
+                received: conntrack.reply_bytes.unwrap_or(0),
                 at: now,
+                established: conntrack.is_established(),
+                counters: conntrack.counters && conntrack.reply_bytes.is_some(),
+                client_finished: conntrack.client_finished(),
+                server_finished: conntrack.server_finished(),
+                client_reset: conntrack.client_reset(),
             };
             match flow.observe(sample, slot.threshold) {
                 Verdict::Pending => continue,
-                Verdict::Lost => {}
-                Verdict::Progress => {
+                Verdict::Lost => {
                     println!(
-                        "RX {} {}: трафик продолжается, получено {received} байт по conntrack",
+                        "RX {} {}: запись conntrack переиспользована — это не обрыв",
                         flow.target.host, flow.target.endpoint
                     );
                 }
-                Verdict::Recheck if slot.client_floor.is_some_and(|floor| received < floor) => {
+                Verdict::ClientClosed => {
+                    println!(
+                        "RX {} {}: клиент закрыл соединение ({}) — это не обрыв",
+                        flow.target.host,
+                        flow.target.endpoint,
+                        if sample.client_reset { "RST" } else { "FIN" }
+                    );
+                }
+                Verdict::Completed => {
+                    println!(
+                        "RX {} {}: сервер штатно завершил передачу — это не обрыв",
+                        flow.target.host, flow.target.endpoint
+                    );
+                }
+                Verdict::Inactive => {
+                    println!(
+                        "RX {} {}: активности нет — обрыв не подтверждается",
+                        flow.target.host, flow.target.endpoint
+                    );
+                }
+                Verdict::Progress => {
+                    println!(
+                        "RX {} {}: трафик продолжается, получено {} байт по conntrack",
+                        flow.target.host, flow.target.endpoint, sample.received
+                    );
+                }
+                Verdict::Recheck
+                    if slot
+                        .client_floor
+                        .is_some_and(|floor| sample.received < floor) =>
+                {
                     continue;
                 }
                 Verdict::Recheck => {
@@ -315,6 +420,8 @@ impl Followups {
                         discovery_target: Some(target),
                         alternate_path: None,
                         client_progress: None,
+                        known_cut_bytes: slot.known_cut_bytes,
+                        known_cut_domain: slot.known_cut_domain,
                     };
                     slot.state = State::Finished;
                     input.options.validate().ok()?;
@@ -355,6 +462,20 @@ mod tests {
         }
     }
 
+    fn tcp_sample(id: u32, sent: u64, received: u64) -> R2oConntrackTcpSample {
+        R2oConntrackTcpSample {
+            id: Some(id),
+            counters: true,
+            original_packets: sent,
+            original_bytes: Some(sent * 512),
+            reply_packets: received / 512,
+            reply_bytes: Some(received),
+            tcp_state: Some(3),
+            original_flags: None,
+            reply_flags: None,
+        }
+    }
+
     fn reserve(now: Instant) -> Followups {
         let mut target = DiscoveryTarget::from_event(&hello()).unwrap();
         target.endpoint = "93.184.216.33:443".into();
@@ -368,8 +489,8 @@ mod tests {
             route: None,
         };
         let mut checks = Followups::default();
-        checks.reserve(&key, 16384, None, now);
-        checks.reserve(&key, 16384, None, now);
+        checks.reserve(&key, 16384, None, None, None, now);
+        checks.reserve(&key, 16384, None, None, None, now);
         assert_eq!(checks.slots.len(), 1);
         checks
     }
@@ -455,7 +576,7 @@ mod tests {
                     &mut checks.slots,
                     now + Duration::from_secs(t),
                     Some(7),
-                    |_| Some((1, sent, received)),
+                    |_| Some(tcp_sample(1, sent, received)),
                 )
             };
             assert!(poll(0, 10).is_none());
@@ -518,7 +639,7 @@ mod tests {
             let now = start + Duration::from_secs(seconds);
             Followups::sample(&mut checks.slots, now, Some(7), |tuple| {
                 assert_eq!(&tuple.destination[..4], &[93, 184, 216, 34]);
-                Some((42, sent, 6000))
+                Some(tcp_sample(42, sent, 6000))
             })
         };
         assert!(sample(0, 5).is_none());
@@ -544,6 +665,11 @@ mod tests {
             sent,
             received,
             at: start + Duration::from_secs(seconds),
+            established: true,
+            counters: true,
+            client_finished: false,
+            server_finished: false,
+            client_reset: false,
         };
         let pending = Verdict::Pending;
         assert_eq!(flow.observe(sample(0, 5, 6000), 16384), pending);
@@ -560,6 +686,155 @@ mod tests {
         assert_eq!(
             flow.observe(sample(19, 17, 20000), 16384),
             Verdict::Progress
+        );
+    }
+
+    #[test]
+    fn client_close_server_finish_and_inactivity_are_not_cuts() {
+        let start = Instant::now();
+        let base = Sample {
+            id: 11,
+            sent: 5,
+            received: 6000,
+            at: start,
+            established: true,
+            counters: true,
+            client_finished: false,
+            server_finished: false,
+            client_reset: false,
+        };
+        let sample = |seconds, sent, received| Sample {
+            id: 11,
+            sent,
+            received,
+            at: start + Duration::from_secs(seconds),
+            ..base
+        };
+        let mut flow = Transfer {
+            key: hello().key,
+            tuple: tuple_from_socket_addrs(
+                "10.0.0.1:50100".parse().unwrap(),
+                "93.184.216.34:443".parse().unwrap(),
+            )
+            .unwrap(),
+            target: DiscoveryTarget::from_event(&hello()).unwrap(),
+            wire_len: 1530,
+            tls: true,
+            planned: false,
+            handshake_seen: true,
+            response_started: true,
+            continuation_seen: false,
+            baseline: None,
+            last_sent: 0,
+            last_growth: None,
+        };
+        assert_eq!(flow.observe(base, 16384), Verdict::Pending);
+        assert_eq!(
+            flow.observe(
+                Sample {
+                    client_finished: true,
+                    client_reset: true,
+                    ..sample(1, 8, 6000)
+                },
+                16384
+            ),
+            Verdict::ClientClosed
+        );
+        let mut server = flow.clone();
+        server.baseline = Some(base);
+        assert_eq!(
+            server.observe(
+                Sample {
+                    server_finished: true,
+                    ..sample(1, 8, 6000)
+                },
+                16384
+            ),
+            Verdict::Completed
+        );
+        let mut idle = flow.clone();
+        idle.baseline = Some(base);
+        assert_eq!(idle.observe(sample(5, 5, 6000), 16384), Verdict::Inactive);
+        let mut missing = flow;
+        missing.baseline = Some(base);
+        assert_eq!(
+            missing.observe(
+                Sample {
+                    counters: false,
+                    ..sample(1, 9, 6000)
+                },
+                16384
+            ),
+            Verdict::Inactive
+        );
+    }
+
+    #[test]
+    fn ipv6_followup_uses_v6_tuple_and_passes_known_boundary_to_recheck() {
+        let now = Instant::now();
+        let mut v6 = hello();
+        v6.key[0] = 6;
+        v6.key[1..17]
+            .copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6.key[17..33]
+            .copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        v6.host = Some(b"example.com".to_vec());
+        v6.tcp_client_is_low = Some(true);
+        let target = DiscoveryTarget::from_event(&v6).unwrap();
+        let key = R2oLateRxKey {
+            target,
+            client: "2001:db8::1".parse().unwrap(),
+            signal: LateRxSignal::Stall {
+                server_hello: true,
+                packets: 0,
+            },
+            planned: false,
+            wire_len: Some(1510),
+            mark: 7,
+            route: None,
+        };
+        let mut checks = Followups::default();
+        checks.reserve(
+            &key,
+            80 * 1024,
+            None,
+            Some(64 * 1024),
+            Some(r2o_controller::r2o_volume::R2oVolumeRxDomain::HttpBody),
+            now,
+        );
+        checks.hello(&v6, Some(7), now);
+        let State::Watching(flow) = &checks.slots[0].state else {
+            panic!("missing v6 followup");
+        };
+        assert_eq!(flow.tuple.family, 6);
+        assert_eq!(&flow.tuple.destination[..4], &[0x20, 0x01, 0x0d, 0xb8]);
+        checks.exchange(&R2oTcpExchangeEvent {
+            key: v6.key,
+            first_record_type: 22,
+            bytes_after_client_hello: 6000,
+            record_types: 12,
+            server_hello: true,
+            planned: false,
+        });
+        let mut poll = |seconds, sent| {
+            Followups::sample(
+                &mut checks.slots,
+                now + Duration::from_secs(seconds),
+                Some(7),
+                |tuple| {
+                    assert_eq!(tuple.family, 6);
+                    Some(tcp_sample(51, sent, 6000))
+                },
+            )
+        };
+        assert!(poll(0, 5).is_none());
+        assert!(poll(1, 6).is_none());
+        let retry = poll(4, 8).unwrap();
+        assert_eq!(retry.options.ip.unwrap().to_string(), "2001:db8::2");
+        assert_eq!(retry.known_cut_bytes, Some(64 * 1024));
+        assert_eq!(
+            retry.known_cut_domain,
+            Some(r2o_controller::r2o_volume::R2oVolumeRxDomain::HttpBody)
         );
     }
 }

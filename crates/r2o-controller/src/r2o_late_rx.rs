@@ -47,6 +47,9 @@ pub struct R2oLateRxInput {
     pub discovery_target: Option<DiscoveryTarget>,
     pub alternate_path: Option<String>,
     pub client_progress: Option<r2o_core::control::TcpResetProgress>,
+    /// Известная граница обрыва из парного замера; проверяется при повторе.
+    pub known_cut_bytes: Option<u64>,
+    pub known_cut_domain: Option<crate::r2o_volume::R2oVolumeRxDomain>,
 }
 
 impl R2oLateRxInput {
@@ -266,6 +269,8 @@ impl R2oLateRxCache {
             options,
             alternate_path: None,
             client_progress: None,
+            known_cut_bytes: None,
+            known_cut_domain: None,
         })
     }
 
@@ -422,6 +427,8 @@ impl R2oLateRxCache {
             options,
             alternate_path: None,
             client_progress: None,
+            known_cut_bytes: None,
+            known_cut_domain: None,
         })
     }
 

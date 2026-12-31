@@ -33,12 +33,15 @@ const CTA_PROTO_DST_PORT: u16 = 3;
 const CTA_COUNTERS_PACKETS: u16 = 1;
 const CTA_COUNTERS_BYTES: u16 = 2;
 const CTA_COUNTERS32_PACKETS: u16 = 3;
+const CTA_COUNTERS32_BYTES: u16 = 4;
 const CTA_PROTOINFO_TCP: u16 = 1;
 const CTA_PROTOINFO_TCP_STATE: u16 = 1;
 const CTA_PROTOINFO_TCP_WSCALE_REPLY: u16 = 3;
 const CTA_PROTOINFO_TCP_FLAGS_ORIGINAL: u16 = 4;
 const CTA_PROTOINFO_TCP_FLAGS_REPLY: u16 = 5;
 const TCP_FLAG_WINDOW_SCALE: u8 = 1;
+const TCP_FLAG_FIN: u8 = 0x01;
+const TCP_FLAG_RST: u8 = 0x04;
 const TCP_CONNTRACK_ESTABLISHED: u8 = 3;
 const NLMSG_HEADER_LEN: usize = 16;
 
@@ -65,9 +68,49 @@ pub struct R2oConntrackEntry {
     pub info: Option<R2oConntrackInfo>,
     pub nat_source: Option<R2oConntrackNatSource>,
     original: Option<R2oConntrackTuple>,
+    original_bytes: Option<u64>,
     reply_bytes: Option<u64>,
     pub reply: Option<R2oConntrackTuple>,
     pub reply_window_scale: Option<u8>,
+    pub tcp_flags_original: Option<u8>,
+    pub tcp_flags_reply: Option<u8>,
+}
+
+/// Наблюдение TCP-потока в conntrack: счётчики, состояние и замеченные
+/// FIN/RST в обоих направлениях. Нужно, чтобы отличать отмену клиентом и
+/// штатное завершение от реального обрыва и переиспользования записи.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct R2oConntrackTcpSample {
+    pub id: Option<u32>,
+    pub counters: bool,
+    pub original_packets: u64,
+    pub original_bytes: Option<u64>,
+    pub reply_packets: u64,
+    pub reply_bytes: Option<u64>,
+    pub tcp_state: Option<u8>,
+    pub original_flags: Option<u8>,
+    pub reply_flags: Option<u8>,
+}
+
+impl R2oConntrackTcpSample {
+    pub fn is_established(self) -> bool {
+        self.tcp_state == Some(TCP_CONNTRACK_ESTABLISHED)
+    }
+
+    pub fn client_finished(self) -> bool {
+        self.original_flags
+            .is_some_and(|flags| flags & (TCP_FLAG_FIN | TCP_FLAG_RST) != 0)
+    }
+
+    pub fn server_finished(self) -> bool {
+        self.reply_flags
+            .is_some_and(|flags| flags & (TCP_FLAG_FIN | TCP_FLAG_RST) != 0)
+    }
+
+    pub fn client_reset(self) -> bool {
+        self.original_flags
+            .is_some_and(|flags| flags & TCP_FLAG_RST != 0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -358,6 +401,12 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
         let tcp_state = tcp
             .and_then(|tcp| find_attribute(tcp, CTA_PROTOINFO_TCP_STATE).ok()?)
             .and_then(|state| state.first().copied());
+        let tcp_flags_original = tcp
+            .and_then(|tcp| find_attribute(tcp, CTA_PROTOINFO_TCP_FLAGS_ORIGINAL).ok()?)
+            .and_then(|flags| flags.first().copied());
+        let tcp_flags_reply = tcp
+            .and_then(|tcp| find_attribute(tcp, CTA_PROTOINFO_TCP_FLAGS_REPLY).ok()?)
+            .and_then(|flags| flags.first().copied());
         let reply_window_scale = tcp.and_then(|tcp| {
             let original = *find_attribute(tcp, CTA_PROTOINFO_TCP_FLAGS_ORIGINAL)
                 .ok()??
@@ -394,11 +443,12 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
             info,
             nat_source,
             original,
-            reply_bytes: reply_counter
-                .and_then(|attrs| find_attribute(attrs, CTA_COUNTERS_BYTES).ok()?)
-                .and_then(|value| Some(u64::from_be_bytes(value.try_into().ok()?))),
+            original_bytes: parse_counter_bytes(original_counter),
+            reply_bytes: parse_counter_bytes(reply_counter),
             reply,
             reply_window_scale,
+            tcp_flags_original,
+            tcp_flags_reply,
         });
     }
     None
@@ -495,6 +545,36 @@ fn parse_counter(attributes: &[u8]) -> Option<u64> {
                 return Some(u64::from_be_bytes(value.try_into().ok()?));
             }
             CTA_COUNTERS32_PACKETS if value.len() == 4 => {
+                let bytes: [u8; 4] = value.try_into().ok()?;
+                return Some(u64::from(u32::from_be_bytes(bytes)));
+            }
+            _ => {}
+        }
+        let step = align4(length)?;
+        if step > attributes.len() - offset {
+            return None;
+        }
+        offset += step;
+    }
+    None
+}
+
+fn parse_counter_bytes(attributes: Option<&[u8]>) -> Option<u64> {
+    let attributes = attributes?;
+    let mut offset = 0_usize;
+    while offset + NLA_HEADER_LEN <= attributes.len() {
+        let header = attributes.get(offset..offset + NLA_HEADER_LEN)?;
+        let length = usize::from(u16::from_ne_bytes([header[0], header[1]]));
+        let kind = u16::from_ne_bytes([header[2], header[3]]) & NLA_TYPE_MASK;
+        if length < NLA_HEADER_LEN || length > attributes.len() - offset {
+            return None;
+        }
+        let value = &attributes[offset + NLA_HEADER_LEN..offset + length];
+        match kind {
+            CTA_COUNTERS_BYTES if value.len() == 8 => {
+                return Some(u64::from_be_bytes(value.try_into().ok()?));
+            }
+            CTA_COUNTERS32_BYTES if value.len() == 4 => {
                 let bytes: [u8; 4] = value.try_into().ok()?;
                 return Some(u64::from(u32::from_be_bytes(bytes)));
             }
@@ -682,6 +762,30 @@ impl R2oConntrackClient {
             return None;
         }
         Some((entry.id?, info.original_packets, entry.reply_bytes?))
+    }
+
+    /// Полное наблюдение TCP-потока без требования установленного состояния:
+    /// вызывающий сам различает отмену, завершение, простой и обрыв.
+    pub fn tcp_download_sample(
+        &mut self,
+        tuple: &R2oConntrackTuple,
+    ) -> Option<R2oConntrackTcpSample> {
+        let entry = self.query_entry(tuple).ok()??;
+        if tuple.protocol != 6 || entry.original != Some(*tuple) {
+            return None;
+        }
+        let info = entry.info;
+        Some(R2oConntrackTcpSample {
+            id: entry.id,
+            counters: info.is_some(),
+            original_packets: info.map_or(0, |info| info.original_packets),
+            original_bytes: entry.original_bytes,
+            reply_packets: info.map_or(0, |info| info.reply_packets),
+            reply_bytes: entry.reply_bytes,
+            tcp_state: info.and_then(|info| info.tcp_state),
+            original_flags: entry.tcp_flags_original,
+            reply_flags: entry.tcp_flags_reply,
+        })
     }
 
     pub fn query_entry(
@@ -1767,5 +1871,101 @@ mod tests {
         while out.len() % 4 != 0 {
             out.push(0);
         }
+    }
+    #[test]
+    fn tcp_sample_parses_bytes_flags_and_ipv6_tuple() {
+        let tuple = super::r2o_conntrack_tuple_from_socket_addrs(
+            "[2001:db8::1]:50000".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+            6,
+        )
+        .unwrap();
+        assert_eq!(tuple.family, 6);
+        assert_eq!(tuple.destination[15], 2);
+        let mut original_counter = Vec::new();
+        атрибут(
+            &mut original_counter,
+            CTA_COUNTERS_PACKETS,
+            &10_u64.to_be_bytes(),
+        );
+        атрибут(
+            &mut original_counter,
+            super::CTA_COUNTERS_BYTES,
+            &4096_u64.to_be_bytes(),
+        );
+        let mut reply_counter = Vec::new();
+        атрибут(
+            &mut reply_counter,
+            CTA_COUNTERS32_PACKETS,
+            &5_u32.to_be_bytes(),
+        );
+        атрибут(
+            &mut reply_counter,
+            super::CTA_COUNTERS32_BYTES,
+            &2048_u32.to_be_bytes(),
+        );
+        let mut tcp = Vec::new();
+        атрибут(&mut tcp, super::CTA_PROTOINFO_TCP_STATE, &[3]);
+        атрибут(&mut tcp, super::CTA_PROTOINFO_TCP_FLAGS_ORIGINAL, &[0x01]);
+        атрибут(&mut tcp, super::CTA_PROTOINFO_TCP_FLAGS_REPLY, &[0x04]);
+        let mut protoinfo = Vec::new();
+        атрибут(&mut protoinfo, super::CTA_PROTOINFO_TCP, &tcp);
+        let mut body = vec![2, 0, 0, 0];
+        атрибут(
+            &mut body,
+            super::CTA_COUNTERS_ORIG | 0x8000,
+            &original_counter,
+        );
+        атрибут(
+            &mut body,
+            super::CTA_COUNTERS_REPLY | 0x8000,
+            &reply_counter,
+        );
+        атрибут(&mut body, super::CTA_PROTOINFO | 0x8000, &protoinfo);
+        let mut reply_ip = Vec::new();
+        атрибут(&mut reply_ip, CTA_IP_V4_SRC, &[198, 51, 100, 20]);
+        атрибут(&mut reply_ip, CTA_IP_V4_DST, &[203, 0, 113, 9]);
+        let mut reply_protocol = Vec::new();
+        атрибут(&mut reply_protocol, CTA_PROTO_NUM, &[6]);
+        атрибут(
+            &mut reply_protocol,
+            CTA_PROTO_SRC_PORT,
+            &443_u16.to_be_bytes(),
+        );
+        атрибут(
+            &mut reply_protocol,
+            CTA_PROTO_DST_PORT,
+            &50000_u16.to_be_bytes(),
+        );
+        let mut reply_tuple = Vec::new();
+        атрибут(&mut reply_tuple, CTA_TUPLE_IP | 0x8000, &reply_ip);
+        атрибут(&mut reply_tuple, CTA_TUPLE_PROTO | 0x8000, &reply_protocol);
+        атрибут(&mut body, CTA_TUPLE_REPLY | 0x8000, &reply_tuple);
+        let mut message = vec![0; 16];
+        message.extend_from_slice(&body);
+        let len = message.len() as u32;
+        message[..4].copy_from_slice(&len.to_ne_bytes());
+        message[4..6].copy_from_slice(&0x0100_u16.to_ne_bytes());
+        message[8..12].copy_from_slice(&7_u32.to_ne_bytes());
+        let entry = decode_entry(&message, 7).unwrap();
+        assert_eq!(entry.original_bytes, Some(4096));
+        assert_eq!(entry.reply_bytes, Some(2048));
+        assert_eq!(entry.tcp_flags_original, Some(0x01));
+        assert_eq!(entry.tcp_flags_reply, Some(0x04));
+        let sample = super::R2oConntrackTcpSample {
+            id: entry.id,
+            counters: entry.info.is_some(),
+            original_packets: entry.info.unwrap().original_packets,
+            original_bytes: entry.original_bytes,
+            reply_packets: entry.info.unwrap().reply_packets,
+            reply_bytes: entry.reply_bytes,
+            tcp_state: entry.info.unwrap().tcp_state,
+            original_flags: entry.tcp_flags_original,
+            reply_flags: entry.tcp_flags_reply,
+        };
+        assert!(sample.is_established());
+        assert!(sample.client_finished() && !sample.client_reset());
+        assert!(sample.server_finished());
+        assert_eq!(sample.original_bytes, Some(4096));
     }
 }

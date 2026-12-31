@@ -13668,6 +13668,10 @@ struct R2oEarlyTcpPending {
     server: std::net::SocketAddr,
     applied: bool,
     hello: bool,
+    handshake: bool,
+    response_started: bool,
+    continuation: bool,
+    response_bytes: u32,
     deadline: std::time::Instant,
 }
 
@@ -14272,6 +14276,48 @@ fn r2o_volume_network_boundary_passed(
 /// Фактическая граница и диапазон RX-обрыва из уже подтверждённого
 /// измерения. Используется и строгим верификатором, и сетевой историей,
 /// чтобы не заменять фактическую границу округлённым значением КБ.
+/// Проверка прохождения известной границы обрыва при повторном замере:
+/// учитывается только полный HTTPS-ответ и байты того же домена, что и
+/// исходный обрыв; отсутствие телеметрии не считается прохождением.
+#[cfg(unix)]
+fn r2o_late_rx_known_boundary_passed(
+    input: &r2o_controller::r2o_late_rx::R2oLateRxInput,
+    result: &r2o_controller::fetch::R2oFetchVolumeRxResult,
+) -> bool {
+    use r2o_controller::r2o_volume::{R2oVolumeRxDomain, R2oVolumeRxEncoding};
+    let (Some(cut_bytes), Some(domain)) = (input.known_cut_bytes, input.known_cut_domain) else {
+        return false;
+    };
+    if cut_bytes == 0
+        || !result.direct_complete
+        || result.rx_unmeasured
+        || result.rx_tls_unavailable
+    {
+        return false;
+    }
+    let Some(fetch) = result.first.as_ref() else {
+        return false;
+    };
+    if !r2o_named_https_verified(fetch)
+        || fetch.r2o_volume_observation.resource_mismatch
+        || fetch.r2o_volume_observation.local_limit
+    {
+        return false;
+    }
+    match domain {
+        R2oVolumeRxDomain::HttpBody => {
+            matches!(fetch.status, 200 | 206)
+                && fetch.r2o_volume_observation.body_encoding == R2oVolumeRxEncoding::Identity
+                && fetch.body_bytes > cut_bytes
+        }
+        R2oVolumeRxDomain::TlsWire => {
+            matches!(fetch.status, 200..=299)
+                && fetch.status != 204
+                && fetch.r2o_volume_observation.rx_tls_wire_bytes > cut_bytes
+        }
+    }
+}
+
 #[cfg(unix)]
 fn r2o_rx_volume_boundary(
     rx: &r2o_controller::fetch::R2oFetchVolumeRxResult,
@@ -14632,8 +14678,25 @@ impl R2oEarlyTcpState {
 
     fn note_exchange(&mut self, event: &control::R2oTcpExchangeEvent) {
         for pending in &mut self.pending {
-            if pending.key == event.key && event.server_hello && event.planned {
+            if pending.key != event.key || !event.planned {
+                continue;
+            }
+            // Разделяем рукопожатие, начало ответа и продолжение передачи:
+            // подтверждение полезного обмена требует всех этапов, а не
+            // только факта TLS-записи.
+            if event.server_hello {
+                pending.handshake = true;
                 pending.hello = true;
+            }
+            if event.bytes_after_client_hello > 0 && event.first_record_type != 0 {
+                if pending.response_started
+                    && event.bytes_after_client_hello > pending.response_bytes
+                {
+                    pending.continuation = true;
+                } else if !pending.response_started {
+                    pending.response_started = true;
+                }
+                pending.response_bytes = pending.response_bytes.max(event.bytes_after_client_hello);
             }
         }
     }
@@ -14642,15 +14705,20 @@ impl R2oEarlyTcpState {
         self.pending.retain(|pending| {
             if now >= pending.deadline {
                 println!(
-                    "ранний TCP-preflight {} {}: подтверждение клиента истекло (APPLIED={}, TLS={})",
-                    pending.host, pending.server, pending.applied, pending.hello
+                    "ранний TCP-preflight {} {}: подтверждение клиента истекло (APPLIED={}, handshake={}, response={}, continuation={})",
+                    pending.host,
+                    pending.server,
+                    pending.applied,
+                    pending.handshake,
+                    pending.response_started,
+                    pending.continuation
                 );
                 return false;
             }
-            if pending.applied && pending.hello {
+            if pending.applied && pending.handshake && pending.response_started {
                 println!(
-                    "ранний TCP-preflight {} {}: подтверждены APPLIED поколения и TLS-ответ клиента",
-                    pending.host, pending.server
+                    "ранний TCP-preflight {} {}: подтверждены APPLIED поколения, handshake и начало ответа (continuation={})",
+                    pending.host, pending.server, pending.continuation
                 );
                 return false;
             }
@@ -15077,6 +15145,10 @@ fn r2o_early_tcp_finish_install(
                     server: pending.job.server,
                     applied: false,
                     hello: false,
+                    handshake: false,
+                    response_started: false,
+                    continuation: false,
+                    response_bytes: 0,
                     deadline: now + R2O_EARLY_TCP_CONFIRM_TTL,
                 });
                 r2o_early_tcp_release(client, &pending.job.key, true, pending.job.deadline);
@@ -17217,6 +17289,136 @@ mod early_tcp_preflight_tests {
     }
 
     #[test]
+    fn early_tcp_confirmation_separates_exchange_stages() {
+        let mut state = R2oEarlyTcpState::default();
+        let key = [4; control::KEY_LEN];
+        let binding = control::BindingContext {
+            generation: 7,
+            kind: 1,
+            family: 4,
+            shape: 0,
+            temporary: true,
+            epoch: [9; 16],
+        };
+        state.pending.push(R2oEarlyTcpPending {
+            key,
+            plan_id: [1; 16],
+            trial_id: [2; 16],
+            binding: None,
+            host: "stages.example".into(),
+            server: "198.51.100.20:443".parse().unwrap(),
+            applied: false,
+            hello: false,
+            handshake: false,
+            response_started: false,
+            continuation: false,
+            response_bytes: 0,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        });
+        let applied = control::AppliedEvent {
+            key,
+            plan_id: [1; 16],
+            trial_id: [2; 16],
+            execution_id: 1,
+            binding,
+        };
+        state.note_applied(&applied);
+        let handshake = control::R2oTcpExchangeEvent {
+            key,
+            first_record_type: 22,
+            bytes_after_client_hello: 0,
+            record_types: 4,
+            server_hello: true,
+            planned: true,
+        };
+        state.note_exchange(&handshake);
+        assert!(state.pending[0].applied && state.pending[0].handshake);
+        assert!(!state.pending[0].response_started);
+        state.sweep(std::time::Instant::now() + std::time::Duration::from_millis(1));
+        assert_eq!(
+            state.pending.len(),
+            1,
+            "handshake without response is not confirmed"
+        );
+        let response = control::R2oTcpExchangeEvent {
+            key,
+            first_record_type: 23,
+            bytes_after_client_hello: 6000,
+            record_types: 8,
+            server_hello: true,
+            planned: true,
+        };
+        state.note_exchange(&response);
+        assert!(state.pending[0].response_started && !state.pending[0].continuation);
+        let continued = control::R2oTcpExchangeEvent {
+            bytes_after_client_hello: 12000,
+            ..response
+        };
+        state.note_exchange(&continued);
+        assert!(state.pending[0].continuation);
+        state.sweep(std::time::Instant::now() + std::time::Duration::from_millis(2));
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn known_cut_boundary_requires_full_response_beyond_cut() {
+        use r2o_controller::r2o_volume::R2oVolumeRxDomain;
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "boundary.example".into(),
+            endpoint: "198.51.100.20:443".into(),
+            family: 4,
+            shape: control::SHAPE_MODERN,
+            tcp_profile: 1,
+        };
+        let mut fetch = super::tests::r2o_test_fetch_result();
+        fetch.address = "198.51.100.20:443".parse().unwrap();
+        fetch.peer_name_ok = Some(true);
+        fetch.body_bytes = 128 * 1024;
+        fetch.body_expected = Some(256 * 1024);
+        fetch.complete = false;
+        let mut input = R2oLateRxInput {
+            signal: r2o_controller::r2o_late_rx::LateRxSignal::Stall {
+                server_hello: true,
+                packets: 0,
+            },
+            planned: false,
+            client: "192.0.2.10".parse().unwrap(),
+            options: r2o_controller::fetch::FetchOptions {
+                name: "boundary.example".into(),
+                ip: Some("198.51.100.20".parse().unwrap()),
+                port: 443,
+                path: "/".into(),
+                deadline: Duration::from_secs(1),
+                tls12: false,
+                wire_len: None,
+                mark: None,
+            },
+            discovery_target: Some(target),
+            alternate_path: None,
+            client_progress: None,
+            known_cut_bytes: Some(64 * 1024),
+            known_cut_domain: Some(R2oVolumeRxDomain::HttpBody),
+        };
+        let mut result = r2o_controller::fetch::R2oFetchVolumeRxResult {
+            first: Some(fetch.clone()),
+            direct_complete: true,
+            ..Default::default()
+        };
+        assert!(
+            !r2o_late_rx_known_boundary_passed(&input, &result),
+            "неполный ответ не доказывает прохождение границы"
+        );
+        fetch.complete = true;
+        result.first = Some(fetch);
+        assert!(r2o_late_rx_known_boundary_passed(&input, &result));
+        input.known_cut_bytes = Some(200 * 1024);
+        assert!(!r2o_late_rx_known_boundary_passed(&input, &result));
+        input.known_cut_bytes = Some(64 * 1024);
+        input.known_cut_domain = Some(R2oVolumeRxDomain::TlsWire);
+        assert!(!r2o_late_rx_known_boundary_passed(&input, &result));
+    }
+
+    #[test]
     fn applied_event_requires_the_same_generation_and_epoch() {
         let mut state = R2oEarlyTcpState::default();
         let binding = control::BindingContext {
@@ -17236,6 +17438,10 @@ mod early_tcp_preflight_tests {
             server: "10.0.0.3:443".parse().unwrap(),
             applied: false,
             hello: false,
+            handshake: false,
+            response_started: false,
+            continuation: false,
+            response_bytes: 0,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
         });
         let event = control::AppliedEvent {
@@ -47245,6 +47451,12 @@ impl ControlClient {
                             println!("подтверждённый RX-обрыв передан классификации {host}");
                         }
                     } else {
+                        if r2o_late_rx_known_boundary_passed(&outcome.input, &outcome.result) {
+                            println!(
+                                "парная RX-проверка {host}: проблемная граница {} байт пройдена полностью",
+                                outcome.input.known_cut_bytes.unwrap_or(0)
+                            );
+                        }
                         // C `rx_saved_bootstrap`: TLS под TCP не поднялся —
                         // сначала проверяем подтверждённый план этой цели,
                         // а не ставим полный поиск и не отдыхаем.
@@ -69310,6 +69522,8 @@ mod tests {
         };
         let input = super::R2oLateRxInput {
             client_progress: None,
+            known_cut_bytes: None,
+            known_cut_domain: None,
             options: r2o_controller::fetch::FetchOptions {
                 name: target.host.to_string(),
                 ip: Some("192.0.2.1".parse().unwrap()),
@@ -69411,6 +69625,8 @@ mod tests {
             };
             let make_input = || super::R2oLateRxInput {
                 client_progress: None,
+                known_cut_bytes: None,
+                known_cut_domain: None,
                 options: FetchOptions {
                     name: target.host.to_string(),
                     ip: Some("192.0.2.1".parse().unwrap()),
@@ -69526,6 +69742,8 @@ mod tests {
         assert!(worker.outcomes.is_none() && worker.outcome_sender.is_none());
         let make_input = || super::R2oLateRxInput {
             client_progress: None,
+            known_cut_bytes: None,
+            known_cut_domain: None,
             options: r2o_controller::fetch::FetchOptions {
                 name: "idle-rx.example".into(),
                 ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),

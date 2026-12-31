@@ -923,7 +923,7 @@ impl R2oQuicSessions {
             flow_key,
             flow,
             now,
-            Some(R2oConntrackObservation {
+            Some(crate::conntrack::R2oConntrackObservation {
                 info,
                 origin: crate::conntrack::R2oConntrackOrigin::Netlink { id: None, reply },
             }),
@@ -954,6 +954,11 @@ impl R2oQuicSessions {
             return None;
         }
         let Some(sample) = observation else {
+            // Запись исчезла после наблюдавшегося обмена: поток завершён,
+            // отменён клиентом или просто без активности. Это не обрыв.
+            if flow.conntrack_mark.is_some() || flow.last_reverse.is_some() {
+                flow.flags.insert(QuicFlowFlags::QUIC_STALL_EXCLUDED);
+            }
             flow.conntrack_mark = None;
             flow.last_retry = None;
             return None;
@@ -1129,6 +1134,71 @@ mod tests {
         include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial_no_sni.bin");
     const INITIAL_FIRST: &[u8] = include_bytes!("../tests/fixtures/quic_v1_initial_first.bin");
     const INITIAL_SECOND: &[u8] = include_bytes!("../tests/fixtures/quic_v1_initial_second.bin");
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quic_missing_conntrack_entry_is_finish_not_stall() {
+        let start = Instant::now();
+        let client = [192, 0, 2, 10];
+        let server = [198, 51, 100, 20];
+        let mut sessions = R2oQuicSessions::default();
+        sessions.observe_packet(&ipv4_packet(client, server, 53_123, 443, INITIAL), start);
+        sessions.observe_packet(
+            &ipv4_packet(server, client, 443, 53_123, b"reply"),
+            start + Duration::from_millis(100),
+        );
+        let probe = sessions.r2o_quic_stall_candidates().pop().unwrap();
+        let info = R2oConntrackInfo {
+            original_packets: 10,
+            reply_packets: 5,
+            tcp_state: None,
+        };
+        assert!(
+            sessions
+                .update_r2o_quic_stall_observed(
+                    start + Duration::from_secs(1),
+                    &probe,
+                    Some(crate::conntrack::R2oConntrackObservation {
+                        info,
+                        origin: crate::conntrack::R2oConntrackOrigin::Netlink {
+                            id: Some(1),
+                            reply: probe.tuple,
+                        },
+                    })
+                )
+                .is_none()
+        );
+        // Запись исчезла: клиент закрыл/отменил поток или он штатно завершился.
+        // Это не повод считать поток зависшим при последующих sweep.
+        assert!(
+            sessions
+                .update_r2o_quic_stall_observed(start + Duration::from_secs(2), &probe, None)
+                .is_none()
+        );
+        assert!(
+            sessions
+                .sweep(start + Duration::from_secs(3), true)
+                .is_empty()
+        );
+        assert!(
+            sessions
+                .update_r2o_quic_stall_observed(
+                    start + Duration::from_secs(4),
+                    &probe,
+                    Some(crate::conntrack::R2oConntrackObservation {
+                        info: R2oConntrackInfo {
+                            original_packets: 20,
+                            ..info
+                        },
+                        origin: crate::conntrack::R2oConntrackOrigin::Netlink {
+                            id: Some(2),
+                            reply: probe.tuple,
+                        },
+                    })
+                )
+                .is_none()
+        );
+    }
 
     #[test]
     fn quic_таблицы_и_очередь_событий_растут_лениво() {
