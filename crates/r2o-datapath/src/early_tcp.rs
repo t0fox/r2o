@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use r2o_core::capacity::{CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_vec};
 use r2o_core::control::R2oEarlyTcpEvent;
-use r2o_core::dns::{observed_address_question, parse_address_reply_with_ttl};
+use r2o_core::dns::{observed_address_question, parse_address_reply_with_chain_ttl};
 use r2o_core::packet::PacketView;
 
 use crate::capture::TcpFlowKey;
@@ -140,7 +140,16 @@ struct DnsName {
     mac: Option<[u8; 6]>,
     address: IpAddr,
     name: Vec<u8>,
+    /// Срок конечной A/AAAA-записи.
     expires: Instant,
+    /// Срок цепочки CNAME; для прямого ответа отсутствует.
+    cname_expires: Option<Instant>,
+}
+
+impl DnsName {
+    fn valid_at(&self, now: Instant) -> bool {
+        self.expires > now && self.cname_expires.is_none_or(|expires| expires > now)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -377,15 +386,26 @@ impl EarlyTcpTable {
             name.make_ascii_lowercase();
             (name, prefix.to_vec(), None)
         };
-        let Ok(answers) =
-            parse_address_reply_with_ttl(payload, &query_prefix, &String::from_utf8_lossy(&name))
-        else {
+        let Ok(reply) = parse_address_reply_with_chain_ttl(
+            payload,
+            &query_prefix,
+            &String::from_utf8_lossy(&name),
+        ) else {
             self.stats.dns_rejected = self.stats.dns_rejected.saturating_add(1);
             return;
         };
+        let cname_expires = reply
+            .cname_ttl()
+            .map(|ttl| now + Duration::from_secs(u64::from(ttl)).min(DNS_NAME_MAX_TTL));
+        let cname_valid = cname_expires.is_none_or(|expires| expires > now);
+        let answers = if cname_valid {
+            reply.addresses
+        } else {
+            Vec::new()
+        };
         if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some() {
             eprintln!(
-                "r2o-datapath: dns answer id={id} name={:?} answers={answers:?}",
+                "r2o-datapath: dns answer id={id} name={:?} answers={answers:?} cname_expires={cname_expires:?}",
                 String::from_utf8_lossy(&name)
             );
         }
@@ -426,7 +446,7 @@ impl EarlyTcpTable {
                 continue;
             }
             self.dns_names.retain(|known| {
-                known.expires > now
+                known.valid_at(now)
                     && !(known.client == client && known.address == address && known.name == name)
             });
             if self.dns_names.len() >= DNS_NAME_SLOTS {
@@ -449,6 +469,7 @@ impl EarlyTcpTable {
                 address,
                 name: name.clone(),
                 expires: now + ttl,
+                cname_expires,
             });
         }
     }
@@ -479,7 +500,7 @@ impl EarlyTcpTable {
     fn dns_has_ipv4_answer(&self, host: &[u8], now: Instant) -> bool {
         !host.is_empty()
             && self.dns_names.iter().any(|known| {
-                known.expires > now
+                known.valid_at(now)
                     && known.address.is_ipv4()
                     && known.name.eq_ignore_ascii_case(host)
             })
@@ -490,7 +511,7 @@ impl EarlyTcpTable {
         for name in self
             .dns_names
             .iter()
-            .filter(|name| name.expires > now && name.client == client && name.address == address)
+            .filter(|name| name.valid_at(now) && name.client == client && name.address == address)
         {
             match chosen {
                 Some((known, expires)) if known.eq_ignore_ascii_case(&name.name) => {
@@ -525,7 +546,7 @@ impl EarlyTcpTable {
         for name in self
             .dns_names
             .iter()
-            .filter(|name| name.expires > now && name.mac == Some(mac) && name.address == address)
+            .filter(|name| name.valid_at(now) && name.mac == Some(mac) && name.address == address)
         {
             match chosen {
                 Some((known, expires)) if known.eq_ignore_ascii_case(&name.name) => {
@@ -766,7 +787,7 @@ impl EarlyTcpTable {
         }
         self.refresh_deadline();
         self.dns_queries.retain(|query| query.expires > now);
-        self.dns_names.retain(|name| name.expires > now);
+        self.dns_names.retain(|name| name.valid_at(now));
         self.client_macs.retain(|entry| entry.expires > now);
         released
     }
@@ -929,6 +950,7 @@ mod tests {
             address: IpAddr::V4([198, 51, 100, 20].into()),
             name: b"example.test".to_vec(),
             expires: now + std::time::Duration::from_secs(60),
+            cname_expires: None,
         });
         assert!(table.dns_has_ipv4_answer(b"example.test", now));
         assert!(table.dns_has_ipv4_answer(b"EXAMPLE.TEST", now));
@@ -1248,6 +1270,48 @@ mod tests {
         assert_eq!(held.event.unwrap().host, b"v6.example.test");
     }
 
+    fn dns_payload_cname(
+        id: u16,
+        original: &str,
+        alias: &str,
+        address: IpAddr,
+        cname_ttl: u32,
+        address_ttl: u32,
+    ) -> Vec<u8> {
+        fn push_name(wire: &mut Vec<u8>, name: &str) {
+            for label in name.split('.') {
+                wire.push(label.len() as u8);
+                wire.extend_from_slice(label.as_bytes());
+            }
+            wire.push(0);
+        }
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]);
+        push_name(&mut wire, original);
+        wire.extend_from_slice(&[0, 1, 0, 1]);
+        wire.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1]);
+        wire.extend_from_slice(&cname_ttl.to_be_bytes());
+        let mut alias_wire = Vec::new();
+        push_name(&mut alias_wire, alias);
+        wire.extend_from_slice(&(alias_wire.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&alias_wire);
+        push_name(&mut wire, alias);
+        wire.extend_from_slice(&[0, 1, 0, 1]);
+        wire.extend_from_slice(&address_ttl.to_be_bytes());
+        match address {
+            IpAddr::V4(ip) => {
+                wire.extend_from_slice(&4_u16.to_be_bytes());
+                wire.extend_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                wire.extend_from_slice(&16_u16.to_be_bytes());
+                wire.extend_from_slice(&ip.octets());
+            }
+        }
+        wire
+    }
+
     #[test]
     fn shared_ip_dns_names_are_ambiguous_for_same_client_and_expire_by_ttl() {
         let mut table = EarlyTcpTable::new();
@@ -1382,6 +1446,83 @@ mod tests {
         assert!(
             table
                 .dns_name_for_syn(client4, Some(mac), shared, now + Duration::from_secs(11))
+                .is_empty()
+        );
+    }
+    #[test]
+    fn cname_and_address_ttl_expire_separately_and_new_ip_replaces_old() {
+        let mut table = EarlyTcpTable::new();
+        let now = Instant::now();
+        let client = IpAddr::V4([192, 0, 2, 10].into());
+        let alias = "edge.cdn.example";
+        let old_ip = IpAddr::V4([198, 51, 100, 40].into());
+        let new_ip = IpAddr::V4([198, 51, 100, 41].into());
+        let original = "service.example.test";
+        let answer = dns_payload_cname(0x2401, original, alias, old_ip, 30, 120);
+        table.observe_dns(
+            &udp4_dns([192, 0, 2, 53], [192, 0, 2, 10], 53, 40_001, &answer),
+            now,
+            None,
+        );
+        let entry = table
+            .dns_names
+            .iter()
+            .find(|entry| entry.name == original.as_bytes())
+            .expect("запись исходного имени");
+        assert_eq!(entry.expires, now + Duration::from_secs(120));
+        assert_eq!(entry.cname_expires, Some(now + Duration::from_secs(30)));
+        assert_eq!(
+            table.dns_name(client, old_ip, now + Duration::from_secs(10)),
+            original.as_bytes()
+        );
+        // CNAME истёк раньше адреса: исходное имя больше не привязывается,
+        // даже если A-запись формально ещё жива.
+        assert!(
+            table
+                .dns_name(client, old_ip, now + Duration::from_secs(31))
+                .is_empty()
+        );
+        // Тот же адрес с новым прямым ответом оживает по новому TTL.
+        let direct = dns_payload(0x2402, true, original, 1, &[(old_ip, 60)]);
+        table.observe_dns(
+            &udp4_dns([192, 0, 2, 53], [192, 0, 2, 10], 53, 40_002, &direct),
+            now + Duration::from_secs(40),
+            None,
+        );
+        assert_eq!(
+            table.dns_name(client, old_ip, now + Duration::from_secs(41)),
+            original.as_bytes()
+        );
+        // Новый IP в цепочке CNAME для исходного имени заменяет старый адрес.
+        let rotated = dns_payload_cname(0x2403, original, alias, new_ip, 30, 120);
+        table.observe_dns(
+            &udp4_dns([192, 0, 2, 53], [192, 0, 2, 10], 53, 40_003, &rotated),
+            now + Duration::from_secs(50),
+            None,
+        );
+        assert_eq!(
+            table.dns_name(client, new_ip, now + Duration::from_secs(51)),
+            original.as_bytes()
+        );
+        assert!(
+            table
+                .dns_name(client, old_ip, now + Duration::from_secs(51))
+                .is_empty()
+        );
+        // Битый CNAME-ответ отклоняется и не подменяет отображение.
+        let mut broken = dns_payload_cname(0x2404, original, alias, old_ip, 30, 120);
+        let tail = broken.len() - 4;
+        broken[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        broken.truncate(tail + 4);
+        // Ответ с одним CNAME без адреса не даёт нового IP и убирает старый.
+        table.observe_dns(
+            &udp4_dns([192, 0, 2, 53], [192, 0, 2, 10], 53, 40_004, &broken),
+            now + Duration::from_secs(60),
+            None,
+        );
+        assert!(
+            table
+                .dns_name(client, new_ip, now + Duration::from_secs(61))
                 .is_empty()
         );
     }

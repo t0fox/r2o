@@ -29003,13 +29003,13 @@ type R2oDiscoveryTaskKey = (ArcStr, ArcStr, u8, u8, u8, u8);
 /// Ключ подтверждённого отказа/паузы: имя, транспорт, семейство, endpoint,
 /// форма и TCP-профиль.
 #[cfg(unix)]
-type R2oDiscoveryFailureKey = (String, u8, u8, String, u8, u8);
+type R2oDiscoveryFailureKey = (String, u8, u8, String, u8, u8, [u8; 16]);
 
 #[cfg(unix)]
 type R2oDiscoveryChallengeKey = (String, u8, u8);
 
 #[cfg(unix)]
-type R2oDeadAddressKey = (String, u8, u8, String);
+type R2oDeadAddressKey = (String, u8, u8, String, u16, [u8; 16]);
 
 #[cfg(unix)]
 struct R2oDeadAddressEntry {
@@ -29035,6 +29035,11 @@ impl Default for R2oDeadAddressCache {
 }
 
 #[cfg(unix)]
+fn r2o_discovery_network_path(target: &r2o_controller::discovery::DiscoveryTarget) -> [u8; 16] {
+    r2o_local_probe_scope_cached(target, None).map_or([0; 16], |scope| scope.path)
+}
+
+#[cfg(unix)]
 fn r2o_dead_address_key(
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> Option<R2oDeadAddressKey> {
@@ -29047,6 +29052,8 @@ fn r2o_dead_address_key(
         r2o_discovery_transport(target),
         target.family,
         endpoint.ip().to_string(),
+        endpoint.port(),
+        r2o_discovery_network_path(target),
     ))
 }
 
@@ -29357,6 +29364,7 @@ impl R2oDiscoveryCooldownRing {
                 endpoint,
                 shape,
                 profile,
+                path,
             )) = &entry.key
             else {
                 return None;
@@ -29366,8 +29374,9 @@ impl R2oDiscoveryCooldownRing {
                 && host == target.host.as_str()
                 && endpoint == target.endpoint.as_str()
                 && *shape == target.shape
-                && *profile == target.tcp_profile)
-                .then_some(entry.expires_at)
+                && *profile == target.tcp_profile
+                && *path == r2o_discovery_network_path(target))
+            .then_some(entry.expires_at)
         })
     }
 
@@ -30239,6 +30248,7 @@ fn r2o_discovery_failure_key(
         target.endpoint.to_string(),
         target.shape,
         target.tcp_profile,
+        r2o_discovery_network_path(target),
     )
 }
 
@@ -38749,7 +38759,7 @@ group_block_proven: false,
         let failures = self
             .ech_input_clearable_failures
             .iter()
-            .filter(|(failed_host, _, failed_family, _, _, _)| {
+            .filter(|(failed_host, _, failed_family, _, _, _, _)| {
                 failed_host == host && *failed_family == family
             })
             .cloned()
@@ -75392,6 +75402,7 @@ mod tests {
                         format!("192.0.2.{}:443", index % 250 + 1),
                         SHAPE_MODERN,
                         0,
+                        [0; 16],
                     ))
                 };
                 *slot = Some(super::R2oDiscoveryCooldownEntry {
@@ -75402,7 +75413,15 @@ mod tests {
             }
         }
         let cooldown_label = |key: &super::R2oDiscoveryCooldownKey| match key {
-            super::R2oDiscoveryCooldownKey::Endpoint((name, transport, family, endpoint, _, _)) => {
+            super::R2oDiscoveryCooldownKey::Endpoint((
+                name,
+                transport,
+                family,
+                endpoint,
+                _,
+                _,
+                _,
+            )) => {
                 let (ip, port) = endpoint
                     .rsplit_once(':')
                     .unwrap_or((endpoint.as_str(), "0"));
@@ -75422,6 +75441,7 @@ mod tests {
                 "203.0.113.1:443".to_owned(),
                 SHAPE_MODERN,
                 0,
+                [0; 16],
             ))
         };
         let mut victim_ring = super::R2oDiscoveryCooldownRing::default();
@@ -75560,13 +75580,55 @@ mod tests {
         let other_name_allowed = !cache.is_blocked(&other_name, expiry);
         let other_transport_allowed = !cache.is_blocked(&other_transport, expiry);
         let other_family_allowed = !cache.is_blocked(&other_family, expiry);
-        let same_address_other_port_blocked =
-            cache.requires_recheck(&same_address_other_port, expiry);
+        let same_address_other_port_allowed = !cache.is_blocked(&same_address_other_port, expiry)
+            && !cache.requires_recheck(&same_address_other_port, expiry);
         assert!(other_address_allowed);
         assert!(other_name_allowed);
         assert!(other_transport_allowed);
         assert!(other_family_allowed);
-        assert!(same_address_other_port_blocked);
+        assert!(same_address_other_port_allowed);
+        // Смена сетевого пути/WAN даёт свежую область проверки для того же
+        // адреса и порта без глобального сброса каталога.
+        let path_target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "wan-path.example".into(),
+            endpoint: "203.0.113.50:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let route = |path: u8| r2o_controller::route_scope::R2oRouteLookup {
+            interface: Arc::from("wan0"),
+            gateway: None,
+            source: "192.0.2.2".parse().unwrap(),
+            path: [path; 16],
+        };
+        r2o_controller::route_scope::r2o_route_scope_test_insert(
+            path_target
+                .endpoint
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .ip(),
+            0x2d,
+            Some(route(1)),
+            now,
+        );
+        cache.step(&path_target, now).unwrap();
+        let path_a_blocked =
+            cache.is_blocked(&path_target, now + std::time::Duration::from_secs(60));
+        r2o_controller::route_scope::r2o_route_scope_test_insert(
+            path_target
+                .endpoint
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .ip(),
+            0x2d,
+            Some(route(2)),
+            now,
+        );
+        let path_b_allowed = !cache
+            .is_blocked(&path_target, now + std::time::Duration::from_secs(60))
+            && !cache.requires_recheck(&path_target, now + std::time::Duration::from_secs(60));
+        assert!(path_a_blocked && path_b_allowed);
         cache.clear(&target);
         let clear_allows_address = !cache.requires_recheck(&target, expiry);
         assert!(clear_allows_address);
@@ -75618,7 +75680,7 @@ mod tests {
         assert!(ring_keeps_new);
 
         let output = format!(
-            "dead_retry_seconds {} {} {}\ndead_recheck_retains_expired_record {}\ndead_other_ip_allowed {}\ndead_other_name_allowed {}\ndead_other_transport_allowed {}\ndead_other_family_allowed {}\ndead_same_ip_other_port_blocked {}\ndead_clear_allows_address {}\ndead_ring_evicts_earliest {}\ndead_ring_keeps_next {}\ndead_ring_keeps_new {}\n",
+            "dead_retry_seconds {} {} {}\ndead_recheck_retains_expired_record {}\ndead_other_ip_allowed {}\ndead_other_name_allowed {}\ndead_other_transport_allowed {}\ndead_other_family_allowed {}\ndead_same_ip_other_port_allowed {}\ndead_clear_allows_address {}\ndead_ring_evicts_earliest {}\ndead_ring_keeps_next {}\ndead_ring_keeps_new {}\n",
             first.as_secs(),
             second.as_secs(),
             third.as_secs(),
@@ -75627,7 +75689,7 @@ mod tests {
             u8::from(other_name_allowed),
             u8::from(other_transport_allowed),
             u8::from(other_family_allowed),
-            u8::from(same_address_other_port_blocked),
+            u8::from(same_address_other_port_allowed),
             u8::from(clear_allows_address),
             u8::from(ring_evicts_earliest),
             u8::from(ring_keeps_next),
@@ -92207,6 +92269,7 @@ group_block_proven: false,
                 format!("198.51.100.{}:443", index + 1),
                 SHAPE_MODERN,
                 0,
+                [0; 16],
             );
             worker.failed_at.insert(
                 failure_key.clone(),
@@ -92279,6 +92342,7 @@ group_block_proven: false,
                 format!("198.51.100.{}:443", index + 1),
                 SHAPE_MODERN,
                 0,
+                [0; 16],
             );
             worker.failed_at.insert(failure_key.clone(), now);
             worker

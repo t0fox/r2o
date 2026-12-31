@@ -177,7 +177,43 @@ pub fn parse_address_reply_with_aliases(
     query: &[u8],
     qname: &str,
 ) -> Result<AddressReply, DnsError> {
-    parse_address_reply_inner(message, query, qname, |_, _| {})
+    let parsed = parse_address_reply_ttl(message, query, qname)?;
+    Ok(AddressReply {
+        addresses: parsed
+            .addresses
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect(),
+        aliases: parsed.aliases.into_iter().map(|(alias, _)| alias).collect(),
+    })
+}
+
+/// Раздельные сроки актуальности CNAME-цепочки и конечных A/AAAA-записей.
+/// Проверка всей цепочки (циклы, неоднозначности, разрывы и лишние записи)
+/// выполняется при разборе, как и раньше.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AddressReplyTtl {
+    /// Конечные адреса и TTL именно их записей (без минимума по CNAME).
+    pub addresses: Vec<(IpAddr, u32)>,
+    /// Цели CNAME по порядку и TTL соответствующей записи.
+    pub aliases: Vec<(String, u32)>,
+}
+
+impl AddressReplyTtl {
+    /// Минимальный TTL цепочки CNAME; `None` для прямого ответа без алиасов.
+    pub fn cname_ttl(&self) -> Option<u32> {
+        self.aliases.iter().map(|(_, ttl)| *ttl).min()
+    }
+}
+
+/// Версия с раздельными TTL: адреса несут TTL конечной записи, алиасы —
+/// собственный TTL. Потребитель сам выбирает минимум для срока отображения.
+pub fn parse_address_reply_with_chain_ttl(
+    message: &[u8],
+    query: &[u8],
+    qname: &str,
+) -> Result<AddressReplyTtl, DnsError> {
+    parse_address_reply_ttl(message, query, qname)
 }
 
 /// Возвращает адреса из проверенного ответа и оставшиеся TTL в секундах.
@@ -187,23 +223,20 @@ pub fn parse_address_reply_with_ttl(
     query: &[u8],
     qname: &str,
 ) -> Result<Vec<(IpAddr, u32)>, DnsError> {
-    let mut addresses = Vec::<(IpAddr, u32)>::new();
-    parse_address_reply_inner(message, query, qname, |address, ttl| {
-        if let Some((_, known)) = addresses.iter_mut().find(|(ip, _)| *ip == address) {
-            *known = (*known).min(ttl);
-        } else {
-            addresses.push((address, ttl));
-        }
-    })?;
-    Ok(addresses)
+    let parsed = parse_address_reply_ttl(message, query, qname)?;
+    let chain_ttl = parsed.cname_ttl().unwrap_or(u32::MAX);
+    Ok(parsed
+        .addresses
+        .into_iter()
+        .map(|(address, ttl)| (address, ttl.min(chain_ttl)))
+        .collect())
 }
 
-fn parse_address_reply_inner(
+fn parse_address_reply_ttl(
     message: &[u8],
     query: &[u8],
     qname: &str,
-    mut observe: impl FnMut(IpAddr, u32),
-) -> Result<AddressReply, DnsError> {
+) -> Result<AddressReplyTtl, DnsError> {
     if query.len() < 17 || message.len() < query.len() {
         return Err(DnsError::Malformed);
     }
@@ -286,9 +319,8 @@ fn parse_address_reply_inner(
         offset = data_end;
     }
 
-    let mut result = AddressReply::default();
+    let mut result = AddressReplyTtl::default();
     let mut current = origin.as_str();
-    let mut chain_ttl = u32::MAX;
     loop {
         let mut cname = None;
         let mut cname_ttl = u32::MAX;
@@ -298,11 +330,14 @@ fn parse_address_reply_inner(
             }
             match &record.data {
                 RecordData::Address(address) => {
-                    if result.addresses.contains(address) {
-                        observe(*address, chain_ttl.min(record.ttl));
+                    if let Some((_, known)) = result
+                        .addresses
+                        .iter_mut()
+                        .find(|(known, _)| known == address)
+                    {
+                        *known = (*known).min(record.ttl);
                     } else if result.addresses.len() < MAX_ADDRESSES {
-                        result.addresses.push(*address);
-                        observe(*address, chain_ttl.min(record.ttl));
+                        result.addresses.push((*address, record.ttl));
                     }
                 }
                 RecordData::Cname(target) => {
@@ -319,14 +354,13 @@ fn parse_address_reply_inner(
         };
         if !result.addresses.is_empty()
             || *target == origin
-            || result.aliases.contains(target)
+            || result.aliases.iter().any(|(known, _)| known == target)
             || result.aliases.len() == 8
         {
             return Err(DnsError::Malformed);
         }
-        result.aliases.push(target.clone());
+        result.aliases.push((target.clone(), cname_ttl));
         current = target;
-        chain_ttl = chain_ttl.min(cname_ttl);
     }
     Ok(result)
 }
@@ -563,5 +597,65 @@ mod tests {
                 Err(DnsError::Malformed)
             );
         }
+    }
+    #[test]
+    fn cname_and_final_address_ttls_are_separate_with_full_chain_check() {
+        let origin = "service.example";
+        let first = "first.edge.example";
+        let target = "final.edge.example";
+        let query = build_a_query(23, origin).unwrap();
+        let ip = "192.0.2.55".parse::<IpAddr>().unwrap();
+        let IpAddr::V4(v4) = ip else { unreachable!() };
+        let records: [(&str, u16, Vec<u8>, u32); 3] = [
+            (origin, 5, name_wire(first), 30_u32),
+            (first, 5, name_wire(target), 20_u32),
+            (target, 1, v4.octets().to_vec(), 120_u32),
+        ];
+        let mut wire = query.to_vec();
+        wire[2] = 0x81;
+        wire[3] = 0x80;
+        wire[6..8].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        for (owner, kind, value, ttl) in &records {
+            wire.extend(name_wire(owner));
+            wire.extend_from_slice(&kind.to_be_bytes());
+            wire.extend_from_slice(&[0, 1]);
+            wire.extend_from_slice(&ttl.to_be_bytes());
+            wire.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            wire.extend_from_slice(value);
+        }
+        let parsed = parse_address_reply_with_chain_ttl(&wire, &query, origin).unwrap();
+        assert_eq!(parsed.addresses, vec![(ip, 120)]);
+        assert_eq!(
+            parsed.aliases,
+            vec![(first.to_string(), 30), (target.to_string(), 20)]
+        );
+        assert_eq!(parsed.cname_ttl(), Some(20));
+        assert_eq!(
+            parse_address_reply_with_ttl(&wire, &query, origin).unwrap(),
+            vec![(ip, 20)],
+            "старый API сохраняет минимум по всей цепочке"
+        );
+
+        // Разрыв цепочки и цикл по-прежнему отклоняются целиком.
+        let broken: [(&str, u16, Vec<u8>, u32); 2] = [
+            (origin, 5, name_wire(first), 30_u32),
+            (first, 5, name_wire(target), 20_u32),
+        ];
+        let mut broken_wire = query.to_vec();
+        broken_wire[2] = 0x81;
+        broken_wire[3] = 0x80;
+        broken_wire[6..8].copy_from_slice(&(broken.len() as u16).to_be_bytes());
+        for (owner, kind, value, ttl) in &broken {
+            broken_wire.extend(name_wire(owner));
+            broken_wire.extend_from_slice(&kind.to_be_bytes());
+            broken_wire.extend_from_slice(&[0, 1]);
+            broken_wire.extend_from_slice(&ttl.to_be_bytes());
+            broken_wire.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            broken_wire.extend_from_slice(value);
+        }
+        let broken_parsed =
+            parse_address_reply_with_chain_ttl(&broken_wire, &query, origin).unwrap();
+        assert!(broken_parsed.addresses.is_empty());
+        assert_eq!(broken_parsed.cname_ttl(), Some(20));
     }
 }
