@@ -13599,6 +13599,9 @@ const R2O_EARLY_TCP_PENDING_LIMIT: usize = 64;
 /// fail-open и не пишется в кеш.
 #[cfg(unix)]
 const R2O_EARLY_TCP_PROBE_QUEUE: usize = 8;
+/// Сколько ожидающих SYN может разделить один уже выполняющийся замер.
+#[cfg(unix)]
+const R2O_EARLY_TCP_FLIGHT_WAITERS: usize = 16;
 
 #[cfg(unix)]
 #[derive(Clone)]
@@ -13646,6 +13649,13 @@ struct R2oEarlyTcpPendingInstall {
     job: R2oEarlyTcpJob,
     deadline: std::time::Instant,
     kind: R2oEarlyTcpInstallKind,
+}
+
+#[cfg(unix)]
+struct R2oEarlyTcpFlight {
+    leader: R2oEarlyTcpJob,
+    waiters: Vec<R2oEarlyTcpJob>,
+    deadline: std::time::Instant,
 }
 
 #[cfg(unix)]
@@ -13986,6 +13996,7 @@ struct R2oEarlyTcpState {
     pending_installs: HashMap<[u8; 16], R2oEarlyTcpPendingInstall>,
     plans: R2oEarlyTcpPlanCache,
     probes: LruCache<R2oEarlyTcpProbeKey, R2oEarlyTcpProbeVerdict>,
+    inflight: HashMap<R2oEarlyTcpProbeKey, R2oEarlyTcpFlight>,
     probe_worker: R2oEarlyTcpProbeWorker,
 }
 
@@ -13997,6 +14008,7 @@ impl Default for R2oEarlyTcpState {
             pending_installs: HashMap::new(),
             plans: R2oEarlyTcpPlanCache::default(),
             probes: r2o_sparse_lru(R2O_EARLY_TCP_PROBE_CACHE_CAP),
+            inflight: HashMap::new(),
             probe_worker: R2oEarlyTcpProbeWorker::default(),
         }
     }
@@ -14566,7 +14578,7 @@ impl R2oEarlyTcpState {
     }
 
     fn has_probe_work(&self) -> bool {
-        self.probe_worker.has_work()
+        self.probe_worker.has_work() || !self.inflight.is_empty()
     }
 
     fn probe_verdict(
@@ -14626,7 +14638,7 @@ impl R2oEarlyTcpState {
         }
     }
 
-    fn sweep(&mut self, now: std::time::Instant) {
+    fn sweep(&mut self, now: std::time::Instant) -> Vec<R2oEarlyTcpJob> {
         self.pending.retain(|pending| {
             if now >= pending.deadline {
                 println!(
@@ -14644,6 +14656,17 @@ impl R2oEarlyTcpState {
             }
             true
         });
+        let mut expired = Vec::new();
+        self.inflight.retain(|_, flight| {
+            if now >= flight.deadline {
+                expired.push(flight.leader.clone());
+                expired.extend(flight.waiters.iter().cloned());
+                false
+            } else {
+                true
+            }
+        });
+        expired
     }
 }
 
@@ -14863,6 +14886,58 @@ fn r2o_early_tcp_drop(
 }
 
 #[cfg(unix)]
+fn r2o_early_tcp_flight_join(
+    state: &mut R2oEarlyTcpState,
+    probe_cache_key: &R2oEarlyTcpProbeKey,
+    job: R2oEarlyTcpJob,
+    now: std::time::Instant,
+) -> Result<(), R2oEarlyTcpJob> {
+    let total_waiters: usize = state
+        .inflight
+        .values()
+        .map(|flight| flight.waiters.len())
+        .sum();
+    let Some(flight) = state.inflight.get_mut(probe_cache_key) else {
+        return Err(job);
+    };
+    if flight.waiters.len() >= R2O_EARLY_TCP_FLIGHT_WAITERS
+        || total_waiters >= R2O_EARLY_TCP_PENDING_LIMIT
+        || now >= flight.deadline
+    {
+        return Err(job);
+    }
+    if flight.waiters.try_reserve(1).is_err() {
+        return Err(job);
+    }
+    flight.waiters.push(job);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_discard_flight(
+    client: &mut ControlClient,
+    state: &mut R2oEarlyTcpState,
+    job: &R2oEarlyTcpJob,
+) {
+    let Some(flight) = state.inflight.get(&job.probe_cache_key) else {
+        r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        return;
+    };
+    if flight.leader.trial_id != job.trial_id || flight.leader.key != job.key {
+        r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        return;
+    }
+    let flight = state
+        .inflight
+        .remove(&job.probe_cache_key)
+        .expect("flight checked above");
+    r2o_early_tcp_release(client, &flight.leader.key, false, flight.leader.deadline);
+    for waiter in flight.waiters {
+        r2o_early_tcp_release(client, &waiter.key, false, waiter.deadline);
+    }
+}
+
+#[cfg(unix)]
 fn r2o_ipv4_preference_applies(
     enabled: bool,
     server: std::net::SocketAddr,
@@ -14881,12 +14956,17 @@ fn r2o_early_tcp_queue_install(
     deadline: std::time::Instant,
     kind: R2oEarlyTcpInstallKind,
 ) -> bool {
+    let temporary_probe = matches!(kind, R2oEarlyTcpInstallKind::TemporaryProbe { .. });
     if state.pending_installs.len() >= R2O_EARLY_TCP_PENDING_LIMIT {
         println!(
             "ранний TCP-preflight {} {}: очередь установки временной пробы занята",
             job.host, job.server
         );
-        r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        if temporary_probe {
+            r2o_early_tcp_discard_flight(client, state, &job);
+        } else {
+            r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        }
         return false;
     }
     if let Err(error) = client.defer_command_until(&command, deadline) {
@@ -14894,7 +14974,11 @@ fn r2o_early_tcp_queue_install(
             "ранний TCP-preflight {} {}: SET_NAME_PROBE не отправлен: {error}",
             job.host, job.server
         );
-        r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        if temporary_probe {
+            r2o_early_tcp_discard_flight(client, state, &job);
+        } else {
+            r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        }
         return false;
     }
     state.pending_installs.insert(
@@ -15089,6 +15173,10 @@ fn r2o_early_tcp_start(
         "ранний TCP-preflight {} {}: выбран план {:02x?}, SYN удержан до проверки",
         host, server, candidate.prepared.plan_id
     );
+    let request_encoding = candidate.volume_boundary.as_ref().map_or(
+        r2o_controller::fetch::R2oFetchEncoding::Identity,
+        |boundary| boundary.request_encoding(&candidate.probe_path),
+    );
     let shape = candidate.target.shape;
     let probe_key = if candidate.scoped {
         candidate.target.host.to_string()
@@ -15107,10 +15195,6 @@ fn r2o_early_tcp_start(
             println!(
                 "ранний TCP-preflight {} {}: недавняя HTTPS-проверка этого адреса подтверждена, ставлю план без повторной пробы",
                 host, server
-            );
-            let request_encoding = candidate.volume_boundary.as_ref().map_or(
-                r2o_controller::fetch::R2oFetchEncoding::Identity,
-                |boundary| boundary.request_encoding(&candidate.probe_path),
             );
             let job = R2oEarlyTcpJob {
                 key: event.key,
@@ -15142,10 +15226,6 @@ fn r2o_early_tcp_start(
             "ранний TCP-preflight {} {}: план подтверждён на этом имени, ставлю до ClientHello без HTTPS-пробы",
             host, server
         );
-        let request_encoding = candidate.volume_boundary.as_ref().map_or(
-            r2o_controller::fetch::R2oFetchEncoding::Identity,
-            |boundary| boundary.request_encoding(&candidate.probe_path),
-        );
         let job = R2oEarlyTcpJob {
             key: event.key,
             client: origin,
@@ -15166,6 +15246,38 @@ fn r2o_early_tcp_start(
     }
     // Единый бюджет охватывает установку временной пробы, TCP-соединение,
     // TLS-рукопожатие и HTTP-обмен раннего плана.
+    let now = std::time::Instant::now();
+    if state.inflight.contains_key(&probe_cache_key) {
+        let job = R2oEarlyTcpJob {
+            key: event.key,
+            client: origin,
+            server,
+            host: host.clone(),
+            candidate,
+            shape,
+            probe_key,
+            probe_cache_key: probe_cache_key.clone(),
+            probe_port: 0,
+            trial_id: [0; 16],
+            confirm_mark,
+            request_encoding,
+            deadline: preflight_deadline,
+        };
+        match r2o_early_tcp_flight_join(state, &probe_cache_key, job, now) {
+            Ok(()) => println!(
+                "ранний TCP-preflight {} {}: SYN ждёт общую HTTPS-проверку",
+                host, server
+            ),
+            Err(job) => {
+                println!(
+                    "ранний TCP-preflight {} {}: очередь ожидания общего измерения занята — SYN освобождён",
+                    host, server
+                );
+                r2o_early_tcp_release(client, &job.key, false, job.deadline);
+            }
+        }
+        return;
+    }
     let Ok(probe) = BoundTcpProbe::open(candidate.target.family, confirm_mark) else {
         r2o_early_tcp_release(client, &event.key, false, preflight_deadline);
         return;
@@ -15205,10 +15317,6 @@ fn r2o_early_tcp_start(
         wire_len: None,
         mark: confirm_mark,
     };
-    let request_encoding = candidate.volume_boundary.as_ref().map_or(
-        r2o_controller::fetch::R2oFetchEncoding::Identity,
-        |boundary| boundary.request_encoding(&candidate.probe_path),
-    );
     let job = R2oEarlyTcpJob {
         key: event.key,
         client: origin,
@@ -15226,6 +15334,14 @@ fn r2o_early_tcp_start(
     };
     let install_deadline =
         preflight_deadline.min(std::time::Instant::now() + R2O_EARLY_TCP_CONTROL_TIMEOUT);
+    state.inflight.insert(
+        job.probe_cache_key.clone(),
+        R2oEarlyTcpFlight {
+            leader: job.clone(),
+            waiters: Vec::new(),
+            deadline: job.deadline,
+        },
+    );
     r2o_early_tcp_queue_install(
         client,
         state,
@@ -15289,6 +15405,17 @@ fn r2o_early_tcp_finish(
         job.probe_port,
         job.trial_id,
     );
+    let Some(flight) = state.inflight.remove(&job.probe_cache_key) else {
+        r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        return;
+    };
+    if flight.leader.trial_id != job.trial_id || flight.leader.key != job.key {
+        // Запоздавший результат уже истёкшего лидера не должен разрешать
+        // новый полёт с тем же ключом.
+        state.inflight.insert(job.probe_cache_key.clone(), flight);
+        return;
+    }
+    let waiters = flight.waiters;
     let current_scope = r2o_local_probe_scope_cached(&job.candidate.target, job.confirm_mark);
     let current_generation = r2o_current_route_generation();
     if !r2o_early_tcp_probe_context_matches(&job.probe_cache_key, current_scope, current_generation)
@@ -15298,13 +15425,16 @@ fn r2o_early_tcp_finish(
             job.host, job.server
         );
         r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        for waiter in waiters {
+            r2o_early_tcp_release(client, &waiter.key, false, waiter.deadline);
+        }
         return;
     }
     let accepted = result.as_ref().is_ok_and(|fetch| {
         // Проверка имени, полноты ответа и отсутствия блокировки остаётся в
         // r2o_named_https_verified; подтверждённая граница обрыва проверяется
         // строго в своём домене (HTTP Body или TLS Wire), с тем же ресурсом и
-        // фактическим Range/encoding запроса.
+        // фактическим Range/encoding запросом.
         fetch.address == job.server
             && r2o_named_https_verified(fetch)
             && job
@@ -15340,6 +15470,9 @@ fn r2o_early_tcp_finish(
             );
         }
         r2o_early_tcp_release(client, &job.key, false, job.deadline);
+        for waiter in waiters {
+            r2o_early_tcp_release(client, &waiter.key, false, waiter.deadline);
+        }
         return;
     }
     state.note_probe(probe_cache_key, std::time::Instant::now(), true);
@@ -15355,6 +15488,17 @@ fn r2o_early_tcp_finish(
         );
     }
     r2o_early_tcp_install_client(client, state, &job);
+    for waiter in waiters {
+        if !r2o_early_tcp_probe_context_matches(
+            &waiter.probe_cache_key,
+            current_scope,
+            current_generation,
+        ) {
+            r2o_early_tcp_release(client, &waiter.key, false, waiter.deadline);
+            continue;
+        }
+        r2o_early_tcp_install_client(client, state, &waiter);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -16775,6 +16919,301 @@ mod early_tcp_preflight_tests {
             candidate.prepared.plan_id, [0x11; 16],
             "план, уже подтверждённый на цели, должен идти первым"
         );
+    }
+
+    fn early_test_client(socket: std::os::unix::net::UnixStream) -> ControlClient {
+        ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: Default::default(),
+            pending_applied_events: Default::default(),
+            dropped_events: Default::default(),
+            http_search_started: Default::default(),
+            http_acknowledged_bindings: Default::default(),
+            deferred_writes: Default::default(),
+        }
+    }
+
+    fn early_test_job(
+        flow: u8,
+        trial_id: [u8; 16],
+        endpoint: std::net::SocketAddr,
+        probe_cache_key: R2oEarlyTcpProbeKey,
+        deadline: std::time::Instant,
+    ) -> R2oEarlyTcpJob {
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: probe_cache_key.host.clone().into(),
+            endpoint: endpoint.to_string().into(),
+            family: if endpoint.is_ipv4() { 4 } else { 6 },
+            shape: probe_cache_key.shape,
+            tcp_profile: probe_cache_key.tcp_profile,
+        };
+        let candidate = R2oEarlyTcpCandidate {
+            target,
+            prepared: PreparedCandidate {
+                plan_id: probe_cache_key.plan_id,
+                wire_records: Vec::new(),
+                preparation_elapsed: std::time::Duration::ZERO,
+                order_input: None,
+            },
+            scoped: false,
+            endpoint_key: endpoint.to_string(),
+            trusted: false,
+            volume_boundary: None,
+            probe_path: probe_cache_key.probe_path.clone(),
+        };
+        let mut key = [0u8; control::KEY_LEN];
+        key[0] = flow;
+        key[1..5].copy_from_slice(&[192, 0, 2, flow]);
+        key[17..21].copy_from_slice(&[198, 51, 100, 20]);
+        key[33..35].copy_from_slice(&(40_000 + u16::from(flow)).to_be_bytes());
+        key[35..37].copy_from_slice(&443u16.to_be_bytes());
+        key[37] = 6;
+        R2oEarlyTcpJob {
+            key,
+            client: format!("192.0.2.{}:400{:02}", flow, flow).parse().unwrap(),
+            server: endpoint,
+            host: probe_cache_key.host.clone(),
+            candidate,
+            shape: probe_cache_key.shape,
+            probe_key: probe_cache_key.host.clone(),
+            probe_cache_key,
+            probe_port: 0,
+            trial_id,
+            confirm_mark: None,
+            request_encoding: r2o_controller::fetch::R2oFetchEncoding::Identity,
+            deadline,
+        }
+    }
+
+    fn early_test_probe_key(
+        endpoint: std::net::SocketAddr,
+        generation: u64,
+    ) -> R2oEarlyTcpProbeKey {
+        R2oEarlyTcpProbeKey {
+            host: "early-flight.example".into(),
+            endpoint,
+            shape: control::SHAPE_MODERN,
+            tcp_profile: 1,
+            plan_id: [0x11; 16],
+            route: [0; 16],
+            network_generation: generation,
+            probe_path: "/".into(),
+            volume_domain: 0,
+            cut_bytes: 0,
+            range_bytes: 0,
+            wire_len: None,
+        }
+    }
+
+    fn seed_early_test_route(endpoint: std::net::SocketAddr) {
+        let route = r2o_controller::route_scope::R2oRouteLookup {
+            interface: Arc::from("wan0"),
+            gateway: None,
+            source: "192.0.2.2".parse().unwrap(),
+            path: [7; 16],
+        };
+        r2o_controller::route_scope::r2o_route_scope_test_insert(
+            endpoint.ip(),
+            0x2d,
+            Some(route),
+            std::time::Instant::now(),
+        );
+    }
+
+    #[test]
+    fn early_tcp_single_flight_shares_measurement_and_installs_waiters() {
+        let endpoint: std::net::SocketAddr = "198.51.100.20:443".parse().unwrap();
+        seed_early_test_route(endpoint);
+        let generation = r2o_current_route_generation();
+        let probe_key = early_test_probe_key(endpoint, generation);
+        let now = std::time::Instant::now();
+        let deadline = now + std::time::Duration::from_secs(2);
+        let leader = early_test_job(1, [1; 16], endpoint, probe_key.clone(), deadline);
+        let waiter = early_test_job(2, [0; 16], endpoint, probe_key.clone(), deadline);
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut client = early_test_client(socket);
+        let mut state = R2oEarlyTcpState::default();
+        state.inflight.insert(
+            probe_key.clone(),
+            R2oEarlyTcpFlight {
+                leader: leader.clone(),
+                waiters: Vec::new(),
+                deadline,
+            },
+        );
+        assert!(r2o_early_tcp_flight_join(&mut state, &probe_key, waiter.clone(), now).is_ok());
+        assert_eq!(state.inflight[&probe_key].waiters.len(), 1);
+
+        // Переполнение ожидающих освобождает SYN, не создавая второй замер.
+        for index in 0..R2O_EARLY_TCP_FLIGHT_WAITERS {
+            if index == 0 {
+                continue;
+            }
+            let extra = early_test_job(
+                (index + 10) as u8,
+                [0; 16],
+                endpoint,
+                probe_key.clone(),
+                deadline,
+            );
+            assert!(r2o_early_tcp_flight_join(&mut state, &probe_key, extra, now).is_ok());
+        }
+        let overflow = early_test_job(99, [0; 16], endpoint, probe_key.clone(), deadline);
+        assert!(r2o_early_tcp_flight_join(&mut state, &probe_key, overflow, now).is_err());
+
+        let mut fetch = super::tests::r2o_test_fetch_result();
+        fetch.address = endpoint;
+        fetch.peer_name_ok = Some(true);
+        r2o_early_tcp_finish(&mut client, &mut state, leader, Ok(fetch));
+        assert!(state.inflight.is_empty());
+        assert_eq!(
+            state.probe_verdict(&probe_key, std::time::Instant::now()),
+            Some(true)
+        );
+        assert_eq!(
+            state.pending_installs.len(),
+            1 + R2O_EARLY_TCP_FLIGHT_WAITERS
+        );
+        // Исходный лидер и ожидающие получили собственные планы до ClientHello.
+        let mut deletes = 0;
+        let mut installs = 0;
+        while let Ok(frame) = r2o_core::control::read_frame(&mut peer) {
+            match frame.kind {
+                control::COMMAND_DEL_NAME_PROBE => deletes += 1,
+                control::COMMAND_SET_NAME_PROBE => installs += 1,
+                _ => {}
+            }
+            if installs == 1 + R2O_EARLY_TCP_FLIGHT_WAITERS {
+                break;
+            }
+        }
+        assert_eq!(deletes, 1);
+        assert_eq!(installs, 1 + R2O_EARLY_TCP_FLIGHT_WAITERS);
+    }
+
+    #[test]
+    fn early_tcp_single_flight_neutral_error_releases_waiters_without_cache_entry() {
+        let endpoint: std::net::SocketAddr = "198.51.100.20:443".parse().unwrap();
+        seed_early_test_route(endpoint);
+        let generation = r2o_current_route_generation();
+        let probe_key = early_test_probe_key(endpoint, generation);
+        let now = std::time::Instant::now();
+        let deadline = now + std::time::Duration::from_secs(2);
+        let leader = early_test_job(3, [3; 16], endpoint, probe_key.clone(), deadline);
+        let leader_key = leader.key;
+        let waiter = early_test_job(4, [0; 16], endpoint, probe_key.clone(), deadline);
+        let waiter_key = waiter.key;
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut client = early_test_client(socket);
+        let mut state = R2oEarlyTcpState::default();
+        state.inflight.insert(
+            probe_key.clone(),
+            R2oEarlyTcpFlight {
+                leader: leader.clone(),
+                waiters: vec![waiter.clone()],
+                deadline,
+            },
+        );
+        r2o_early_tcp_finish(
+            &mut client,
+            &mut state,
+            leader,
+            Err("очередь ранней HTTPS-проверки занята".into()),
+        );
+        assert!(state.inflight.is_empty());
+        assert_eq!(
+            state.probe_verdict(&probe_key, std::time::Instant::now()),
+            None,
+            "локальная ошибка или переполнение очереди нейтральны для обучения"
+        );
+        assert!(state.pending_installs.is_empty());
+        let mut releases = Vec::new();
+        while let Ok(frame) = r2o_core::control::read_frame(&mut peer) {
+            if frame.kind == control::COMMAND_EARLY_TCP_RELEASE {
+                releases.push(frame.body[..control::KEY_LEN].to_vec());
+            }
+            if releases.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(releases.len(), 2);
+        assert!(releases.iter().any(|key| key == &leader_key));
+        assert!(releases.iter().any(|key| key == &waiter_key));
+    }
+
+    #[test]
+    fn early_tcp_single_flight_sweep_and_stale_done_isolate_new_flight() {
+        let endpoint: std::net::SocketAddr = "198.51.100.20:443".parse().unwrap();
+        seed_early_test_route(endpoint);
+        let generation = r2o_current_route_generation();
+        let probe_key = early_test_probe_key(endpoint, generation);
+        let now = std::time::Instant::now();
+        let old_leader = early_test_job(
+            5,
+            [5; 16],
+            endpoint,
+            probe_key.clone(),
+            now + std::time::Duration::from_millis(1),
+        );
+        let old_waiter = early_test_job(
+            6,
+            [0; 16],
+            endpoint,
+            probe_key.clone(),
+            now + std::time::Duration::from_millis(1),
+        );
+        let mut state = R2oEarlyTcpState::default();
+        state.inflight.insert(
+            probe_key.clone(),
+            R2oEarlyTcpFlight {
+                leader: old_leader.clone(),
+                waiters: vec![old_waiter.clone()],
+                deadline: old_leader.deadline,
+            },
+        );
+        let expired = state.sweep(now + std::time::Duration::from_millis(2));
+        assert_eq!(expired.len(), 2);
+        assert!(state.inflight.is_empty());
+        // Таймаут ожидания не должен оставлять второй замер.
+        let expired_join =
+            early_test_job(7, [0; 16], endpoint, probe_key.clone(), old_leader.deadline);
+        assert!(r2o_early_tcp_flight_join(&mut state, &probe_key, expired_join, now).is_err());
+
+        // Новый полёт с тем же ключом не разрешается запоздавшим результатом
+        // уже истёкшего лидера.
+        let deadline = now + std::time::Duration::from_secs(2);
+        let new_leader = early_test_job(8, [8; 16], endpoint, probe_key.clone(), deadline);
+        state.inflight.insert(
+            probe_key.clone(),
+            R2oEarlyTcpFlight {
+                leader: new_leader.clone(),
+                waiters: Vec::new(),
+                deadline,
+            },
+        );
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = early_test_client(socket);
+        r2o_early_tcp_finish(
+            &mut client,
+            &mut state,
+            old_leader,
+            Err("истёк срок ранней HTTPS-проверки".into()),
+        );
+        assert_eq!(state.inflight.len(), 1);
+        assert_eq!(
+            state.inflight[&probe_key].leader.trial_id,
+            new_leader.trial_id
+        );
+        let expired = state.sweep(deadline + std::time::Duration::from_millis(1));
+        assert_eq!(expired.len(), 1);
+        assert!(state.inflight.is_empty());
     }
 
     #[test]
@@ -43938,7 +44377,9 @@ impl ControlClient {
                     );
                 }
                 if r2o_early_tcp_enabled {
-                    early_tcp_state.sweep(now);
+                    for job in early_tcp_state.sweep(now) {
+                        r2o_early_tcp_release(self, &job.key, false, job.deadline);
+                    }
                     let expired_installs: Vec<[u8; 16]> = early_tcp_state
                         .pending_installs
                         .iter()
@@ -47094,6 +47535,12 @@ impl ControlClient {
                                     .pending
                                     .iter()
                                     .map(|pending| pending.deadline),
+                            )
+                            .chain(
+                                early_tcp_state
+                                    .inflight
+                                    .values()
+                                    .map(|flight| flight.deadline),
                             )
                             .chain(pending_name_deletes.values().map(|ack| ack.deadline))
                             .chain(pending_addr_acks.values().map(|ack| ack.deadline))

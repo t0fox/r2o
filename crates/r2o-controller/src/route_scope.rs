@@ -272,8 +272,9 @@ fn schedule_async_lookup(_ip: IpAddr, _mark: u32) -> bool {
     false
 }
 
-#[cfg(test)]
-pub(crate) fn r2o_route_scope_test_insert(
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn r2o_route_scope_test_insert(
     ip: IpAddr,
     mark: u32,
     value: Option<R2oRouteLookup>,
