@@ -385,8 +385,12 @@ pub struct R2oQuicHttp3Result {
     pub peer_name: i8,
     /// Цель является IP-адресом без имени: для неё действуют отдельные критерии.
     pub address_target: bool,
-    /// Для 3xx получен корректный заголовок Location.
+    /// Для 3xx получен корректный заголовок Location и статус редиректа.
     pub redirect_ok: bool,
+    /// Ответ похож на CAPTCHA/challenge (заголовок или HTML-тело).
+    pub challenge: bool,
+    /// Статус 206 подтверждён согласованным `Content-Range` и полным телом.
+    pub partial_content_ok: bool,
     pub error: Option<String>,
 }
 
@@ -453,6 +457,8 @@ impl Default for R2oQuicHttp3Result {
             peer_name: -1,
             address_target: false,
             redirect_ok: false,
+            challenge: false,
+            partial_content_ok: false,
             error: None,
         }
     }
@@ -475,6 +481,80 @@ fn r2o_quic_http3_location_ok(value: &http::HeaderValue) -> bool {
         return http::Uri::try_from(text).is_ok();
     }
     false
+}
+
+fn r2o_quic_http3_ascii_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn r2o_quic_http3_challenge_header(headers: &http::HeaderMap) -> bool {
+    headers.get_all("cf-mitigated").iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .is_some_and(|text| text.trim().eq_ignore_ascii_case("challenge"))
+    })
+}
+
+fn r2o_quic_http3_content_type_html(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|text| {
+            text.split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
+        })
+}
+
+fn r2o_quic_http3_body_challenge(prefix: &[u8]) -> bool {
+    const MARKERS: [&[u8]; 10] = [
+        b"captcha",
+        b"cf-challenge",
+        b"challenge-platform",
+        b"cf_chl_",
+        b"cf-turnstile",
+        b"g-recaptcha",
+        b"h-captcha",
+        b"just a moment",
+        b"checking your browser",
+        b"verify you are human",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| r2o_quic_http3_ascii_contains(prefix, marker))
+}
+
+/// Длина представления из единственного корректного `Content-Range: bytes
+/// 0-<end>/<total>`; `None` — заголовок отсутствует, неоднозначен или не
+/// покрывает ресурс целиком от нуля.
+fn r2o_quic_http3_partial_content_expected(headers: &http::HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all(http::header::CONTENT_RANGE).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (unit, range) = value.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (positions, total) = range.split_once('/')?;
+    let (start, end) = positions.split_once('-')?;
+    let decimal = |text: &str| {
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    let start = decimal(start)?;
+    let end = decimal(end)?;
+    let total = decimal(total)?;
+    if start != 0 || end < start || total <= end {
+        return None;
+    }
+    end.checked_sub(start)?.checked_add(1)
 }
 
 impl R2oQuicHttp3Result {
@@ -1634,6 +1714,11 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     let mut last_response_complete = false;
     let mut last_complete_response_app_bytes = 0_u64;
     let mut failed_repeat_app_bytes = 0_u64;
+    let mut content_range_expected: Option<u64> = None;
+    let mut response_html = false;
+    let mut header_challenge = false;
+    let mut body_prefix = [0_u8; 1024];
+    let mut body_prefix_len = 0_usize;
     let mut last_progress_at = tokio::time::Instant::now();
     let mut last_app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
     // Однократная проверка бюджета по умолчанию зарезервирована для проверки дефицита средств.
@@ -1733,16 +1818,27 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                 })?
                 .map_err(|error| format!("заголовки HTTP/3-ответа не получены: {error}"))?;
                 let response_status = response.status().as_u16();
-                let redirect_ok = (300..400).contains(&response_status)
-                    && response
-                        .headers()
+                let response_headers = response.headers();
+                let redirect_ok = matches!(response_status, 301 | 302 | 303 | 307 | 308)
+                    && response_headers
                         .get(http::header::LOCATION)
                         .is_some_and(r2o_quic_http3_location_ok);
+                let challenge = r2o_quic_http3_challenge_header(response_headers);
+                let html = r2o_quic_http3_content_type_html(response_headers);
+                let range_expected = if response_status == 206 {
+                    r2o_quic_http3_partial_content_expected(response_headers)
+                } else {
+                    None
+                };
+                header_challenge = challenge;
+                response_html = html;
+                content_range_expected = range_expected;
                 if status == 0 {
                     status = response_status;
                     let mut state = result.lock().unwrap();
                     state.status = status;
                     state.redirect_ok = redirect_ok;
+                    state.challenge |= challenge;
                 }
                 if status == 451 {
                     return Ok::<bool, String>(false);
@@ -1832,6 +1928,13 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                     Ok(Some(chunk)) => {
                         let length = chunk.remaining() as u64;
                         total_body_bytes = total_body_bytes.saturating_add(length);
+                        if body_prefix_len < body_prefix.len() {
+                            let bytes = chunk.chunk();
+                            let take = (body_prefix.len() - body_prefix_len).min(bytes.len());
+                            body_prefix[body_prefix_len..body_prefix_len + take]
+                                .copy_from_slice(&bytes[..take]);
+                            body_prefix_len += take;
+                        }
 
                         let now = tokio::time::Instant::now();
                         let app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
@@ -2032,6 +2135,8 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     let budget_result = budget_driver.r2o_result();
     let budget_passed = budget_result.budget == R2oQuicBudgetOutcome::Passed;
     let app_complete = r2o_quic_http3_app_complete(&app_bytes);
+    let body_challenge =
+        response_html && r2o_quic_http3_body_challenge(&body_prefix[..body_prefix_len]);
     {
         let mut state = result.lock().unwrap();
         state.requests = requests;
@@ -2043,6 +2148,10 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         state.budget = budget_result.budget;
         state.complete =
             !repeated && last_response_complete && app_complete && !state.r2o_quic_stalled;
+        state.challenge |= header_challenge | body_challenge;
+        state.partial_content_ok = status == 206
+            && state.complete
+            && content_range_expected.is_some_and(|expected| expected == total_body_bytes);
         state.r2o_ping_probes = stall.probes_sent;
         state.r2o_ping_acks = stall.probes_acked;
         state.record_auth(connection.close_reason().as_ref());
@@ -2923,5 +3032,67 @@ mod tests {
         assert_eq!(mark, Some(10));
         assert!(!super::r2o_quic_budget_grew(3, 2, 200, 10, &mut mark));
         assert!(super::r2o_quic_budget_grew(3, 2, 200, 11, &mut mark));
+    }
+
+    #[test]
+    fn quic_http3_flags_recognize_challenge_html_and_valid_content_range() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_RANGE,
+            http::HeaderValue::from_static("bytes 0-999/2000"),
+        );
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        assert_eq!(
+            super::r2o_quic_http3_partial_content_expected(&headers),
+            Some(1000)
+        );
+        assert!(super::r2o_quic_http3_content_type_html(&headers));
+        assert!(!super::r2o_quic_http3_challenge_header(&headers));
+        headers.insert("cf-mitigated", http::HeaderValue::from_static("challenge"));
+        assert!(super::r2o_quic_http3_challenge_header(&headers));
+        for value in [
+            "bytes 1-999/2000",
+            "bytes 0-999/*",
+            "bytes 0-2000/2000",
+            "bytes 0-5/5",
+            "items 0-999/2000",
+            "bytes 0-999",
+        ] {
+            let mut bad = http::HeaderMap::new();
+            bad.insert(
+                http::header::CONTENT_RANGE,
+                http::HeaderValue::from_static(value),
+            );
+            assert_eq!(
+                super::r2o_quic_http3_partial_content_expected(&bad),
+                None,
+                "{value}"
+            );
+        }
+        let mut duplicate = headers.clone();
+        duplicate.append(
+            http::header::CONTENT_RANGE,
+            http::HeaderValue::from_static("bytes 0-999/2000"),
+        );
+        assert_eq!(
+            super::r2o_quic_http3_partial_content_expected(&duplicate),
+            None
+        );
+        assert!(super::r2o_quic_http3_body_challenge(
+            b"<html><body>Please complete the CAPTCHA</body></html>"
+        ));
+        assert!(super::r2o_quic_http3_body_challenge(
+            b"<script src=\"https://challenges.cloudflare.com/cf-challenge\">"
+        ));
+        assert!(!super::r2o_quic_http3_body_challenge(
+            b"<html><body>normal page</body></html>"
+        ));
+        let result = super::R2oQuicHttp3Result::default();
+        assert!(!result.challenge);
+        assert!(!result.partial_content_ok);
+        assert!(!result.redirect_ok);
     }
 }

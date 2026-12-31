@@ -1174,64 +1174,12 @@ pub enum ClientHelloAck {
     NotAcked,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClientHelloReplyScan {
-    NeedMore,
-    ServerHello,
-    TlsAlert,
-    OtherProtocol,
-}
-
-/// Разобрать начало ответа на ClientHello без чтения лишних данных.
-/// ServerHello принимается только по корректному заголовку записи и типу
-/// handshake 2 с минимальной длиной тела; иначе нужен полный заголовок.
-fn scan_client_hello_reply(bytes: &[u8]) -> ClientHelloReplyScan {
-    let Some(&kind) = bytes.first() else {
-        return ClientHelloReplyScan::NeedMore;
-    };
-    if !matches!(kind, 0x15 | 0x16) {
-        return ClientHelloReplyScan::OtherProtocol;
-    }
-    if bytes.len() < 2 {
-        return ClientHelloReplyScan::NeedMore;
-    }
-    if bytes[1] != 0x03 {
-        return ClientHelloReplyScan::OtherProtocol;
-    }
-    if bytes.len() < 5 {
-        return ClientHelloReplyScan::NeedMore;
-    }
-    let record_len = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
-    if record_len == 0 || record_len > 18_432 {
-        return ClientHelloReplyScan::OtherProtocol;
-    }
-    if kind == 0x15 {
-        if record_len < 2 {
-            return ClientHelloReplyScan::OtherProtocol;
-        }
-        if bytes.len() < 7 {
-            return ClientHelloReplyScan::NeedMore;
-        }
-        if !matches!(bytes[5], 1 | 2) {
-            return ClientHelloReplyScan::OtherProtocol;
-        }
-        return ClientHelloReplyScan::TlsAlert;
-    }
-    if record_len < 42 {
-        return ClientHelloReplyScan::OtherProtocol;
-    }
-    if bytes.len() < 9 {
-        return ClientHelloReplyScan::NeedMore;
-    }
-    if bytes[5] != 0x02 {
-        return ClientHelloReplyScan::OtherProtocol;
-    }
-    let handshake_len =
-        (usize::from(bytes[6]) << 16) | (usize::from(bytes[7]) << 8) | usize::from(bytes[8]);
-    if handshake_len < 38 {
-        return ClientHelloReplyScan::OtherProtocol;
-    }
-    ClientHelloReplyScan::ServerHello
+/// Разобрать накопленный ответ на ClientHello с учётом фрагментации TCP и
+/// TLS-записей. `ServerHello` принимается только после полного тела и его
+/// структурной проверки общим TLS-парсером; девяти байт заголовков и
+/// последующего FIN недостаточно для подтверждения рукопожатия.
+fn scan_client_hello_reply(bytes: &[u8]) -> r2o_core::tls::ServerHelloReplyScan {
+    r2o_core::tls::scan_server_hello_reply(bytes)
 }
 
 /// Отправить настоящий ClientHello и дождаться, пока TCP-очередь отправки
@@ -1298,7 +1246,7 @@ pub(crate) fn probe_client_hello_ack(
                 }
             }
         }
-        let mut reply = [0_u8; 32];
+        let mut reply = [0_u8; r2o_core::tls::SERVER_HELLO_REPLY_CAP];
         let mut have = 0_usize;
         loop {
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
@@ -1316,12 +1264,16 @@ pub(crate) fn probe_client_hello_ack(
                 if count > 0 {
                     have += count as usize;
                     match scan_client_hello_reply(&reply[..have]) {
-                        ClientHelloReplyScan::ServerHello => return Ok(ClientHelloAck::Replied),
-                        ClientHelloReplyScan::TlsAlert => return Ok(ClientHelloAck::TlsAlert),
-                        ClientHelloReplyScan::OtherProtocol => {
+                        r2o_core::tls::ServerHelloReplyScan::ServerHello => {
+                            return Ok(ClientHelloAck::Replied);
+                        }
+                        r2o_core::tls::ServerHelloReplyScan::TlsAlert => {
+                            return Ok(ClientHelloAck::TlsAlert);
+                        }
+                        r2o_core::tls::ServerHelloReplyScan::OtherProtocol => {
                             return Ok(ClientHelloAck::OtherProtocol);
                         }
-                        ClientHelloReplyScan::NeedMore => {
+                        r2o_core::tls::ServerHelloReplyScan::NeedMore => {
                             if have == reply.len() {
                                 return Ok(ClientHelloAck::Incomplete);
                             }
@@ -2874,6 +2826,122 @@ mod hello_ack_transport_tests {
         .unwrap();
         server.join().unwrap();
         assert_eq!(ack, ClientHelloAck::Replied);
+    }
+
+    #[test]
+    fn hello_ack_does_not_confirm_nine_byte_header_with_fin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target(&listener);
+        let hello = valid_server_hello();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            // Девять байт заголовков записи и handshake, затем FIN.
+            stream.write_all(&hello[..9]).unwrap();
+            let _ = stream.shutdown(Shutdown::Write);
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request);
+            thread::sleep(Duration::from_millis(50));
+        });
+        let ack = probe_client_hello_ack(
+            &target,
+            b"client-hello-fixture",
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(ack, ClientHelloAck::Incomplete);
+    }
+
+    #[test]
+    fn hello_ack_reassembles_server_hello_fragmented_across_tls_records() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target(&listener);
+        let whole = valid_server_hello();
+        let handshake = &whole[5..];
+        let split = 12;
+        let mut first = vec![0x16, 0x03, 0x03, 0x00, split as u8];
+        first.extend_from_slice(&handshake[..split]);
+        let rest = &handshake[split..];
+        let mut second = vec![0x16, 0x03, 0x03];
+        second.extend_from_slice(&(rest.len() as u16).to_be_bytes());
+        second.extend_from_slice(rest);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            stream.write_all(&first).unwrap();
+            thread::sleep(Duration::from_millis(25));
+            stream.write_all(&second).unwrap();
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request);
+            thread::sleep(Duration::from_millis(50));
+        });
+        let ack = probe_client_hello_ack(
+            &target,
+            b"client-hello-fixture",
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(ack, ClientHelloAck::Replied);
+    }
+
+    #[test]
+    fn hello_ack_respects_overall_deadline_for_partial_server_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target(&listener);
+        let hello = valid_server_hello();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            let _ = stream.write_all(&hello[..9]);
+            thread::sleep(Duration::from_millis(400));
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+        let started = std::time::Instant::now();
+        let ack = probe_client_hello_ack(
+            &target,
+            b"client-hello-fixture",
+            Duration::from_millis(120),
+            None,
+            None,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        assert_eq!(ack, ClientHelloAck::Incomplete);
+        assert!(elapsed < Duration::from_millis(600), "elapsed={elapsed:?}");
+    }
+
+    #[test]
+    fn hello_ack_rejects_incomplete_server_hello_body() {
+        let mut malformed = valid_server_hello();
+        // Нулевой cipher suite не бывает у настоящего ServerHello.
+        malformed[44] = 0;
+        malformed[45] = 0;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&malformed);
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request);
+            thread::sleep(Duration::from_millis(50));
+        });
+        let ack = probe_client_hello_ack(
+            &target,
+            b"client-hello-fixture",
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(ack, ClientHelloAck::OtherProtocol);
     }
 
     #[test]

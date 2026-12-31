@@ -144,6 +144,176 @@ fn read_u16(bytes: &[u8], offset: usize) -> Option<usize> {
     Some(usize::from(u16::from_be_bytes([value[0], value[1]])))
 }
 
+/// Максимум байт ответа, который проверка ACK ClientHello собирает для
+/// разбора ServerHello. Реальный ServerHello с ключевым обменом и padding
+/// укладывается с большим запасом; всё, что больше, не подтверждается.
+pub const SERVER_HELLO_REPLY_CAP: usize = 4096;
+const TLS_RECORD_ALERT: u8 = 0x15;
+const TLS_MAX_RECORD: usize = 18_432;
+
+/// Исход разбора потока ответа на ClientHello.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServerHelloReplyScan {
+    NeedMore,
+    ServerHello,
+    TlsAlert,
+    OtherProtocol,
+}
+
+/// Разобрать накопленный поток TLS-записей как ответ на ClientHello.
+///
+/// `ServerHello` возвращается только после получения полного handshake-
+/// сообщения (возможно, разбитого на несколько TLS-записей и TCP-сегментов)
+/// и структурной проверки тела: версия, random, session_id, cipher suite,
+/// compression и границы расширений. Девяти байт заголовков недостаточно.
+/// Функция использует те же константы и правила заголовков, что и [`parse`].
+pub fn scan_server_hello_reply(bytes: &[u8]) -> ServerHelloReplyScan {
+    if bytes.is_empty() {
+        return ServerHelloReplyScan::NeedMore;
+    }
+    if !matches!(bytes[0], TLS_HANDSHAKE | TLS_RECORD_ALERT) {
+        return ServerHelloReplyScan::OtherProtocol;
+    }
+    if bytes.len() < 2 {
+        return ServerHelloReplyScan::NeedMore;
+    }
+    if bytes[1] != 0x03 {
+        return ServerHelloReplyScan::OtherProtocol;
+    }
+    let mut offset = 0_usize;
+    let mut handshake = [0_u8; SERVER_HELLO_REPLY_CAP];
+    let mut handshake_len = 0_usize;
+    let mut header_len = 0_usize;
+    let mut body_len = 0_usize;
+    loop {
+        let remaining = &bytes[offset..];
+        if remaining.len() < RECORD_HEADER {
+            if remaining.len() >= 2
+                && (!matches!(remaining[0], TLS_HANDSHAKE | TLS_RECORD_ALERT)
+                    || remaining[1] != 0x03)
+            {
+                return ServerHelloReplyScan::OtherProtocol;
+            }
+            return ServerHelloReplyScan::NeedMore;
+        }
+        let record_type = remaining[0];
+        if !matches!(record_type, TLS_HANDSHAKE | TLS_RECORD_ALERT) || remaining[1] != 0x03 {
+            return ServerHelloReplyScan::OtherProtocol;
+        }
+        let Some(record_len) = read_u16(remaining, 3) else {
+            return ServerHelloReplyScan::NeedMore;
+        };
+        if record_len == 0 || record_len > TLS_MAX_RECORD {
+            return ServerHelloReplyScan::OtherProtocol;
+        }
+        if record_type == TLS_RECORD_ALERT {
+            if record_len < 2 {
+                return ServerHelloReplyScan::OtherProtocol;
+            }
+            if remaining.len() < RECORD_HEADER + 2 {
+                return ServerHelloReplyScan::NeedMore;
+            }
+            return if matches!(remaining[RECORD_HEADER], 1 | 2) {
+                ServerHelloReplyScan::TlsAlert
+            } else {
+                ServerHelloReplyScan::OtherProtocol
+            };
+        }
+        let record_end = offset
+            .checked_add(RECORD_HEADER)
+            .and_then(|start| start.checked_add(record_len));
+        let Some(record_end) = record_end else {
+            return ServerHelloReplyScan::OtherProtocol;
+        };
+        if record_end > bytes.len() {
+            return ServerHelloReplyScan::NeedMore;
+        }
+        let payload = &bytes[offset + RECORD_HEADER..record_end];
+        if handshake_len.saturating_add(payload.len()) > SERVER_HELLO_REPLY_CAP {
+            return ServerHelloReplyScan::OtherProtocol;
+        }
+        handshake[handshake_len..handshake_len + payload.len()].copy_from_slice(payload);
+        handshake_len += payload.len();
+        if header_len < HANDSHAKE_HEADER && handshake_len >= HANDSHAKE_HEADER {
+            header_len = HANDSHAKE_HEADER;
+            if handshake[0] != HANDSHAKE_SERVER_HELLO {
+                return ServerHelloReplyScan::OtherProtocol;
+            }
+            let Some(length) = read_u24(&handshake, 1) else {
+                return ServerHelloReplyScan::OtherProtocol;
+            };
+            if length < SERVER_HELLO_MIN_BODY {
+                return ServerHelloReplyScan::OtherProtocol;
+            }
+            if length > SERVER_HELLO_REPLY_CAP - HANDSHAKE_HEADER {
+                return ServerHelloReplyScan::OtherProtocol;
+            }
+            body_len = length;
+        }
+        if header_len == HANDSHAKE_HEADER && handshake_len >= HANDSHAKE_HEADER + body_len {
+            let body = &handshake[HANDSHAKE_HEADER..HANDSHAKE_HEADER + body_len];
+            return if server_hello_body_valid(body) {
+                ServerHelloReplyScan::ServerHello
+            } else {
+                ServerHelloReplyScan::OtherProtocol
+            };
+        }
+        offset = record_end;
+        if offset == bytes.len() {
+            return ServerHelloReplyScan::NeedMore;
+        }
+    }
+}
+
+fn server_hello_body_valid(body: &[u8]) -> bool {
+    if body.len() < SERVER_HELLO_MIN_BODY {
+        return false;
+    }
+    // legacy_version: TLS 1.0–1.3 (в TLS 1.3 здесь 0x0303).
+    if body[0] != 0x03 || body[1] > 0x03 {
+        return false;
+    }
+    let mut cursor = 2 + 32;
+    let Some(&session_len) = body.get(cursor) else {
+        return false;
+    };
+    if session_len > 32 {
+        return false;
+    }
+    cursor += 1 + usize::from(session_len);
+    if cursor.saturating_add(3) > body.len() {
+        return false;
+    }
+    let cipher = u16::from_be_bytes([body[cursor], body[cursor + 1]]);
+    if cipher == 0 || body[cursor + 2] != 0 {
+        return false;
+    }
+    cursor += 3;
+    if cursor == body.len() {
+        // Старый ServerHello без расширений: тело ровно 38 байт.
+        return true;
+    }
+    let Some(extensions_len) = read_u16(body, cursor) else {
+        return false;
+    };
+    cursor += 2;
+    if cursor.checked_add(extensions_len) != Some(body.len()) {
+        return false;
+    }
+    let end = body.len();
+    while cursor < end {
+        let Some(length) = read_u16(body, cursor + 2) else {
+            return false;
+        };
+        cursor = cursor.saturating_add(4);
+        if cursor.saturating_add(length) > end {
+            return false;
+        }
+        cursor += length;
+    }
+    cursor == end
+}
+
 /// Проверьте одну полную запись ClientHello перед интерпретацией ее макета SNI.
 pub fn complete_sni(bytes: &[u8]) -> Option<Range<usize>> {
     if bytes.get(..2)? != [TLS_HANDSHAKE, 3]
@@ -467,7 +637,10 @@ fn find_sni(bytes: &[u8], mut offset: usize, end: usize) -> Option<Range<usize>>
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientHelloRecordSplit, RECORD_HEADER, TlsInfo, parse};
+    use super::{
+        ClientHelloRecordSplit, RECORD_HEADER, ServerHelloReplyScan, TlsInfo, parse,
+        scan_server_hello_reply,
+    };
 
     fn extension(kind: u16, data: &[u8]) -> Vec<u8> {
         let mut result = Vec::with_capacity(4 + data.len());
@@ -719,6 +892,73 @@ mod tests {
         let mut inconsistent = server_hello.clone();
         inconsistent[8] = 43;
         assert!(!parse(&inconsistent).is_server_hello);
+    }
+
+    #[test]
+    fn server_hello_reply_requires_complete_valid_body() {
+        let mut hello = vec![0x16, 0x03, 0x03, 0, 42, 2, 0, 0, 38];
+        hello.extend_from_slice(&[0x03, 0x03]);
+        hello.extend_from_slice(&[0x11; 32]);
+        hello.extend_from_slice(&[0, 0x13, 0x01, 0]);
+        assert_eq!(hello.len(), 47);
+        assert_eq!(
+            scan_server_hello_reply(&hello),
+            ServerHelloReplyScan::ServerHello
+        );
+        // Девять байт заголовков без тела — не ServerHello.
+        assert_eq!(
+            scan_server_hello_reply(&hello[..9]),
+            ServerHelloReplyScan::NeedMore
+        );
+        // Постепенные TCP-фрагменты и несколько TLS-записей.
+        for cut in 0..hello.len() {
+            let expected = if cut < 47 {
+                ServerHelloReplyScan::NeedMore
+            } else {
+                ServerHelloReplyScan::ServerHello
+            };
+            assert_eq!(
+                scan_server_hello_reply(&hello[..cut]),
+                expected,
+                "cut={cut}"
+            );
+        }
+        let handshake = &hello[5..];
+        let split = 10;
+        let mut fragmented = vec![0x16, 0x03, 0x03, 0, split as u8];
+        fragmented.extend_from_slice(&handshake[..split]);
+        fragmented.extend_from_slice(&[0x16, 0x03, 0x03]);
+        fragmented.extend_from_slice(&((handshake.len() - split) as u16).to_be_bytes());
+        fragmented.extend_from_slice(&handshake[split..]);
+        assert_eq!(
+            scan_server_hello_reply(&fragmented),
+            ServerHelloReplyScan::ServerHello
+        );
+        // Несогласованная длина или нулевой cipher не подтверждаются.
+        let mut bad = hello.clone();
+        bad[44] = 0;
+        bad[45] = 0;
+        assert_eq!(
+            scan_server_hello_reply(&bad),
+            ServerHelloReplyScan::OtherProtocol
+        );
+        let mut truncated = hello.clone();
+        truncated[3] = 0;
+        truncated[4] = 40;
+        truncated.truncate(45);
+        assert_eq!(
+            scan_server_hello_reply(&truncated),
+            ServerHelloReplyScan::NeedMore
+        );
+        // Alert и чужой протокол различаются.
+        assert_eq!(
+            scan_server_hello_reply(&[0x15, 0x03, 0x03, 0, 2, 2, 40]),
+            ServerHelloReplyScan::TlsAlert
+        );
+        assert_eq!(
+            scan_server_hello_reply(b"HTTP/1.1 403"),
+            ServerHelloReplyScan::OtherProtocol
+        );
     }
 
     #[test]

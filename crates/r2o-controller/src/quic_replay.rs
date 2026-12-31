@@ -2,8 +2,7 @@
 
 use r2o_core::plan::Plan;
 use r2o_core::quic::{
-    R2oQuicDataVerdict, r2o_quic_data_judge_complete_with_redirect,
-    r2o_quic_data_judge_with_redirect,
+    R2oQuicDataVerdict, r2o_quic_data_judge_complete_http3, r2o_quic_data_judge_http3,
 };
 use r2o_core::quic_snapshot::{
     r2o_quic_snapshot_parse, r2o_quic_snapshot_reseal, r2o_quic_snapshot_verify_bound_response,
@@ -511,7 +510,9 @@ pub fn r2o_quic_direct_data_action(
 ) -> R2oQuicDirectDataAction {
     match first {
         R2oQuicDataVerdict::Pass => R2oQuicDirectDataAction::Clear,
-        R2oQuicDataVerdict::ServerRefused => R2oQuicDirectDataAction::Inconclusive,
+        R2oQuicDataVerdict::ServerRefused | R2oQuicDataVerdict::IdentityMismatch => {
+            R2oQuicDirectDataAction::Inconclusive
+        }
         R2oQuicDataVerdict::Cut | R2oQuicDataVerdict::NoHandshake => match repeated {
             None => R2oQuicDirectDataAction::Repeat,
             Some(R2oQuicDataVerdict::Pass) => R2oQuicDirectDataAction::Flaky,
@@ -525,7 +526,8 @@ pub fn r2o_quic_direct_data_action(
                 R2oQuicDataVerdict::Cut
                 | R2oQuicDataVerdict::NoHandshake
                 | R2oQuicDataVerdict::NotRun
-                | R2oQuicDataVerdict::ServerRefused,
+                | R2oQuicDataVerdict::ServerRefused
+                | R2oQuicDataVerdict::IdentityMismatch,
             ) => R2oQuicDirectDataAction::Inconclusive,
         },
         R2oQuicDataVerdict::NotRun => R2oQuicDirectDataAction::Inconclusive,
@@ -665,6 +667,7 @@ pub fn r2o_quic_strategy_attempt_decision(
         R2oQuicDataVerdict::NoHandshake
             | R2oQuicDataVerdict::Cut
             | R2oQuicDataVerdict::ServerRefused
+            | R2oQuicDataVerdict::IdentityMismatch
     ) {
         return R2oQuicFilterDecision::No;
     }
@@ -708,7 +711,9 @@ pub fn r2o_quic_result_identity_ok(result: &crate::r2o_quic_http3::R2oQuicHttp3R
     }
 }
 
-/// Общая проверка вердикта с учётом идентичности и перенаправлений.
+/// Общая проверка вердикта: транспорт, идентичность сервера и приложение
+/// разделены. Совпадение имени проверяется отдельно: несовпадение даёт
+/// `IdentityMismatch`, неизвестное имя для именованной цели — `NotRun`.
 fn r2o_quic_result_verdict(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
     complete_only: bool,
@@ -719,19 +724,25 @@ fn r2o_quic_result_verdict(
     if !result.handshake_confirmed {
         return R2oQuicDataVerdict::NoHandshake;
     }
-    if !r2o_quic_result_identity_ok(result) {
-        return R2oQuicDataVerdict::ServerRefused;
+    if result.peer_name == 0 {
+        return R2oQuicDataVerdict::IdentityMismatch;
     }
+    if !result.address_target && result.peer_name != 1 {
+        return R2oQuicDataVerdict::NotRun;
+    }
+    let application_ok = !result.challenge;
     if complete_only {
-        r2o_quic_data_judge_complete_with_redirect(
+        r2o_quic_data_judge_complete_http3(
             result.handshake_confirmed,
             result.status,
             result.complete,
             result.r2o_quic_stalled,
+            application_ok,
+            result.partial_content_ok,
             result.redirect_ok,
         )
     } else {
-        r2o_quic_data_judge_with_redirect(
+        r2o_quic_data_judge_http3(
             result.handshake_confirmed,
             result.status,
             result.current_app_bytes,
@@ -740,6 +751,8 @@ fn r2o_quic_result_verdict(
             result.budget_required,
             false,
             result.budget_passed,
+            application_ok,
+            result.partial_content_ok,
             result.redirect_ok,
         )
     }
@@ -770,10 +783,13 @@ pub fn r2o_quic_short_control_data_verdict(
     if !result.handshake_confirmed {
         return R2oQuicDataVerdict::NoHandshake;
     }
-    if !r2o_quic_result_identity_ok(result) {
-        return R2oQuicDataVerdict::ServerRefused;
+    if result.peer_name == 0 {
+        return R2oQuicDataVerdict::IdentityMismatch;
     }
-    r2o_quic_data_judge_with_redirect(
+    if !result.address_target && result.peer_name != 1 {
+        return R2oQuicDataVerdict::NotRun;
+    }
+    r2o_quic_data_judge_http3(
         result.handshake_confirmed,
         result.status,
         result.current_app_bytes,
@@ -782,6 +798,8 @@ pub fn r2o_quic_short_control_data_verdict(
         true,
         false,
         result.budget_passed,
+        !result.challenge,
+        result.partial_content_ok,
         result.redirect_ok,
     )
 }
@@ -799,6 +817,17 @@ pub fn r2o_quic_proof_scope_matches(
     probe_server == expected_server
         && probe_generation == current_generation
         && probe_route == current_route
+}
+
+/// Маршрут и поколение сети должны совпадать до и после измерения: смена
+/// WAN во время пробы делает её доказательство неприменимым.
+pub fn r2o_quic_route_stable(
+    before_route: [u8; 16],
+    before_generation: u64,
+    after_route: [u8; 16],
+    after_generation: u64,
+) -> bool {
+    before_route == after_route && before_generation == after_generation
 }
 
 /// Состояние `quic_plan_text` (`core/udpplan.c:69-171`).
@@ -1932,7 +1961,7 @@ mod tests {
         r2o_quic_data_proof_confirmed, r2o_quic_direct_action, r2o_quic_discovery_candidates,
         r2o_quic_filter_round_decision, r2o_quic_fragment_control_succeeded,
         r2o_quic_neutral_control_snapshots, r2o_quic_original_fallback_candidates,
-        r2o_quic_proof_scope_matches, r2o_quic_raw_ask_initial,
+        r2o_quic_proof_scope_matches, r2o_quic_raw_ask_initial, r2o_quic_route_stable,
         r2o_quic_short_control_data_verdict, r2o_quic_strategy_attempt_decision,
         r2o_quic_trial_data_verdict,
     };
@@ -2966,7 +2995,7 @@ mod tests {
     #[test]
     fn quic_application_verdict_requires_identity_expected_status_and_redirect() {
         use crate::r2o_quic_http3::R2oQuicHttp3Result;
-        use r2o_core::quic::R2oQuicDataVerdict::{Pass, ServerRefused};
+        use r2o_core::quic::R2oQuicDataVerdict::{IdentityMismatch, NotRun, Pass, ServerRefused};
         let base = R2oQuicHttp3Result {
             handshake_confirmed: true,
             peer_name: 1,
@@ -2977,21 +3006,31 @@ mod tests {
         assert_eq!(r2o_quic_trial_data_verdict(&base), Pass);
         let mut wrong_name = base.clone();
         wrong_name.peer_name = 0;
-        assert_eq!(r2o_quic_trial_data_verdict(&wrong_name), ServerRefused);
+        assert_eq!(r2o_quic_trial_data_verdict(&wrong_name), IdentityMismatch);
         let mut unknown_name = base.clone();
         unknown_name.peer_name = -1;
-        assert_eq!(r2o_quic_trial_data_verdict(&unknown_name), ServerRefused);
-        for status in [403, 404, 429, 451, 503] {
+        assert_eq!(r2o_quic_trial_data_verdict(&unknown_name), NotRun);
+        for status in [201, 204, 205, 299, 304, 403, 404, 429, 451, 503] {
             let mut result = base.clone();
             result.status = status;
+            result.redirect_ok = status == 304;
             assert_eq!(
                 r2o_quic_trial_data_verdict(&result),
                 ServerRefused,
                 "HTTP {status}"
             );
         }
+        let mut challenge = base.clone();
+        challenge.challenge = true;
+        assert_eq!(r2o_quic_trial_data_verdict(&challenge), ServerRefused);
         let mut partial_content = base.clone();
         partial_content.status = 206;
+        assert_eq!(
+            r2o_quic_trial_data_verdict(&partial_content),
+            ServerRefused,
+            "206 без проверенного Content-Range"
+        );
+        partial_content.partial_content_ok = true;
         assert_eq!(r2o_quic_trial_data_verdict(&partial_content), Pass);
         let mut redirect = base.clone();
         redirect.status = 302;
@@ -3010,7 +3049,7 @@ mod tests {
             address_target.peer_name = 0;
             assert_eq!(
                 r2o_quic_trial_data_verdict(&address_target),
-                ServerRefused,
+                IdentityMismatch,
                 "wrong observed name for {address}"
             );
         }
@@ -3032,6 +3071,10 @@ mod tests {
         assert!(!r2o_quic_proof_scope_matches(
             ordinary, ordinary, [7; 16], 3, [7; 16], 4,
         ));
+        // Маршрут до и после измерения должен совпадать.
+        assert!(r2o_quic_route_stable([7; 16], 3, [7; 16], 3));
+        assert!(!r2o_quic_route_stable([7; 16], 3, [8; 16], 3));
+        assert!(!r2o_quic_route_stable([7; 16], 3, [7; 16], 4));
     }
 
     #[test]

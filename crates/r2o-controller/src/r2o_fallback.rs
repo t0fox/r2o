@@ -1,7 +1,6 @@
 //! Запасной список core/compose.c актуального r2o.
 
 use crate::classify::Poison;
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 
 pub struct MeasuredArmFailure {
@@ -96,12 +95,6 @@ pub(crate) fn fixed_seqovl_arm(length: usize) -> Option<u8> {
     Some((FIXED_SEQOVL_FIRST_ARM + 2 * position) as u8)
 }
 
-pub struct FallbackQueue {
-    order: VecDeque<usize>,
-    tried: Vec<u64>,
-    pending: VecDeque<(u8, String)>,
-}
-
 /// Быстрый путь из первых 16 плеч и глубокий запас до всех 53 дескрипторов.
 /// Фактический расход проб по-прежнему ограничен общим бюджетом вызывающего;
 /// расширение лишь позволяет заменить бесполезные попытки совместимыми.
@@ -125,26 +118,45 @@ fn fallback_order(
     preferred: Option<crate::discovery::outcomes::PlanFamily>,
     preferred_indices: &[u8],
     partial: bool,
-) -> VecDeque<usize> {
+) -> ([u8; MAX_FALLBACK_ARMS], usize) {
     use crate::discovery::outcomes::PlanFamily;
-    let mut order = VecDeque::with_capacity(MAX_FALLBACK_ARMS);
+    fn push(order: &mut [u8; MAX_FALLBACK_ARMS], len: &mut usize, index: usize) {
+        if *len < MAX_FALLBACK_ARMS {
+            order[*len] = index as u8;
+            *len += 1;
+        }
+    }
+    fn pop_front(group: &mut [u8; MAX_FALLBACK_ARMS], len: &mut usize) -> Option<usize> {
+        if *len == 0 {
+            return None;
+        }
+        let index = usize::from(group[0]);
+        group.copy_within(1..*len, 0);
+        *len -= 1;
+        Some(index)
+    }
+    let mut order = [0_u8; MAX_FALLBACK_ARMS];
+    let mut order_len = 0_usize;
     for index in 0..FAST_FALLBACK_ARMS.min(MAX_FALLBACK_ARMS) {
-        order.push_back(index);
+        push(&mut order, &mut order_len, index);
     }
     // Ранее подтверждённые Outcomes дескрипторы глубокого запаса идут первыми,
-    // но без генерации всех программ: текст соберётся только при выборе.
-    let mut history_front = Vec::new();
+    // но без генерации всех программ: текст собирается только при выборе.
+    let mut history_front = [0_u8; MAX_FALLBACK_ARMS];
+    let mut history_len = 0_usize;
     for &index in preferred_indices {
         let index = usize::from(index);
         if (FAST_FALLBACK_ARMS..MAX_FALLBACK_ARMS).contains(&index)
-            && !history_front.contains(&index)
+            && !history_front[..history_len].contains(&(index as u8))
         {
-            history_front.push(index);
+            history_front[history_len] = index as u8;
+            history_len += 1;
         }
     }
-    let mut groups: [VecDeque<usize>; 4] = Default::default();
+    let mut groups = [[0_u8; MAX_FALLBACK_ARMS]; 4];
+    let mut group_len = [0_usize; 4];
     for index in FAST_FALLBACK_ARMS..MAX_FALLBACK_ARMS {
-        if history_front.contains(&index) {
+        if history_front[..history_len].contains(&(index as u8)) {
             continue;
         }
         let slot = match fallback_arm_family(index) {
@@ -153,10 +165,10 @@ fn fallback_order(
             Some(PlanFamily::Composite) => 2,
             _ => 3,
         };
-        groups[slot].push_back(index);
+        push(&mut groups[slot], &mut group_len[slot], index);
     }
-    for index in history_front {
-        order.push_back(index);
+    for &index in &history_front[..history_len] {
+        push(&mut order, &mut order_len, usize::from(index));
     }
     // После частичного успеха разрешаем ограниченную проверку смежного
     // варианта того же семейства, затем при равном качестве пробуем другое.
@@ -170,8 +182,8 @@ fn fallback_order(
         };
         if let Some(slot) = slot {
             for _ in 0..2 {
-                if let Some(index) = groups[slot].pop_front() {
-                    order.push_back(index);
+                if let Some(index) = pop_front(&mut groups[slot], &mut group_len[slot]) {
+                    push(&mut order, &mut order_len, index);
                 }
             }
         }
@@ -181,18 +193,66 @@ fn fallback_order(
         Some(PlanFamily::Fake) => [0, 2, 1, 3],
         _ => [0, 1, 2, 3],
     };
-    while groups.iter().any(|group| !group.is_empty()) {
+    while group_len.iter().any(|&len| len != 0) {
         for slot in family_slots {
-            if let Some(index) = groups[slot].pop_front() {
-                order.push_back(index);
+            if let Some(index) = pop_front(&mut groups[slot], &mut group_len[slot]) {
+                push(&mut order, &mut order_len, index);
             }
         }
     }
-    debug_assert_eq!(order.len(), MAX_FALLBACK_ARMS);
-    order
+    debug_assert_eq!(order_len, MAX_FALLBACK_ARMS);
+    (order, order_len)
+}
+
+const FALLBACK_TRIED_CAP: usize = 128;
+
+pub struct FallbackQueue {
+    order: [u8; MAX_FALLBACK_ARMS],
+    order_len: usize,
+    tried: [u64; FALLBACK_TRIED_CAP],
+    tried_len: usize,
 }
 
 impl FallbackQueue {
+    fn from_parts(
+        measured_tried: Option<u64>,
+        tried: &[u64],
+        preferred: Option<crate::discovery::outcomes::PlanFamily>,
+        preferred_indices: &[u8],
+        partial: bool,
+    ) -> Self {
+        let (order, order_len) = fallback_order(preferred, preferred_indices, partial);
+        let mut queue = Self {
+            order,
+            order_len,
+            tried: [0; FALLBACK_TRIED_CAP],
+            tried_len: 0,
+        };
+        for &key in tried.iter().take(FALLBACK_TRIED_CAP) {
+            queue.tried_push(key);
+        }
+        if let Some(key) = measured_tried {
+            queue.tried_push(key);
+        }
+        queue
+    }
+
+    fn tried_contains(&self, key: u64) -> bool {
+        self.tried[..self.tried_len].contains(&key)
+    }
+
+    fn tried_push(&mut self, key: u64) -> bool {
+        if self.tried_contains(key) {
+            return true;
+        }
+        if self.tried_len == FALLBACK_TRIED_CAP {
+            return false;
+        }
+        self.tried[self.tried_len] = key;
+        self.tried_len += 1;
+        true
+    }
+
     pub fn new(measured: &str) -> Self {
         Self::new_with_tried(measured, &[])
     }
@@ -207,17 +267,13 @@ impl FallbackQueue {
         preferred_indices: &[u8],
         partial: bool,
     ) -> Self {
-        let mut tried = tried.to_vec();
-        tried.push(tried_key(measured));
-        Self {
-            order: fallback_order(
-                Some(crate::discovery::outcomes::PlanFamily::classify(measured)),
-                preferred_indices,
-                partial,
-            ),
+        Self::from_parts(
+            Some(tried_key(measured)),
             tried,
-            pending: VecDeque::new(),
-        }
+            Some(crate::discovery::outcomes::PlanFamily::classify(measured)),
+            preferred_indices,
+            partial,
+        )
     }
 
     pub fn new_owned_search() -> Self {
@@ -233,11 +289,7 @@ impl FallbackQueue {
         preferred_indices: &[u8],
         partial: bool,
     ) -> Self {
-        Self {
-            order: fallback_order(None, preferred_indices, partial),
-            tried: tried.to_vec(),
-            pending: VecDeque::new(),
-        }
+        Self::from_parts(None, tried, None, preferred_indices, partial)
     }
 
     pub fn next(&mut self, shape: u8, send_cap: usize) -> Option<String> {
@@ -245,29 +297,25 @@ impl FallbackQueue {
     }
 
     pub fn next_candidate(&mut self, shape: u8, send_cap: usize) -> Option<(u8, String)> {
-        // refill_from_fallback создаёт снимки send_cap для каждого пакета SCHED_MAX_PLANS.
-        if self.pending.is_empty() {
-            while self.pending.len() < 8 {
-                let Some(index) = self.order.pop_front() else {
-                    break;
-                };
-                if index >= MAX_FALLBACK_ARMS {
-                    continue;
-                }
-                // Генерируем только выбранный по запросу вариант, без сборки
-                // всех 53 программ в памяти.
-                let Some(text) = plan(index, shape, send_cap) else {
-                    continue;
-                };
-                let key = tried_key(&text);
-                if self.tried.contains(&key) {
-                    continue;
-                }
-                self.tried.push(key);
-                self.pending.push_back((index as u8, text));
+        while self.order_len > 0 {
+            let index = usize::from(self.order[0]);
+            self.order.copy_within(1..self.order_len, 0);
+            self.order_len -= 1;
+            if index >= MAX_FALLBACK_ARMS {
+                continue;
             }
+            // Ленивая генерация ровно одного запрошенного кандидата: остальные
+            // дескрипторы остаются компактными номерами в фиксированном массиве.
+            let Some(text) = plan(index, shape, send_cap) else {
+                continue;
+            };
+            let key = tried_key(&text);
+            if self.tried_contains(key) || !self.tried_push(key) {
+                continue;
+            }
+            return Some((index as u8, text));
         }
-        self.pending.pop_front()
+        None
     }
 
     pub fn prefer(
@@ -282,19 +330,18 @@ impl FallbackQueue {
         };
         let candidate = recipe.materialize_tls(shape, send_cap)?;
         let key = tried_key(&candidate);
-        if self.tried.contains(&key) {
-            let position = self
-                .pending
-                .iter()
-                .position(|(_, queued)| tried_key(queued) == key)?;
-            return self.pending.remove(position).map(|(_, queued)| queued);
+        if self.tried_contains(key) {
+            return None;
         }
-        let position = self
-            .order
+        let position = self.order[..self.order_len]
             .iter()
-            .position(|entry| *entry == usize::from(index))?;
-        self.order.remove(position);
-        self.tried.push(key);
+            .position(|entry| usize::from(*entry) == usize::from(index))?;
+        self.order
+            .copy_within(position + 1..self.order_len, position);
+        self.order_len -= 1;
+        if !self.tried_push(key) {
+            return None;
+        }
         Some(candidate)
     }
 }
@@ -962,6 +1009,37 @@ mod tests {
             count <= super::MAX_FALLBACK_ARMS,
             "the old 49-arm ladder must not return"
         );
+    }
+
+    #[test]
+    fn fallback_queue_is_compact_lazy_and_returns_one_candidate_per_request() {
+        let shape = 1;
+        let send_cap = 1492;
+        let measured = super::plan(12, shape, send_cap).unwrap();
+        let mut queue = super::FallbackQueue::new(&measured);
+        // Компактная фиксированная очередь без Vec/VecDeque в состоянии.
+        assert!(std::mem::size_of::<super::FallbackQueue>() <= 1536);
+        assert!(std::mem::size_of::<super::FallbackQueue>() >= 1024);
+        let (arm, text) = queue.next_candidate(shape, send_cap).unwrap();
+        assert_eq!(usize::from(arm), 0);
+        assert_eq!(text, super::plan(0, shape, send_cap).unwrap());
+        // Следующий вызов продолжает с другого дескриптора, а не с копии
+        // заранее сгенерированной пачки.
+        let (next_arm, next_text) = queue.next_candidate(shape, send_cap).unwrap();
+        assert_ne!(next_arm, arm);
+        assert_ne!(next_text, text);
+        // Тот же запрос с другим send_cap генерирует один кандидат заново.
+        let mut sized = super::FallbackQueue::new(&measured);
+        let small = sized.next(shape, 100);
+        assert_ne!(small, sized.next(shape, 1492));
+        // 53 дескриптора остаются доступны, суммарно не больше предела.
+        let mut all = super::FallbackQueue::new_owned_search();
+        let mut count = 0;
+        while all.next(shape, send_cap).is_some() {
+            count += 1;
+            assert!(count <= super::MAX_FALLBACK_ARMS);
+        }
+        assert!(count >= super::FAST_FALLBACK_ARMS);
     }
 
     #[test]

@@ -32,15 +32,39 @@ pub enum R2oQuicDataVerdict {
     /// операции: 4xx/5xx/451, неверное имя или некорректное перенаправление.
     /// Это не обрыв транспорта и не повод для общего перебора.
     ServerRefused,
+    /// Сервер завершил протокольный обмен, но имя в его сертификате не
+    /// совпало с целью. Это отдельный исход идентичности, не отказ приложения
+    /// и не транспортный обрыв.
+    IdentityMismatch,
 }
 
-/// Вердикт по коду HTTP/3: успехом считается только 2xx (включая 206) или
-/// 3xx с корректным Location. Полные 4xx/5xx/451 — отказ сервера, а не Cut.
+/// Вердикт по коду HTTP/3 без дополнительных признаков приложения:
+/// успехом считается только 200, 206 и редиректы 301/302/303/307/308.
+/// Остальные 2xx/3xx (включая 204 и 304), а также 4xx/5xx/451 — отказ
+/// сервера, а не Cut.
 fn r2o_quic_http_status_kind(status: u16, redirect_ok: bool) -> Option<bool> {
     match status {
-        200..=299 => Some(true),
-        300..=399 => Some(redirect_ok),
-        400..=599 => Some(false),
+        200 | 206 => Some(true),
+        301 | 302 | 303 | 307 | 308 => Some(redirect_ok),
+        201..=299 | 300..=399 | 400..=599 => Some(false),
+        _ => None,
+    }
+}
+
+/// Строгая проверка статуса и прикладных признаков HTTP/3.
+/// `application_ok` ложно для CAPTCHA/challenge и неожиданного тела,
+/// `partial_content_ok` — для 206 с проверенным `Content-Range`.
+fn r2o_quic_http_status_success(
+    status: u16,
+    application_ok: bool,
+    partial_content_ok: bool,
+    redirect_ok: bool,
+) -> Option<bool> {
+    match status {
+        200 => Some(application_ok),
+        206 => Some(application_ok && partial_content_ok),
+        301 | 302 | 303 | 307 | 308 => Some(redirect_ok),
+        201..=299 | 300..=399 | 400..=599 => Some(false),
         _ => None,
     }
 }
@@ -81,10 +105,42 @@ pub fn r2o_quic_data_judge_with_redirect(
     budget_ok: bool,
     redirect_ok: bool,
 ) -> R2oQuicDataVerdict {
+    r2o_quic_data_judge_http3(
+        handshake,
+        status,
+        app_bytes,
+        complete,
+        stalled,
+        need_complete,
+        headers_too_long,
+        budget_ok,
+        true,
+        true,
+        redirect_ok,
+    )
+}
+
+/// Вердикт HTTP/3 с раздельными признаками приложения и диапазона.
+#[allow(clippy::too_many_arguments)]
+pub fn r2o_quic_data_judge_http3(
+    handshake: bool,
+    status: u16,
+    app_bytes: u64,
+    complete: bool,
+    stalled: bool,
+    need_complete: bool,
+    headers_too_long: bool,
+    budget_ok: bool,
+    application_ok: bool,
+    partial_content_ok: bool,
+    redirect_ok: bool,
+) -> R2oQuicDataVerdict {
     if !handshake {
         return R2oQuicDataVerdict::NoHandshake;
     }
-    if let Some(success) = r2o_quic_http_status_kind(status, redirect_ok) {
+    if let Some(success) =
+        r2o_quic_http_status_success(status, application_ok, partial_content_ok, redirect_ok)
+    {
         if !success {
             return R2oQuicDataVerdict::ServerRefused;
         }
@@ -130,10 +186,33 @@ pub fn r2o_quic_data_judge_complete_with_redirect(
     stalled: bool,
     redirect_ok: bool,
 ) -> R2oQuicDataVerdict {
+    r2o_quic_data_judge_complete_http3(
+        handshake,
+        status,
+        complete,
+        stalled,
+        true,
+        true,
+        redirect_ok,
+    )
+}
+
+/// Строгий полный вердикт HTTP/3 с признаками приложения и диапазона.
+pub fn r2o_quic_data_judge_complete_http3(
+    handshake: bool,
+    status: u16,
+    complete: bool,
+    stalled: bool,
+    application_ok: bool,
+    partial_content_ok: bool,
+    redirect_ok: bool,
+) -> R2oQuicDataVerdict {
     if !handshake {
         return R2oQuicDataVerdict::NoHandshake;
     }
-    if let Some(success) = r2o_quic_http_status_kind(status, redirect_ok) {
+    if let Some(success) =
+        r2o_quic_http_status_success(status, application_ok, partial_content_ok, redirect_ok)
+    {
         if !success {
             return R2oQuicDataVerdict::ServerRefused;
         }
@@ -3012,7 +3091,11 @@ mod tests {
         }
         assert_eq!(
             r2o_quic_arm_data_judge(true, 204, 1, true),
-            R2oQuicDataVerdict::Pass
+            R2oQuicDataVerdict::ServerRefused
+        );
+        assert_eq!(
+            r2o_quic_arm_data_judge(true, 304, 1, true),
+            R2oQuicDataVerdict::ServerRefused
         );
         assert_eq!(
             r2o_quic_arm_data_judge(true, 200, 32_768, false),
@@ -3053,21 +3136,32 @@ mod tests {
     #[test]
     fn quic_http_status_criteria_cover_206_and_redirects() {
         use super::{R2oQuicDataVerdict, r2o_quic_data_judge_complete_with_redirect};
-        for status in [200, 204, 206] {
+        for status in [200, 206] {
             assert_eq!(
                 r2o_quic_data_judge_complete_with_redirect(true, status, true, false, false),
                 R2oQuicDataVerdict::Pass,
                 "HTTP {status}"
             );
         }
-        assert_eq!(
-            r2o_quic_data_judge_complete_with_redirect(true, 302, true, false, true),
-            R2oQuicDataVerdict::Pass
-        );
-        assert_eq!(
-            r2o_quic_data_judge_complete_with_redirect(true, 302, true, false, false),
-            R2oQuicDataVerdict::ServerRefused
-        );
+        for status in [201, 202, 203, 204, 205, 299, 300, 304, 305, 306] {
+            assert_eq!(
+                r2o_quic_data_judge_complete_with_redirect(true, status, true, false, true),
+                R2oQuicDataVerdict::ServerRefused,
+                "HTTP {status}"
+            );
+        }
+        for status in [301, 302, 303, 307, 308] {
+            assert_eq!(
+                r2o_quic_data_judge_complete_with_redirect(true, status, true, false, true),
+                R2oQuicDataVerdict::Pass,
+                "HTTP {status}"
+            );
+            assert_eq!(
+                r2o_quic_data_judge_complete_with_redirect(true, status, true, false, false),
+                R2oQuicDataVerdict::ServerRefused,
+                "HTTP {status}"
+            );
+        }
         for status in [400, 403, 404, 429, 451, 500, 503] {
             assert_eq!(
                 r2o_quic_data_judge_complete_with_redirect(true, status, true, false, false),
@@ -3075,6 +3169,51 @@ mod tests {
                 "HTTP {status}"
             );
         }
+    }
+
+    #[test]
+    fn quic_http3_judge_rejects_challenge_invalid_206_and_unexpected_2xx() {
+        use super::{
+            R2oQuicDataVerdict, r2o_quic_data_judge_complete_http3, r2o_quic_data_judge_http3,
+        };
+        // CAPTCHA/challenge и неожиданное тело не победа, а серверный отказ.
+        assert_eq!(
+            r2o_quic_data_judge_complete_http3(true, 200, true, false, false, true, false),
+            R2oQuicDataVerdict::ServerRefused
+        );
+        // 206 без проверенного Content-Range не победа.
+        assert_eq!(
+            r2o_quic_data_judge_complete_http3(true, 206, true, false, true, false, false),
+            R2oQuicDataVerdict::ServerRefused
+        );
+        assert_eq!(
+            r2o_quic_data_judge_complete_http3(true, 206, true, false, true, true, false),
+            R2oQuicDataVerdict::Pass
+        );
+        // 304 не является редиректом даже с заголовком Location.
+        assert_eq!(
+            r2o_quic_data_judge_complete_http3(true, 304, true, false, true, true, true),
+            R2oQuicDataVerdict::ServerRefused
+        );
+        // Бюджетный режим использует те же строгие признаки.
+        assert_eq!(
+            r2o_quic_data_judge_http3(
+                true, 206, 4096, false, false, false, false, true, true, false, false
+            ),
+            R2oQuicDataVerdict::ServerRefused
+        );
+        assert_eq!(
+            r2o_quic_data_judge_http3(
+                true, 200, 4096, false, false, false, false, true, false, true, false
+            ),
+            R2oQuicDataVerdict::ServerRefused
+        );
+        assert_eq!(
+            r2o_quic_data_judge_http3(
+                true, 200, 4096, false, false, false, false, true, true, true, false
+            ),
+            R2oQuicDataVerdict::Pass
+        );
     }
 
     #[test]

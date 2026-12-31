@@ -8306,6 +8306,7 @@ mod generic_recovery_tests {
         let context = |catalog_identity| R2oDiscoveryResumeContext {
             target: target.clone(),
             route: Some([7; 16]),
+            network_generation: 1,
             catalog_identity,
             send_cap: 1492,
             client_profile_digest: 42,
@@ -8375,6 +8376,7 @@ mod generic_recovery_tests {
         let context = |route: u8| R2oDiscoveryResumeContext {
             target: target.clone(),
             route: Some([route; 16]),
+            network_generation: 1,
             catalog_identity: 1,
             send_cap: 1492,
             client_profile_digest: 42,
@@ -8394,7 +8396,10 @@ mod generic_recovery_tests {
 
     #[test]
     fn budget_candidates_are_bounded_expire_and_do_not_duplicate() {
-        use super::{R2O_DISCOVERY_TASK_LIFETIME, R2oDiscoverySearches};
+        use super::{
+            R2O_DISCOVERY_BUDGET_CANDIDATE_TTL, R2O_DISCOVERY_TASK_LIFETIME,
+            R2oDiscoveryResumeContext, R2oDiscoverySearches,
+        };
         let now = std::time::Instant::now();
         let mut searches = R2oDiscoverySearches::default();
         let target = |index: usize| DiscoveryTarget {
@@ -8404,32 +8409,111 @@ mod generic_recovery_tests {
             shape: SHAPE_MODERN,
             tcp_profile: 2,
         };
+        let context = |index: usize| R2oDiscoveryResumeContext {
+            target: target(index),
+            route: Some([7; 16]),
+            network_generation: 1,
+            catalog_identity: 2,
+            send_cap: 1492,
+            client_profile_digest: 42,
+            probe_budget: 10,
+        };
         for index in 0..20 {
-            searches.remember_budget_candidate(&target(index), &format!("plan-{index}"), now);
+            searches.remember_budget_candidate(&context(index), &format!("plan-{index}"), now);
         }
         assert_eq!(searches.budget_candidates.len(), 16);
         assert_eq!(
-            searches.take_budget_candidate(&target(19), now + Duration::from_secs(1)),
+            searches.take_budget_candidate(&context(19), now + Duration::from_secs(1)),
             Some("plan-19".into())
         );
         assert_eq!(
-            searches.take_budget_candidate(&target(19), now + Duration::from_secs(1)),
+            searches.take_budget_candidate(&context(19), now + Duration::from_secs(1)),
             None
         );
-        searches.remember_budget_candidate(&target(0), "first", now);
-        searches.remember_budget_candidate(&target(0), "second", now);
+        searches.remember_budget_candidate(&context(0), "first", now);
+        searches.remember_budget_candidate(&context(0), "second", now);
         assert_eq!(
-            searches.take_budget_candidate(&target(0), now + Duration::from_secs(2)),
+            searches.take_budget_candidate(&context(0), now + Duration::from_secs(2)),
             Some("second".into())
         );
-        searches.remember_budget_candidate(&target(3), "expires", now);
+        searches.remember_budget_candidate(&context(3), "expires", now);
         assert_eq!(
             searches.take_budget_candidate(
-                &target(3),
-                now + R2O_DISCOVERY_TASK_LIFETIME + Duration::from_secs(1)
+                &context(3),
+                now + R2O_DISCOVERY_BUDGET_CANDIDATE_TTL + Duration::from_secs(1)
             ),
             None
         );
+        // Старый TTL активного поиска больше не удаляет кандидата: его
+        // проверяет следующий подходящий ClientHello в том же контексте.
+        searches.remember_budget_candidate(&context(4), "new-event", now);
+        assert_eq!(
+            searches.take_budget_candidate(
+                &context(4),
+                now + R2O_DISCOVERY_TASK_LIFETIME + Duration::from_secs(1)
+            ),
+            Some("new-event".into())
+        );
+    }
+
+    #[test]
+    fn budget_and_props_state_are_invalidated_by_route_network_profile_and_catalog() {
+        use super::{R2oDiscoveryResumeContext, R2oDiscoverySearches};
+        let target = DiscoveryTarget {
+            host: "wan-isolation.example".into(),
+            endpoint: "198.51.100.61:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context =
+            |route: u8, generation: u64, profile: u64, catalog: u64| R2oDiscoveryResumeContext {
+                target: target.clone(),
+                route: Some([route; 16]),
+                network_generation: generation,
+                catalog_identity: catalog,
+                send_cap: 1492,
+                client_profile_digest: profile,
+                probe_budget: 10,
+            };
+        let now = std::time::Instant::now();
+        let mut searches = R2oDiscoverySearches::default();
+        let base = context(7, 1, 42, 9);
+        searches.remember_budget_candidate(&base, "base-plan", now);
+        let history = super::R2oPropsHistory {
+            context: base.clone(),
+            props: r2o_controller::classify::DpiProps::default(),
+            asked_mask: 1,
+            passed_mask: 0,
+            failed_mask: 0,
+            next_question: 1,
+            expires_at: now + Duration::from_secs(60),
+        };
+        searches.props_history_store(history.clone());
+        assert!(searches.props_history_get(&base, now).is_some());
+
+        for changed in [
+            context(8, 1, 42, 9),
+            context(7, 2, 42, 9),
+            context(7, 1, 43, 9),
+            context(7, 1, 42, 10),
+        ] {
+            let _ = searches.resume_begin(changed.clone(), now);
+            assert_eq!(searches.take_budget_candidate(&changed, now), None);
+            assert!(searches.props_history_get(&changed, now).is_none());
+            assert!(searches.props_history.is_empty());
+            assert!(searches.budget_candidates.is_empty());
+            searches.remember_budget_candidate(&changed, "changed-plan", now);
+            searches.props_history_store(super::R2oPropsHistory {
+                context: changed.clone(),
+                ..history.clone()
+            });
+            assert_eq!(
+                searches.take_budget_candidate(&changed, now).as_deref(),
+                Some("changed-plan")
+            );
+            assert!(searches.props_history_get(&changed, now).is_some());
+        }
     }
 
     #[test]
@@ -8447,6 +8531,61 @@ mod generic_recovery_tests {
         assert_eq!(history.validates_checksum, TriState::Unset);
         assert_eq!(history.tolerates_left_overlap, TriState::False);
         assert_eq!(history.parses_l7, TriState::True);
+    }
+
+    #[test]
+    fn props_history_advance_marks_only_real_answers_and_keeps_errors_neutral() {
+        use super::{
+            R2O_DISCOVERY_TASK_LIFETIME, R2oDiscoveryResumeContext, R2oDiscoverySearches,
+            R2oPropsHistory, r2o_props_history_advance,
+        };
+        use r2o_controller::classify::DpiProps;
+        let target = DiscoveryTarget {
+            host: "props-history.example".into(),
+            endpoint: "198.51.100.43:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            network_generation: 1,
+            catalog_identity: 2,
+            send_cap: 1492,
+            client_profile_digest: 42,
+            probe_budget: 10,
+        };
+        let now = std::time::Instant::now();
+        let searches = std::sync::Arc::new(std::sync::Mutex::new(R2oDiscoverySearches::default()));
+        let mut history = R2oPropsHistory {
+            context: context.clone(),
+            props: DpiProps::default(),
+            asked_mask: 0,
+            passed_mask: 0,
+            failed_mask: 0,
+            next_question: 0,
+            expires_at: now + R2O_DISCOVERY_TASK_LIFETIME,
+        };
+        // Локальная ошибка, отмена, потеря события и ошибка IPC историю не
+        // двигают: до реального ответа маски и позиция остаются нулевыми.
+        assert_eq!(history.asked_mask, 0);
+        assert_eq!(history.next_question, 0);
+        assert_eq!(history.failed_mask, 0);
+        r2o_props_history_advance(&searches, &mut history, 1);
+        assert_eq!(history.asked_mask, 1 << 1);
+        assert_eq!(history.next_question, 2);
+        assert_eq!(history.failed_mask, 0);
+        assert_eq!(history.passed_mask, 0);
+        let stored = searches
+            .lock()
+            .unwrap()
+            .props_history_get(&context, now)
+            .expect("история свойств сохранена");
+        assert_eq!(stored.asked_mask, 1 << 1);
+        assert_eq!(stored.next_question, 2);
+        assert_eq!(stored.failed_mask, 0);
+        assert_eq!(stored.passed_mask, 0);
     }
 
     #[test]
@@ -8479,6 +8618,7 @@ mod generic_recovery_tests {
         let context = R2oDiscoveryResumeContext {
             target: target.clone(),
             route: Some([7; 16]),
+            network_generation: 1,
             catalog_identity: 5,
             send_cap: 1492,
             client_profile_digest: 42,
@@ -8530,6 +8670,7 @@ mod generic_recovery_tests {
         let context = R2oDiscoveryResumeContext {
             target: target.clone(),
             route: Some([7; 16]),
+            network_generation: 1,
             catalog_identity: 99,
             send_cap: 1492,
             client_profile_digest: 42,
@@ -8556,6 +8697,7 @@ mod generic_recovery_tests {
             R2oDiscoveryResumeContext {
                 target,
                 route: Some([7; 16]),
+                network_generation: 1,
                 catalog_identity: 99,
                 send_cap: 1492,
                 client_profile_digest: 42,
@@ -8582,6 +8724,7 @@ mod generic_recovery_tests {
         let context = R2oDiscoveryResumeContext {
             target: target.clone(),
             route: Some([7; 16]),
+            network_generation: 1,
             catalog_identity: 5,
             send_cap: 1492,
             client_profile_digest: 42,
@@ -8620,6 +8763,7 @@ mod generic_recovery_tests {
         let context = R2oDiscoveryResumeContext {
             target: target.clone(),
             route: Some([7; 16]),
+            network_generation: 1,
             catalog_identity: 5,
             send_cap: 1492,
             client_profile_digest: 42,
@@ -21741,26 +21885,22 @@ fn r2o_props_send_command(
 #[cfg(unix)]
 fn r2o_props_history_advance(
     searches: &Arc<std::sync::Mutex<R2oDiscoverySearches>>,
-    target: &r2o_controller::discovery::DiscoveryTarget,
     history: &mut R2oPropsHistory,
     question_index: usize,
-    failed: bool,
 ) {
     history.asked_mask |= 1_u8 << question_index;
-    history.next_question = question_index + 1;
+    history.next_question = history.next_question.max(question_index + 1);
     history.expires_at = std::time::Instant::now() + R2O_DISCOVERY_TASK_LIFETIME;
-    if failed {
-        history.failed_mask |= 1_u8 << question_index;
-    }
     searches
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .props_history_store(target, history.clone());
+        .props_history_store(history.clone());
 }
 
 #[cfg(unix)]
 fn r2o_run_discovery_props_questions(
     target: &r2o_controller::discovery::DiscoveryTarget,
+    resume_context: &R2oDiscoveryResumeContext,
     trigger: &Trigger,
     control: &[u8],
     commands: &dyn HttpSearchCommandSink,
@@ -21782,8 +21922,9 @@ fn r2o_run_discovery_props_questions(
     let mut history = searches
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .props_history_get(target, started)
+        .props_history_get(resume_context, started)
         .unwrap_or(R2oPropsHistory {
+            context: resume_context.clone(),
             props: r2o_controller::classify::DpiProps::default(),
             asked_mask: 0,
             passed_mask: 0,
@@ -21794,6 +21935,7 @@ fn r2o_run_discovery_props_questions(
     for (question_index, question) in AskQuestion::ALL.into_iter().enumerate() {
         if question_index < history.next_question
             || history.asked_mask & (1_u8 << question_index) != 0
+            || history.failed_mask & (1_u8 << question_index) != 0
         {
             continue;
         }
@@ -21804,28 +21946,22 @@ fn r2o_run_discovery_props_questions(
             break;
         }
         let Ok(trial_id) = random_id() else {
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         };
         let Ok((plan_text, _plan)) = question_plan(question, trigger, Some(control), [0; 16])
         else {
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         };
         let Ok(records) = compile_text(&plan_text) else {
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         };
         let Ok(mut wire_records) = r2o_plan_records_for_wire(&records) else {
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         };
         let Ok(plan_id) = r2o_plan_tlv_stamp_ident(&mut wire_records) else {
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         };
         let Ok(bound) = BoundTcpProbe::open(target.family, mark) else {
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         };
         let source_port = bound.local_port;
@@ -21850,7 +21986,6 @@ fn r2o_run_discovery_props_questions(
             )
         };
         let Ok(command) = command else {
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         };
         let delete_command = r2o_encode_owned_name_probe_delete(
@@ -21876,7 +22011,6 @@ fn r2o_run_discovery_props_questions(
             if let Some(delete) = delete_command {
                 let _ = r2o_props_send_command(commands, delete, true);
             }
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         }
         if r2o_props_send_command(commands, command, false).is_err() {
@@ -21887,7 +22021,6 @@ fn r2o_run_discovery_props_questions(
             if let Some(delete) = delete_command {
                 let _ = r2o_props_send_command(commands, delete, true);
             }
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         }
         probes.candidates += 1;
@@ -21910,7 +22043,6 @@ fn r2o_run_discovery_props_questions(
                 if let Some(delete) = delete_command {
                     let _ = r2o_props_send_command(commands, delete, true);
                 }
-                r2o_props_history_advance(searches, target, &mut history, question_index, false);
                 continue;
             }
         };
@@ -21923,7 +22055,6 @@ fn r2o_run_discovery_props_questions(
             if let Some(delete) = delete_command {
                 let _ = r2o_props_send_command(commands, delete, true);
             }
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
             continue;
         }
         let flow = r2o_ask_flow_key(local_ip, local_port, destination);
@@ -21976,7 +22107,7 @@ fn r2o_run_discovery_props_questions(
             r2o_props_merge(&mut passed_props, &fresh);
             r2o_props_merge(&mut history.props, &passed_props);
             history.passed_mask |= 1_u8 << question_index;
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
+            r2o_props_history_advance(searches, &mut history, question_index);
             return Some(history.props);
         }
         if cancel.load(Ordering::Relaxed) {
@@ -21984,20 +22115,24 @@ fn r2o_run_discovery_props_questions(
             searches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .props_history_store(target, history.clone());
+                .props_history_store(history.clone());
             return None;
         }
         if refused {
-            r2o_props_history_advance(searches, target, &mut history, question_index, true);
-        } else {
-            // Пауза, пропуск события или локальная ошибка нейтральны для истории.
-            r2o_props_history_advance(searches, target, &mut history, question_index, false);
+            println!(
+                "по {} вопрос {}: локальный отказ установки плана — вопрос остаётся нейтральным",
+                target.host,
+                question_index + 1
+            );
         }
+        // Пауза, пропуск события, локальная ошибка или отказ установки
+        // нейтральны для истории: вопрос не помечается ни пройденным, ни
+        // ухудшающим доверие.
     }
     searches
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .props_history_store(target, history);
+        .props_history_store(history);
     None
 }
 
@@ -26186,6 +26321,16 @@ const R2O_DISCOVERY_HTTP_ABSENT_TRIED_CAP: usize = 64;
 const R2O_DISCOVERY_HTTP_ABSENT_TTL: std::time::Duration = R2O_DISCOVERY_CLEAR_RETRY_MAX;
 #[cfg(unix)]
 const R2O_DISCOVERY_INCOMPLETE_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+/// Сохранённый кандидат живёт ограниченно, но переживает короткий срок
+/// активного поиска, чтобы новый подходящий ClientHello мог его проверить.
+#[cfg(unix)]
+const R2O_DISCOVERY_BUDGET_CANDIDATE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+/// Бюджет одной повторной проверки сохранённого кандидата: установка плана,
+/// сетевая проба и при необходимости повтор ClientHello. Общий потолок проб
+/// задачи не увеличивается.
+#[cfg(unix)]
+const R2O_DISCOVERY_BUDGET_CANDIDATE_BUDGET: usize = 3;
 /// C `partial_finish` → `cooldown_record(kind 2)`:
 /// `SCHED_INCOMPLETE_BACKOFF_MS = 10 * 60 * 1000` (`sched.c:166,2197`).
 /// Отдельная константа, потому что общий incomplete-retry Rust (15 с)
@@ -27426,7 +27571,7 @@ struct R2oDiscoverySearches {
     >,
     exhausted_tcp: VecDeque<R2oExhaustedTcp>,
     http_absent: VecDeque<R2oHttpAbsentEntry>,
-    budget_candidates: VecDeque<(R2oDiscoveryTaskKey, String, std::time::Instant)>,
+    budget_candidates: VecDeque<R2oBudgetCandidate>,
     props_history: HashMap<R2oDiscoveryTaskKey, R2oPropsHistory>,
     order: VecDeque<R2oDiscoveryTaskKey>,
     pending_reports: VecDeque<serde_json::Value>,
@@ -27451,11 +27596,19 @@ struct R2oDiscoverySearches {
 #[cfg(unix)]
 #[derive(Clone)]
 struct R2oPropsHistory {
+    context: R2oDiscoveryResumeContext,
     props: r2o_controller::classify::DpiProps,
     asked_mask: u8,
     passed_mask: u8,
     failed_mask: u8,
     next_question: usize,
+    expires_at: std::time::Instant,
+}
+
+#[cfg(unix)]
+struct R2oBudgetCandidate {
+    context: R2oDiscoveryResumeContext,
+    plan: String,
     expires_at: std::time::Instant,
 }
 
@@ -27525,6 +27678,9 @@ fn r2o_discovery_effective_probe_cap(ordinary_tls: bool, network_probe: bool) ->
 struct R2oDiscoveryResumeContext {
     target: r2o_controller::discovery::DiscoveryTarget,
     route: Option<[u8; 16]>,
+    /// Поколение сети/маршрута на момент измерения: смена WAN инвалидирует
+    /// доказательства даже при совпавшем хеше пути.
+    network_generation: u64,
     catalog_identity: u64,
     send_cap: usize,
     /// Стабильный профиль клиента (форма TLS, профиль TCP, SNI и границы
@@ -27613,6 +27769,13 @@ fn r2o_resume_client_profile_digest(
 
 #[cfg(unix)]
 impl R2oDiscoverySearches {
+    fn clear_task_auxiliary(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
+        self.props_history
+            .retain(|_, history| history.context.target != *target);
+        self.budget_candidates
+            .retain(|candidate| candidate.context.target != *target);
+    }
+
     fn resume_begin(
         &mut self,
         context: R2oDiscoveryResumeContext,
@@ -27628,6 +27791,7 @@ impl R2oDiscoverySearches {
         for target in expired_targets {
             self.run_checkpoints
                 .remove(&r2o_discovery_task_key(&target));
+            self.clear_task_auxiliary(&target);
         }
         if let Some(entry) = self
             .resume
@@ -27663,7 +27827,16 @@ impl R2oDiscoverySearches {
         for target in replaced {
             self.run_checkpoints
                 .remove(&r2o_discovery_task_key(&target));
+            self.clear_task_auxiliary(&target);
         }
+        // Контекст мог измениться без записи resume (например, после очистки
+        // TTL): несовместимые свойства и кандидаты не переносятся на новый WAN.
+        self.props_history.retain(|_, history| {
+            history.context.target != context.target || history.context == context
+        });
+        self.budget_candidates.retain(|candidate| {
+            candidate.context.target != context.target || candidate.context == context
+        });
         let mut evicted_target = None;
         if self.resume.len() >= R2O_DISCOVERY_RESUME_CAP
             && let Some((index, _)) = self
@@ -27677,6 +27850,7 @@ impl R2oDiscoverySearches {
         if let Some(target) = evicted_target {
             self.run_checkpoints
                 .remove(&r2o_discovery_task_key(&target));
+            self.clear_task_auxiliary(&target);
         }
         let remaining_probes = context.probe_budget;
         self.resume.push(R2oDiscoveryResume {
@@ -28712,7 +28886,7 @@ impl R2oDiscoverySearches {
 
     fn remember_budget_candidate(
         &mut self,
-        target: &r2o_controller::discovery::DiscoveryTarget,
+        context: &R2oDiscoveryResumeContext,
         plan_text: &str,
         now: std::time::Instant,
     ) {
@@ -28725,36 +28899,35 @@ impl R2oDiscoverySearches {
         while end > 0 && !plan_text.is_char_boundary(end) {
             end -= 1;
         }
-        let key = r2o_discovery_task_key(target);
-        self.budget_candidates.retain(|(known, _, _)| known != &key);
+        self.budget_candidates
+            .retain(|candidate| candidate.context.target != context.target);
         while self.budget_candidates.len() >= CAP {
             self.budget_candidates.pop_front();
         }
-        self.budget_candidates.push_back((
-            key,
-            plan_text[..end].to_owned(),
-            now + R2O_DISCOVERY_TASK_LIFETIME,
-        ));
+        self.budget_candidates.push_back(R2oBudgetCandidate {
+            context: context.clone(),
+            plan: plan_text[..end].to_owned(),
+            expires_at: now + R2O_DISCOVERY_BUDGET_CANDIDATE_TTL,
+        });
     }
 
     fn props_history_get(
         &mut self,
-        target: &r2o_controller::discovery::DiscoveryTarget,
+        context: &R2oDiscoveryResumeContext,
         now: std::time::Instant,
     ) -> Option<R2oPropsHistory> {
+        self.props_history.retain(|_, history| {
+            history.expires_at > now
+                && (history.context.target != context.target || history.context == *context)
+        });
         self.props_history
-            .retain(|_, history| history.expires_at > now);
-        self.props_history
-            .get(&r2o_discovery_task_key(target))
+            .get(&r2o_discovery_task_key(&context.target))
+            .filter(|history| history.context == *context)
             .cloned()
     }
 
-    fn props_history_store(
-        &mut self,
-        target: &r2o_controller::discovery::DiscoveryTarget,
-        history: R2oPropsHistory,
-    ) {
-        let key = r2o_discovery_task_key(target);
+    fn props_history_store(&mut self, history: R2oPropsHistory) {
+        let key = r2o_discovery_task_key(&history.context.target);
         if !self.props_history.contains_key(&key) && self.props_history.len() >= 16 {
             if let Some(oldest) = self
                 .props_history
@@ -28774,19 +28947,20 @@ impl R2oDiscoverySearches {
 
     fn take_budget_candidate(
         &mut self,
-        target: &r2o_controller::discovery::DiscoveryTarget,
+        context: &R2oDiscoveryResumeContext,
         now: std::time::Instant,
     ) -> Option<String> {
-        self.budget_candidates
-            .retain(|(_, _, expires)| *expires > now);
-        let key = r2o_discovery_task_key(target);
+        self.budget_candidates.retain(|candidate| {
+            candidate.expires_at > now
+                && (candidate.context.target != context.target || candidate.context == *context)
+        });
         let index = self
             .budget_candidates
             .iter()
-            .position(|(known, _, _)| known == &key)?;
+            .position(|candidate| candidate.context == *context)?;
         self.budget_candidates
             .remove(index)
-            .map(|(_, text, _)| text)
+            .map(|candidate| candidate.plan)
     }
 
     fn next_http_absent(
@@ -33380,11 +33554,24 @@ impl DiscoveryWorker {
             let target = match r2o_controller::discovery::resolve_unspecified_endpoint(&target) {
                 Ok(target) => target,
                 Err(error) => {
+                    let action = r2o_controller::discovery_context::r2o_context_action(
+                        r2o_controller::discovery_context::R2oContextSignal::DnsUnavailable,
+                        r2o_controller::discovery_context::R2oContextEvidence {
+                            dns_available: false,
+                            ..Default::default()
+                        },
+                    );
                     println!("по {} замер не состоялся: {error}", target.host);
                     return DiscoveryOutcome {
                         target,
                         plan_text: None,
-                        detail: error,
+                        detail: if action
+                            == r2o_controller::discovery_context::R2oContextAction::DoNotSpendTls
+                        {
+                            format!("{error}; TLS-бюджет не расходуется: DNS-цель недоступна")
+                        } else {
+                            error
+                        },
                         queue_expired: false,
                         address_failure: false,
                         address_recheck_acknowledged: false,
@@ -33919,6 +34106,7 @@ impl DiscoveryWorker {
             let resume_context = R2oDiscoveryResumeContext {
                 target: target.clone(),
                 route: probe_scope.map(|scope| scope.path),
+                network_generation: r2o_current_route_generation(),
                 catalog_identity: candidate_catalog
                     .as_deref()
                     .map_or(0, r2o_controller::catalog::Catalog::discovery_identity),
@@ -33933,7 +34121,7 @@ impl DiscoveryWorker {
                 let mut searches = runner_searches
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let resume = searches.resume_begin(resume_context, runner_started);
+                let resume = searches.resume_begin(resume_context.clone(), runner_started);
                 let video_cursor = searches
                     .entries
                     .get_mut(&task_key)
@@ -33957,9 +34145,21 @@ impl DiscoveryWorker {
             let resume_after =
                 video_cursor.or_else(|| resume.resume_after.map(|key| (key, i64::MAX)));
             let resume_achieved_level = resume.achieved_level;
+            let next_check =
+                r2o_controller::discovery_context::r2o_context_next_check(resume_achieved_level);
+            let partial_progress_action = r2o_controller::discovery_context::r2o_context_action(
+                r2o_controller::discovery_context::R2oContextSignal::PartialProgressThenFailure,
+                r2o_controller::discovery_context::R2oContextEvidence {
+                    repeatable: resume_achieved_level > 0,
+                    independent_signal: !resume.tried.is_empty() || resume.position != 0,
+                    dns_available: true,
+                    cancelled: cancel.load(Ordering::Relaxed),
+                    ..Default::default()
+                },
+            );
             if resume.position != 0 || resume_achieved_level > 0 {
                 println!(
-                    "Discovery {}: продолжаю сохранённый контекст с позиции {}, проверено кандидатов={}, достигнутый уровень={resume_achieved_level}",
+                    "Discovery {}: продолжаю сохранённый контекст с позиции {}, проверено кандидатов={}, достигнутый уровень={resume_achieved_level}, следующая проверка={next_check:?}",
                     target.host,
                     resume.position,
                     resume.tried.len()
@@ -33967,13 +34167,139 @@ impl DiscoveryWorker {
             }
             own_tried.extend(resume.tried.iter().copied());
             let mut own_probes = 0;
-            let search_probe_cap = usize::from(resume.remaining_probes);
+            let mut search_probe_cap = usize::from(resume.remaining_probes);
+            let original_probe_cap = search_probe_cap;
+            if let Some(candidate) = runner_searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_budget_candidate(&resume_context, std::time::Instant::now())
+            {
+                let candidate_budget = if original_probe_cap == 0 {
+                    R2O_DISCOVERY_BUDGET_CANDIDATE_BUDGET
+                } else {
+                    original_probe_cap.min(R2O_DISCOVERY_BUDGET_CANDIDATE_BUDGET)
+                };
+                let (probe_path, _) = r2o_discovery_resource_probe_paths(
+                    &target,
+                    candidate_catalog.as_deref(),
+                    &runner_resource_memory,
+                );
+                let route_before = begin_attempt();
+                let attempt_started = std::time::Instant::now();
+                let mut candidate_progress = |_: usize, _: usize, _: &str, _: &str| {};
+                let trial = r2o_run_discovery_candidate_trial_with_progress(
+                    &target,
+                    &candidate,
+                    &probe_path,
+                    mark,
+                    confirm_mark,
+                    &commands,
+                    client_hello.as_deref(),
+                    client_has_tcp_timestamps,
+                    r2o_discovery_client_alpn_verification_allowed(
+                        &target,
+                        client_hello.as_deref(),
+                        &probe_path,
+                        false,
+                        false,
+                    ),
+                    ech_config.as_ref(),
+                    &runner_resource_memory,
+                    candidate_budget,
+                    None,
+                    r2o_controller::fetch::r2o_verification_encoding(&probe_path),
+                    false,
+                    trial_policy,
+                    false,
+                    Some(&dropped_events),
+                    &mut candidate_progress,
+                );
+                let verified = r2o_family_recovery_decision(&trial.result, trial.applied)
+                    == R2oFamilyRecoveryDecision::Verified;
+                if trial.probes > 0 {
+                    let id = r2o_catalog_plan_id(&candidate)
+                        .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
+                    record_attempt(
+                        &id,
+                        &candidate,
+                        &trial.result,
+                        trial.applied,
+                        trial.evidence,
+                        trial.probes,
+                        attempt_started,
+                        route_before,
+                        None,
+                        true,
+                        verified,
+                    );
+                }
+                if verified {
+                    if target.address_key().is_some() {
+                        r2o_confirmed_proof_set(&target, r2o_confirmed_verified_by(&trial.result));
+                    }
+                    return DiscoveryOutcome {
+                        target: target.clone(),
+                        plan_text: Some(candidate),
+                        detail:
+                            "сохранённый после исчерпания бюджета кандидат подтверждён на пробном потоке"
+                                .into(),
+                        queue_expired: false,
+                        address_failure: false,
+                        address_recheck_acknowledged: false,
+                        address_recheck_probes: 0,
+                        direct_clear: false,
+                        direct_http: None,
+                        volume_recovery: false,
+                        budget_mark: r2o_budget_mark_from_result(&trial.result),
+                        group_block_proven: false,
+                        transferred_own_plan: false,
+                        bound_plan_id: None,
+                        ech_origin: None,
+                        volume_fingerprint: None,
+                        volume_box_id: None,
+                        retry_after: None,
+                    };
+                }
+                if original_probe_cap == 0 {
+                    let (_, last_result) =
+                        r2o_discovery_plan_result(&trial.result, trial.applied, false);
+                    let mut exhausted = r2o_own_first_exhausted_outcome(target.clone());
+                    exhausted.detail = format!(
+                        "сохранённый после исчерпания бюджета кандидат не подтверждён: {last_result}; достигнутый уровень={resume_achieved_level}"
+                    );
+                    return exhausted;
+                }
+                search_probe_cap = original_probe_cap.saturating_sub(trial.probes);
+                let candidate_hash = r2o_controller::r2o_fallback::tried_key(&candidate);
+                if !own_tried.contains(&candidate_hash) {
+                    own_tried.push(candidate_hash);
+                }
+            }
             if search_probe_cap == 0 {
+                let no_progress_action = r2o_controller::discovery_context::r2o_context_action(
+                    r2o_controller::discovery_context::R2oContextSignal::NoProgress,
+                    r2o_controller::discovery_context::R2oContextEvidence {
+                        repeatable: resume_achieved_level == 0,
+                        independent_signal: !resume.tried.is_empty(),
+                        progress_grew: resume.position != 0,
+                        dns_available: true,
+                        cancelled: cancel.load(Ordering::Relaxed),
+                        ..Default::default()
+                    },
+                );
                 let mut exhausted = r2o_own_first_exhausted_outcome(target.clone());
                 exhausted.detail = format!(
                     "исчерпан общий бюджет проб Discovery для сохранённого контекста; достигнутый уровень={resume_achieved_level}"
                 );
-                exhausted.retry_after = Some(R2O_DISCOVERY_INCOMPLETE_RETRY);
+                exhausted.retry_after = Some(
+                    if no_progress_action
+                        == r2o_controller::discovery_context::R2oContextAction::RecheckScopedTarget
+                    {
+                        R2O_DISCOVERY_INCOMPLETE_RETRY
+                    } else {
+                        R2O_DISCOVERY_TASK_LIFETIME
+                    },
+                );
                 return exhausted;
             }
             let geneva_midpoint = if !trigger_planned
@@ -34743,6 +35069,14 @@ group_block_proven: false,
                 r2o_full_search_probe_counts(base_probes, classifier_probes, own_probes);
             let classify_probes = full_counts.raw;
             drop(progress);
+            // Достигнутый уровень выбирает следующую проверку: после
+            // рукопожатия/приложения свойства DPI уже не первичны, а
+            // локальная/отменённая попытка не продолжает диагностику.
+            let props_eligible = props_eligible
+                && next_check
+                    == r2o_controller::discovery_context::R2oContextNextCheck::TransportAndDiagnostics
+                && partial_progress_action
+                    == r2o_controller::discovery_context::R2oContextAction::RecheckScopedTarget;
             let budget_incomplete_outcome = outcome
                 .detail
                 .contains(R2O_DISCOVERY_BUDGET_INCOMPLETE_MARKER);
@@ -34754,7 +35088,11 @@ group_block_proven: false,
                     runner_searches
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remember_budget_candidate(&target, &plan, std::time::Instant::now());
+                        .remember_budget_candidate(
+                            &resume_context,
+                            &plan,
+                            std::time::Instant::now(),
+                        );
                 }
                 outcome.detail.push_str("; ");
                 outcome
@@ -34773,6 +35111,9 @@ group_block_proven: false,
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .update(&target, "выводим планы", 0, classify_probes, "", "");
+            // Общий ограниченный список уже проверенных планов для свойств
+            // и последующего перебора Discovery (включая resume/own_tried).
+            let mut discovery_tried = own_tried.clone();
             if props_eligible
                 && let Ok(props_trigger) =
                     r2o_discovery_trigger(&target, client_hello.as_deref(), ech_config.as_ref())
@@ -34781,7 +35122,6 @@ group_block_proven: false,
                     ..control
                 })
             {
-                let mut props_tried: Vec<u64> = Vec::new();
                 'props_round: loop {
                     if cancel.load(Ordering::Relaxed)
                         || std::time::Instant::now() >= runner_deadline
@@ -34804,6 +35144,7 @@ group_block_proven: false,
                     let props_probes_before = full_counts.candidates;
                     let props_plan = r2o_run_discovery_props_questions(
                         &target,
+                        &resume_context,
                         &props_trigger,
                         &control.payload,
                         &commands,
@@ -34854,11 +35195,9 @@ group_block_proven: false,
                     let mut tried_new_plan = false;
                     for plan in &plans {
                         let tried = r2o_controller::r2o_fallback::tried_key(plan);
-                        if props_tried.contains(&tried) {
+                        if discovery_tried.contains(&tried) {
                             continue;
                         }
-                        props_tried.push(tried);
-                        tried_new_plan = true;
                         if r2o_discovery_remaining_probes(&full_counts, search_probe_cap) == 0 {
                             break;
                         }
@@ -34905,6 +35244,12 @@ group_block_proven: false,
                             );
                             full_counts.candidates =
                                 full_counts.candidates.saturating_add(attempts);
+                            if attempts > 0 {
+                                if !discovery_tried.contains(&tried) {
+                                    discovery_tried.push(tried);
+                                }
+                                tried_new_plan = true;
+                            }
                             let verified = r2o_family_recovery_decision(&result, applied)
                                 == R2oFamilyRecoveryDecision::Verified;
                             if let Some(id) = r2o_catalog_plan_id(plan) {
@@ -34986,7 +35331,6 @@ group_block_proven: false,
                 .get(&target)
                 .cloned()
                 .unwrap_or_default();
-            let mut discovery_tried = own_tried.clone();
             let mut discovery_candidate_probes = full_counts.candidates;
             if content_bypass_allowed && !suspect_fingerprint.signals.is_empty() {
                 let known = r2o_controller::discovery::known_plans(
@@ -35270,33 +35614,25 @@ group_block_proven: false,
                 return outcome;
             }
             let generated_queue_indices =
-                |scope: Option<discovery_outcomes::ProbeScope>| -> Vec<u8> {
+                |scope: Option<discovery_outcomes::ProbeScope>| -> ([u8; 8], usize) {
                     let Some(scope) = scope else {
-                        return Vec::new();
+                        return ([0; 8], 0);
                     };
                     let outcomes = outcomes
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    outcomes.preferred_generated_queue_indices(
+                    let mut indices = [0_u8; 8];
+                    let count = outcomes.preferred_generated_queue_indices_into(
                         scope,
                         target_key(),
                         r2o_outcome_wall_time(),
-                    )
+                        &mut indices,
+                    );
+                    (indices, count)
                 };
             let mut owned_fallback_queue = None;
             let mut primary_from_owned_fallback = false;
             let mut primary_queue_arm = None;
-            if outcome.plan_text.is_none()
-                && let Some(candidate) = runner_searches
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take_budget_candidate(&target, std::time::Instant::now())
-            {
-                outcome.plan_text = Some(candidate);
-                outcome.detail.push_str(
-                    "; проверяю кандидата, сохранённого после исчерпания бюджета прошлой попытки",
-                );
-            }
             // Address/Response/Unreachable/Clear уже доказали, что содержимое
             // не участвует в отказе. Не запускаем для них generic-лестницу:
             // иначе после терминального вердикта тратятся десятки проб.
@@ -35306,11 +35642,11 @@ group_block_proven: false,
             {
                 let plan_shape = r2o_discovery_plan_shape(target.shape);
                 let send_cap = runner_send_cap.load(Ordering::Relaxed);
-                let preferred_indices = generated_queue_indices(probe_scope);
+                let (preferred_indices, preferred_len) = generated_queue_indices(probe_scope);
                 let mut queue =
                     r2o_controller::r2o_fallback::FallbackQueue::new_owned_with_preferences(
                         &discovery_tried,
-                        &preferred_indices,
+                        &preferred_indices[..preferred_len],
                         false,
                     );
                 // Сначала проверенный generic-кандидат pad64+seqovl: он
@@ -36042,12 +36378,12 @@ group_block_proven: false,
                 let partial_success = result.as_ref().is_ok_and(|fetch| {
                     fetch.handshake_verified || fetch.tls.is_some() || fetch.status != 0
                 });
-                let preferred_indices = generated_queue_indices(probe_scope);
+                let (preferred_indices, preferred_len) = generated_queue_indices(probe_scope);
                 let mut fallback_queue = owned_fallback_queue.unwrap_or_else(|| {
                     r2o_controller::r2o_fallback::FallbackQueue::new_with_preferences(
                         plan_text,
                         &discovery_tried,
-                        &preferred_indices,
+                        &preferred_indices[..preferred_len],
                         partial_success,
                     )
                 });
@@ -39240,13 +39576,23 @@ group_block_proven: false,
         } else {
             SHAPE_LEGACY
         };
+        let profile_compatible = r2o_controller::discovery_context::r2o_context_profile_compatible(
+            observed_shape,
+            target.shape,
+            r2o_core::control::tcp_profile_from_has_timestamp(tcp_has_timestamp),
+            target.tcp_profile(),
+        );
+        let profile_action = r2o_controller::discovery_context::r2o_context_action(
+            r2o_controller::discovery_context::R2oContextSignal::ProfileMismatch,
+            r2o_controller::discovery_context::R2oContextEvidence {
+                dns_available: true,
+                ..Default::default()
+            },
+        );
         if !matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY) && !r2o_is_ech_shape(target.shape)
-            || !r2o_controller::discovery_context::r2o_context_profile_compatible(
-                observed_shape,
-                target.shape,
-                r2o_core::control::tcp_profile_from_has_timestamp(tcp_has_timestamp),
-                target.tcp_profile(),
-            )
+            || (!profile_compatible
+                && profile_action
+                    == r2o_controller::discovery_context::R2oContextAction::KeepConfirmed)
             || r2o_discovery_trigger(target, Some(client_hello), None).is_err()
         {
             return false;
@@ -42286,13 +42632,18 @@ fn r2o_discovery_client_alpn_verification_allowed(
     // C client_alpn_nonhttp: рукопожатие доказывает план только там, где
     // клиент говорил не по HTTP. Браузерный ALPN h2/http/1.1 требует полного
     // HTTP-ответа; иначе обрыв после нескольких КиБ принимался за успех.
-    (target.shape == SHAPE_MODERN || r2o_is_ech_shape(target.shape))
+    let client_non_http_alpn = client_hello.is_some_and(|hello| {
+        r2o_controller::r2o_tls::r2o_tls_client_hello_non_http_alpn(hello).is_some()
+    });
+    let probe_is_http = probe_path != "/";
+    r2o_controller::discovery_context::r2o_context_alpn_compatible(
+        client_non_http_alpn,
+        probe_is_http,
+    ) && (target.shape == SHAPE_MODERN || r2o_is_ech_shape(target.shape))
         && probe_path == "/"
         && handshake_blocked
         && !volume_cut
-        && client_hello.is_some_and(|hello| {
-            r2o_controller::r2o_tls::r2o_tls_client_hello_non_http_alpn(hello).is_some()
-        })
+        && client_non_http_alpn
 }
 
 #[cfg(unix)]
@@ -42591,10 +42942,52 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             "разрез проверен только записями сокета — общий пакетный исполнитель не участвовал"
                 .into();
     }
+    let incomplete = timed_out || out_of_probes;
+    let context_local_error = matches!(
+        result.verdict,
+        Verdict::LocalFailure | Verdict::LocalAddress
+    );
+    let address_action = r2o_controller::discovery_context::r2o_context_action(
+        r2o_controller::discovery_context::R2oContextSignal::AddressSilentOtherAnswers,
+        r2o_controller::discovery_context::R2oContextEvidence {
+            dns_available: true,
+            local_error: context_local_error,
+            slow_or_overloaded: timed_out,
+            cancelled: result.stopped,
+            ..Default::default()
+        },
+    );
+    let media_action = r2o_controller::discovery_context::r2o_context_action(
+        r2o_controller::discovery_context::R2oContextSignal::MediaHostOnly,
+        r2o_controller::discovery_context::R2oContextEvidence {
+            repeatable: !incomplete && result.probes >= 2,
+            independent_signal: result.verdict != Verdict::Inconclusive,
+            dns_available: true,
+            local_error: context_local_error,
+            slow_or_overloaded: timed_out,
+            cancelled: result.stopped,
+            ..Default::default()
+        },
+    );
+    let transport_action = r2o_controller::discovery_context::r2o_context_action(
+        r2o_controller::discovery_context::R2oContextSignal::TransportDivergence,
+        r2o_controller::discovery_context::R2oContextEvidence {
+            dns_available: true,
+            other_transport_works: result.verdict == Verdict::Clear,
+            local_error: context_local_error,
+            slow_or_overloaded: timed_out,
+            cancelled: result.stopped,
+            ..Default::default()
+        },
+    );
     let retry_after = if budget_incomplete {
         Some(std::time::Duration::ZERO)
     } else if timed_out && r2o_video_tls_target(&target) {
         Some(R2O_DISCOVERY_INCOMPLETE_RETRY)
+    } else if r2o_video_tls_target(&target)
+        && media_action == r2o_controller::discovery_context::R2oContextAction::ObserveOnly
+    {
+        None
     } else {
         r2o_discovery_retry_after(timed_out, result.verdict, &result.reason)
     };
@@ -42613,7 +43006,6 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
         result.rst_rule_failures,
         measured_arm,
     );
-    let incomplete = timed_out || out_of_probes;
     let candidate_plan = result
         .hit
         .as_ref()
@@ -42634,7 +43026,13 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
         });
     // При исчерпании бюджета проб кандидат не устанавливается, но сохраняется
     // вызывающим в ограниченном контексте для повторной проверки по новому событию.
-    let plan_text = if timed_out { None } else { candidate_plan };
+    let plan_text = if timed_out
+        || transport_action == r2o_controller::discovery_context::R2oContextAction::KeepConfirmed
+    {
+        None
+    } else {
+        candidate_plan
+    };
     let owned_opaque_fallback = r2o_discovery_owned_fallback_needed(
         timed_out || out_of_probes,
         search_owned,
@@ -42674,7 +43072,10 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             plan_text,
             detail,
             queue_expired: false,
-            address_failure: !incomplete && result.verdict == Verdict::Address,
+            address_failure: !incomplete
+                && result.verdict == Verdict::Address
+                && address_action
+                    == r2o_controller::discovery_context::R2oContextAction::RecheckScopedTarget,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: !incomplete && result.verdict == Verdict::Clear,
@@ -42682,6 +43083,8 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: !incomplete
+                && transport_action
+                    != r2o_controller::discovery_context::R2oContextAction::KeepConfirmed
                 && matches!(
                     result.verdict,
                     Verdict::Prefix | Verdict::WholePacket | Verdict::Opaque
@@ -54047,6 +54450,16 @@ impl ControlClient {
         hint_candidate: Option<&r2o_controller::quic_replay::R2oQuicDiscoveryCandidate>,
     ) -> Result<Option<(String, String, R2oQuicConfirmProof)>, Box<dyn Error>> {
         use r2o_controller::quic_replay::{QuicReplayProbe, r2o_quic_address_is_local};
+        let (route_before, route_generation_before) = r2o_quic_proof_route("", server, r2o_mark);
+        let route_unchanged = || {
+            let (route, generation) = r2o_quic_proof_route("", server, r2o_mark);
+            r2o_controller::quic_replay::r2o_quic_route_stable(
+                route_before,
+                route_generation_before,
+                route,
+                generation,
+            )
+        };
 
         // Тестовая программа r2o явно разрешает локальные цели для устройств обратной связи;
         // производство сохраняет значение по умолчанию `allow_local = false`.
@@ -54444,6 +54857,12 @@ impl ControlClient {
                         "{protocol} {server}: кандидат «{}» подтверждён DNS-ответом и точным APPLIED",
                         candidate.name
                     );
+                    if !route_unchanged() {
+                        println!(
+                            "QUIC: маршрут изменился во время измерения — доказательство отброшено"
+                        );
+                        return Ok(None);
+                    }
                     let (route, route_generation) = r2o_quic_proof_route(host, server, r2o_mark);
                     return Ok(Some((
                         outcome.plan_text,
@@ -54913,7 +55332,12 @@ impl ControlClient {
                     } else {
                         r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data)
                     };
-                    if data_verdict == r2o_core::quic::R2oQuicDataVerdict::ServerRefused {
+                    if data_verdict == r2o_core::quic::R2oQuicDataVerdict::IdentityMismatch {
+                        println!(
+                            "QUIC-подсказка «{}»: имя сертификата не совпало (HTTP {}) — это отдельный исход идентичности, а не отказ сервера",
+                            hint.name, data.status
+                        );
+                    } else if data_verdict == r2o_core::quic::R2oQuicDataVerdict::ServerRefused {
                         println!(
                             "QUIC-подсказка «{}» получила отказ сервера (HTTP {}) на исходном адресе {server}: общий перебор не запускается",
                             hint.name, data.status
@@ -54932,6 +55356,12 @@ impl ControlClient {
                         data.handshake_confirmed,
                         data_verdict,
                     ) {
+                        if !route_unchanged() {
+                            println!(
+                                "QUIC: маршрут изменился во время измерения — доказательство отброшено"
+                            );
+                            return Ok(None);
+                        }
                         let (route, route_generation) =
                             r2o_quic_proof_route(&server_name, server, r2o_mark);
                         selected_plan = Some((
@@ -55069,6 +55499,13 @@ impl ControlClient {
             } else {
                 r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data)
             };
+            if data_verdict == r2o_core::quic::R2oQuicDataVerdict::IdentityMismatch {
+                println!(
+                    "QUIC-кандидат: имя сертификата не совпало (HTTP {}) — отдельный исход идентичности, пробую следующий вариант",
+                    data.status
+                );
+                continue;
+            }
             if data_verdict == r2o_core::quic::R2oQuicDataVerdict::ServerRefused {
                 println!(
                     "QUIC-кандидат «{}» получил полный отказ сервера (HTTP {}) — общий перебор не запускается",
@@ -55093,6 +55530,10 @@ impl ControlClient {
                     outcome.applied,
                 );
                 continue;
+            }
+            if !route_unchanged() {
+                println!("QUIC: маршрут изменился во время измерения — доказательство отброшено");
+                return Ok(None);
             }
             let (route, route_generation) =
                 r2o_quic_proof_route(&server_name, candidate_server, r2o_mark);
@@ -55221,6 +55662,13 @@ impl ControlClient {
                 } else {
                     r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data)
                 };
+                if data_verdict == r2o_core::quic::R2oQuicDataVerdict::IdentityMismatch {
+                    println!(
+                        "QUIC-кандидат: имя сертификата не совпало (HTTP {}) — отдельный исход идентичности, пробую следующий вариант",
+                        data.status
+                    );
+                    continue;
+                }
                 if data_verdict == r2o_core::quic::R2oQuicDataVerdict::ServerRefused {
                     println!(
                         "QUIC-кандидат «{}» получил полный отказ сервера (HTTP {}) — общий перебор не запускается",
@@ -55235,6 +55683,12 @@ impl ControlClient {
                     data.handshake_confirmed,
                     data_verdict,
                 ) {
+                    if !route_unchanged() {
+                        println!(
+                            "QUIC: маршрут изменился во время измерения — доказательство отброшено"
+                        );
+                        return Ok(None);
+                    }
                     let (route, route_generation) =
                         r2o_quic_proof_route(&server_name, candidate_server, r2o_mark);
                     selected_plan = Some((
@@ -55387,6 +55841,13 @@ impl ControlClient {
                 } else {
                     r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data)
                 };
+                if data_verdict == r2o_core::quic::R2oQuicDataVerdict::IdentityMismatch {
+                    println!(
+                        "QUIC-кандидат: имя сертификата не совпало (HTTP {}) — отдельный исход идентичности, пробую следующий вариант",
+                        data.status
+                    );
+                    continue;
+                }
                 if data_verdict == r2o_core::quic::R2oQuicDataVerdict::ServerRefused {
                     println!(
                         "QUIC-кандидат «{}» получил полный отказ сервера (HTTP {}) — общий перебор не запускается",
@@ -55401,6 +55862,12 @@ impl ControlClient {
                     data.handshake_confirmed,
                     data_verdict,
                 ) {
+                    if !route_unchanged() {
+                        println!(
+                            "QUIC: маршрут изменился во время измерения — доказательство отброшено"
+                        );
+                        return Ok(None);
+                    }
                     let (route, route_generation) =
                         r2o_quic_proof_route(&server_name, candidate_server, r2o_mark);
                     selected_plan = Some((
@@ -86685,6 +87152,11 @@ group_block_proven: false,
             body_encoding: R2oVolumeRxEncoding::Identity,
             body_framing_valid: true,
             body_has_length: true,
+            content_range: Some(r2o_controller::r2o_volume::R2oVolumeContentRange {
+                start: 0,
+                end: 23_999,
+                total: 24_000,
+            }),
             body_expected: 24_000,
             body_bytes: 23_900,
             ..Default::default()

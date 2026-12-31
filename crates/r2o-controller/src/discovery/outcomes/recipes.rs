@@ -318,11 +318,27 @@ impl Outcomes {
         target: u64,
         now: u64,
     ) -> Vec<u8> {
+        let mut indices = [0_u8; LIMIT];
+        let count = self.preferred_generated_queue_indices_into(scope, target, now, &mut indices);
+        indices[..count].to_vec()
+    }
+
+    /// Без выделения памяти записывает до `out.len()` лучших индексов
+    /// очереди в порядке ранжирования Outcomes.
+    pub fn preferred_generated_queue_indices_into(
+        &self,
+        scope: ProbeScope,
+        target: u64,
+        now: u64,
+        out: &mut [u8],
+    ) -> usize {
         use crate::discovery::generated_recipe::GeneratedRecipe;
-        if scope.shape == super::GREASE_HISTORY_SHAPE || !compatible(scope) {
-            return Vec::new();
+        if scope.shape == super::GREASE_HISTORY_SHAPE || !compatible(scope) || out.is_empty() {
+            return 0;
         }
-        let mut ranked: Vec<((u32, u64, u64), u8)> = Vec::new();
+        let capacity = LIMIT.min(out.len());
+        let mut ranked: [Option<((u32, u64, u64), u8)>; LIMIT] = [None; LIMIT];
+        let mut count = 0_usize;
         for index in row_indices(self.parameter_rows[GENERATED]) {
             let entry = &self.entries[index];
             if entry.scope != scope
@@ -346,20 +362,45 @@ impl Outcomes {
                 entry.success_at,
                 recipe.id(),
             );
-            if let Some((existing, _)) = ranked.iter_mut().find(|(_, slot)| *slot == queue_index) {
-                if rank > *existing {
+            if let Some(slot) = ranked[..count]
+                .iter_mut()
+                .find(|slot| slot.is_some_and(|(_, queued)| queued == queue_index))
+            {
+                if let Some((existing, _)) = slot
+                    && rank > *existing
+                {
                     *existing = rank;
                 }
-            } else {
-                ranked.push((rank, queue_index));
+                continue;
+            }
+            if count < capacity {
+                ranked[count] = Some((rank, queue_index));
+                count += 1;
+                continue;
+            }
+            // Массив уже заполнен: новый уникальный индекс попадает в топ,
+            // только если он лучше наихудшего из сохранённых.
+            let Some((worst, slot)) = ranked[..count]
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| entry.map(|(rank, _)| (rank, slot)))
+                .min_by_key(|(rank, _)| *rank)
+            else {
+                continue;
+            };
+            if rank > worst {
+                ranked[slot] = Some((rank, queue_index));
             }
         }
-        ranked.sort_unstable_by_key(|(rank, _)| Reverse(*rank));
-        ranked
-            .into_iter()
-            .take(LIMIT)
-            .map(|(_, index)| index)
-            .collect()
+        ranked[..count].sort_unstable_by_key(|slot| Reverse(slot.map(|(rank, _)| rank)));
+        let mut written = 0_usize;
+        for slot in &ranked[..count] {
+            if let Some((_, queue_index)) = slot {
+                out[written] = *queue_index;
+                written += 1;
+            }
+        }
+        written
     }
 
     /// Свежая многоразрезная подсказка для текущей области проверки.

@@ -146,6 +146,29 @@ pub fn r2o_context_achieved_level(previous: i32, observed: i32) -> i32 {
     }
 }
 
+/// Следующая проверка выбирается по максимальному достигнутому уровню:
+/// пока подтверждён только транспорт — нужны базовые проверки и свойства;
+/// после рукопожатия — проверка приложения/кандидатов; после приложения —
+/// только точная область и установка подтверждённого плана.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum R2oContextNextCheck {
+    TransportAndDiagnostics,
+    HandshakeAndApplication,
+    ApplicationAndScope,
+}
+
+pub fn r2o_context_next_check(achieved_level: i32) -> R2oContextNextCheck {
+    const LEVEL_HANDSHAKE: i32 = 2;
+    const LEVEL_APPLICATION: i32 = 3;
+    if achieved_level >= LEVEL_APPLICATION {
+        R2oContextNextCheck::ApplicationAndScope
+    } else if achieved_level >= LEVEL_HANDSHAKE {
+        R2oContextNextCheck::HandshakeAndApplication
+    } else {
+        R2oContextNextCheck::TransportAndDiagnostics
+    }
+}
+
 /// Отличает отсутствие DNS-цели или DNS-политику от сетевого отказа:
 /// TLS-бюджет не тратится.
 pub fn r2o_context_dns_target_available(
@@ -331,6 +354,22 @@ mod tests {
         assert_eq!(r2o_context_achieved_level(2, 1), 2);
         assert_eq!(r2o_context_achieved_level(2, 4), 4);
         assert_eq!(r2o_context_achieved_level(2, -1), 2);
+        assert_eq!(
+            r2o_context_next_check(0),
+            R2oContextNextCheck::TransportAndDiagnostics
+        );
+        assert_eq!(
+            r2o_context_next_check(1),
+            R2oContextNextCheck::TransportAndDiagnostics
+        );
+        assert_eq!(
+            r2o_context_next_check(2),
+            R2oContextNextCheck::HandshakeAndApplication
+        );
+        assert_eq!(
+            r2o_context_next_check(3),
+            R2oContextNextCheck::ApplicationAndScope
+        );
 
         let a = scope("media.example", "198.51.100.10:443", 7, 1);
         let b = scope("media.example", "198.51.100.10:8443", 7, 1);

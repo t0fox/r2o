@@ -2857,9 +2857,18 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         let location_valid = location_count <= 1
             && (location.is_empty() || !location.bytes().any(|byte| byte <= 0x20 || byte == 0x7f));
         r2o_framing_valid &= location_valid;
+        let validator_hash = r2o_fetch_validator_hash(headers);
+        if validator_hash.is_none() {
+            r2o_framing_valid = false;
+            if reason.is_none() {
+                reason =
+                    Some("HTTP-валидаторы представления ETag/Last-Modified неоднозначны".into());
+            }
+        }
+        let validator_hash = validator_hash.unwrap_or(0);
         let requested_range = r2o_encoding.range_bytes().filter(|_| doh_query.is_none());
         let is_partial_response = parser.status() == 206;
-        let range_expected = if is_partial_response {
+        let content_range = if is_partial_response {
             requested_range.and_then(|bytes| {
                 r2o_fetch_content_range(
                     headers,
@@ -2870,6 +2879,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         } else {
             None
         };
+        let range_expected = content_range.map(crate::r2o_volume::R2oVolumeContentRange::len);
         let range_valid = !is_partial_response
             || range_expected.is_some_and(|expected| {
                 if parser.is_complete() {
@@ -3120,6 +3130,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             rx_tls_record_missing: stream.sock.r2o_record_missing(),
             data_packets: r2o_data_packets,
             packet_budget: r2o_packet_budget,
+            content_range,
+            validator_hash,
             ..Default::default()
         };
 
@@ -3177,11 +3189,42 @@ fn r2o_fetch_css_content_type(headers: &[u8]) -> bool {
     }) && types.next().is_none()
 }
 
+fn r2o_fetch_validator_hash(headers: &[u8]) -> Option<u64> {
+    let mut hash = 1_469_598_103_934_665_603_u64;
+    let mut present = false;
+    let mut feed = |name: &[u8], value: &[u8]| {
+        for &byte in name.iter().chain(b":").chain(value.iter()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
+        }
+        hash = (hash ^ b'\n' as u64).wrapping_mul(1_099_511_628_211);
+    };
+    for name in [b"etag".as_slice(), b"last-modified".as_slice()] {
+        let mut values = header_values(headers, name);
+        let Some(value) = values.next() else {
+            continue;
+        };
+        if values.next().is_some() {
+            return None;
+        }
+        let value = trim_ascii(value);
+        if value.is_empty() {
+            return None;
+        }
+        feed(name, value);
+        present = true;
+    }
+    Some(if present {
+        if hash == 0 { 1 } else { hash }
+    } else {
+        0
+    })
+}
+
 fn r2o_fetch_content_range(
     headers: &[u8],
     requested: u64,
     content_length: Option<u64>,
-) -> Option<u64> {
+) -> Option<crate::r2o_volume::R2oVolumeContentRange> {
     let mut ranges = header_values(headers, b"content-range");
     let range = ranges.next()?;
     if ranges.next().is_some()
@@ -3206,23 +3249,28 @@ fn r2o_fetch_content_range(
             None
         }
     };
-    if !unit.eq_ignore_ascii_case("bytes") || decimal(start)? != 0 {
+    let start = decimal(start)?;
+    let end = decimal(end)?;
+    if !unit.eq_ignore_ascii_case("bytes") || start != 0 || end < start {
         return None;
     }
-    let length = decimal(end)?.checked_add(1)?;
+    let length = end.checked_sub(start)?.checked_add(1)?;
     let total = if total == "*" {
-        None
+        0
     } else {
-        Some(decimal(total)?)
+        let total = decimal(total)?;
+        if total <= end {
+            return None;
+        }
+        total
     };
     if length > requested
-        || (length != requested && total != Some(length))
-        || total.is_some_and(|total| total < length)
+        || (length != requested && total != length)
         || content_length.is_some_and(|content_length| content_length != length)
     {
         return None;
     }
-    Some(length)
+    Some(crate::r2o_volume::R2oVolumeContentRange { start, end, total })
 }
 
 fn r2o_fetch_is_cloudflare_challenge(headers: &[u8]) -> bool {
@@ -6978,6 +7026,7 @@ mod tests {
         let parse = |value: &str, content_length| {
             let headers = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: {value}\r\n\r\n");
             super::r2o_fetch_content_range(headers.as_bytes(), 8, content_length)
+                .map(crate::r2o_volume::R2oVolumeContentRange::len)
         };
         assert_eq!(parse("Bytes 0-7/20", Some(8)), Some(8));
         assert_eq!(parse("bytes 0-7/*", None), Some(8));
@@ -8356,8 +8405,10 @@ mod tests {
             (server.join().unwrap(), result, elapsed)
         }
 
-        let (compatible, accepted, compatible_time) = measure(20 * 1024);
-        let (incompatible, rejected, incompatible_time) = measure(20 * 1024 + 1);
+        // 16 КиБ и 18 КиБ укладываются в ограниченный относительный допуск
+        // (1/8 меньшего размера = 2 КиБ), а 20 КиБ уже выходят за него.
+        let (compatible, accepted, compatible_time) = measure(18 * 1024);
+        let (incompatible, rejected, incompatible_time) = measure(20 * 1024);
         println!(
             "Совместимая пара: {} запросов за {:?}; несовместимая пара: {} запросов за {:?}",
             compatible.len(),

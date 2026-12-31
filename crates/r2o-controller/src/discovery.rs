@@ -1253,6 +1253,28 @@ where
         return Ok(target.clone());
     }
     let addresses = resolve(&target.host, address.port(), target.family)?;
+    let family_matches = addresses
+        .iter()
+        .any(|ip| ip.is_ipv4() == (target.family == 4));
+    let has_valid_address = addresses.iter().any(|ip| {
+        ip.is_ipv4() == (target.family == 4)
+            && !ip.is_unspecified()
+            && !probe_excluded(&target.host, *ip)
+    });
+    let dns_policy_blocked = !addresses.is_empty()
+        && addresses
+            .iter()
+            .all(|ip| ip.is_unspecified() || ip.is_ipv4() != (target.family == 4));
+    if !crate::discovery_context::r2o_context_dns_target_available(
+        dns_policy_blocked,
+        has_valid_address,
+        family_matches,
+    ) {
+        return Err(format!(
+            "dial tcp: {}: нет IPv{} адреса",
+            target.host, target.family
+        ));
+    }
     let Some(resolved) = addresses.into_iter().find(|ip| {
         ip.is_ipv4() == (target.family == 4)
             && !ip.is_unspecified()
