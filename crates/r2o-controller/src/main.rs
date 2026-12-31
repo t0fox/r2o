@@ -29045,7 +29045,12 @@ impl Default for R2oDeadAddressCache {
 
 #[cfg(unix)]
 fn r2o_discovery_network_path(target: &r2o_controller::discovery::DiscoveryTarget) -> [u8; 16] {
-    r2o_local_probe_scope_cached(target, None).map_or([0; 16], |scope| scope.path)
+    let Some(destination) = target.endpoint.parse::<std::net::SocketAddr>().ok() else {
+        return [0; 16];
+    };
+    let mark = r2o_candidate_confirmation_mark(None).unwrap_or(0x2d);
+    r2o_controller::route_scope::r2o_route_scope_lookup_cached(destination.ip(), mark)
+        .map_or([0; 16], |scope| scope.path)
 }
 
 #[cfg(unix)]

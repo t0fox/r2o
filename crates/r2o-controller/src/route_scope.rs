@@ -167,6 +167,21 @@ pub fn r2o_route_scope_lookup(ip: IpAddr, mark: u32) -> Option<R2oRouteLookup> {
     result
 }
 
+/// Чтение только уже известного маршрута без постановки фонового запроса.
+/// Нужно для ключей cooldown/dead-address: вычисление ключа не должно менять
+/// кеш и порождать фоновую работу.
+pub fn r2o_route_scope_lookup_cached(ip: IpAddr, mark: u32) -> Option<R2oRouteLookup> {
+    let generation = r2o_route_scope_generation();
+    let now = Instant::now();
+    let map_key = RouteCacheMapKey { ip, mark };
+    let state = route_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cached_lookup(&state, map_key, now, generation)
+        .flatten()
+        .map(|entry| (*entry).clone())
+}
+
 /// Синхронное чтение для фоновых рабочих потоков: при промахе обновляет
 /// запись через rtnetlink и сохраняет её для основного цикла.
 pub fn r2o_route_scope_lookup_sync(ip: IpAddr, mark: u32) -> Option<R2oRouteLookup> {
