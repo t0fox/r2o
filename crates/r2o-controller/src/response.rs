@@ -1160,12 +1160,78 @@ pub(crate) fn probe_neutral_ack(
 pub enum ClientHelloAck {
     /// TCP подтвердил данные, но ответных байтов и закрытия не видно.
     Acked,
-    /// Сервер прислал данные: это TLS-ответ или алерт, а не чистый ACK.
+    /// Получено корректное начало TLS-рукопожатия (ServerHello).
     Replied,
+    /// Сервер прислал TLS alert в ответ на ClientHello.
+    TlsAlert,
+    /// Первые байты ответа не являются корректной TLS-записью.
+    OtherProtocol,
+    /// Получены только байты частичного заголовка/записи до тайм-аута или закрытия.
+    Incomplete,
     /// Сервер закрыл соединение или прислал RST вместо ACK.
     Closed,
     /// За отведённое время подтверждения не получено.
     NotAcked,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClientHelloReplyScan {
+    NeedMore,
+    ServerHello,
+    TlsAlert,
+    OtherProtocol,
+}
+
+/// Разобрать начало ответа на ClientHello без чтения лишних данных.
+/// ServerHello принимается только по корректному заголовку записи и типу
+/// handshake 2 с минимальной длиной тела; иначе нужен полный заголовок.
+fn scan_client_hello_reply(bytes: &[u8]) -> ClientHelloReplyScan {
+    let Some(&kind) = bytes.first() else {
+        return ClientHelloReplyScan::NeedMore;
+    };
+    if !matches!(kind, 0x15 | 0x16) {
+        return ClientHelloReplyScan::OtherProtocol;
+    }
+    if bytes.len() < 2 {
+        return ClientHelloReplyScan::NeedMore;
+    }
+    if bytes[1] != 0x03 {
+        return ClientHelloReplyScan::OtherProtocol;
+    }
+    if bytes.len() < 5 {
+        return ClientHelloReplyScan::NeedMore;
+    }
+    let record_len = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
+    if record_len == 0 || record_len > 18_432 {
+        return ClientHelloReplyScan::OtherProtocol;
+    }
+    if kind == 0x15 {
+        if record_len < 2 {
+            return ClientHelloReplyScan::OtherProtocol;
+        }
+        if bytes.len() < 7 {
+            return ClientHelloReplyScan::NeedMore;
+        }
+        if !matches!(bytes[5], 1 | 2) {
+            return ClientHelloReplyScan::OtherProtocol;
+        }
+        return ClientHelloReplyScan::TlsAlert;
+    }
+    if record_len < 42 {
+        return ClientHelloReplyScan::OtherProtocol;
+    }
+    if bytes.len() < 9 {
+        return ClientHelloReplyScan::NeedMore;
+    }
+    if bytes[5] != 0x02 {
+        return ClientHelloReplyScan::OtherProtocol;
+    }
+    let handshake_len =
+        (usize::from(bytes[6]) << 16) | (usize::from(bytes[7]) << 8) | usize::from(bytes[8]);
+    if handshake_len < 38 {
+        return ClientHelloReplyScan::OtherProtocol;
+    }
+    ClientHelloReplyScan::ServerHello
 }
 
 /// Отправить настоящий ClientHello и дождаться, пока TCP-очередь отправки
@@ -1232,18 +1298,95 @@ pub(crate) fn probe_client_hello_ack(
                 }
             }
         }
+        let mut reply = [0_u8; 32];
+        let mut have = 0_usize;
         loop {
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
                 return Err(ProbeError::Local("context canceled".into()));
             }
-            if let Some(state) = client_hello_socket_state(fd).map_err(|error| {
-                ProbeError::Local(format!("состояние сокета ClientHello не читается: {error}"))
-            })? {
-                return Ok(state);
+            if have < reply.len() {
+                let count = unsafe {
+                    libc::recv(
+                        fd,
+                        reply[have..].as_mut_ptr().cast(),
+                        reply.len() - have,
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if count > 0 {
+                    have += count as usize;
+                    match scan_client_hello_reply(&reply[..have]) {
+                        ClientHelloReplyScan::ServerHello => return Ok(ClientHelloAck::Replied),
+                        ClientHelloReplyScan::TlsAlert => return Ok(ClientHelloAck::TlsAlert),
+                        ClientHelloReplyScan::OtherProtocol => {
+                            return Ok(ClientHelloAck::OtherProtocol);
+                        }
+                        ClientHelloReplyScan::NeedMore => {
+                            if have == reply.len() {
+                                return Ok(ClientHelloAck::Incomplete);
+                            }
+                        }
+                    }
+                } else if count == 0 {
+                    return Ok(if have == 0 {
+                        ClientHelloAck::Closed
+                    } else {
+                        ClientHelloAck::Incomplete
+                    });
+                } else {
+                    let error = io::Error::last_os_error();
+                    match error.raw_os_error() {
+                        Some(code)
+                            if code == libc::EAGAIN
+                                || code == libc::EWOULDBLOCK
+                                || code == libc::EINTR => {}
+                        Some(code)
+                            if code == libc::ECONNRESET
+                                || code == libc::ENOTCONN
+                                || code == libc::EPIPE =>
+                        {
+                            return Ok(if have == 0 {
+                                ClientHelloAck::Closed
+                            } else {
+                                ClientHelloAck::Incomplete
+                            });
+                        }
+                        _ => {
+                            return Err(ProbeError::Local(format!(
+                                "чтение ответа ClientHello: {error}"
+                            )));
+                        }
+                    }
+                }
             }
-            if unacked_bytes(fd).map_err(|error| {
-                ProbeError::Local(format!("очередь отправки не читается: {error}"))
-            })? == 0
+            let mut socket_error: libc::c_int = 0;
+            let mut length = std::mem::size_of_val(&socket_error) as libc::socklen_t;
+            let result = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut socket_error as *mut libc::c_int).cast(),
+                    &mut length,
+                )
+            };
+            if result != 0 {
+                return Err(ProbeError::Local(format!(
+                    "состояние сокета ClientHello не читается: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            if socket_error != 0 {
+                return Ok(if have == 0 {
+                    ClientHelloAck::Closed
+                } else {
+                    ClientHelloAck::Incomplete
+                });
+            }
+            if have == 0
+                && unacked_bytes(fd).map_err(|error| {
+                    ProbeError::Local(format!("очередь отправки не читается: {error}"))
+                })? == 0
             {
                 let settle = deadline
                     .saturating_duration_since(Instant::now())
@@ -1263,7 +1406,11 @@ pub(crate) fn probe_client_hello_ack(
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok(ClientHelloAck::NotAcked);
+                return Ok(if have == 0 {
+                    ClientHelloAck::NotAcked
+                } else {
+                    ClientHelloAck::Incomplete
+                });
             }
             poll_until(
                 fd,
@@ -1276,58 +1423,6 @@ pub(crate) fn probe_client_hello_ack(
             })?;
         }
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn client_hello_socket_state(fd: libc::c_int) -> io::Result<Option<ClientHelloAck>> {
-    let mut byte = 0_u8;
-    let count = unsafe {
-        libc::recv(
-            fd,
-            (&mut byte as *mut u8).cast(),
-            1,
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    };
-    if count > 0 {
-        return Ok(Some(ClientHelloAck::Replied));
-    }
-    if count == 0 {
-        return Ok(Some(ClientHelloAck::Closed));
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK || code == libc::EINTR => {}
-        Some(code) if code == libc::ECONNRESET || code == libc::ENOTCONN || code == libc::EPIPE => {
-            return Ok(Some(ClientHelloAck::Closed));
-        }
-        _ => return Err(error),
-    }
-
-    let mut socket_error: libc::c_int = 0;
-    let mut length = std::mem::size_of_val(&socket_error) as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            (&mut socket_error as *mut libc::c_int).cast(),
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if socket_error == 0 {
-        return Ok(None);
-    }
-    if matches!(
-        socket_error,
-        libc::ECONNRESET | libc::ENOTCONN | libc::EPIPE
-    ) {
-        return Ok(Some(ClientHelloAck::Closed));
-    }
-    Err(io::Error::from_raw_os_error(socket_error))
 }
 
 #[cfg(target_os = "linux")]
@@ -2683,6 +2778,16 @@ mod hello_ack_transport_tests {
         ProbeTarget::new("127.0.0.1".into(), listener.local_addr().unwrap().port())
     }
 
+    fn valid_server_hello() -> Vec<u8> {
+        // TLS record: handshake (0x16), legacy version 3.3, record length 42;
+        // ServerHello handshake header with body length 38.
+        let mut record = vec![0x16, 0x03, 0x03, 0x00, 42, 0x02, 0x00, 0x00, 38];
+        record.extend_from_slice(&[0x03, 0x03]);
+        record.extend_from_slice(&[0x11; 32]);
+        record.extend_from_slice(&[0, 0x13, 0x01, 0, 0, 0, 0, 0]);
+        record
+    }
+
     #[test]
     fn hello_ack_reports_reply_instead_of_ack() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2690,12 +2795,75 @@ mod hello_ack_transport_tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_nodelay(true).unwrap();
-            stream.write_all(b"\x16\x03\x03\x00\x02\x02\x00").unwrap();
+            stream.write_all(&valid_server_hello()).unwrap();
             let mut hello = [0_u8; 512];
             let _ = stream.read(&mut hello);
             thread::sleep(Duration::from_millis(100));
         });
 
+        let ack = probe_client_hello_ack(
+            &target,
+            b"client-hello-fixture",
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(ack, ClientHelloAck::Replied);
+    }
+
+    #[test]
+    fn hello_ack_rejects_alert_other_protocol_and_partial_header() {
+        let cases = [
+            (
+                vec![0x15, 0x03, 0x03, 0x00, 2, 2, 40],
+                ClientHelloAck::TlsAlert,
+            ),
+            (
+                b"HTTP/1.1 403 Forbidden\r\n".to_vec(),
+                ClientHelloAck::OtherProtocol,
+            ),
+            (vec![0x16, 0x03, 0x03, 0x00, 42], ClientHelloAck::Incomplete),
+        ];
+        for (payload, expected) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = target(&listener);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.write_all(&payload);
+                let mut hello = [0_u8; 512];
+                let _ = stream.read(&mut hello);
+                thread::sleep(Duration::from_millis(100));
+            });
+            let ack = probe_client_hello_ack(
+                &target,
+                b"client-hello-fixture",
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(ack, expected);
+        }
+    }
+
+    #[test]
+    fn hello_ack_accepts_fragmented_server_hello_on_same_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target(&listener);
+        let hello = valid_server_hello();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            stream.write_all(&hello[..4]).unwrap();
+            thread::sleep(Duration::from_millis(30));
+            stream.write_all(&hello[4..]).unwrap();
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request);
+            thread::sleep(Duration::from_millis(50));
+        });
         let ack = probe_client_hello_ack(
             &target,
             b"client-hello-fixture",

@@ -1,7 +1,10 @@
 //! Повторить ограниченный снимок QUIC Initial через заранее занятый UDP-сокет.
 
 use r2o_core::plan::Plan;
-use r2o_core::quic::{R2oQuicDataVerdict, r2o_quic_data_judge, r2o_quic_data_judge_complete};
+use r2o_core::quic::{
+    R2oQuicDataVerdict, r2o_quic_data_judge_complete_with_redirect,
+    r2o_quic_data_judge_with_redirect,
+};
 use r2o_core::quic_snapshot::{
     r2o_quic_snapshot_parse, r2o_quic_snapshot_reseal, r2o_quic_snapshot_verify_bound_response,
 };
@@ -508,6 +511,7 @@ pub fn r2o_quic_direct_data_action(
 ) -> R2oQuicDirectDataAction {
     match first {
         R2oQuicDataVerdict::Pass => R2oQuicDirectDataAction::Clear,
+        R2oQuicDataVerdict::ServerRefused => R2oQuicDirectDataAction::Inconclusive,
         R2oQuicDataVerdict::Cut | R2oQuicDataVerdict::NoHandshake => match repeated {
             None => R2oQuicDirectDataAction::Repeat,
             Some(R2oQuicDataVerdict::Pass) => R2oQuicDirectDataAction::Flaky,
@@ -520,7 +524,8 @@ pub fn r2o_quic_direct_data_action(
             Some(
                 R2oQuicDataVerdict::Cut
                 | R2oQuicDataVerdict::NoHandshake
-                | R2oQuicDataVerdict::NotRun,
+                | R2oQuicDataVerdict::NotRun
+                | R2oQuicDataVerdict::ServerRefused,
             ) => R2oQuicDirectDataAction::Inconclusive,
         },
         R2oQuicDataVerdict::NotRun => R2oQuicDirectDataAction::Inconclusive,
@@ -655,7 +660,12 @@ pub fn r2o_quic_strategy_attempt_decision(
     if data_verdict == R2oQuicDataVerdict::Pass {
         return R2oQuicFilterDecision::Pass;
     }
-    if data_verdict == R2oQuicDataVerdict::NoHandshake || data_verdict == R2oQuicDataVerdict::Cut {
+    if matches!(
+        data_verdict,
+        R2oQuicDataVerdict::NoHandshake
+            | R2oQuicDataVerdict::Cut
+            | R2oQuicDataVerdict::ServerRefused
+    ) {
         return R2oQuicFilterDecision::No;
     }
     if data_verdict == R2oQuicDataVerdict::NotRun && attempt == 0 {
@@ -687,23 +697,59 @@ pub fn r2o_quic_candidate_proves_selection(
         && r2o_quic_data_proof_confirmed(handshake_confirmed, applied, data_verdict)
 }
 
-/// Применить вердикт HTTP/3 с ограничением полноты для повторного бюджета.
-pub fn r2o_quic_trial_data_verdict(
+/// Идентичность цели: для имени требуется совпадение сертификата (включая ECH
+/// public name); для адресной цели отдельно допускается отсутствие имени в
+/// сертификате, но несовпадение уже наблюдённого имени отклоняется.
+pub fn r2o_quic_result_identity_ok(result: &crate::r2o_quic_http3::R2oQuicHttp3Result) -> bool {
+    if result.address_target {
+        result.peer_name != 0
+    } else {
+        result.peer_name == 1
+    }
+}
+
+/// Общая проверка вердикта с учётом идентичности и перенаправлений.
+fn r2o_quic_result_verdict(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
+    complete_only: bool,
 ) -> R2oQuicDataVerdict {
     if result.client_auth_refused || result.local_refusal {
         return R2oQuicDataVerdict::NotRun;
     }
-    r2o_quic_data_judge(
-        result.handshake_confirmed,
-        result.status,
-        result.current_app_bytes,
-        result.complete,
-        result.r2o_quic_stalled,
-        result.budget_required,
-        false,
-        result.budget_passed,
-    )
+    if !result.handshake_confirmed {
+        return R2oQuicDataVerdict::NoHandshake;
+    }
+    if !r2o_quic_result_identity_ok(result) {
+        return R2oQuicDataVerdict::ServerRefused;
+    }
+    if complete_only {
+        r2o_quic_data_judge_complete_with_redirect(
+            result.handshake_confirmed,
+            result.status,
+            result.complete,
+            result.r2o_quic_stalled,
+            result.redirect_ok,
+        )
+    } else {
+        r2o_quic_data_judge_with_redirect(
+            result.handshake_confirmed,
+            result.status,
+            result.current_app_bytes,
+            result.complete,
+            result.r2o_quic_stalled,
+            result.budget_required,
+            false,
+            result.budget_passed,
+            result.redirect_ok,
+        )
+    }
+}
+
+/// Применить вердикт HTTP/3 с ограничением полноты для повторного бюджета.
+pub fn r2o_quic_trial_data_verdict(
+    result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
+) -> R2oQuicDataVerdict {
+    r2o_quic_result_verdict(result, false)
 }
 
 /// Строгий вердикт для ветки после двух прямых опытов без рукопожатия:
@@ -711,15 +757,7 @@ pub fn r2o_quic_trial_data_verdict(
 pub fn r2o_quic_trial_data_verdict_complete(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
 ) -> R2oQuicDataVerdict {
-    if result.client_auth_refused || result.local_refusal {
-        return R2oQuicDataVerdict::NotRun;
-    }
-    r2o_quic_data_judge_complete(
-        result.handshake_confirmed,
-        result.status,
-        result.complete,
-        result.r2o_quic_stalled,
-    )
+    r2o_quic_result_verdict(result, true)
 }
 
 /// Короткий контрольный ответ засчитывается только после получения FIN.
@@ -729,7 +767,13 @@ pub fn r2o_quic_short_control_data_verdict(
     if result.client_auth_refused || result.local_refusal {
         return R2oQuicDataVerdict::NotRun;
     }
-    r2o_quic_data_judge(
+    if !result.handshake_confirmed {
+        return R2oQuicDataVerdict::NoHandshake;
+    }
+    if !r2o_quic_result_identity_ok(result) {
+        return R2oQuicDataVerdict::ServerRefused;
+    }
+    r2o_quic_data_judge_with_redirect(
         result.handshake_confirmed,
         result.status,
         result.current_app_bytes,
@@ -738,7 +782,23 @@ pub fn r2o_quic_short_control_data_verdict(
         true,
         false,
         result.budget_passed,
+        result.redirect_ok,
     )
+}
+
+/// Проверить, что доказательство относится к тому же адресу, порту, маршруту
+/// и поколению сети. Смена WAN или порта делает доказательство неприменимым.
+pub fn r2o_quic_proof_scope_matches(
+    probe_server: std::net::SocketAddr,
+    expected_server: std::net::SocketAddr,
+    probe_route: [u8; 16],
+    probe_generation: u64,
+    current_route: [u8; 16],
+    current_generation: u64,
+) -> bool {
+    probe_server == expected_server
+        && probe_generation == current_generation
+        && probe_route == current_route
 }
 
 /// Состояние `quic_plan_text` (`core/udpplan.c:69-171`).
@@ -1872,8 +1932,9 @@ mod tests {
         r2o_quic_data_proof_confirmed, r2o_quic_direct_action, r2o_quic_discovery_candidates,
         r2o_quic_filter_round_decision, r2o_quic_fragment_control_succeeded,
         r2o_quic_neutral_control_snapshots, r2o_quic_original_fallback_candidates,
-        r2o_quic_raw_ask_initial, r2o_quic_short_control_data_verdict,
-        r2o_quic_strategy_attempt_decision, r2o_quic_trial_data_verdict,
+        r2o_quic_proof_scope_matches, r2o_quic_raw_ask_initial,
+        r2o_quic_short_control_data_verdict, r2o_quic_strategy_attempt_decision,
+        r2o_quic_trial_data_verdict,
     };
     use r2o_core::quic::R2oQuicDataVerdict;
     use std::net::{SocketAddr, UdpSocket};
@@ -2903,9 +2964,81 @@ mod tests {
     }
 
     #[test]
+    fn quic_application_verdict_requires_identity_expected_status_and_redirect() {
+        use crate::r2o_quic_http3::R2oQuicHttp3Result;
+        use r2o_core::quic::R2oQuicDataVerdict::{Pass, ServerRefused};
+        let base = R2oQuicHttp3Result {
+            handshake_confirmed: true,
+            peer_name: 1,
+            status: 200,
+            complete: true,
+            ..Default::default()
+        };
+        assert_eq!(r2o_quic_trial_data_verdict(&base), Pass);
+        let mut wrong_name = base.clone();
+        wrong_name.peer_name = 0;
+        assert_eq!(r2o_quic_trial_data_verdict(&wrong_name), ServerRefused);
+        let mut unknown_name = base.clone();
+        unknown_name.peer_name = -1;
+        assert_eq!(r2o_quic_trial_data_verdict(&unknown_name), ServerRefused);
+        for status in [403, 404, 429, 451, 503] {
+            let mut result = base.clone();
+            result.status = status;
+            assert_eq!(
+                r2o_quic_trial_data_verdict(&result),
+                ServerRefused,
+                "HTTP {status}"
+            );
+        }
+        let mut partial_content = base.clone();
+        partial_content.status = 206;
+        assert_eq!(r2o_quic_trial_data_verdict(&partial_content), Pass);
+        let mut redirect = base.clone();
+        redirect.status = 302;
+        assert_eq!(r2o_quic_trial_data_verdict(&redirect), ServerRefused);
+        redirect.redirect_ok = true;
+        assert_eq!(r2o_quic_trial_data_verdict(&redirect), Pass);
+        for address in ["192.0.2.10:443", "[2001:db8::10]:443"] {
+            let mut address_target = base.clone();
+            address_target.address_target = true;
+            address_target.peer_name = -1;
+            assert_eq!(
+                r2o_quic_trial_data_verdict(&address_target),
+                Pass,
+                "address target {address}"
+            );
+            address_target.peer_name = 0;
+            assert_eq!(
+                r2o_quic_trial_data_verdict(&address_target),
+                ServerRefused,
+                "wrong observed name for {address}"
+            );
+        }
+        let ordinary = "198.51.100.10:443".parse().unwrap();
+        let other = "198.51.100.11:443".parse().unwrap();
+        let other_port = "198.51.100.10:8443".parse().unwrap();
+        assert!(r2o_quic_proof_scope_matches(
+            ordinary, ordinary, [7; 16], 3, [7; 16], 3,
+        ));
+        assert!(!r2o_quic_proof_scope_matches(
+            other, ordinary, [7; 16], 3, [7; 16], 3,
+        ));
+        assert!(!r2o_quic_proof_scope_matches(
+            ordinary, other_port, [7; 16], 3, [7; 16], 3,
+        ));
+        assert!(!r2o_quic_proof_scope_matches(
+            ordinary, ordinary, [7; 16], 3, [8; 16], 3,
+        ));
+        assert!(!r2o_quic_proof_scope_matches(
+            ordinary, ordinary, [7; 16], 3, [7; 16], 4,
+        ));
+    }
+
+    #[test]
     fn повторный_замер_не_проходит_только_по_порогу_32_киби() {
         let result = crate::r2o_quic_http3::R2oQuicHttp3Result {
             handshake_confirmed: true,
+            peer_name: 1,
             status: 200,
             body_bytes: 32_768,
             budget_required: true,
@@ -2923,6 +3056,7 @@ mod tests {
     fn короткий_контроль_требует_полный_ответ_как_r2o() {
         let incomplete = crate::r2o_quic_http3::R2oQuicHttp3Result {
             handshake_confirmed: true,
+            peer_name: 1,
             status: 200,
             app_bytes: 32_768,
             current_app_bytes: 32_768,
@@ -2947,6 +3081,7 @@ mod tests {
     fn незавершённый_http3_порог_использует_байты_потока_как_r2o() {
         let result = crate::r2o_quic_http3::R2oQuicHttp3Result {
             handshake_confirmed: true,
+            peer_name: 1,
             status: 200,
             app_bytes: 32 * 1024,
             current_app_bytes: 32 * 1024,

@@ -309,6 +309,59 @@ impl Outcomes {
         self.preferred_recipe_inner(scope, target, now, apply, true, true)
     }
 
+    /// Компактный упорядоченный список индексов очереди для глубокого запаса.
+    /// Использует то же ранжирование Outcomes, что и выбор готового рецепта, но
+    /// не собирает тексты планов и не расходует счётчик выбранных проб.
+    pub fn preferred_generated_queue_indices(
+        &self,
+        scope: ProbeScope,
+        target: u64,
+        now: u64,
+    ) -> Vec<u8> {
+        use crate::discovery::generated_recipe::GeneratedRecipe;
+        if scope.shape == super::GREASE_HISTORY_SHAPE || !compatible(scope) {
+            return Vec::new();
+        }
+        let mut ranked: Vec<((u32, u64, u64), u8)> = Vec::new();
+        for index in row_indices(self.parameter_rows[GENERATED]) {
+            let entry = &self.entries[index];
+            if entry.scope != scope
+                || entry.recipe.is_veto()
+                || entry.rejected_here(target, now)
+                || !entry.fresh_success(now)
+            {
+                continue;
+            }
+            let Some(recipe) = entry.recipe.get() else {
+                continue;
+            };
+            let Some(GeneratedRecipe::TcpQueue {
+                index: queue_index, ..
+            }) = recipe.generated()
+            else {
+                continue;
+            };
+            let rank = (
+                evidence_rank(entry, &self.comparisons[index], target, now),
+                entry.success_at,
+                recipe.id(),
+            );
+            if let Some((existing, _)) = ranked.iter_mut().find(|(_, slot)| *slot == queue_index) {
+                if rank > *existing {
+                    *existing = rank;
+                }
+            } else {
+                ranked.push((rank, queue_index));
+            }
+        }
+        ranked.sort_unstable_by_key(|(rank, _)| Reverse(*rank));
+        ranked
+            .into_iter()
+            .take(LIMIT)
+            .map(|(_, index)| index)
+            .collect()
+    }
+
     /// Свежая многоразрезная подсказка для текущей области проверки.
     pub fn preferred_multicut_recipe(
         &mut self,

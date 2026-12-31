@@ -3076,7 +3076,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         }
                     }
                 }
-                if overall_elapsed() {
+                if overall_elapsed() || outcome.note == R2O_DISCOVERY_EXCHANGE_DEADLINE {
                     r2o_local_limit = true;
                     reason = Some(R2O_DISCOVERY_EXCHANGE_DEADLINE.into());
                 }
@@ -3414,7 +3414,8 @@ fn r2o_fetch_rx_probe_needs_repeat(result: &FetchResult) -> bool {
     let observation = &result.r2o_volume_observation;
     let early_success = (200..300).contains(&result.status)
         && !result.complete
-        && result.body_bytes < crate::r2o_volume::R2O_VOLUME_MIN_BYTES;
+        && result.body_bytes < crate::r2o_volume::R2O_VOLUME_MIN_BYTES
+        && !crate::r2o_volume::r2o_volume_rx_small_partial(observation);
     (result.status == 0 || early_success)
         // C `rx_probe`: при status==0 повторяем только если TLS-рукопожатие
         // дошло до уровня HANDSHAKE. `application_verified` здесь не годится:
@@ -3655,7 +3656,9 @@ fn r2o_fetch_measure_rx_volume_once(
     }
     r2o_result.direct_complete = r2o_fetch_result_is_direct_complete(&r2o_first);
     let r2o_first_observation = r2o_first.r2o_volume_observation;
-    if !crate::r2o_volume::r2o_volume_rx_partial(&r2o_first_observation) {
+    if !crate::r2o_volume::r2o_volume_rx_partial(&r2o_first_observation)
+        && !crate::r2o_volume::r2o_volume_rx_small_partial(&r2o_first_observation)
+    {
         r2o_result.rx_unmeasured = r2o_fetch_rx_probe_is_unmeasured(&r2o_first)
             && !r2o_result.direct_complete
             && !r2o_result.rx_tls_unavailable;
@@ -3688,10 +3691,15 @@ fn r2o_fetch_measure_rx_volume_once(
     };
     let r2o_second_observation = r2o_second.r2o_volume_observation;
     let mut r2o_confirming_observation = r2o_second_observation;
+    let r2o_small_pair = crate::r2o_volume::r2o_volume_rx_small_pair_agrees(
+        &r2o_first_observation,
+        &r2o_second_observation,
+    );
     if !crate::r2o_volume::r2o_volume_rx_pair_agrees(
         &r2o_first_observation,
         &r2o_second_observation,
-    ) {
+    ) && !r2o_small_pair
+    {
         if !crate::r2o_volume::r2o_volume_rx_needs_repeat(
             &r2o_first_observation,
             &r2o_second_observation,
@@ -3737,20 +3745,67 @@ fn r2o_fetch_measure_rx_volume_once(
     }
 
     std::thread::sleep(R2O_VOLUME_RX_PROBE_GAP);
-    let r2o_gzip =
-        match r2o_fetch_rx_probe(&r2o_options, gzip, roots, connect_timeout, phase_timeout) {
-            Ok(result) => result,
-            Err(error) => {
-                r2o_result.failures.push(error.clone());
-                r2o_result.reason = format!("gzip-контроль не завершился: {error}");
-                return r2o_result;
-            }
-        };
+    let r2o_gzip = match r2o_fetch_rx_probe(
+        &r2o_options,
+        gzip,
+        roots.clone(),
+        connect_timeout,
+        phase_timeout,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            r2o_result.failures.push(error.clone());
+            r2o_result.reason = format!("gzip-контроль не завершился: {error}");
+            return r2o_result;
+        }
+    };
     r2o_result.evidence = crate::r2o_volume::r2o_volume_rx_evidence(
         &r2o_first_observation,
         &r2o_confirming_observation,
         &r2o_gzip.r2o_volume_observation,
     );
+    if r2o_result.evidence.is_none() && r2o_small_pair {
+        let mut range_check = crate::r2o_volume::r2o_volume_rx_small_range_evidence(
+            &r2o_first_observation,
+            &r2o_confirming_observation,
+            &r2o_gzip.r2o_volume_observation,
+        );
+        let mut extra_range = None;
+        if range_check.is_none() {
+            // Один дополнительный способ проверки для малого обрыва без
+            // рабочего gzip: безопасный Range 206 с тем же представлением.
+            std::thread::sleep(R2O_VOLUME_RX_PROBE_GAP);
+            if let Ok(range_probe) = r2o_fetch_rx_probe(
+                &r2o_options,
+                identity,
+                roots,
+                connect_timeout,
+                phase_timeout,
+            ) {
+                range_check = crate::r2o_volume::r2o_volume_rx_small_range_evidence(
+                    &r2o_first_observation,
+                    &r2o_confirming_observation,
+                    &range_probe.r2o_volume_observation,
+                );
+                extra_range = Some(range_probe);
+            }
+        }
+        if let Some(evidence) = range_check {
+            r2o_result.evidence = Some(evidence);
+        }
+        if let Some(extra) = extra_range {
+            r2o_result.gzip = Some(extra);
+            if r2o_result.evidence.is_some() {
+                r2o_result.reason = r2o_result
+                    .evidence
+                    .as_ref()
+                    .map(|evidence| evidence.reason.clone())
+                    .unwrap_or_default();
+                r2o_result.measured_path = Some(options.path.clone());
+                return r2o_result;
+            }
+        }
+    }
     if let Some(evidence) = &r2o_result.evidence {
         r2o_result.reason = evidence.reason.clone();
         r2o_result.measured_path = Some(options.path.clone());
@@ -3760,7 +3815,9 @@ fn r2o_fetch_measure_rx_volume_once(
             r2o_gzip.status, r2o_gzip.body_bytes, r2o_gzip.complete
         );
     }
-    r2o_result.gzip = Some(r2o_gzip);
+    if r2o_result.gzip.is_none() {
+        r2o_result.gzip = Some(r2o_gzip);
+    }
     r2o_result
 }
 
@@ -8567,6 +8624,101 @@ mod tests {
             Some(16)
         );
         assert!(result.reason.contains("запасной путь"));
+    }
+
+    #[test]
+    fn rx_малый_повтор_206_подтверждается_отдельным_range_пробегом() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("создать сертификат localhost");
+        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let server_config = Arc::new(
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("открыть HTTPS-приёмник");
+        let address = listener.local_addr().unwrap();
+        let (request_sender, request_receiver) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for attempt in 0..4 {
+                let (socket, _) = listener.accept().expect("принять HTTPS-соединение");
+                let connection = ServerConnection::new(server_config.clone()).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream
+                        .read_exact(&mut byte)
+                        .expect("прочитать заголовки запроса");
+                    request.push(byte[0]);
+                }
+                request_sender.send(request).unwrap();
+                let (headers, sent) = match attempt {
+                    0 => (
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 0-24575/24576\r\nContent-Length: 24576\r\n\r\n".to_owned(),
+                        8 * 1024,
+                    ),
+                    1 => (
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 0-24575/24576\r\nContent-Length: 24576\r\n\r\n".to_owned(),
+                        8 * 1024 + 512,
+                    ),
+                    2 => (
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: 1024\r\n\r\n".to_owned(),
+                        1024,
+                    ),
+                    _ => (
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 0-24575/24576\r\nContent-Length: 24576\r\n\r\n".to_owned(),
+                        24576,
+                    ),
+                };
+                stream.write_all(headers.as_bytes()).unwrap();
+                stream.write_all(&vec![b'x'; sent]).unwrap();
+                drop(stream);
+            }
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            port: address.port(),
+            ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            path: "/resource".into(),
+            deadline: Duration::from_secs(3),
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
+        let requests = request_receiver
+            .try_iter()
+            .map(|request| String::from_utf8_lossy(&request).to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].contains("\r\nrange: bytes=0-24575\r\n"));
+        assert!(requests[3].contains("\r\nrange: bytes=0-24575\r\n"));
+        let evidence = result.evidence.as_ref().expect("range-подтверждение");
+        assert_eq!(evidence.cut_kb, 8);
+        assert_eq!(evidence.expected_kb, 24);
+        assert_eq!(
+            evidence.domain,
+            crate::r2o_volume::R2oVolumeRxDomain::HttpBody
+        );
+        assert!(!evidence.compressed_complete);
+        assert!(!evidence.reason.contains("localhost"));
     }
 
     #[test]

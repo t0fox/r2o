@@ -616,6 +616,111 @@ fn generated_recipe_survives_restart_and_reuses_the_existing_queue() {
 }
 
 #[test]
+fn deep_fallback_finds_outcomes_ranked_descriptor_beyond_first_sixteen() {
+    use crate::discovery::generated_recipe::GeneratedRecipe;
+    use crate::r2o_fallback::{FallbackQueue, plan};
+
+    let shape = SCOPE.shape;
+    let send_cap = 1492;
+    let fast_texts: Vec<String> = (0..16)
+        .filter_map(|index| plan(index, shape, send_cap))
+        .collect();
+    let measured = plan(12, shape, send_cap).unwrap();
+    let (deep_index, deep_text) = (16..53)
+        .rev()
+        .find_map(|index| {
+            let text = plan(index, shape, send_cap)?;
+            let family = PlanFamily::classify(&text);
+            (matches!(
+                family,
+                PlanFamily::Fake | PlanFamily::Seqovl | PlanFamily::Composite
+            ) && !fast_texts.contains(&text)
+                && text != measured)
+                .then_some((index as u8, text))
+        })
+        .expect("deep queue has a unique variant beyond the fast path");
+    let family = PlanFamily::classify(&deep_text);
+    assert!(matches!(
+        family,
+        PlanFamily::Fake | PlanFamily::Seqovl | PlanFamily::Composite
+    ));
+    let generated = GeneratedRecipe::tcp_queue(deep_index, family).unwrap();
+    let recipe_generated = PlanParameters::from_generated(generated);
+    let mut outcomes = Outcomes::default();
+    let mut completion = Completion::new(Observation {
+        plan: 900,
+        program: plan_key(&deep_text),
+        target: 11,
+        probes: 2,
+        elapsed: std::time::Duration::from_millis(80),
+        ..observation(ResultKind::Application)
+    })
+    .with_family(family)
+    .with_plan_model(crate::discovery::plan_model::PlanModel::tag_from_text(
+        &deep_text,
+    ))
+    .with_recipe(Some(recipe_generated));
+    completion.commit(&mut outcomes, 100);
+    completion.commit(&mut outcomes, 100);
+    let indices = outcomes.preferred_generated_queue_indices(SCOPE, 11, 101);
+    assert_eq!(indices.first(), Some(&deep_index));
+    assert_eq!(
+        outcomes
+            .preferred_generated_with(Some(SCOPE), 11, 101, Some)
+            .unwrap()
+            .0,
+        recipe_generated
+    );
+
+    // Первая проба быстрого пути не меняется.
+    assert_eq!(
+        FallbackQueue::new(&measured).next(shape, send_cap).unwrap(),
+        plan(0, shape, send_cap).unwrap()
+    );
+    // При том же малом бюджете история поднимает подтверждённый дескриптор
+    // сразу после быстрых плеч, а без неё он находится позже.
+    let mut plain_queue = FallbackQueue::new(&measured);
+    let mut plain_position = None;
+    let mut plain_probes = 0;
+    while let Some(candidate) = plain_queue.next(shape, send_cap) {
+        plain_probes += 1;
+        if candidate == deep_text {
+            plain_position = Some(plain_probes);
+            break;
+        }
+    }
+    assert!(plain_position.is_some_and(|position| position > 13));
+    let mut queue = FallbackQueue::new_with_preferences(&measured, &[], &indices, false);
+    let mut probes = 0;
+    let mut found_position = None;
+    while let Some(candidate) = queue.next(shape, send_cap) {
+        probes += 1;
+        if candidate == deep_text {
+            found_position = Some(probes);
+            break;
+        }
+    }
+    assert!(found_position.is_some_and(|position| position <= 13));
+    assert!(probes < plain_position.unwrap());
+    assert_eq!(
+        outcomes.preferred_generated_queue_indices(
+            ProbeScope {
+                path: [4; 16],
+                ..SCOPE
+            },
+            11,
+            101,
+        ),
+        Vec::<u8>::new()
+    );
+    assert!(
+        outcomes
+            .preferred_generated_queue_indices(SCOPE, 11, 101 + MAX_AGE)
+            .is_empty()
+    );
+}
+
+#[test]
 fn grease_recipe_is_persisted_without_entering_the_ordinary_queue() {
     use crate::discovery::generated_recipe::GeneratedRecipe;
 

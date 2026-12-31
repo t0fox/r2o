@@ -9,7 +9,7 @@ fn повторяет_порядок_решений_этапа_данных_до
         ),
         (
             (true, 451, 40_000, true, false, false, false, true),
-            R2oQuicDataVerdict::Cut,
+            R2oQuicDataVerdict::ServerRefused,
         ),
         (
             (true, 200, 1, true, false, true, false, false),

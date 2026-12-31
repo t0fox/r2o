@@ -12,6 +12,7 @@ pub mod detect_cli;
 pub mod diagnostics;
 pub mod direct_protection;
 pub mod discovery;
+pub mod discovery_context;
 pub mod dns_health;
 pub mod domain;
 pub mod early_catalog;

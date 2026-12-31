@@ -28,6 +28,21 @@ pub enum R2oQuicDataVerdict {
     Pass,
     NoHandshake,
     Cut,
+    /// Сервер завершил протокольный ответ, но это не ожидаемый результат
+    /// операции: 4xx/5xx/451, неверное имя или некорректное перенаправление.
+    /// Это не обрыв транспорта и не повод для общего перебора.
+    ServerRefused,
+}
+
+/// Вердикт по коду HTTP/3: успехом считается только 2xx (включая 206) или
+/// 3xx с корректным Location. Полные 4xx/5xx/451 — отказ сервера, а не Cut.
+fn r2o_quic_http_status_kind(status: u16, redirect_ok: bool) -> Option<bool> {
+    match status {
+        200..=299 => Some(true),
+        300..=399 => Some(redirect_ok),
+        400..=599 => Some(false),
+        _ => None,
+    }
 }
 
 /// Применить порядок вердиктов HTTP/3-этапа измерения из исходного кода.
@@ -41,26 +56,57 @@ pub fn r2o_quic_data_judge(
     headers_too_long: bool,
     budget_ok: bool,
 ) -> R2oQuicDataVerdict {
+    r2o_quic_data_judge_with_redirect(
+        handshake,
+        status,
+        app_bytes,
+        complete,
+        stalled,
+        need_complete,
+        headers_too_long,
+        budget_ok,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn r2o_quic_data_judge_with_redirect(
+    handshake: bool,
+    status: u16,
+    app_bytes: u64,
+    complete: bool,
+    stalled: bool,
+    need_complete: bool,
+    headers_too_long: bool,
+    budget_ok: bool,
+    redirect_ok: bool,
+) -> R2oQuicDataVerdict {
     if !handshake {
         return R2oQuicDataVerdict::NoHandshake;
     }
-    if status == 451 {
-        return R2oQuicDataVerdict::Cut;
+    if let Some(success) = r2o_quic_http_status_kind(status, redirect_ok) {
+        if !success {
+            return R2oQuicDataVerdict::ServerRefused;
+        }
+        if complete || (budget_ok && !stalled) {
+            return R2oQuicDataVerdict::Pass;
+        }
+        if !need_complete && app_bytes >= R2O_QUIC_DATA_BYTES {
+            return R2oQuicDataVerdict::Pass;
+        }
+        if stalled {
+            return R2oQuicDataVerdict::Cut;
+        }
+        return R2oQuicDataVerdict::NotRun;
     }
-    if status > 0 && complete {
-        return R2oQuicDataVerdict::Pass;
-    }
-    if status > 0 && budget_ok && !stalled {
-        return R2oQuicDataVerdict::Pass;
+    if status != 0 {
+        return R2oQuicDataVerdict::NotRun;
     }
     if stalled {
         return R2oQuicDataVerdict::Cut;
     }
-    if status == 0 && headers_too_long {
+    if headers_too_long {
         return R2oQuicDataVerdict::NotRun;
-    }
-    if !need_complete && status > 0 && app_bytes >= R2O_QUIC_DATA_BYTES {
-        return R2oQuicDataVerdict::Pass;
     }
     R2oQuicDataVerdict::NotRun
 }
@@ -74,14 +120,30 @@ pub fn r2o_quic_data_judge_complete(
     complete: bool,
     stalled: bool,
 ) -> R2oQuicDataVerdict {
+    r2o_quic_data_judge_complete_with_redirect(handshake, status, complete, stalled, false)
+}
+
+pub fn r2o_quic_data_judge_complete_with_redirect(
+    handshake: bool,
+    status: u16,
+    complete: bool,
+    stalled: bool,
+    redirect_ok: bool,
+) -> R2oQuicDataVerdict {
     if !handshake {
         return R2oQuicDataVerdict::NoHandshake;
     }
-    if status == 451 {
-        return R2oQuicDataVerdict::Cut;
-    }
-    if status > 0 && complete {
-        return R2oQuicDataVerdict::Pass;
+    if let Some(success) = r2o_quic_http_status_kind(status, redirect_ok) {
+        if !success {
+            return R2oQuicDataVerdict::ServerRefused;
+        }
+        if complete {
+            return R2oQuicDataVerdict::Pass;
+        }
+        if stalled {
+            return R2oQuicDataVerdict::Cut;
+        }
+        return R2oQuicDataVerdict::NotRun;
     }
     if stalled {
         return R2oQuicDataVerdict::Cut;
@@ -90,8 +152,8 @@ pub fn r2o_quic_data_judge_complete(
 }
 
 /// С `r2o_quic_arm_data_judge` (`core/include/r2o_quicprobe.h:454-461`):
-/// без рукопожатия — NO_HANDSHAKE; нет кода или 451 — CUT; полный ответ или
-/// порог байт — PASS; иначе CUT.
+/// без рукопожатия — NO_HANDSHAKE; нет кода — CUT; отказ сервера — ServerRefused;
+/// полный ответ или порог байт — PASS; иначе NotRun/Cut по контракту ветки.
 pub fn r2o_quic_arm_data_judge(
     handshake: bool,
     status: i32,
@@ -101,8 +163,14 @@ pub fn r2o_quic_arm_data_judge(
     if !handshake {
         return R2oQuicDataVerdict::NoHandshake;
     }
-    if status <= 0 || status == 451 {
+    if status <= 0 {
         return R2oQuicDataVerdict::Cut;
+    }
+    let status = status as u16;
+    if let Some(success) = r2o_quic_http_status_kind(status, false) {
+        if !success {
+            return R2oQuicDataVerdict::ServerRefused;
+        }
     }
     if complete || app_bytes >= R2O_QUIC_DATA_BYTES {
         return R2oQuicDataVerdict::Pass;
@@ -2933,8 +3001,15 @@ mod tests {
         );
         assert_eq!(
             r2o_quic_arm_data_judge(true, 451, 100, true),
-            R2oQuicDataVerdict::Cut
+            R2oQuicDataVerdict::ServerRefused
         );
+        for status in [403, 404, 429, 503] {
+            assert_eq!(
+                r2o_quic_arm_data_judge(true, status, 100, true),
+                R2oQuicDataVerdict::ServerRefused,
+                "HTTP {status} is a server refusal, not a transport cut"
+            );
+        }
         assert_eq!(
             r2o_quic_arm_data_judge(true, 204, 1, true),
             R2oQuicDataVerdict::Pass
@@ -2971,8 +3046,35 @@ mod tests {
         );
         assert_eq!(
             r2o_quic_data_judge_complete(true, 451, true, false),
-            R2oQuicDataVerdict::Cut
+            R2oQuicDataVerdict::ServerRefused
         );
+    }
+
+    #[test]
+    fn quic_http_status_criteria_cover_206_and_redirects() {
+        use super::{R2oQuicDataVerdict, r2o_quic_data_judge_complete_with_redirect};
+        for status in [200, 204, 206] {
+            assert_eq!(
+                r2o_quic_data_judge_complete_with_redirect(true, status, true, false, false),
+                R2oQuicDataVerdict::Pass,
+                "HTTP {status}"
+            );
+        }
+        assert_eq!(
+            r2o_quic_data_judge_complete_with_redirect(true, 302, true, false, true),
+            R2oQuicDataVerdict::Pass
+        );
+        assert_eq!(
+            r2o_quic_data_judge_complete_with_redirect(true, 302, true, false, false),
+            R2oQuicDataVerdict::ServerRefused
+        );
+        for status in [400, 403, 404, 429, 451, 500, 503] {
+            assert_eq!(
+                r2o_quic_data_judge_complete_with_redirect(true, status, true, false, false),
+                R2oQuicDataVerdict::ServerRefused,
+                "HTTP {status}"
+            );
+        }
     }
 
     #[test]

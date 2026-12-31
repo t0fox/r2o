@@ -87,6 +87,77 @@ pub fn r2o_volume_rx_partial(observation: &R2oVolumeObservation) -> bool {
                     || observation.body_expected > observation.body_bytes)))
 }
 
+/// Повторяемый обрыв малого identity-тела (включая 8 КиБ), полученный
+/// явным безопасным Range-запросом 206. Сам по себе такой ответ ничего не
+/// подтверждает: нужен второй независимый такой же сигнал и отдельная проверка.
+pub fn r2o_volume_rx_small_partial(observation: &R2oVolumeObservation) -> bool {
+    !observation.local_limit
+        && !observation.resource_mismatch
+        && observation.status == 206
+        && observation.body_encoding == R2oVolumeRxEncoding::Identity
+        && observation.body_framing_valid
+        && !observation.body_complete
+        && observation.body_has_length
+        && !observation.body_chunked
+        && observation.body_bytes >= 1024
+        && observation.body_bytes < R2O_VOLUME_MIN_BYTES
+        && observation.body_expected > observation.body_bytes
+}
+
+/// Два малых Range-обрыва совместимы по представлению и границе.
+pub fn r2o_volume_rx_small_pair_agrees(
+    first: &R2oVolumeObservation,
+    second: &R2oVolumeObservation,
+) -> bool {
+    r2o_volume_rx_small_partial(first)
+        && r2o_volume_rx_small_partial(second)
+        && first.body_expected == second.body_expected
+        && first.negotiated_tls == second.negotiated_tls
+        && first.body_bytes.abs_diff(second.body_bytes) <= R2O_VOLUME_BYTE_SLACK
+}
+
+/// Дополнительная проверка для малого обрыва: завершённый ответ 206 на тот же
+/// Range с тем же Content-Range, тем же TLS-представлением и прохождением
+/// прежней границы. Отсутствие Range/206 оставляет исход неопределённым.
+pub fn r2o_volume_rx_small_range_evidence(
+    first: &R2oVolumeObservation,
+    second: &R2oVolumeObservation,
+    range_check: &R2oVolumeObservation,
+) -> Option<R2oVolumeRxEvidence> {
+    if !r2o_volume_rx_small_pair_agrees(first, second) {
+        return None;
+    }
+    if range_check.local_limit
+        || range_check.resource_mismatch
+        || range_check.status != 206
+        || range_check.body_encoding != R2oVolumeRxEncoding::Identity
+        || !range_check.body_framing_valid
+        || !range_check.body_complete
+        || !range_check.body_has_length
+        || range_check.negotiated_tls != first.negotiated_tls
+        || range_check.body_expected != first.body_expected
+        || range_check.body_bytes < range_check.body_expected
+    {
+        return None;
+    }
+    let cut =
+        first.body_bytes.min(second.body_bytes) + first.body_bytes.abs_diff(second.body_bytes) / 2;
+    if range_check.body_bytes <= cut {
+        return None;
+    }
+    let cut_kb = r2o_volume_kilobytes(cut);
+    Some(R2oVolumeRxEvidence {
+        domain: R2oVolumeRxDomain::HttpBody,
+        cut_kb,
+        expected_kb: r2o_volume_kilobytes(first.body_expected),
+        cut_packets: r2o_volume_min_known_packets(first.data_packets, second.data_packets),
+        compressed_complete: false,
+        reason: format!(
+            "identity-тело дважды оборвалось около {cut_kb} КБ при безопасном Range 206; отдельный завершённый 206 прошёл прежнюю границу с тем же представлением"
+        ),
+    })
+}
+
 /// Сравнивает два обрыва в одном измерительном домене и контексте.
 pub fn r2o_volume_rx_pair_agrees(
     first: &R2oVolumeObservation,
@@ -291,6 +362,196 @@ fn r2o_volume_kilobytes(bytes: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn малый_повторяемый_обрыв_требует_отдельного_range_206_через_прежнюю_границу() {
+        for cut_kb in [8_u64] {
+            let cut = cut_kb * 1024;
+            let first = R2oVolumeObservation {
+                status: 206,
+                negotiated_tls: Some(0x0304),
+                body_encoding: R2oVolumeRxEncoding::Identity,
+                body_framing_valid: true,
+                body_has_length: true,
+                body_bytes: cut,
+                body_expected: 24 * 1024,
+                data_packets: 12,
+                ..Default::default()
+            };
+            let second = R2oVolumeObservation {
+                body_bytes: cut + 512,
+                ..first
+            };
+            assert!(r2o_volume_rx_small_partial(&first));
+            assert!(r2o_volume_rx_small_pair_agrees(&first, &second));
+            let passed = R2oVolumeObservation {
+                body_complete: true,
+                body_bytes: 24 * 1024,
+                ..first
+            };
+            let evidence =
+                r2o_volume_rx_small_range_evidence(&first, &second, &passed).expect("range proof");
+            assert_eq!(evidence.cut_kb, cut_kb as u32);
+            assert_eq!(evidence.expected_kb, 24);
+            // 200 вместо 206, незавершённый ответ и слишком короткое тело не
+            // подтверждают прохождение границы.
+            for bad in [
+                R2oVolumeObservation {
+                    status: 200,
+                    ..passed
+                },
+                R2oVolumeObservation {
+                    body_complete: false,
+                    ..passed
+                },
+                R2oVolumeObservation {
+                    body_bytes: cut,
+                    body_expected: 24 * 1024,
+                    ..passed
+                },
+                R2oVolumeObservation {
+                    body_expected: 20 * 1024,
+                    ..passed
+                },
+                R2oVolumeObservation {
+                    local_limit: true,
+                    ..passed
+                },
+                R2oVolumeObservation {
+                    resource_mismatch: true,
+                    ..passed
+                },
+            ] {
+                assert!(r2o_volume_rx_small_range_evidence(&first, &second, &bad).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn малый_обрыв_отличает_паузу_локальный_лимит_и_смену_представления() {
+        let cut = 8 * 1024;
+        let first = R2oVolumeObservation {
+            status: 206,
+            negotiated_tls: Some(0x0304),
+            body_encoding: R2oVolumeRxEncoding::Identity,
+            body_framing_valid: true,
+            body_has_length: true,
+            body_bytes: cut,
+            body_expected: 24 * 1024,
+            // Счётчики TLS/пакетов не должны подменять байты HTTP-тела.
+            rx_tls_wire_bytes: 1024 * 1024,
+            rx_tls_record_missing: 7,
+            data_packets: 42,
+            ..Default::default()
+        };
+        let second = R2oVolumeObservation {
+            body_bytes: cut + 256,
+            ..first
+        };
+        assert!(r2o_volume_rx_small_pair_agrees(&first, &second));
+        for bad in [
+            // Обычная пауза сервера без корректного framing/длины.
+            R2oVolumeObservation {
+                body_framing_valid: false,
+                ..first
+            },
+            R2oVolumeObservation {
+                body_has_length: false,
+                body_expected: 0,
+                ..first
+            },
+            R2oVolumeObservation {
+                body_chunked: true,
+                ..first
+            },
+            R2oVolumeObservation {
+                body_bytes: 0,
+                ..first
+            },
+            // Ответ 200 вместо 206 не подтверждает Range-проверку.
+            R2oVolumeObservation {
+                status: 200,
+                ..first
+            },
+            // Локальное ограничение чтения и отмена/нехватка времени.
+            R2oVolumeObservation {
+                local_limit: true,
+                ..first
+            },
+            R2oVolumeObservation {
+                body_encoding: R2oVolumeRxEncoding::Gzip,
+                ..first
+            },
+        ] {
+            assert!(!r2o_volume_rx_small_partial(&bad));
+            assert!(!r2o_volume_rx_small_pair_agrees(&first, &bad));
+        }
+        // Смена ожидаемого представления или TLS-версии ломает согласованность
+        // пары, даже если сам ответ остаётся частичным 206.
+        for mismatch in [
+            R2oVolumeObservation {
+                body_expected: 20 * 1024,
+                ..first
+            },
+            R2oVolumeObservation {
+                negotiated_tls: Some(0x0303),
+                ..first
+            },
+        ] {
+            assert!(!r2o_volume_rx_small_pair_agrees(&first, &mismatch));
+        }
+        let passed = R2oVolumeObservation {
+            body_complete: true,
+            body_bytes: 24 * 1024,
+            ..first
+        };
+        let evidence =
+            r2o_volume_rx_small_range_evidence(&first, &second, &passed).expect("range proof");
+        // Разные счётчики TLS/conntrack не смешиваются с байтами HTTP-тела.
+        assert_eq!(evidence.cut_kb, 8);
+        assert_eq!(evidence.cut_packets, 42);
+        assert_eq!(evidence.expected_kb, 24);
+        assert!(!evidence.compressed_complete);
+        assert!(!evidence.reason.contains("http://"));
+        assert!(!evidence.reason.contains("https://"));
+        assert!(!evidence.reason.contains('?'));
+        for bad in [
+            R2oVolumeObservation {
+                status: 200,
+                ..passed
+            },
+            R2oVolumeObservation {
+                body_complete: false,
+                ..passed
+            },
+            R2oVolumeObservation {
+                body_bytes: cut,
+                ..passed
+            },
+            R2oVolumeObservation {
+                body_expected: 20 * 1024,
+                ..passed
+            },
+            R2oVolumeObservation {
+                negotiated_tls: Some(0x0303),
+                ..passed
+            },
+            R2oVolumeObservation {
+                local_limit: true,
+                ..passed
+            },
+            R2oVolumeObservation {
+                resource_mismatch: true,
+                ..passed
+            },
+            R2oVolumeObservation {
+                body_encoding: R2oVolumeRxEncoding::Gzip,
+                ..passed
+            },
+        ] {
+            assert!(r2o_volume_rx_small_range_evidence(&first, &second, &bad).is_none());
+        }
+    }
 
     #[test]
     fn повтор_tls_сверяет_порог_перед_контролем_gzip() {

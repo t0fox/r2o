@@ -383,6 +383,10 @@ pub struct R2oQuicHttp3Result {
     pub r2o_ping_acks: u32,
     /// -1 — не проверялось, 0 — имя не совпало, 1 — совпало.
     pub peer_name: i8,
+    /// Цель является IP-адресом без имени: для неё действуют отдельные критерии.
+    pub address_target: bool,
+    /// Для 3xx получен корректный заголовок Location.
+    pub redirect_ok: bool,
     pub error: Option<String>,
 }
 
@@ -447,9 +451,30 @@ impl Default for R2oQuicHttp3Result {
             r2o_ping_acks: 0,
             // C `r2o_qc_connect` инициализирует peer_name = -1.
             peer_name: -1,
+            address_target: false,
+            redirect_ok: false,
             error: None,
         }
     }
+}
+
+fn r2o_quic_http3_location_ok(value: &http::HeaderValue) -> bool {
+    let Ok(text) = value.to_str() else {
+        return false;
+    };
+    if text.is_empty() || text.len() > 2048 {
+        return false;
+    }
+    if text.starts_with('/') {
+        return !text.starts_with("//")
+            && !text
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == b' ');
+    }
+    if text.starts_with("https://") {
+        return http::Uri::try_from(text).is_ok();
+    }
+    false
 }
 
 impl R2oQuicHttp3Result {
@@ -1432,6 +1457,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     let budget_active = repeated || track_one_shot_budget;
     let result = Arc::new(Mutex::new(R2oQuicHttp3Result {
         budget_required: repeated,
+        address_target: server_name.parse::<std::net::IpAddr>().is_ok(),
         ..R2oQuicHttp3Result::default()
     }));
     if server.port() == 0
@@ -1686,7 +1712,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             }
 
             loop {
-                let response_status = r2o_quic_http3_wait_with_stall(
+                let response = r2o_quic_http3_wait_with_stall(
                     &connection,
                     &mut stall,
                     &app_bytes,
@@ -1705,12 +1731,18 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                         }
                     }
                 })?
-                .map_err(|error| format!("заголовки HTTP/3-ответа не получены: {error}"))?
-                .status()
-                .as_u16();
+                .map_err(|error| format!("заголовки HTTP/3-ответа не получены: {error}"))?;
+                let response_status = response.status().as_u16();
+                let redirect_ok = (300..400).contains(&response_status)
+                    && response
+                        .headers()
+                        .get(http::header::LOCATION)
+                        .is_some_and(r2o_quic_http3_location_ok);
                 if status == 0 {
                     status = response_status;
-                    result.lock().unwrap().status = status;
+                    let mut state = result.lock().unwrap();
+                    state.status = status;
+                    state.redirect_ok = redirect_ok;
                 }
                 if status == 451 {
                     return Ok::<bool, String>(false);

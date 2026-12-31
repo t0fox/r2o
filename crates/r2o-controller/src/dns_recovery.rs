@@ -960,6 +960,7 @@ impl Recovery {
                                 direct_mark,
                                 owner: attempt.request.owner,
                             }),
+                            hint_candidate: None,
                         });
                         if queued {
                             attempt.phase = Phase::QuicSearch;

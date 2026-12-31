@@ -2306,6 +2306,11 @@ fn measure_series<B: ProbeBackend>(
     observation.fail = tally.fail;
     observation.error = tally.error.as_ref().map(|error| error.message().to_owned());
     let completed = tally.pass + tally.fail == options.repeats || spec.until_pass && tally.pass > 0;
+    if !completed && !stopped(options) && result.probes >= options.probe_limit {
+        // Обязательная серия прервана лимитом проб: это не завершённый ответ и
+        // не повод отбрасывать уже полученный осмысленный вердикт на границе N.
+        result.probe_budget_exhausted = true;
+    }
     if completed
         && tally.errors == 0
         && tally.unproven == 0
@@ -2860,7 +2865,34 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                             result.trace[hello_index].pass += 1;
                             progress("hello-ack", result.probes, 1, 0);
                             result.verdict = Verdict::Clear;
-                            result.reason = "полный ClientHello получил ответ TLS — прямой путь работает, обход не нужен".into();
+                            result.reason = "полный ClientHello получил корректное начало TLS-рукопожатия — прямой путь работает, обход не нужен".into();
+                            finish(&mut result, &options, start);
+                            return result;
+                        }
+                        Ok(ClientHelloAck::TlsAlert) => {
+                            result.probes += 1;
+                            result.trace[hello_index].fail += 1;
+                            progress("hello-ack", result.probes, 0, 1);
+                            result.verdict = Verdict::Inconclusive;
+                            result.reason = "сервер прислал TLS alert в ответ на ClientHello: ошибка TLS сама по себе не доказывает вмешательство провайдера и не подтверждает прямой путь".into();
+                            finish(&mut result, &options, start);
+                            return result;
+                        }
+                        Ok(ClientHelloAck::OtherProtocol) => {
+                            result.probes += 1;
+                            result.trace[hello_index].fail += 1;
+                            progress("hello-ack", result.probes, 0, 1);
+                            result.verdict = Verdict::Inconclusive;
+                            result.reason = "ответ на ClientHello не является TLS-записью (другой протокол): это не подтверждает прямой TLS и не даёт окончательный Clear".into();
+                            finish(&mut result, &options, start);
+                            return result;
+                        }
+                        Ok(ClientHelloAck::Incomplete) => {
+                            result.probes += 1;
+                            result.trace[hello_index].fail += 1;
+                            progress("hello-ack", result.probes, 0, 1);
+                            result.verdict = Verdict::Inconclusive;
+                            result.reason = "получен только частичный заголовок ответа на ClientHello: прямое TLS-рукопожатие не подтверждено".into();
                             finish(&mut result, &options, start);
                             return result;
                         }
@@ -3809,6 +3841,80 @@ mod raw_connect_fallback_tests {
             assert!(result.reason.contains("localhost"), "{address}");
             assert!(backend.targets.is_empty(), "{address}");
         }
+    }
+
+    #[test]
+    fn бюджет_проб_различает_n_minus_1_n_i_n_plus_1_и_отмену() {
+        use super::{MeasureSpec, ProbeOutcome, measure};
+
+        for (limit, expected_probes, expected_exhausted) in
+            [(2, 2, true), (3, 3, false), (4, 3, false)]
+        {
+            let (mut backend, target, trigger, mut options, mut result) = fixture(
+                &[
+                    Ok(ProbeOutcome::Rejected),
+                    Ok(ProbeOutcome::Rejected),
+                    Ok(ProbeOutcome::Rejected),
+                    Ok(ProbeOutcome::Rejected),
+                ],
+                &[],
+            );
+            options.repeats = 3;
+            options.probe_limit = limit;
+            options.confirm_clear = false;
+            let spec = MeasureSpec {
+                name: "budget-limit",
+                cuts: &[],
+                gap: std::time::Duration::ZERO,
+                until_pass: false,
+            };
+            let tally = measure(
+                &mut backend,
+                &target,
+                &trigger,
+                &options,
+                &mut result,
+                spec,
+                &mut |_, _, _, _| {},
+            );
+            assert_eq!(result.probes, expected_probes, "limit={limit}");
+            assert!(result.probes <= limit);
+            assert_eq!(result.probe_budget_exhausted, expected_exhausted);
+            assert_eq!(tally.fail, expected_probes);
+        }
+
+        // Отмена не выставляется как исчерпание бюджета и не превышает лимит.
+        let (mut backend, target, trigger, mut options, mut result) = fixture(
+            &[
+                Ok(ProbeOutcome::Rejected),
+                Ok(ProbeOutcome::Rejected),
+                Ok(ProbeOutcome::Rejected),
+            ],
+            &[],
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        options.cancel = Some(Arc::clone(&cancel));
+        options.repeats = 3;
+        options.probe_limit = 3;
+        options.confirm_clear = false;
+        backend.cancel_after = Some((cancel, 1));
+        let spec = MeasureSpec {
+            name: "budget-cancel",
+            cuts: &[],
+            gap: std::time::Duration::ZERO,
+            until_pass: false,
+        };
+        measure(
+            &mut backend,
+            &target,
+            &trigger,
+            &options,
+            &mut result,
+            spec,
+            &mut |_, _, _, _| {},
+        );
+        assert_eq!(result.probes, 1);
+        assert!(!result.probe_budget_exhausted);
     }
 
     #[test]
@@ -5426,7 +5532,7 @@ mod hello_ack_tests {
             repeats: 1,
             timeout: Duration::from_millis(50),
             mark: Some(0x2d),
-            control: Some(control),
+            control: Some(control.clone()),
             no_raw: true,
             ..ClassifyOptions::default()
         };
@@ -5437,14 +5543,36 @@ mod hello_ack_tests {
         let result =
             super::run_with_backend("192.0.2.20:443", &trigger, options.clone(), &mut replied);
         assert_eq!(result.verdict, Verdict::Clear);
-        assert!(result.reason.contains("ответ TLS"));
+        assert!(result.reason.contains("TLS-рукопожатия"));
 
-        let mut closed = HelloAckBackend {
-            ack: ClientHelloAck::Closed,
-            hello_len: 0,
-        };
-        let result = super::run_with_backend("192.0.2.20:443", &trigger, options, &mut closed);
-        assert_eq!(result.verdict, Verdict::Inconclusive);
-        assert!(result.reason.contains("закрыл соединение"));
+        for ack in [
+            ClientHelloAck::TlsAlert,
+            ClientHelloAck::OtherProtocol,
+            ClientHelloAck::Incomplete,
+            ClientHelloAck::Closed,
+        ] {
+            let mut backend = HelloAckBackend { ack, hello_len: 0 };
+            let result =
+                super::run_with_backend("192.0.2.20:443", &trigger, options.clone(), &mut backend);
+            assert_eq!(result.verdict, Verdict::Inconclusive, "{ack:?}");
+            assert_ne!(result.verdict, Verdict::Clear, "{ack:?}");
+        }
+        // Адресный путь без SNI использует тот же разбор ответа: алерт и
+        // частичный заголовок не дают окончательный Clear.
+        let address_trigger = Trigger::tls_without_sni(false).unwrap();
+        for ack in [
+            ClientHelloAck::TlsAlert,
+            ClientHelloAck::OtherProtocol,
+            ClientHelloAck::Incomplete,
+        ] {
+            let mut backend = HelloAckBackend { ack, hello_len: 0 };
+            let result = super::run_with_backend(
+                "192.0.2.20:443",
+                &address_trigger,
+                options.clone(),
+                &mut backend,
+            );
+            assert_eq!(result.verdict, Verdict::Inconclusive, "address {ack:?}");
+        }
     }
 }
