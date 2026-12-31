@@ -2678,8 +2678,10 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
                 at: now,
                 source: 1,
                 verified_by: if address_target { 5 } else { 1 },
-                cost_ms: 0,
-                probes: 0,
+                // Прямая привязка подтверждена как минимум одной проверкой;
+                // точные cost_ms/probes приходят из основной записи Discovery.
+                cost_ms: 1,
+                probes: 1,
                 last_success: now,
             })
             .map_err(|error| format!("catalog domain observation: {error}"))?;

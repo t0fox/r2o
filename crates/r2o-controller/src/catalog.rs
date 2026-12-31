@@ -177,12 +177,66 @@ impl Catalog {
     }
 
     /// Стабильная идентичность снимка для возобновляемого Discovery:
-    /// содержимое коробок, доменного состояния и сетевого whitelist, не
-    /// зависящая от адреса аллокации.
+    /// структура коробок, привязок, наблюдений и сетевого whitelist. Чисто
+    /// статистические поля (число успехов, стоимость, число проб, свежесть,
+    /// источник подтверждения) намеренно не входят: их обновление не должно
+    /// сбрасывать активный поиск и его курсор.
     pub fn discovery_identity(&self) -> u64 {
         let mut hash = R2oFingerprint::new();
-        hash.u64(self.boxes_fingerprint());
-        hash.u64(self.domain_state_fingerprint());
+        hash.u64(self.boxes.len() as u64);
+        for record in &self.boxes {
+            hash.bytes(record.id.as_bytes());
+            hash.i64(record.created);
+            hash.u64(record.plans.len() as u64);
+            for plan in &record.plans {
+                hash.bytes(plan.id.as_bytes());
+                hash.bytes(plan.proto.as_bytes());
+                hash.bytes(plan.text.as_bytes());
+                hash.bool(plan.enabled);
+            }
+            hash.u64(record.bindings.len() as u64);
+            for binding in &record.bindings {
+                hash.bytes(binding.kind.as_bytes());
+                hash.bytes(binding.target.as_bytes());
+                hash.bytes(binding.plan_id.as_bytes());
+                hash.i32(binding.level);
+                hash.bool(binding.enabled);
+                hash.u16(binding.port);
+                hash.bytes(binding.endpoint.as_bytes());
+                hash.u16(binding.dns_query_bytes);
+                hash.bytes(binding.raw_profile.as_bytes());
+                hash.u8(binding.transport);
+                hash.u8(binding.family);
+                hash.u8(binding.shape);
+                hash.u8(binding.tcp_profile);
+                hash.u8(binding.input);
+                hash.bytes(binding.probe_path.as_bytes());
+                hash.bytes(binding.ech_origin.as_bytes());
+                hash.opt_i64(binding.recheck_since);
+                hash.u8(binding.budget);
+            }
+        }
+        if let Some(state) = &self.domain_state {
+            hash.bool(true);
+            hash.bool(state.frozen);
+            hash.bool(state.disabled);
+            hash.opt_i64(state.disabled_at);
+            hash.u64(state.groups.len() as u64);
+            for group in &state.groups {
+                hash.bytes(group.suffix.as_bytes());
+                hash.bytes(group.plan_id.as_bytes());
+                group.key.fingerprint(&mut hash);
+            }
+            hash.u64(state.observations.len() as u64);
+            for observation in &state.observations {
+                hash.bytes(observation.name.as_bytes());
+                hash.bytes(observation.plan_id.as_bytes());
+                observation.key.fingerprint(&mut hash);
+                hash.u8(observation.evidence);
+            }
+        } else {
+            hash.bool(false);
+        }
         if let Some(network) = &self.network_whitelist {
             hash.bool(true);
             hash.bytes(network.name.as_bytes());
@@ -3094,6 +3148,78 @@ fn pending_domain_observation_real_cache_unknown_to_known_checks_ttl_and_scope()
     assert!(state.observations.iter().all(|observation| observation.name
         != "stale-generation.example.com"
         && observation.name != "other-scope.example.com"));
+}
+
+#[cfg(test)]
+mod discovery_identity_tests {
+    #[test]
+    fn discovery_identity_ignores_statistics_but_tracks_structure() {
+        use super::*;
+        let mut catalog = Catalog::default();
+        let mut state = DomainState::default();
+        state
+            .learn(DomainObservation {
+                name: "stat.example".into(),
+                plan_id: "11111111111111111111111111111111".into(),
+                key: GroupKey {
+                    transport: 6,
+                    family: 4,
+                    shape: 6,
+                    ..GroupKey::default()
+                },
+                evidence: 1,
+                at: 10,
+                source: 1,
+                verified_by: 1,
+                cost_ms: 40,
+                probes: 3,
+                last_success: 10,
+            })
+            .unwrap();
+        catalog.domain_state = Some(state);
+        catalog.boxes.push(BoxRecord {
+            id: "box".into(),
+            created: 1,
+            updated: 1,
+            plans: vec![Plan {
+                id: "11111111111111111111111111111111".into(),
+                proto: "tls".into(),
+                text: "r2o-plan 1 14\n".into(),
+                added: 1,
+                successes: 1,
+                enabled: true,
+            }],
+            bindings: vec![Binding {
+                kind: "name".into(),
+                target: "stat.example".into(),
+                plan_id: "11111111111111111111111111111111".into(),
+                level: 5,
+                confirmed: 1,
+                successes: 1,
+                enabled: true,
+                ..Binding::default()
+            }],
+            ..BoxRecord::default()
+        });
+        let identity = catalog.discovery_identity();
+        let mut stats = catalog.clone();
+        stats.boxes[0].updated = 99;
+        stats.boxes[0].plans[0].successes = 42;
+        stats.boxes[0].bindings[0].successes = 42;
+        stats.boxes[0].bindings[0].confirmed = 99;
+        if let Some(state) = stats.domain_state.as_mut() {
+            state.observations[0].cost_ms = 7;
+            state.observations[0].probes = 9;
+            state.observations[0].source = 3;
+            state.observations[0].verified_by = 6;
+            state.observations[0].last_success = 1234;
+            state.observations[0].at = 1234;
+        }
+        assert_eq!(identity, stats.discovery_identity());
+        let mut structural = stats.clone();
+        structural.boxes[0].plans[0].enabled = false;
+        assert_ne!(identity, structural.discovery_identity());
+    }
 }
 
 #[cfg(test)]

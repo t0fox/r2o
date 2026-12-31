@@ -6538,6 +6538,8 @@ fn r2o_group_record(
     now: i64,
     source: u8,
     verified_by: u8,
+    cost_ms: u16,
+    probes: u8,
 ) -> Result<bool, String> {
     if by_addr
         || target.is_excluded()
@@ -6575,8 +6577,8 @@ fn r2o_group_record(
         at: now,
         source,
         verified_by,
-        cost_ms: 0,
-        probes: 0,
+        cost_ms: cost_ms.max(1),
+        probes: probes.max(1),
         last_success: if evidence & (1 | 2) != 0 { now } else { 0 },
     };
     r2o_domain_learn(catalog, observation, &target.endpoint, now)
@@ -6595,6 +6597,8 @@ fn r2o_group_record_confirmed(
     ech_origin: &str,
     now: i64,
     verified_by: u8,
+    cost_ms: u16,
+    probes: u8,
 ) -> Result<bool, String> {
     let source = match verified_by {
         R2O_VERBY_CLIENT => 3,
@@ -6615,6 +6619,8 @@ fn r2o_group_record_confirmed(
         now,
         source,
         verified_by,
+        cost_ms,
+        probes,
     )
 }
 
@@ -6625,6 +6631,8 @@ fn r2o_group_record_direct_clear(
     target: &r2o_controller::discovery::DiscoveryTarget,
     probe_path: &str,
     now: i64,
+    cost_ms: u16,
+    probes: u8,
 ) -> Result<bool, String> {
     let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
     let by_addr = target.host.parse::<std::net::IpAddr>().is_ok();
@@ -6642,6 +6650,8 @@ fn r2o_group_record_direct_clear(
         now,
         0,
         0,
+        cost_ms,
+        probes,
     )
 }
 
@@ -6674,6 +6684,8 @@ fn r2o_group_record_plan_failed(
         now,
         0,
         0,
+        1,
+        1,
     )
 }
 
@@ -7667,10 +7679,10 @@ fn r2o_group_transfer_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("R2O_DISABLE_GROUP_TRANSFER").is_none())
 }
 
-/// Порядок наблюдений внутри группы: свежий клиентский опыт выше replay,
-/// replay выше probe. Нулевые cost_ms/probes означают «не измерено» и не
-/// выигрывают у измеренных значений; меньшее число проб и меньшая стоимость
-/// дают больший ранг.
+/// Порядок наблюдений внутри группы: достоверность подтверждения (источник и
+/// способ проверки), повторяемость успеха в совместимой области, свежесть,
+/// затем меньшая стоимость и меньшее число проб. Нулевые cost_ms/probes
+/// означают «не измерено» и не выигрывают у измеренных значений.
 #[cfg(unix)]
 fn r2o_verified_by_rank(verified_by: u8) -> u8 {
     match verified_by {
@@ -7684,7 +7696,9 @@ fn r2o_verified_by_rank(verified_by: u8) -> u8 {
 #[cfg(unix)]
 fn r2o_group_candidate_rank(
     observation: &r2o_controller::catalog::DomainObservation,
-) -> (u8, u8, i64, u16, u8) {
+    repeats: u8,
+    now: i64,
+) -> (u8, u8, u8, u8, u16, u8) {
     let cost = if observation.cost_ms == 0 {
         0
     } else {
@@ -7695,10 +7709,24 @@ fn r2o_group_candidate_rank(
     } else {
         u8::MAX - observation.probes
     };
+    let last = observation.last_success.max(observation.at);
+    let age = now.saturating_sub(last).max(0);
+    let freshness = if last == 0 {
+        0
+    } else if age <= 60 * 60 {
+        3
+    } else if age <= 6 * 60 * 60 {
+        2
+    } else if age <= 24 * 60 * 60 {
+        1
+    } else {
+        0
+    };
     (
         observation.source,
         r2o_verified_by_rank(observation.verified_by),
-        observation.last_success,
+        repeats.min(7),
+        freshness,
         cost,
         probes,
     )
@@ -7773,8 +7801,21 @@ fn matching_domain_recovery_candidates(
     // измеренных значений. План самой группы по-прежнему идёт первым.
     let mut observations: Vec<&r2o_controller::catalog::DomainObservation> =
         state.observations.iter().collect();
-    observations
-        .sort_by_key(|observation| std::cmp::Reverse(r2o_group_candidate_rank(observation)));
+    let now = r2o_wall_now_unix().unwrap_or(0);
+    observations.sort_by_key(|observation| {
+        let repeats = state
+            .observations
+            .iter()
+            .filter(|other| {
+                other.plan_id == observation.plan_id
+                    && other.evidence & 1 != 0
+                    && other.evidence & (2 | 4) == 0
+                    && other.key.fits(&observation.key)
+            })
+            .count()
+            .min(usize::from(u8::MAX)) as u8;
+        std::cmp::Reverse(r2o_group_candidate_rank(observation, repeats, now))
+    });
     let mut candidates = Vec::new();
     for group_pass in [true, false] {
         // План группы сохраняет приоритет, а другая форма требует своей пробы.
@@ -8100,8 +8141,12 @@ mod generic_recovery_tests {
             source: 3,
             ..replay.clone()
         };
-        assert!(r2o_group_candidate_rank(&client) > r2o_group_candidate_rank(&replay));
-        assert!(r2o_group_candidate_rank(&replay) > r2o_group_candidate_rank(&probe));
+        assert!(
+            r2o_group_candidate_rank(&client, 1, 100) > r2o_group_candidate_rank(&replay, 1, 100)
+        );
+        assert!(
+            r2o_group_candidate_rank(&replay, 1, 100) > r2o_group_candidate_rank(&probe, 1, 100)
+        );
         let verified_client = DomainObservation {
             verified_by: R2O_VERBY_CLIENT,
             ..client.clone()
@@ -8111,9 +8156,13 @@ mod generic_recovery_tests {
             ..client.clone()
         };
         assert!(
-            r2o_group_candidate_rank(&verified_client) > r2o_group_candidate_rank(&verified_probe)
+            r2o_group_candidate_rank(&verified_client, 1, 100)
+                > r2o_group_candidate_rank(&verified_probe, 1, 100)
         );
-        assert!(r2o_group_candidate_rank(&verified_probe) > r2o_group_candidate_rank(&client));
+        assert!(
+            r2o_group_candidate_rank(&verified_probe, 1, 100)
+                > r2o_group_candidate_rank(&client, 1, 100)
+        );
         let measured = DomainObservation {
             cost_ms: 10,
             probes: 1,
@@ -8124,7 +8173,19 @@ mod generic_recovery_tests {
             probes: 0,
             ..base
         };
-        assert!(r2o_group_candidate_rank(&measured) > r2o_group_candidate_rank(&unmeasured));
+        assert!(
+            r2o_group_candidate_rank(&measured, 1, 100)
+                > r2o_group_candidate_rank(&unmeasured, 1, 100)
+        );
+        // Повторяемость и свежесть учитываются наравне с достоверностью.
+        assert!(
+            r2o_group_candidate_rank(&measured, 4, 100)
+                > r2o_group_candidate_rank(&measured, 1, 100)
+        );
+        assert!(
+            r2o_group_candidate_rank(&measured, 1, 100)
+                > r2o_group_candidate_rank(&measured, 1, 100_000)
+        );
     }
 
     #[test]
@@ -8509,6 +8570,8 @@ mod generic_recovery_tests {
                     "",
                     100,
                     R2O_VERBY_PROBE,
+                    1,
+                    1,
                 )
                 .unwrap()
             );
@@ -24393,6 +24456,8 @@ struct R2oDiscoveryMeta {
     direct_reachable: bool,
     asked_shape: u8,
     absent_path: Option<String>,
+    cost_ms: u16,
+    probes: u8,
 }
 
 #[cfg(unix)]
@@ -24421,6 +24486,8 @@ fn r2o_discovery_meta_set(
                 direct_reachable: false,
                 asked_shape,
                 absent_path: None,
+                cost_ms: 0,
+                probes: 0,
             },
         );
 }
@@ -24440,6 +24507,8 @@ fn r2o_discovery_meta_set_reachable(
                 direct_reachable: true,
                 asked_shape,
                 absent_path: None,
+                cost_ms: 0,
+                probes: 0,
             },
         );
 }
@@ -24460,8 +24529,32 @@ fn r2o_discovery_meta_set_absent(
                 direct_reachable: false,
                 asked_shape,
                 absent_path: Some(path.to_owned()),
+                cost_ms: 0,
+                probes: 0,
             },
         );
+}
+
+#[cfg(unix)]
+fn r2o_discovery_meta_note_measurement(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    cost_ms: u16,
+    probes: u8,
+) {
+    if cost_ms == 0 && probes == 0 {
+        return;
+    }
+    let mut meta = r2o_discovery_meta_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = meta
+        .entry(target.clone())
+        .or_insert_with(|| R2oDiscoveryMeta {
+            asked_shape: target.shape,
+            ..R2oDiscoveryMeta::default()
+        });
+    entry.cost_ms = entry.cost_ms.max(cost_ms.max(1));
+    entry.probes = entry.probes.max(probes.max(1));
 }
 
 #[cfg(unix)]
@@ -38502,6 +38595,39 @@ group_block_proven: false,
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .forget_carried_rx(&task_key);
+        if work.outcome.plan_text.is_some()
+            || work.outcome.direct_clear
+            || work.outcome.direct_http.is_some()
+        {
+            let target = &work.outcome.target;
+            let key = r2o_discovery_task_key(target);
+            let (elapsed_ms, probes) = {
+                let searches = self
+                    .searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                searches
+                    .entries
+                    .get(&key)
+                    .map_or((1_u64, 1_usize), |search| {
+                        let elapsed_ms = search
+                            .started_at
+                            .map_or(1, |started| started.elapsed().as_millis() as u64)
+                            .max(1);
+                        let probes = search
+                            .probes
+                            .max(search.ask_probes)
+                            .max(search.candidate_probes)
+                            .max(1);
+                        (elapsed_ms, probes)
+                    })
+            };
+            r2o_discovery_meta_note_measurement(
+                target,
+                u16::try_from(elapsed_ms).unwrap_or(u16::MAX),
+                u8::try_from(probes).unwrap_or(u8::MAX),
+            );
+        }
         let outcome = self.r2o_complete_outcome(work.outcome);
         self.r2o_note_exhausted_tcp(&outcome, history);
         Some(outcome)
@@ -38981,7 +39107,8 @@ group_block_proven: false,
             .filter(|evidence| {
                 outcome.plan_text.as_deref().and_then(r2o_plan_wire_id) == Some(evidence.plan_id)
             });
-        if !outcome.direct_clear
+        if outcome.plan_text.is_none()
+            && !outcome.direct_clear
             && !r2o_discovery_meta_peek_direct_reachable(&outcome.target)
             && !matches!(
                 outcome.direct_http,
@@ -42163,8 +42290,8 @@ fn r2o_exclude_failed_group_with_policy(
         at: now.max(1),
         source: 0,
         verified_by: 0,
-        cost_ms: 0,
-        probes: 0,
+        cost_ms: 1,
+        probes: 1,
         last_success: 0,
     };
     r2o_domain_learn(catalog, observation, &target.endpoint, now).ok()?;
@@ -44970,7 +45097,8 @@ impl ControlClient {
                         for shape in [1_u8, 2, 6, 8, 9, 10, 11, 12, 13] {
                             let mut item = target.clone();
                             item.shape = shape;
-                            let _ = r2o_group_record_direct_clear(catalog, &item, "/", wall_now);
+                            let _ =
+                                r2o_group_record_direct_clear(catalog, &item, "/", wall_now, 1, 1);
                         }
                         for shape in [1_u8, 2, 6, 8, 9, 10, 11, 12, 13] {
                             if let Ok(command) =
@@ -54573,8 +54701,13 @@ impl ControlClient {
         replace_conflicting: bool,
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
         if outcome.target.is_excluded() {
+            let _ = r2o_discovery_meta_take(&outcome.target);
             return Ok(None);
         }
+        let measurement = r2o_discovery_meta_take(&outcome.target);
+        let (measurement_cost_ms, measurement_probes) = measurement
+            .as_ref()
+            .map_or((1, 1), |meta| (meta.cost_ms.max(1), meta.probes.max(1)));
         if r2o_direct_target_protected(catalog.r2o_catalog(), &outcome.target)
             && !outcome.group_block_proven
             && !r2o_direct_target_blocked(&outcome.target)
@@ -54749,6 +54882,8 @@ impl ControlClient {
                 ech_origin.as_deref().unwrap_or(""),
                 now,
                 verified_by.unwrap_or(0),
+                measurement_cost_ms,
+                measurement_probes,
             )
         {
             eprintln!("группа для {} не записана: {error}", binding_target.host);
@@ -55008,12 +55143,17 @@ impl ControlClient {
         // DIRECT_CLEAR пишется в group_record только когда
         // прямой ответ измерен прикладным уровнем (`vol.rx_direct_complete`).
         // Метаданные классификатора приходят отдельно от канала исходов.
-        let record_group =
-            r2o_discovery_meta_take(target).is_some_and(|meta| meta.rx_direct_complete);
+        let meta = r2o_discovery_meta_take(target);
+        let record_group = meta.as_ref().is_some_and(|meta| meta.rx_direct_complete);
+        let (cost_ms, probes) = meta
+            .as_ref()
+            .map_or((1, 1), |meta| (meta.cost_ms.max(1), meta.probes.max(1)));
         self.apply_discovery_direct_protection(
             target,
             r2o_core::direct_guard::DirectClass::Working,
             record_group,
+            cost_ms,
+            probes,
             catalog,
             catalog_path,
             persistence,
@@ -55035,17 +55175,22 @@ impl ControlClient {
             target,
             r2o_core::direct_guard::DirectClass::Reachable,
             false,
+            1,
+            1,
             catalog,
             catalog_path,
             persistence,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_discovery_direct_protection<C: R2oCatalogTarget + ?Sized>(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
         class: r2o_core::direct_guard::DirectClass,
         record_group: bool,
+        cost_ms: u16,
+        probes: u8,
         catalog: &mut C,
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
@@ -55069,7 +55214,14 @@ impl ControlClient {
         let group_recorded = if record_group {
             let probe_path =
                 r2o_target_confirmed_probe_path(&updated, target).unwrap_or_else(|| "/".to_owned());
-            match r2o_group_record_direct_clear(&mut updated, target, &probe_path, now) {
+            match r2o_group_record_direct_clear(
+                &mut updated,
+                target,
+                &probe_path,
+                now,
+                cost_ms,
+                probes,
+            ) {
                 Ok(recorded) => recorded,
                 Err(error) => {
                     eprintln!(
@@ -63542,6 +63694,8 @@ mod tests {
                     ech_origin,
                     2000,
                     1,
+                    1,
+                    1,
                 )
                 .unwrap();
             }
@@ -63554,6 +63708,8 @@ mod tests {
             &group_target("media.example.com", SHAPE_MODERN),
             "/direct.css",
             2000,
+            1,
+            1,
         )
         .unwrap();
         scenarios.push(group_snapshot(catalog, "group_direct_clear"));
@@ -63580,6 +63736,8 @@ mod tests {
                 &group_target("203.0.113.8", SHAPE_MODERN),
                 "/",
                 2000,
+                1,
+                1,
             )
             .unwrap()
         );
@@ -63600,6 +63758,8 @@ mod tests {
             2000,
             1,
             0,
+            1,
+            1,
         )
         .unwrap();
         scenarios.push(group_snapshot(catalog, "group_quic"));
@@ -64311,6 +64471,8 @@ mod tests {
             "",
             100,
             1,
+            1,
+            1,
         )
         .unwrap();
         assert!(recorded);
@@ -64339,6 +64501,8 @@ mod tests {
                 "",
                 101,
                 1,
+                1,
+                1,
             )
             .unwrap();
         }
@@ -64355,6 +64519,8 @@ mod tests {
             "",
             "",
             100,
+            1,
+            1,
             1,
         )
         .unwrap();
@@ -64391,6 +64557,8 @@ mod tests {
                 "/",
                 "",
                 100,
+                1,
+                1,
                 1,
             )
             .unwrap()
