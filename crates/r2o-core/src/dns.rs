@@ -223,13 +223,12 @@ pub fn parse_address_reply_with_ttl(
     query: &[u8],
     qname: &str,
 ) -> Result<Vec<(IpAddr, u32)>, DnsError> {
-    let parsed = parse_address_reply_ttl(message, query, qname)?;
+    let mut parsed = parse_address_reply_ttl(message, query, qname)?;
     let chain_ttl = parsed.cname_ttl().unwrap_or(u32::MAX);
-    Ok(parsed
-        .addresses
-        .into_iter()
-        .map(|(address, ttl)| (address, ttl.min(chain_ttl)))
-        .collect())
+    for (_, ttl) in &mut parsed.addresses {
+        *ttl = (*ttl).min(chain_ttl);
+    }
+    Ok(parsed.addresses)
 }
 
 fn parse_address_reply_ttl(
