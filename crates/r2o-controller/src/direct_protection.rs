@@ -63,11 +63,13 @@ fn target_group_key(target: &DiscoveryTarget) -> GroupKey {
     }
 }
 
-/// Область защиты для цели Discovery.
+/// Область защиты для цели Discovery: точный адрес и порт входят в ключ,
+/// CDN-кластер остаётся только подсказкой.
 fn guard_scope(target: &DiscoveryTarget) -> GuardScope {
     let key = target_group_key(target);
     GuardScope::new(
         target.host.as_ref(),
+        target.endpoint.parse::<std::net::SocketAddr>().ok(),
         target.family,
         key.transport,
         target.shape,
@@ -84,59 +86,6 @@ fn observation_matches_target(observation: &DomainObservation, target: &Discover
     }
     let query = target_group_key(target);
     observation.key.execution_scope_fits(&query)
-}
-
-/// Подтверждённый прямой проход в `DIRECT_CLEAR` для точной области цели.
-fn catalog_direct_clear(catalog: &Catalog, target: &DiscoveryTarget) -> bool {
-    catalog.domain_state.as_ref().is_some_and(|state| {
-        state.observations.iter().any(|observation| {
-            observation.evidence & DOMAIN_DIRECT_CLEAR != 0
-                && observation_matches_target(observation, target)
-        })
-    })
-}
-
-/// Есть ли в каталоге `DIRECT_CLEAR` для имени и транспорта без привязки к
-/// конкретной форме/профилю (ранний выбор до ClientHello).
-fn catalog_host_direct_clear(
-    catalog: &Catalog,
-    host: &str,
-    family: u8,
-    transport: u8,
-    endpoint: &str,
-) -> bool {
-    let Some(state) = catalog.domain_state.as_ref() else {
-        return false;
-    };
-    let proto = if transport == 17 { "quic" } else { "tls" };
-    let network_id = r2o_network_id_for_endpoint(endpoint);
-    state.observations.iter().any(|observation| {
-        if observation.evidence & DOMAIN_DIRECT_CLEAR == 0
-            || !observation.name.eq_ignore_ascii_case(host)
-            || observation.key.family != family
-            || observation.key.transport != transport
-        {
-            return false;
-        }
-        let profile = u8::try_from(observation.key.client_profile).unwrap_or(0);
-        let query = GroupKey {
-            transport,
-            family,
-            shape: observation.key.shape,
-            probe_path: Default::default(),
-            ech_origin: Default::default(),
-            network_id,
-            client_profile: observation.key.client_profile,
-            cluster_id: cluster_id_for_endpoint(endpoint, proto, observation.key.shape, profile),
-            cluster_id_legacy: legacy_cluster_id_for_endpoint(
-                endpoint,
-                proto,
-                observation.key.shape,
-                profile,
-            ),
-        };
-        observation.key.execution_scope_fits(&query)
-    })
 }
 
 const DIRECT_BYPASS_CAPACITY: usize = 256;
@@ -225,12 +174,13 @@ pub fn take_direct_bypasses(host: &str, family: u8, transport: u8, shapes: &[u8]
     })
 }
 
-/// Прямой доступ подтверждён для точной области цели (каталог или память).
-pub fn target_direct_protected(catalog: &Catalog, target: &DiscoveryTarget) -> bool {
+/// Прямой доступ подтверждён для точной области цели в памяти процесса.
+/// Каталожный `DIRECT_CLEAR` остаётся групповым свидетельством и подсказкой,
+/// но не защищает новый IP, порт или WAN от свежей проверки.
+pub fn target_direct_protected(_catalog: &Catalog, target: &DiscoveryTarget) -> bool {
     let scope = guard_scope(target);
     let now = now_ms();
-    let runtime_protected = with_runtime(|runtime| runtime.guard.direct_protected(&scope, now));
-    runtime_protected || catalog_direct_clear(catalog, target)
+    with_runtime(|runtime| runtime.guard.direct_protected(&scope, now))
 }
 
 /// Недавно для этой точной области был доказан блок: защиту прямого пути
@@ -242,9 +192,12 @@ pub fn target_direct_blocked(target: &DiscoveryTarget) -> bool {
 }
 
 /// Для раннего SYN/выбора до ClientHello: прямое подтверждение по имени,
-/// семейству, транспорту, сети и CDN-кластеру (без переноса на другой CDN).
+/// точному адресу и порту, семейству, транспорту и WAN. Профиль клиента до
+/// ClientHello неизвестен, поэтому совпадение любого подтверждённого профиля
+/// на этом же endpoint лишь отменяет дополнительный preflight и не меняет
+/// базовую SYN-пробу холодного открытия. CDN-кластер не расширяет область.
 pub fn host_direct_protected(
-    catalog: &Catalog,
+    _catalog: &Catalog,
     host: &str,
     family: u8,
     transport: u8,
@@ -253,15 +206,19 @@ pub fn host_direct_protected(
     if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
         return false;
     }
-    if catalog_host_direct_clear(catalog, host, family, transport, endpoint) {
-        return true;
+    let Ok(endpoint) = endpoint.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if endpoint.is_ipv4() != (family == 4) {
+        return false;
     }
     let now = now_ms();
-    let proto = if transport == 17 { "quic" } else { "tls" };
-    let network_id = r2o_network_id_for_endpoint(endpoint);
+    let endpoint_text = endpoint.to_string();
+    let network_id = r2o_network_id_for_endpoint(&endpoint_text);
     with_runtime(|runtime| {
         runtime.guard.direct_protected_matching(now, |scope| {
             if !scope.host().eq_ignore_ascii_case(host)
+                || scope.endpoint() != Some(endpoint)
                 || scope.family() != family
                 || scope.transport() != transport
             {
@@ -273,20 +230,6 @@ pub fn host_direct_protected(
                     || network_id == R2O_NETWORK_ID_UNKNOWN
                     || saved_network == R2O_NETWORK_ID_UNKNOWN
                     || saved_network != network_id)
-            {
-                return false;
-            }
-            let shape = scope.shape();
-            let profile = scope.tcp_profile();
-            let cluster = cluster_id_for_endpoint(endpoint, proto, shape, profile);
-            let legacy = legacy_cluster_id_for_endpoint(endpoint, proto, shape, profile);
-            if scope.cluster_id() != 0
-                && cluster != 0
-                && scope.cluster_id() != cluster
-                && !(scope.cluster_id_legacy() != 0
-                    && (scope.cluster_id_legacy() == cluster
-                        || (legacy != 0 && scope.cluster_id_legacy() == legacy)))
-                && legacy != scope.cluster_id()
             {
                 return false;
             }
@@ -377,28 +320,46 @@ mod tests {
         }
     }
 
+    fn catalog_direct_clear_exists(catalog: &Catalog, target: &DiscoveryTarget) -> bool {
+        catalog.domain_state.as_ref().is_some_and(|state| {
+            state.observations.iter().any(|observation| {
+                observation.evidence & DOMAIN_DIRECT_CLEAR != 0
+                    && observation_matches_target(observation, target)
+            })
+        })
+    }
+
     #[test]
-    fn direct_clear_blocks_exact_scope_but_not_other_profile_or_transport() {
+    fn direct_clear_blocks_exact_scope_but_not_other_ip_port_wan_or_profile() {
         crate::network_scope::r2o_network_scope_set_test_override(Some(0x1111_2222_3333_4444));
         let target = make_target("direct.example.com", "198.51.100.10:443", SHAPE_MODERN, 2);
         let other_profile = make_target("direct.example.com", "198.51.100.10:443", SHAPE_MODERN, 1);
         let other_host = make_target("other.example.com", "198.51.100.10:443", SHAPE_MODERN, 2);
+        let other_ip = make_target("direct.example.com", "198.51.100.11:443", SHAPE_MODERN, 2);
+        let other_port = make_target("direct.example.com", "198.51.100.10:8443", SHAPE_MODERN, 2);
         let quic = make_target("direct.example.com", "198.51.100.10:443", SHAPE_QUIC, 0);
+        // Каталожный DIRECT_CLEAR — групповое свидетельство и подсказка, но не
+        // точная runtime-защита: после перезапуска или смены IP нужна свежая
+        // проверка, поэтому один каталог ничего не блокирует.
         let mut catalog = Catalog {
             domain_state: Some(DomainState::default()),
             ..Catalog::default()
         };
-        assert!(!catalog_direct_clear(&catalog, &target));
         catalog
             .domain_state
             .as_mut()
             .unwrap()
             .learn(direct_observation(&target, 10))
             .unwrap();
-        assert!(catalog_direct_clear(&catalog, &target));
-        assert!(!catalog_direct_clear(&catalog, &other_profile));
-        assert!(!catalog_direct_clear(&catalog, &other_host));
-        assert!(!catalog_direct_clear(&catalog, &quic));
+        assert!(!target_direct_protected(&catalog, &target));
+
+        note_direct_target(&target, DirectClass::Reachable);
+        assert!(target_direct_protected(&catalog, &target));
+        assert!(!target_direct_protected(&catalog, &other_profile));
+        assert!(!target_direct_protected(&catalog, &other_host));
+        assert!(!target_direct_protected(&catalog, &other_ip));
+        assert!(!target_direct_protected(&catalog, &other_port));
+        assert!(!target_direct_protected(&catalog, &quic));
         assert!(host_direct_protected(
             &catalog,
             "direct.example.com",
@@ -406,11 +367,36 @@ mod tests {
             6,
             "198.51.100.10:443"
         ));
+        // Смена IP/порта не наследует защиту и допускает свежую проверку.
+        assert!(!host_direct_protected(
+            &catalog,
+            "direct.example.com",
+            4,
+            6,
+            "198.51.100.11:443"
+        ));
+        assert!(!host_direct_protected(
+            &catalog,
+            "direct.example.com",
+            4,
+            6,
+            "198.51.100.10:8443"
+        ));
         assert!(!host_direct_protected(
             &catalog,
             "direct.example.com",
             4,
             17,
+            "198.51.100.10:443"
+        ));
+        // Смена WAN также требует свежей проверки.
+        crate::network_scope::r2o_network_scope_set_test_override(Some(0x9999_8888_7777_6666));
+        assert!(!target_direct_protected(&catalog, &target));
+        assert!(!host_direct_protected(
+            &catalog,
+            "direct.example.com",
+            4,
+            6,
             "198.51.100.10:443"
         ));
         crate::network_scope::r2o_network_scope_set_test_override(None);
@@ -431,10 +417,13 @@ mod tests {
             .unwrap()
             .learn(direct_observation(&ech, 10))
             .unwrap();
-        assert!(catalog_direct_clear(&catalog, &modern));
+        note_direct_target(&ech, DirectClass::Working);
+        assert!(target_direct_protected(&catalog, &modern));
         assert!(forget_catalog_direct_clear(&mut catalog, &modern));
-        assert!(!catalog_direct_clear(&catalog, &ech));
+        assert!(!catalog_direct_clear_exists(&catalog, &ech));
         assert!(!forget_catalog_direct_clear(&mut catalog, &modern));
+        // Снятие групповой записи не снимает точную runtime-защиту.
+        assert!(target_direct_protected(&catalog, &modern));
         crate::network_scope::r2o_network_scope_set_test_override(None);
     }
 

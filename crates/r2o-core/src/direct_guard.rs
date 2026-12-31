@@ -4,12 +4,15 @@
 //! ограниченное состояние в памяти процесса и отвечает на один вопрос —
 //! подтверждён ли прямой путь для точной области `GuardScope`.
 //!
-//! Область задают имя, семейство, транспорт, базовая форма TLS, TCP-профиль,
-//! сеть и CDN-кластер. Нулевые `tcp_profile`, `network_id` и `cluster_id`
-//! совместимы со старыми записями как wildcard; неизвестная сеть
+//! Область задают имя, точный адрес и порт, семейство, транспорт, базовая форма
+//! TLS, TCP-профиль и WAN (`network_id`). CDN-кластер хранится только как
+//! подсказка для выбора кандидата и не расширяет область защиты: смена IP,
+//! порта или WAN требует свежей проверки. Нулевые старые `tcp_profile`/`network_id`
+//! остаются совместимыми wildcard-значениями; неизвестная сеть
 //! (`UNKNOWN_NETWORK_ID`) чужую известную сеть не наследует.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::control::r2o_link_shape_tcp_base;
@@ -27,6 +30,7 @@ pub const UNKNOWN_NETWORK_ID: u64 = u64::MAX - 1;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuardScope {
     host: Arc<str>,
+    endpoint: Option<SocketAddr>,
     family: u8,
     transport: u8,
     /// Базовая форма потока: контекстные формы 8–13 приводятся к 1/2/6.
@@ -41,6 +45,7 @@ impl GuardScope {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         host: impl Into<Arc<str>>,
+        endpoint: Option<SocketAddr>,
         family: u8,
         transport: u8,
         shape: u8,
@@ -53,6 +58,7 @@ impl GuardScope {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         Self {
             host: Arc::from(host),
+            endpoint,
             family,
             transport,
             shape: if shape == 0 {
@@ -69,6 +75,10 @@ impl GuardScope {
 
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    pub fn endpoint(&self) -> Option<SocketAddr> {
+        self.endpoint
     }
 
     pub fn family(&self) -> u8 {
@@ -103,17 +113,17 @@ impl GuardScope {
     ///
     /// ECH и обычный TLS 1.3 одной базовой формы считаются совместимыми,
     /// как и в `GroupKey::shape_fits`; TLS 1.2 и QUIC не смешиваются.
-    /// Профиль TCP, транспорт, семейство, сеть и CDN-кластер проверяются
-    /// раздельно, чтобы ошибка на одном CDN/профиле/сети не переносилась на
-    /// другой.
+    /// Адрес, порт, профиль TCP, транспорт, семейство и WAN проверяются
+    /// раздельно. CDN-кластер намеренно не участвует в сравнении: это лишь
+    /// подсказка ранжирования, а не доказательство прямого доступа.
     pub fn matches(&self, other: &Self) -> bool {
         self.host.eq_ignore_ascii_case(&other.host)
+            && self.endpoint == other.endpoint
             && self.family == other.family
             && self.transport == other.transport
             && shape_fits(self.shape, other.shape)
             && profile_fits(self.tcp_profile, other.tcp_profile)
             && network_fits(self.network_id, other.network_id)
-            && cluster_fits(self, other)
     }
 }
 
@@ -132,7 +142,8 @@ fn shape_fits(left: u8, right: u8) -> bool {
 }
 
 fn profile_fits(saved: u8, observed: u8) -> bool {
-    saved == 0 || observed == 0 || saved == observed
+    // 0 — только явный wildcard старых записей и QUIC/неизвестного профиля.
+    saved == observed || saved == 0 && observed == 0
 }
 
 fn network_fits(saved: u64, observed: u64) -> bool {
@@ -145,27 +156,6 @@ fn network_fits(saved: u64, observed: u64) -> bool {
         return saved == observed;
     }
     saved == observed
-}
-
-fn cluster_fits(left: &GuardScope, right: &GuardScope) -> bool {
-    if left.cluster_id == 0 || right.cluster_id == 0 {
-        return true;
-    }
-    if left.cluster_id == right.cluster_id {
-        return true;
-    }
-    // ECH и обычный TLS 1.3 одной базовой формы совместимы по shape_fits;
-    // различие cluster_id из-за базовой формы ECH_TCP/MODERN не является
-    // переносом на другой CDN.
-    if shape_fits(left.shape, right.shape) && left.shape != right.shape {
-        return true;
-    }
-    let legacy_matches = |legacy: u32, other: &GuardScope| {
-        legacy != 0
-            && (legacy == other.cluster_id
-                || other.cluster_id_legacy != 0 && legacy == other.cluster_id_legacy)
-    };
-    legacy_matches(left.cluster_id_legacy, right) || legacy_matches(right.cluster_id_legacy, left)
 }
 
 /// Итог классификации одного замера прямого доступа.
@@ -429,7 +419,17 @@ mod tests {
     use super::*;
 
     fn scope(host: &str, shape: u8, profile: u8) -> GuardScope {
-        GuardScope::new(host, 4, 6, shape, profile, 77, 0x100, 0)
+        GuardScope::new(
+            host,
+            Some("198.51.100.10:443".parse().unwrap()),
+            4,
+            6,
+            shape,
+            profile,
+            77,
+            0x100,
+            0,
+        )
     }
 
     #[test]
@@ -489,11 +489,58 @@ mod tests {
             Some(DirectClass::Reachable)
         );
 
-        // Другой профиль, форма, семейство или CDN не наследуют защиту.
+        // Другой профиль, форма, семейство, адрес, порт или WAN не наследуют
+        // защиту. CDN-кластер — только подсказка и область не расширяет.
         assert!(!guard.direct_protected(&scope("direct.example", 6, 1), 11));
         assert!(!guard.direct_protected(&scope("other.example", 6, 2), 11));
-        let other_cdn = GuardScope::new("direct.example", 4, 6, 6, 2, 77, 0x200, 0);
-        assert!(!guard.direct_protected(&other_cdn, 11));
+        let other_cdn = GuardScope::new(
+            "direct.example",
+            Some("198.51.100.10:443".parse().unwrap()),
+            4,
+            6,
+            6,
+            2,
+            77,
+            0x200,
+            0,
+        );
+        assert!(guard.direct_protected(&other_cdn, 11));
+        let other_ip = GuardScope::new(
+            "direct.example",
+            Some("198.51.100.11:443".parse().unwrap()),
+            4,
+            6,
+            6,
+            2,
+            77,
+            0x100,
+            0,
+        );
+        assert!(!guard.direct_protected(&other_ip, 11));
+        let other_port = GuardScope::new(
+            "direct.example",
+            Some("198.51.100.10:8443".parse().unwrap()),
+            4,
+            6,
+            6,
+            2,
+            77,
+            0x100,
+            0,
+        );
+        assert!(!guard.direct_protected(&other_port, 11));
+        let other_wan = GuardScope::new(
+            "direct.example",
+            Some("198.51.100.10:443".parse().unwrap()),
+            4,
+            6,
+            6,
+            2,
+            78,
+            0x100,
+            0,
+        );
+        assert!(!guard.direct_protected(&other_wan, 11));
 
         // Working не понижается до Reachable, неопределённый исход не стирает защиту.
         guard.note_direct(target.clone(), DirectClass::Working, 12);
@@ -511,7 +558,17 @@ mod tests {
         assert!(!guard.direct_protected(&target, 16 + DIRECT_RECORD_TTL_MS + 1));
         for index in 0..(DIRECT_RECORD_CAPACITY + 16) {
             guard.note_direct(
-                GuardScope::new(format!("h{index}.example"), 4, 6, 1, 2, 77, 1, 0),
+                GuardScope::new(
+                    format!("h{index}.example"),
+                    Some("198.51.100.10:443".parse().unwrap()),
+                    4,
+                    6,
+                    1,
+                    2,
+                    77,
+                    1,
+                    0,
+                ),
                 DirectClass::Working,
                 index as u64,
             );
