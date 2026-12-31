@@ -3159,7 +3159,7 @@ mod discovery_identity_tests {
         let mut state = DomainState::default();
         state
             .learn(DomainObservation {
-                name: "stat.example".into(),
+                name: "stat.example.com".into(),
                 plan_id: "11111111111111111111111111111111".into(),
                 key: GroupKey {
                     transport: 6,
@@ -3191,7 +3191,7 @@ mod discovery_identity_tests {
             }],
             bindings: vec![Binding {
                 kind: "name".into(),
-                target: "stat.example".into(),
+                target: "stat.example.com".into(),
                 plan_id: "11111111111111111111111111111111".into(),
                 level: 5,
                 confirmed: 1,

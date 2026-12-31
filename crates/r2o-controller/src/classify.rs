@@ -1429,8 +1429,20 @@ fn trigger_profile_digest(trigger: &Trigger) -> u64 {
     hash
 }
 
-fn trigger_profile(trigger: &Trigger) -> TriggerProfile {
+fn complete_client_hello(trigger: &Trigger) -> r2o_core::tls::TlsInfo {
     let parsed = r2o_core::tls::parse(&trigger.payload);
+    if parsed.is_client_hello
+        && parsed.record_end == Some(trigger.payload.len())
+        && !parsed.extensions_truncated
+    {
+        parsed
+    } else {
+        r2o_core::tls::TlsInfo::default()
+    }
+}
+
+fn trigger_profile(trigger: &Trigger) -> TriggerProfile {
+    let parsed = complete_client_hello(trigger);
     if parsed.is_client_hello {
         TriggerProfile {
             accept: trigger.accept,
@@ -1981,20 +1993,27 @@ fn add_observation(
 }
 
 fn seed_input(trigger: &Trigger, target: &ProbeTarget) -> u64 {
-    let profile = trigger_profile_digest(trigger);
     let mut hash = 1_469_598_103_934_665_603_u64;
-    // Для ClientHello вход зависит от стабильного профиля (форма, SNI,
-    // геометрия), но не от случайных байт конкретного сеанса. Не-TLS
-    // триггеры по-прежнему сравниваются по полным байтам полезной нагрузки.
-    for byte in profile
-        .to_be_bytes()
-        .into_iter()
-        .chain(target.host.as_bytes().iter().copied())
-    {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
+    if complete_client_hello(trigger).is_client_hello {
+        // Для ClientHello вход зависит от стабильного профиля (форма, SNI,
+        // геометрия), но не от случайных байт конкретного сеанса.
+        let profile = trigger_profile_digest(trigger);
+        for byte in profile
+            .to_be_bytes()
+            .into_iter()
+            .chain(target.host.as_bytes().iter().copied())
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
+        }
+        hash = (hash ^ u64::from(target.port)).wrapping_mul(1_099_511_628_211);
+        return hash ^ profile;
+    }
+    // Не-TLS триггеры сохраняют точный C-вектор по всем байтам нагрузки.
+    for byte in trigger.payload.iter().chain(target.host.as_bytes()) {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(1_099_511_628_211);
     }
     hash = (hash ^ u64::from(target.port)).wrapping_mul(1_099_511_628_211);
-    hash ^ profile
+    hash ^ trigger.payload.len() as u64
 }
 
 /// C `progress_seen` (`detect/bridge.c:261-273`): seeded-«whole» несёт счёт
@@ -3659,7 +3678,7 @@ mod raw_connect_fallback_tests {
         assert!(warm.0.blocked);
         let changed = run(&trigger_c, Some(seed.clone()), 3);
         assert_eq!(changed.0.probes, 3);
-        assert!(!changed.0.blocked);
+        assert!(changed.0.blocked);
         let raw_fresh = run(&raw_a, None, 3);
         let raw_seed = raw_fresh.0.seed_whole.unwrap();
         let raw_changed = run(&raw_b, Some(raw_seed), 3);

@@ -531,7 +531,7 @@ fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
 fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObservation) -> u32 {
     // Голос каждой независимой цели учитывается один раз, даже если та же
     // цель подтверждена в нескольких совместимых формах (ECH и TLS 1.3).
-    let mut hosts: Vec<(&str, u8, u8)> = Vec::new();
+    let mut hosts: Vec<(&str, u8, u8, bool)> = Vec::new();
     let mut has_direct_clear = false;
     for observation in observations {
         if !observation.key.fits(&seed.key) || !member(&observation.name, suffix) {
@@ -549,6 +549,14 @@ fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObser
         {
             continue;
         }
+        let wildcard = observation.key.cluster_id == 0;
+        if seed.key.cluster_id == 0 {
+            // Wildcard-группа строится только из wildcard-наблюдений и не
+            // смешивает ошибки конкретных CDN-кластеров.
+            if !wildcard {
+                continue;
+            }
+        }
         let weight = match observation.source {
             3 => 3,
             2 => 2,
@@ -556,14 +564,15 @@ fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObser
         };
         let slot = match hosts
             .iter_mut()
-            .find(|(name, _, _)| *name == observation.name.as_str())
+            .find(|(name, _, _, _)| *name == observation.name.as_str())
         {
             Some(slot) => slot,
             None => {
-                hosts.push((observation.name.as_str(), 0, 0));
+                hosts.push((observation.name.as_str(), 0, 0, !wildcard));
                 hosts.last_mut().expect("added host vote")
             }
         };
+        slot.3 |= !wildcard;
         if observation.evidence & (PLAN_FAILED | DIRECT_CLEAR) != 0 {
             slot.2 = slot.2.max(weight);
         } else {
@@ -574,23 +583,34 @@ fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObser
         return 0;
     }
     let mut live_names = 0_u32;
+    let mut specific_names = 0_u32;
     let mut live = 0_u32;
     let mut stale = 0_u32;
-    for (_, live_weight, stale_weight) in hosts {
+    for (_, live_weight, stale_weight, specific) in hosts {
         if live_weight != 0 {
             live_names = live_names.saturating_add(1);
+            if specific {
+                specific_names = specific_names.saturating_add(1);
+            }
             live = live.saturating_add(u32::from(live_weight));
         } else {
             stale = stale.saturating_add(u32::from(stale_weight));
         }
     }
-    if live_names >= 2 && live > stale {
+    let enough_independent = if seed.key.cluster_id != 0 {
+        // Для конкретного CDN-кластера нужны два независимых имени именно
+        // этого кластера; wildcard-имя лишь усиливает голос, но не создаёт
+        // группу из одного узла.
+        specific_names >= 2
+    } else {
+        live_names >= 2
+    };
+    if enough_independent && live > stale {
         live
     } else {
         0
     }
 }
-
 #[cfg(test)]
 fn latest_vote(state: &DomainState, suffix: &str, seed: &DomainObservation) -> i64 {
     latest_vote_in(&state.observations, suffix, seed)
@@ -788,17 +808,26 @@ mod tests {
             observation("c.youtube.com", plan, BLOCKED, 10, &cluster8),
         ]);
         rebuild(&mut state);
-        assert!(
-            state.groups.is_empty(),
-            "два голоса cluster 7 и один cluster 8 не образуют группу"
+        assert_eq!(
+            state.groups.len(),
+            1,
+            "два независимых имени cluster 7 образуют группу"
         );
+        assert_eq!(state.groups[0].key.cluster_id, 7);
+        assert_eq!(state.groups[0].evidence_count, 2);
+        assert!(state.groups[0].key.fits(&cluster7));
+        assert!(!state.groups[0].key.fits(&cluster8));
+        assert!(match_domain(&state, "new.youtube.com", &cluster7).is_some());
+        assert!(match_domain(&state, "new.youtube.com", &cluster8).is_none());
 
+        // Wildcard-наблюдение добавляет третий независимый голос, не смешивая cluster 8.
         state
             .observations
             .push(observation("d.youtube.com", plan, BLOCKED, 10, &wildcard));
         rebuild(&mut state);
         assert_eq!(state.groups.len(), 1);
         assert_eq!(state.groups[0].key.cluster_id, 7);
+        assert_eq!(state.groups[0].evidence_count, 3);
         assert!(state.groups[0].key.fits(&cluster7));
         assert!(!state.groups[0].key.fits(&cluster8));
         assert!(state.groups[0].key.fits(&wildcard));
