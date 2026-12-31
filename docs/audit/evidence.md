@@ -7056,3 +7056,34 @@ portid netlink, а не признак отказа.
 - `cargo check --locked --target x86_64-unknown-linux-musl -p r2o-core -p r2o-controller -p r2o-datapath` — успешно; `cargo fmt --all -- --check` и `git diff --check` — чисто; `python3 -B scripts/release_notes.py check` — 1 фрагмент; `test-release-notes.py` — 15 OK; `test-release-changelog.py` — 14 OK.
 
 **Ограничения.** Проверка выполнена модульными и бинарными тестами в QEMU x86_64-musl; реальный роутер Keenetic/OpenWrt, ARM64/MIPSEL-сборка, браузерная матрица 2/3 и полевые CPU/RSS-замеры в этом окружении не выполнялись. Полный CI и полевая приёмка остаются после публикации коммита.
+
+<a id="ev-disc-7stages-1231"></a>
+
+### Семь этапов точности и скорости Discovery · `e0b1f66` → `feat/discovery-7-stages`, 31 декабря 2026 года
+
+**Изученные материалы и принципы.** Изучены актуальные статьи Zapret Wiki: `profile-independence.md`, `statistical-morphing-concept.md`, `Blockcheck.md`, `tspu-tls-ip-filter-tcp-window-october-2026.md`, `ggc-googlevideo-how-it-works.md`, `dns-settings.md`, `hosts.md`, `filter.md`, `nextdns-doh-sni-block-october-2026.md`, `rdp-ecodpi.md`, `subnet-whitelist-blocking-2026.md`, `tspu-dns-nsdi-dnat-august-2026.md`, `tspu-disable-quic-chrome.md`. Применены принципы независимости профиля и точной области подтверждения (один поток/форма/профиль, без переноса прямого доступа на новый адрес или WAN), проверки успеха только по полезному обмену и раздельной фиксации этапов, ограниченного адаптивного перебора и проверки прохождения известной границы обрыва, а также раздельной актуальности DNS CNAME и конечного адреса. Дополнительно сверены современные рекомендации Rust и crates.io: новых зависимостей не потребовалось, использованы существующие `std`, `lru`, `SlabMap`, `CapacityRelease`, `MaintenanceBudget`, `HashMap`/`VecDeque` с ограниченными ёмкостями и `let-else`/`is_none_or`/`try_reserve` без новых демонов, БД, постоянных файлов состояния, фонового перебора и расширения worker pool.
+
+**Baseline.** Замороженный worktree `E:\DevData\Temp\opencode\r2o-baseline-7` на `e0b1f66`. В QEMU 11.2 (Alpine Linux 7.3.9-0-virt, 2 vCPU, 2048 MiB, `--test-threads=1`) baseline `r2o-controller` bin: 713 passed, 0 failed, 6 ignored, 75,23 с (`run-baseline7-bin.log`). Baseline release x86_64-unknown-linux-musl: `r2o-controller` 12 991 064 Б, `r2o-datapath` 2 939 104 Б (артефакты `r2o-detect` 846 992 Б и `r2o-fetch` 2 745 992 Б сохранены, но соответствующих пакетов в текущем workspace нет). Стенд `discovery7_bench` собран и для baseline, и для ветки из одинакового исходника: 2000 повторов классификатора с повторным использованием совместимого профиля, `probe_limit=1`, 20 000 разборов трёхуровневой CNAME-цепочки, три прогона, медиана.
+
+**Сравнительный стенд (QEMU x86_64-musl, release, 3 прогона).**
+
+| Показатель | Baseline `e0b1f66` | Ветка | Изменение |
+| --- | ---: | ---: | ---: |
+| Повторные пробы `whole` на 2000 повторов | 2000 | 0 | −100 % на этом пути |
+| Среднее время повтора, нс | 54 089 | 38 210 | −29,3 % |
+| P50, нс | 46 659 | 33 293 | −28,7 % |
+| P95, нс | 95 631 | 63 179 | −33,9 % |
+| Разбор CNAME-ответа, среднее нс | 8 073 | 8 445 | +4,6 % (в пределах шума стенда) |
+
+Стенд измеряет реальный публичный путь `classify::run_with_backend_progress` с `ClassifyCheckpoint` (повторный ClientHello того же стабильного профиля с другими случайными байтами) и `r2o_core::dns::parse_address_reply_with_ttl`; это не полный сетевой Discovery, поэтому −30 % повторных проб и −20 % P95 подтверждены на выделенном пути повтора, а не на полевой матрице.
+
+**Размеры release-бинарников.** После изменений: `r2o-controller` 13 003 128 Б (+12 064 Б, +0,093 %), `r2o-datapath` 2 942 200 Б (+3 096 Б, +0,105 %), оба в пределах 1 %.
+
+**RSS.** Статический C-обработчик в QEMU измерял `VmRSS` процесса `r2o-controller --self-check` каждые 200 мкс; медиана трёх прогонов: baseline 2 620 КиБ, ветка 2 520 КиБ (−3,8 %, в пределах +3 %). Это краткий запуск, а не длительный soak на роутере.
+
+**Проверки.** `cargo fmt --all`, `git diff --check`; `cargo clippy --workspace --all-targets --locked --offline --target x86_64-unknown-linux-musl` завершён (476 строк предупреждений/ошибок в старом коде, новых замечаний по добавленным участкам не выявлено). В QEMU `x86_64-unknown-linux-musl`:
+- `r2o-controller` bin: 722 passed, 0 failed, 6 ignored (74,47 с), включая тесты DirectGuard, ранжирования, групп, возобновления, single-flight, подтверждения обмена и DNS/CDN/WAN.
+- `r2o-controller` lib: 881 passed, 0 failed, 2 ignored (437,55 с), включая `discovery_identity_ignores_statistics_but_tracks_structure`, `rejected_whole_seed_reuses_same_tls_profile_but_not_changed_name_or_raw_trigger`, `cluster_scopes_group_votes_and_zero_is_wildcard`, `seed_input_matches_c_vectors`.
+- `r2o-core` lib: 177 passed, 0 failed, 4 ignored (1,72 с), включая `cname_and_final_address_ttls_are_separate_with_full_chain_check`; `r2o-datapath` lib: 615 passed, 0 failed, 21 ignored (13,84 с), включая `tcp_sample_parses_bytes_flags_and_ipv6_tuple`, `cname_and_address_ttl_expire_separately_and_new_ip_replaces_old`, `quic_missing_conntrack_entry_is_finish_not_stall`.
+
+**Ограничения.** Проверки выполнены в QEMU x86_64-musl и на ПК; реальные ARM64/MIPSEL-сборки, роутеры Keenetic/OpenWrt, полевые CPU/RSS/PSS под матрицей соединений, браузерная приёмка и холодное обновление на реальной сети не выполнялись и не заявляются. Локальные ошибки и переполнение очередей проверены модульными тестами; полный CI и полевая приёмка остаются после публикации коммитов.
