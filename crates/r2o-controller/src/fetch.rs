@@ -3132,6 +3132,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             packet_budget: r2o_packet_budget,
             content_range,
             validator_hash,
+            body_fingerprint: parser.body_fingerprint(),
+            body_digest: parser.body_digest(),
             ..Default::default()
         };
 
@@ -3377,6 +3379,26 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path(
     r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(options, fallback_path, roots)
 }
 
+/// Выполнить RX-проверку с известной границей обрыва: окно Range выбирается
+/// условно (8 КиБ → 9 КиБ, 16 КиБ → 18 КиБ, 32 КиБ → 36 КиБ), а без границы
+/// остаётся базовым 24 КиБ.
+pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_known_cut(
+    options: &FetchOptions,
+    fallback_path: Option<&str>,
+    known_cut_bytes: Option<u64>,
+) -> R2oFetchVolumeRxResult {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
+        options,
+        fallback_path,
+        roots,
+        None,
+        None,
+        known_cut_bytes,
+    )
+}
+
 /// Выполнить RX-проверку с донорским сроком на TCP, TLS и HTTP шаги.
 pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_phase_timeout(
     options: &FetchOptions,
@@ -3391,6 +3413,7 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_phase_timeout(
         roots,
         Some(phase_timeout),
         Some(phase_timeout),
+        None,
     )
 }
 
@@ -3409,6 +3432,7 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_timeouts(
         roots,
         Some(connect_timeout),
         Some(phase_timeout),
+        None,
     )
 }
 
@@ -3491,6 +3515,7 @@ fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
         roots,
         None,
         None,
+        None,
     )
 }
 
@@ -3500,12 +3525,15 @@ fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
     roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
+    known_cut_bytes: Option<u64>,
 ) -> R2oFetchVolumeRxResult {
+    let range_window = crate::r2o_volume::r2o_volume_working_range(known_cut_bytes);
     let primary = r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(
         options,
         roots.clone(),
         connect_timeout,
         phase_timeout,
+        range_window,
     );
     let Some(short_bytes) = primary.short_bytes else {
         return primary;
@@ -3524,6 +3552,7 @@ fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
         roots,
         connect_timeout,
         phase_timeout,
+        range_window,
     );
     r2o_fetch_rx_fallback_result(primary, fallback, path, short_bytes)
 }
@@ -3566,7 +3595,13 @@ fn r2o_fetch_measure_rx_volume_with_roots(
     options: &FetchOptions,
     roots: RootCertStore,
 ) -> R2oFetchVolumeRxResult {
-    r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(options, roots, None, None)
+    r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(
+        options,
+        roots,
+        None,
+        None,
+        crate::r2o_volume::R2O_VOLUME_RANGE_DEFAULT,
+    )
 }
 
 /// C `probe_response_volume`: неудачный повтор не отменяет честный
@@ -3583,9 +3618,15 @@ fn r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(
     roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
+    range_window: u64,
 ) -> R2oFetchVolumeRxResult {
-    let r2o_result =
-        r2o_fetch_measure_rx_volume_once(options, roots.clone(), connect_timeout, phase_timeout);
+    let r2o_result = r2o_fetch_measure_rx_volume_once(
+        options,
+        roots.clone(),
+        connect_timeout,
+        phase_timeout,
+        range_window,
+    );
     let Some(r2o_short_bytes) = r2o_result.short_bytes else {
         return r2o_result;
     };
@@ -3605,8 +3646,13 @@ fn r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(
     std::thread::sleep(R2O_VOLUME_RX_PROBE_GAP);
     let mut r2o_retry_options = options.clone();
     r2o_retry_options.path = r2o_retry_path.clone();
-    let mut r2o_retry =
-        r2o_fetch_measure_rx_volume_once(&r2o_retry_options, roots, connect_timeout, phase_timeout);
+    let mut r2o_retry = r2o_fetch_measure_rx_volume_once(
+        &r2o_retry_options,
+        roots,
+        connect_timeout,
+        phase_timeout,
+        range_window,
+    );
     if r2o_retry
         .first
         .as_ref()
@@ -3667,6 +3713,7 @@ fn r2o_fetch_measure_rx_volume_once(
     roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
+    range_window: u64,
 ) -> R2oFetchVolumeRxResult {
     let mut r2o_result = R2oFetchVolumeRxResult::default();
     if options.port == 80 {
@@ -3677,7 +3724,7 @@ fn r2o_fetch_measure_rx_volume_once(
     r2o_options.deadline = R2O_VOLUME_RX_TIMEOUT;
     let range = (crate::r2o_resource::r2o_resource_path_ok(&options.path)
         && !crate::r2o_resource::r2o_stylesheet_path_ok(&options.path))
-    .then_some(2 * crate::r2o_volume::R2O_VOLUME_MIN_BYTES);
+    .then_some(range_window);
     let identity = R2oFetchEncoding::Identity.with_range(range);
     let gzip = R2oFetchEncoding::Gzip.with_range(range);
     r2o_result.range_bytes = range;
@@ -6769,6 +6816,10 @@ mod tests {
                     body_chunked: fields[5] != 0,
                     body_expected: fields[6],
                     body_bytes: fields[7],
+                    // Фикстура описывает один и тот же ресурс без валидаторов:
+                    // подтверждаем его общим компактным отпечатком.
+                    body_fingerprint: 0x51a7,
+                    body_digest: 0x51a7,
                     ..R2oVolumeObservation::default()
                 }
             })
@@ -8425,6 +8476,225 @@ mod tests {
     }
 
     #[test]
+    fn rx_без_валидаторов_разные_тела_одинакового_размера_не_подтверждают_обрыв() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::net::TcpListener;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("создать сертификат localhost");
+        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let server_config = Arc::new(
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (finished, stop) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            while let Err(mpsc::TryRecvError::Empty) = stop.try_recv() {
+                let (socket, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("принять локальный HTTPS-запрос: {error}"),
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let connection = ServerConnection::new(Arc::clone(&server_config)).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request_text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                requests.push(request_text.clone());
+                if request_text.contains("accept-encoding: gzip") {
+                    let gzip = [
+                        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 206, 207, 43, 41, 202, 207, 1, 0,
+                        75, 44, 219, 237, 7, 0, 0, 0,
+                    ];
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                        gzip.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&gzip).unwrap();
+                } else {
+                    let fill = if requests.len() == 1 { b'a' } else { b'b' };
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-24575/65536\r\nContent-Length: 24576\r\n\r\n",
+                        )
+                        .unwrap();
+                    stream.write_all(&vec![fill; 16 * 1024]).unwrap();
+                }
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            }
+            requests
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            ip: Some(address.ip()),
+            port: address.port(),
+            path: "/resource".into(),
+            deadline: Duration::from_secs(3),
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
+        finished.send(()).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "несовместимые тела не должны запускать gzip-контроль"
+        );
+        assert!(requests[0].contains("range: bytes=0-24575"));
+        assert!(
+            result.evidence.is_none(),
+            "разные тела не подтверждают один обрыв"
+        );
+        assert!(result.reason.contains("не согласовались"));
+    }
+
+    #[test]
+    fn rx_рабочее_range_окно_обнаруживает_обрыв_32_киби() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::net::TcpListener;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("создать сертификат localhost");
+        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let server_config = Arc::new(
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (finished, stop) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            while let Err(mpsc::TryRecvError::Empty) = stop.try_recv() {
+                let (socket, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("принять локальный HTTPS-запрос: {error}"),
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let connection = ServerConnection::new(Arc::clone(&server_config)).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request_text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                requests.push(request_text.clone());
+                if request_text.contains("accept-encoding: gzip") {
+                    let gzip = [
+                        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 206, 207, 43, 41, 202, 207, 1, 0,
+                        75, 44, 219, 237, 7, 0, 0, 0,
+                    ];
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                        gzip.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&gzip).unwrap();
+                } else {
+                    let cut = if requests.len() == 1 {
+                        32 * 1024
+                    } else {
+                        32 * 1024 + 512
+                    };
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-36863/65536\r\nContent-Length: 36864\r\n\r\n",
+                        )
+                        .unwrap();
+                    stream.write_all(&vec![b'x'; cut]).unwrap();
+                }
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            }
+            requests
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            ip: Some(address.ip()),
+            port: address.port(),
+            path: "/resource".into(),
+            deadline: Duration::from_secs(3),
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        let result = r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
+            &options,
+            None,
+            roots,
+            None,
+            None,
+            Some(32 * 1024),
+        );
+        finished.send(()).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains("range: bytes=0-36863"));
+        assert!(requests[1].contains("range: bytes=0-36863"));
+        assert_eq!(result.range_bytes, Some(32 * 1024 + 4 * 1024));
+        let evidence = result.evidence.as_ref().expect("обрыв 32 КиБ подтверждён");
+        assert_eq!(evidence.cut_kb, 32);
+        assert_eq!(evidence.expected_kb, 36);
+        assert_eq!(
+            evidence.domain,
+            crate::r2o_volume::R2oVolumeRxDomain::HttpBody
+        );
+    }
+
+    #[test]
     fn rx_короткий_html_один_раз_повторяется_по_css_того_же_имени() {
         let result = r2o_test_rx_relative_stylesheet("200 OK", "text/css", vec![b'x'; 128]);
         assert_eq!(result.short_bytes, Some(128));
@@ -8761,6 +9031,7 @@ mod tests {
         assert_eq!(requests.len(), 4);
         assert!(requests[0].contains("\r\nrange: bytes=0-24575\r\n"));
         assert!(requests[3].contains("\r\nrange: bytes=0-24575\r\n"));
+        assert_eq!(result.range_bytes, Some(24 * 1024));
         let evidence = result.evidence.as_ref().expect("range-подтверждение");
         assert_eq!(evidence.cut_kb, 8);
         assert_eq!(evidence.expected_kb, 24);
@@ -8770,6 +9041,102 @@ mod tests {
         );
         assert!(!evidence.compressed_complete);
         assert!(!evidence.reason.contains("localhost"));
+    }
+
+    #[test]
+    fn rx_обрыв_8_киби_с_известной_границей_сужает_range_окно_до_9_киби() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::net::TcpListener;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("создать сертификат localhost");
+        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let server_config = Arc::new(
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("открыть HTTPS-приёмник");
+        let address = listener.local_addr().unwrap();
+        let (request_sender, request_receiver) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for attempt in 0..4 {
+                let (socket, _) = listener.accept().expect("принять HTTPS-соединение");
+                let connection = ServerConnection::new(server_config.clone()).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream
+                        .read_exact(&mut byte)
+                        .expect("прочитать заголовки запроса");
+                    request.push(byte[0]);
+                }
+                request_sender.send(request).unwrap();
+                let (headers, sent) = match attempt {
+                    0 => (
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 0-9215/24576\r\nContent-Length: 9216\r\n\r\n".to_owned(),
+                        8 * 1024,
+                    ),
+                    1 => (
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 0-9215/24576\r\nContent-Length: 9216\r\n\r\n".to_owned(),
+                        8 * 1024 + 512,
+                    ),
+                    2 => (
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: 1024\r\n\r\n".to_owned(),
+                        1024,
+                    ),
+                    _ => (
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 0-9215/24576\r\nContent-Length: 9216\r\n\r\n".to_owned(),
+                        9216,
+                    ),
+                };
+                stream.write_all(headers.as_bytes()).unwrap();
+                stream.write_all(&vec![b'x'; sent]).unwrap();
+                drop(stream);
+            }
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            port: address.port(),
+            ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            path: "/resource".into(),
+            deadline: Duration::from_secs(3),
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        let result = r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
+            &options,
+            None,
+            roots,
+            None,
+            None,
+            Some(8 * 1024),
+        );
+        let requests = request_receiver
+            .try_iter()
+            .map(|request| String::from_utf8_lossy(&request).to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].contains("\r\nrange: bytes=0-9215\r\n"));
+        assert!(requests[3].contains("\r\nrange: bytes=0-9215\r\n"));
+        assert_eq!(result.range_bytes, Some(9 * 1024));
+        let evidence = result.evidence.as_ref().expect("подтверждение 8 КиБ");
+        assert_eq!(evidence.cut_kb, 8);
+        assert_eq!(evidence.expected_kb, 9);
     }
 
     #[test]

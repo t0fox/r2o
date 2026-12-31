@@ -191,6 +191,15 @@ pub fn target_direct_blocked(target: &DiscoveryTarget) -> bool {
     with_runtime(|runtime| runtime.guard.direct_state(&scope, now) == Some(DirectClass::Blocked))
 }
 
+/// Реальное независимое наблюдение другого транспорта (TCP против QUIC) в
+/// совместимом контексте имени, endpoint, семейства и WAN. Используется для
+/// TransportDivergence вместо повторного использования вердикта текущей пробы.
+pub fn other_transport_direct_works(target: &DiscoveryTarget) -> bool {
+    let scope = guard_scope(target);
+    let now = now_ms();
+    with_runtime(|runtime| runtime.guard.other_transport_protected(&scope, now))
+}
+
 /// Для раннего SYN/выбора до ClientHello: прямое подтверждение по имени,
 /// точному адресу и порту, семейству, транспорту и WAN. Профиль клиента до
 /// ClientHello неизвестен, поэтому совпадение любого подтверждённого профиля
@@ -298,7 +307,7 @@ pub fn forget_catalog_direct_clear(catalog: &mut Catalog, target: &DiscoveryTarg
 mod tests {
     use super::*;
     use crate::catalog::{Catalog, DomainState};
-    use r2o_core::control::{SHAPE_ECH_TCP, SHAPE_MODERN};
+    use r2o_core::control::{SHAPE_ECH_TCP, SHAPE_LEGACY, SHAPE_MODERN};
 
     fn make_target(host: &str, endpoint: &str, shape: u8, profile: u8) -> DiscoveryTarget {
         DiscoveryTarget {
@@ -424,6 +433,41 @@ mod tests {
         assert!(!forget_catalog_direct_clear(&mut catalog, &modern));
         // Снятие групповой записи не снимает точную runtime-защиту.
         assert!(target_direct_protected(&catalog, &modern));
+        crate::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[test]
+    fn other_transport_requires_real_success_in_compatible_context() {
+        crate::network_scope::r2o_network_scope_set_test_override(Some(0x4444_5555_6666_7777));
+        let tcp = make_target("split.example.com", "198.51.100.20:443", SHAPE_MODERN, 2);
+        let quic = make_target("split.example.com", "198.51.100.20:443", SHAPE_QUIC, 0);
+        let other_host = make_target("other.example.com", "198.51.100.20:443", SHAPE_QUIC, 0);
+        let other_ip = make_target("split.example.com", "198.51.100.21:443", SHAPE_QUIC, 0);
+        let other_family = DiscoveryTarget {
+            family: 6,
+            ..quic.clone()
+        };
+        assert!(!other_transport_direct_works(&tcp));
+        // Реальное рабочее наблюдение TCP не подменяет текущую неудачную
+        // QUIC-пробу и наоборот.
+        note_direct_target(&quic, DirectClass::Working);
+        assert!(other_transport_direct_works(&tcp));
+        assert!(!other_transport_direct_works(&quic));
+        assert!(other_transport_direct_works(&make_target(
+            "split.example.com",
+            "198.51.100.20:443",
+            SHAPE_LEGACY,
+            1
+        )));
+        note_direct_target(&tcp, DirectClass::Working);
+        assert!(other_transport_direct_works(&quic));
+        assert!(!other_transport_direct_works(&other_host));
+        assert!(!other_transport_direct_works(&other_ip));
+        assert!(!other_transport_direct_works(&other_family));
+        // Смена WAN инвалидирует независимое наблюдение.
+        crate::network_scope::r2o_network_scope_set_test_override(Some(0x7777_6666_5555_4444));
+        assert!(!other_transport_direct_works(&tcp));
+        assert!(!other_transport_direct_works(&quic));
         crate::network_scope::r2o_network_scope_set_test_override(None);
     }
 

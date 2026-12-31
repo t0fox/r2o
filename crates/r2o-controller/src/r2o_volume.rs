@@ -76,6 +76,12 @@ pub struct R2oVolumeObservation {
     pub content_range: Option<R2oVolumeContentRange>,
     /// Стабильный хеш доступных ETag/Last-Modified; 0 — валидаторы отсутствуют.
     pub validator_hash: u64,
+    /// Компактный отпечаток общей части тела; 0 — неизвестно. При отсутствии
+    /// валидаторов подтверждает одинаковое содержимое только при совпадении
+    /// ненулевых отпечатков.
+    pub body_fingerprint: u64,
+    /// Отпечаток всего полученного тела до 36 КиБ для равной длины.
+    pub body_digest: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,13 +101,44 @@ pub struct R2oVolumeRxEvidence {
 }
 
 const R2O_VOLUME_SMALL_SLACK_FLOOR: u64 = 256;
+/// Базовое рабочее окно Range без известной границы обрыва: прежние 24 КиБ.
+/// Не увеличивает все исходные volume-пробы до максимума 36 КиБ.
+pub const R2O_VOLUME_RANGE_DEFAULT: u64 = 2 * R2O_VOLUME_MIN_BYTES;
+/// Максимальное рабочее окно Range для обрывов до 32 КиБ: 32 КиБ плюс
+/// ограниченный относительный запас 4 КиБ.
+pub const R2O_VOLUME_RANGE_WINDOW: u64 = 32 * 1024 + R2O_VOLUME_BYTE_SLACK;
+
+/// Ограниченный относительный допуск (1/8 меньшего размера в пределах
+/// 256 Б–4 КиБ) и одновременно запас для окна подтверждения обрыва.
+fn r2o_volume_slack_for_bytes(base: u64) -> u64 {
+    (base / 8).clamp(R2O_VOLUME_SMALL_SLACK_FLOOR, R2O_VOLUME_BYTE_SLACK)
+}
+
+/// Окно Range для подтверждения измеренного обрыва: достаточно пройти cut,
+/// но не больше рабочего окна обнаружения и не меньше базового порога.
+pub fn r2o_volume_confirmation_range(cut_bytes: u64) -> u64 {
+    cut_bytes
+        .saturating_add(r2o_volume_slack_for_bytes(cut_bytes))
+        .min(R2O_VOLUME_RANGE_WINDOW)
+}
+
+/// Рабочее окно Range для исходной пробы: без известной границы остаётся
+/// базовым 24 КиБ, а при известной границе сужается/расширяется до cut+slack
+/// (8 КиБ → 9 КиБ, 16 КиБ → 18 КиБ, 32 КиБ → 36 КиБ). Так 32-КиБ обрыв
+/// получает достаточное окно только в своём контексте, а малые обрывы не
+/// оплачивают безусловные 36 КиБ.
+pub fn r2o_volume_working_range(known_cut_bytes: Option<u64>) -> u64 {
+    known_cut_bytes
+        .filter(|cut| *cut > 0)
+        .map_or(R2O_VOLUME_RANGE_DEFAULT, r2o_volume_confirmation_range)
+}
 
 /// Малые ответы сравниваются с ограниченным относительным допуском (1/8
 /// меньшего размера, но не более 4 КиБ). Это не даёт фиксированным 4 КиБ
 /// скрывать изменение содержимого на границе 8–32 КиБ.
 fn r2o_volume_body_byte_slack(first: &R2oVolumeObservation, second: &R2oVolumeObservation) -> u64 {
     let base = first.body_bytes.min(second.body_bytes);
-    (base / 8).clamp(R2O_VOLUME_SMALL_SLACK_FLOOR, R2O_VOLUME_BYTE_SLACK)
+    r2o_volume_slack_for_bytes(base)
 }
 
 fn r2o_volume_content_range_ok(observation: &R2oVolumeObservation) -> bool {
@@ -114,8 +151,36 @@ fn r2o_volume_content_range_ok(observation: &R2oVolumeObservation) -> bool {
         && !observation.body_chunked
 }
 
-/// Идентичность представления: кодирование, TLS, доступные валидаторы,
-/// полный Content-Range/размер ресурса и границы тела.
+/// Валидаторы представления или, если оба отсутствуют, компактный отпечаток
+/// полученной части тела. Пустой отпечаток при отсутствии валидаторов —
+/// неопределённость, а не подтверждение одинакового содержимого.
+fn r2o_volume_representation_identity_agrees(
+    first: &R2oVolumeObservation,
+    second: &R2oVolumeObservation,
+) -> bool {
+    if first.validator_hash != second.validator_hash {
+        return false;
+    }
+    if first.validator_hash != 0 {
+        return true;
+    }
+    // TLS wire-обрыв не имеет HTTP-тела и валидаторов представления:
+    // его одинаковость проверяется по TLS/границам записи выше.
+    if first.body_bytes == 0 && second.body_bytes == 0 {
+        return true;
+    }
+    if first.body_bytes == second.body_bytes {
+        first.body_digest != 0
+            && first.body_digest == second.body_digest
+            && first.body_fingerprint != 0
+            && first.body_fingerprint == second.body_fingerprint
+    } else {
+        first.body_fingerprint != 0 && first.body_fingerprint == second.body_fingerprint
+    }
+}
+
+/// Идентичность представления: кодирование, TLS, доступные валидаторы или
+/// отпечаток тела, полный Content-Range/размер ресурса и границы тела.
 fn r2o_volume_representation_agrees(
     first: &R2oVolumeObservation,
     second: &R2oVolumeObservation,
@@ -125,7 +190,7 @@ fn r2o_volume_representation_agrees(
         || first.status != second.status
         || first.negotiated_tls != second.negotiated_tls
         || first.body_encoding != second.body_encoding
-        || first.validator_hash != second.validator_hash
+        || !r2o_volume_representation_identity_agrees(first, second)
         || first.body_has_length != second.body_has_length
         || first.body_chunked != second.body_chunked
     {
@@ -213,7 +278,7 @@ pub fn r2o_volume_rx_small_range_evidence(
         || !r2o_volume_content_range_ok(range_check)
         || range_check.content_range != Some(range)
         || range_check.negotiated_tls != first.negotiated_tls
-        || range_check.validator_hash != first.validator_hash
+        || !r2o_volume_representation_identity_agrees(first, range_check)
         || range_check.body_expected != first.body_expected
         || range_check.body_bytes < range_check.body_expected
     {
@@ -766,6 +831,135 @@ mod tests {
     }
 
     #[test]
+    fn отсутствие_валидаторов_требует_совпадающий_отпечаток_тела() {
+        let first = R2oVolumeObservation {
+            status: 206,
+            negotiated_tls: Some(0x0304),
+            body_encoding: R2oVolumeRxEncoding::Identity,
+            body_framing_valid: true,
+            body_has_length: true,
+            body_bytes: 16 * 1024,
+            body_expected: 36 * 1024,
+            content_range: Some(R2oVolumeContentRange {
+                start: 0,
+                end: 36 * 1024 - 1,
+                total: 128 * 1024,
+            }),
+            validator_hash: 0,
+            body_fingerprint: 0x1111,
+            body_digest: 0x1111,
+            ..Default::default()
+        };
+        let same = R2oVolumeObservation {
+            body_bytes: 16 * 1024 + 512,
+            ..first
+        };
+        assert!(r2o_volume_rx_pair_agrees(&first, &same));
+        let different = R2oVolumeObservation {
+            body_fingerprint: 0x2222,
+            ..same
+        };
+        assert!(!r2o_volume_rx_pair_agrees(&first, &different));
+        // Неопределённость (отпечаток не вычислен) — нейтральный исход.
+        let unknown = R2oVolumeObservation {
+            body_fingerprint: 0,
+            body_digest: 0,
+            ..first
+        };
+        assert!(!r2o_volume_rx_pair_agrees(&unknown, &unknown));
+        // Равная длина сравнивает полный отпечаток, а не только префикс.
+        let equal_length_same_prefix = R2oVolumeObservation {
+            body_digest: 0x3333,
+            ..first
+        };
+        assert!(!r2o_volume_rx_pair_agrees(
+            &first,
+            &equal_length_same_prefix
+        ));
+        // Дополнительный завершённый Range 206 без валидаторов тоже обязан
+        // совпасть по отпечатку общей части.
+        let passed = R2oVolumeObservation {
+            body_complete: true,
+            body_bytes: 36 * 1024,
+            body_digest: 0x9999,
+            body_fingerprint: 0x1111,
+            ..first
+        };
+        assert!(r2o_volume_rx_small_pair_agrees(
+            &R2oVolumeObservation {
+                body_bytes: 8 * 1024,
+                body_expected: 24 * 1024,
+                content_range: Some(R2oVolumeContentRange {
+                    start: 0,
+                    end: 24 * 1024 - 1,
+                    total: 128 * 1024,
+                }),
+                ..first
+            },
+            &R2oVolumeObservation {
+                body_bytes: 8 * 1024 + 512,
+                body_expected: 24 * 1024,
+                content_range: Some(R2oVolumeContentRange {
+                    start: 0,
+                    end: 24 * 1024 - 1,
+                    total: 128 * 1024,
+                }),
+                ..first
+            }
+        ));
+        let bad_range = R2oVolumeObservation {
+            body_fingerprint: 0x2222,
+            ..passed
+        };
+        assert!(r2o_volume_rx_small_range_evidence(&same, &same, &bad_range).is_none());
+    }
+
+    #[test]
+    fn рабочее_range_окно_согласовано_с_порогами_8_16_32_киби() {
+        assert_eq!(R2O_VOLUME_RANGE_DEFAULT, 24 * 1024);
+        assert_eq!(R2O_VOLUME_RANGE_WINDOW, 36 * 1024);
+        assert_eq!(r2o_volume_working_range(None), 24 * 1024);
+        assert_eq!(r2o_volume_working_range(Some(0)), 24 * 1024);
+        assert_eq!(r2o_volume_working_range(Some(8 * 1024)), 9 * 1024);
+        assert_eq!(r2o_volume_working_range(Some(16 * 1024)), 18 * 1024);
+        assert_eq!(r2o_volume_working_range(Some(32 * 1024)), 36 * 1024);
+        assert_eq!(r2o_volume_working_range(Some(64 * 1024)), 36 * 1024);
+        assert_eq!(r2o_volume_confirmation_range(8 * 1024), 9 * 1024);
+        assert_eq!(r2o_volume_confirmation_range(16 * 1024), 18 * 1024);
+        assert_eq!(r2o_volume_confirmation_range(32 * 1024), 36 * 1024);
+        assert!(r2o_volume_confirmation_range(32 * 1024) > 32 * 1024);
+        for cut in [8_u64, 16, 32] {
+            let cut = cut * 1024;
+            let total = 128 * 1024;
+            let expected = r2o_volume_working_range(Some(cut));
+            assert!(expected > cut);
+            let observation = R2oVolumeObservation {
+                status: 206,
+                negotiated_tls: Some(0x0304),
+                body_encoding: R2oVolumeRxEncoding::Identity,
+                body_framing_valid: true,
+                body_has_length: true,
+                body_bytes: cut,
+                body_expected: expected,
+                content_range: Some(R2oVolumeContentRange {
+                    start: 0,
+                    end: expected - 1,
+                    total,
+                }),
+                validator_hash: 0,
+                body_fingerprint: 0x55aa,
+                body_digest: 0x55aa,
+                ..Default::default()
+            };
+            assert!(
+                r2o_volume_rx_partial(&observation) || r2o_volume_rx_small_partial(&observation),
+                "cut={cut}"
+            );
+            assert!(expected > cut, "окно должно перекрывать порог {cut}");
+        }
+    }
+
+    #[test]
     fn повтор_206_подтверждает_только_тот_же_диапазон() {
         let first = R2oVolumeObservation {
             status: 206,
@@ -821,12 +1015,12 @@ mod layout_tests {
     fn компактная_раскладка_структур() {
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 96);
+            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 112);
             assert_eq!(std::mem::align_of::<super::R2oVolumeObservation>(), 8);
         }
         #[cfg(target_pointer_width = "32")]
         {
-            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 88);
+            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 104);
             assert_eq!(std::mem::align_of::<super::R2oVolumeObservation>(), 4);
         }
     }

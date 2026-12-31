@@ -694,6 +694,88 @@ async fn r2o_http3_повторяет_get_до_прохождения_пакет
     server.abort();
 }
 
+#[tokio::test]
+async fn r2o_http3_обычный_get_не_принимает_неожиданный_206() {
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+    let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certificate.serialize_private_key_der(),
+    ));
+    let mut tls =
+        ServerConfig::builder_with_provider(std::sync::Arc::new(r2o_controller::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls: поддерживаемые версии TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der.clone()], private_key)
+            .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let server_endpoint =
+        quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server_address = server_endpoint.local_addr().unwrap();
+    let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let incoming = server_endpoint.accept().await.unwrap();
+        let connection = incoming.await.unwrap();
+        let mut h3_connection = h3::server::builder()
+            .build(h3_quinn::Connection::new(connection))
+            .await
+            .unwrap();
+        let resolver = h3_connection.accept().await.unwrap().unwrap();
+        let (request, mut stream) = resolver.resolve_request().await.unwrap();
+        assert!(request.headers().get(http::header::RANGE).is_none());
+        stream
+            .send_response(
+                http::Response::builder()
+                    .status(206)
+                    .header(http::header::CONTENT_RANGE, "bytes 0-0/1000000")
+                    .header(http::header::CONTENT_LENGTH, "1")
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        stream
+            .send_data(bytes::Bytes::from_static(b"a"))
+            .await
+            .unwrap();
+        stream.finish().await.unwrap();
+        let _ = shutdown_receiver.await;
+    });
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(server_address).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate_der).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        r2o_quic_http3_get(
+            socket,
+            server_address,
+            "localhost",
+            "/",
+            Duration::from_secs(3),
+            roots,
+        ),
+    )
+    .await
+    .expect("HTTP/3-замер превысил срок теста");
+    assert!(result.handshake_confirmed, "{result:?}");
+    assert_eq!(result.status, 206, "{result:?}");
+    assert_eq!(result.body_bytes, 1, "{result:?}");
+    assert!(result.complete, "{result:?}");
+    assert!(
+        !result.partial_content_ok,
+        "206 без отправленного Range не подтверждён: {result:?}"
+    );
+    assert_eq!(
+        r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&result),
+        r2o_core::quic::R2oQuicDataVerdict::ServerRefused
+    );
+    let _ = shutdown_sender.send(());
+    server.abort();
+}
+
 /// Запускается из сетевого стенда с действующим router datapath в apply.
 #[cfg(target_os = "linux")]
 #[test]

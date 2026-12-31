@@ -91,10 +91,11 @@ pub fn r2o_context_action(
     if signal == R2oContextSignal::DnsUnavailable || !evidence.dns_available {
         return R2oContextAction::DoNotSpendTls;
     }
+    let repeatable_signal = evidence.repeatable && evidence.independent_signal;
     match signal {
         R2oContextSignal::ProfileMismatch => R2oContextAction::KeepConfirmed,
         R2oContextSignal::TransportDivergence => {
-            if evidence.other_transport_works {
+            if evidence.other_transport_works && repeatable_signal {
                 R2oContextAction::KeepConfirmed
             } else {
                 R2oContextAction::ObserveOnly
@@ -102,9 +103,15 @@ pub fn r2o_context_action(
         }
         R2oContextSignal::AddressSilentOtherAnswers
         | R2oContextSignal::MediaHostOnly
-        | R2oContextSignal::PartialProgressThenFailure => R2oContextAction::RecheckScopedTarget,
+        | R2oContextSignal::PartialProgressThenFailure => {
+            if repeatable_signal {
+                R2oContextAction::RecheckScopedTarget
+            } else {
+                R2oContextAction::ObserveOnly
+            }
+        }
         R2oContextSignal::NoProgress => {
-            if evidence.repeatable && evidence.independent_signal && !evidence.progress_grew {
+            if repeatable_signal && !evidence.progress_grew {
                 R2oContextAction::RecheckScopedTarget
             } else {
                 R2oContextAction::ObserveOnly
@@ -263,6 +270,68 @@ mod tests {
                 }
             ),
             R2oContextAction::DoNotSpendTls
+        );
+    }
+
+    #[test]
+    fn repeatable_and_independent_signals_gate_recheck_and_keep_confirmed() {
+        let strong = R2oContextEvidence {
+            repeatable: true,
+            independent_signal: true,
+            dns_available: true,
+            other_transport_works: true,
+            ..Default::default()
+        };
+        for weak in [
+            R2oContextEvidence {
+                repeatable: false,
+                ..strong
+            },
+            R2oContextEvidence {
+                independent_signal: false,
+                ..strong
+            },
+        ] {
+            for signal in [
+                R2oContextSignal::AddressSilentOtherAnswers,
+                R2oContextSignal::MediaHostOnly,
+                R2oContextSignal::PartialProgressThenFailure,
+                R2oContextSignal::TransportDivergence,
+                R2oContextSignal::NoProgress,
+            ] {
+                assert_eq!(
+                    r2o_context_action(signal, weak),
+                    R2oContextAction::ObserveOnly,
+                    "signal={signal:?} weak={weak:?}"
+                );
+            }
+        }
+        assert_eq!(
+            r2o_context_action(R2oContextSignal::TransportDivergence, strong),
+            R2oContextAction::KeepConfirmed
+        );
+        assert_eq!(
+            r2o_context_action(
+                R2oContextSignal::TransportDivergence,
+                R2oContextEvidence {
+                    other_transport_works: false,
+                    ..strong
+                }
+            ),
+            R2oContextAction::ObserveOnly
+        );
+        // Для TransportDivergence недостаточно вердикта текущей пробы: нужно
+        // реальное независимое наблюдение другого транспорта.
+        assert_eq!(
+            r2o_context_action(
+                R2oContextSignal::TransportDivergence,
+                R2oContextEvidence {
+                    other_transport_works: false,
+                    independent_signal: true,
+                    ..strong
+                }
+            ),
+            R2oContextAction::ObserveOnly
         );
     }
 

@@ -405,6 +405,30 @@ impl DirectGuard {
                 && predicate(&record.scope)
         })
     }
+
+    /// Независимое наблюдение работоспособности другого транспорта (TCP/QUIC)
+    /// в совместимом контексте: то же имя, точный endpoint, семейство и WAN.
+    /// Профиль TCP и форма относятся к своему транспорту и между TCP/QUIC не
+    /// смешиваются; CDN-кластер не расширяет область.
+    pub fn other_transport_protected(&self, scope: &GuardScope, now_ms: u64) -> bool {
+        self.direct.iter().any(|record| {
+            record.expires_at_ms > now_ms
+                && record.class.protects_direct()
+                && record.scope.host.eq_ignore_ascii_case(&scope.host)
+                && record.scope.endpoint == scope.endpoint
+                && record.scope.family == scope.family
+                && record.scope.transport != scope.transport
+                && network_fits(record.scope.network_id, scope.network_id)
+                && match record.scope.transport {
+                    17 => record.scope.shape == crate::control::SHAPE_QUIC,
+                    6 => {
+                        record.scope.shape != crate::control::SHAPE_QUIC
+                            && record.scope.shape != crate::control::SHAPE_VOICE
+                    }
+                    _ => false,
+                }
+        })
+    }
 }
 
 #[cfg(test)]

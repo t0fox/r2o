@@ -8364,6 +8364,57 @@ mod generic_recovery_tests {
     }
 
     #[test]
+    fn resume_tracks_position_and_level_growth_between_attempts() {
+        use super::{R2oDiscoveryResumeContext, R2oDiscoverySearches};
+        let target = DiscoveryTarget {
+            host: "attempt-growth.example".into(),
+            endpoint: "198.51.100.46:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            network_generation: 1,
+            catalog_identity: 5,
+            send_cap: 1492,
+            client_profile_digest: 42,
+            probe_budget: 20,
+        };
+        let mut searches = R2oDiscoverySearches::default();
+        let now = std::time::Instant::now();
+        let first = searches.resume_begin(context.clone(), now);
+        assert!(!first.progress_grew);
+        // Первая попытка ничего не измерила — изменения между попытками нет.
+        let second =
+            searches.resume_begin(context.clone(), now + std::time::Duration::from_secs(1));
+        assert!(!second.progress_grew);
+        assert!(!searches.resume_attempt_progress_grew(&context));
+        searches.resume_note(&target, 11, 2, now + std::time::Duration::from_secs(2));
+        assert!(searches.resume_attempt_progress_grew(&context));
+        let third = searches.resume_begin(context.clone(), now + std::time::Duration::from_secs(3));
+        assert!(third.progress_grew, "новая позиция между попытками");
+        // Повтор без новых проб не считается прогрессом, даже если позиция != 0.
+        let fourth =
+            searches.resume_begin(context.clone(), now + std::time::Duration::from_secs(4));
+        assert!(!fourth.progress_grew);
+        searches.resume_note_level(&target, 2, now + std::time::Duration::from_secs(5));
+        let fifth = searches.resume_begin(context.clone(), now + std::time::Duration::from_secs(6));
+        assert!(
+            fifth.progress_grew,
+            "рост достигнутого уровня между попытками"
+        );
+        let sixth = searches.resume_begin(context.clone(), now + std::time::Duration::from_secs(7));
+        assert!(!sixth.progress_grew);
+        // Рост только достигнутого уровня без новых проб также фиксируется.
+        searches.resume_note_level(&target, 3, now + std::time::Duration::from_secs(8));
+        let seventh = searches.resume_begin(context, now + std::time::Duration::from_secs(9));
+        assert!(seventh.progress_grew);
+        assert_eq!(seventh.achieved_level, 3);
+    }
+
+    #[test]
     fn resume_keeps_highest_achieved_level_and_resets_on_route_change() {
         use super::{R2oDiscoveryResumeContext, R2oDiscoverySearches};
         let target = DiscoveryTarget {
@@ -8454,6 +8505,240 @@ mod generic_recovery_tests {
             ),
             Some("new-event".into())
         );
+    }
+
+    #[test]
+    fn budget_candidate_lifecycle_survives_resume_expiry_but_not_its_own_ttl() {
+        use super::{
+            R2O_DISCOVERY_BUDGET_CANDIDATE_TTL, R2O_DISCOVERY_RESUME_BUDGET,
+            R2O_DISCOVERY_RESUME_TTL, R2oDiscoveryResumeContext, R2oDiscoverySearches,
+        };
+        let target = DiscoveryTarget {
+            host: "candidate-lifecycle.example".into(),
+            endpoint: "198.51.100.62:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            network_generation: 1,
+            catalog_identity: 9,
+            send_cap: 1492,
+            client_profile_digest: 42,
+            probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
+        };
+        let now = std::time::Instant::now();
+        let saved = |now| {
+            let mut searches = R2oDiscoverySearches::default();
+            let _ = searches.resume_begin(context.clone(), now);
+            searches.resume_consume(&target, R2O_DISCOVERY_RESUME_BUDGET, now);
+            searches.remember_budget_candidate(&context, "saved-plan", now);
+            assert!(searches.budget_candidate_available(&context, now));
+            assert_eq!(searches.resume_len(), 1);
+            searches
+        };
+        assert_eq!(
+            R2O_DISCOVERY_RESUME_TTL,
+            std::time::Duration::from_secs(240)
+        );
+        assert_eq!(
+            R2O_DISCOVERY_BUDGET_CANDIDATE_TTL,
+            std::time::Duration::from_secs(900)
+        );
+        for (offset, expected) in [(239_u64, true), (241, true), (899, true), (901, false)] {
+            let mut searches = saved(now);
+            let at = now + std::time::Duration::from_secs(offset);
+            let view = searches.resume_begin(context.clone(), at);
+            if offset == 239 {
+                assert_eq!(view.remaining_probes, 0);
+            } else if offset <= 899 {
+                // Истёк resume (240 с), но кандидат живёт 900 с и новый контекст
+                // получает собственный ограниченный бюджет.
+                assert_eq!(view.remaining_probes, R2O_DISCOVERY_RESUME_BUDGET);
+            }
+            assert_eq!(
+                searches.take_budget_candidate(&context, at).as_deref(),
+                expected.then_some("saved-plan"),
+                "offset={offset}"
+            );
+            assert_eq!(searches.take_budget_candidate(&context, at), None);
+        }
+        // Несовместимый контекст на 241-й секунде инвалидируется немедленно.
+        for changed in [
+            R2oDiscoveryResumeContext {
+                route: Some([8; 16]),
+                ..context.clone()
+            },
+            R2oDiscoveryResumeContext {
+                network_generation: 2,
+                ..context.clone()
+            },
+            R2oDiscoveryResumeContext {
+                client_profile_digest: 43,
+                ..context.clone()
+            },
+            R2oDiscoveryResumeContext {
+                catalog_identity: 10,
+                ..context.clone()
+            },
+        ] {
+            let mut searches = saved(now);
+            let at = now + std::time::Duration::from_secs(241);
+            let _ = searches.resume_begin(changed.clone(), at);
+            assert_eq!(searches.take_budget_candidate(&changed, at), None);
+            assert!(searches.budget_candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn budget_candidate_retry_budget_is_bounded_by_remaining_and_three_probes() {
+        use super::{
+            R2O_DISCOVERY_BUDGET_CANDIDATE_BUDGET, R2O_DISCOVERY_RESUME_BUDGET,
+            R2oDiscoveryResumeContext, R2oDiscoverySearches, r2o_budget_candidate_trial_budget,
+        };
+        assert_eq!(r2o_budget_candidate_trial_budget(0), 0);
+        assert_eq!(r2o_budget_candidate_trial_budget(1), 1);
+        assert_eq!(r2o_budget_candidate_trial_budget(2), 2);
+        assert_eq!(r2o_budget_candidate_trial_budget(3), 3);
+        assert_eq!(r2o_budget_candidate_trial_budget(67), 3);
+        assert_eq!(R2O_DISCOVERY_BUDGET_CANDIDATE_BUDGET, 3);
+        let target = DiscoveryTarget {
+            host: "candidate-budget.example".into(),
+            endpoint: "198.51.100.63:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            network_generation: 1,
+            catalog_identity: 9,
+            send_cap: 1492,
+            client_profile_digest: 42,
+            probe_budget: R2O_DISCOVERY_RESUME_BUDGET,
+        };
+        let now = std::time::Instant::now();
+        let mut searches = R2oDiscoverySearches::default();
+        let _ = searches.resume_begin(context.clone(), now);
+        searches.resume_consume(&target, R2O_DISCOVERY_RESUME_BUDGET, now);
+        searches.remember_budget_candidate(&context, "plan", now);
+        // При нулевом остатке кандидат не тратит дополнительные пробы.
+        let at_239 = now + std::time::Duration::from_secs(239);
+        let zero_view = searches.resume_begin(context.clone(), at_239);
+        assert_eq!(zero_view.remaining_probes, 0);
+        assert_eq!(r2o_budget_candidate_trial_budget(0), 0);
+        assert!(searches.budget_candidate_available(&context, at_239));
+        // После истечения resume новый бюджет 67 включает максимум три пробы
+        // повторной проверки кандидата, не увеличивая общий потолок.
+        let at_241 = now + std::time::Duration::from_secs(241);
+        let fresh = searches.resume_begin(context.clone(), at_241);
+        let budget = r2o_budget_candidate_trial_budget(usize::from(fresh.remaining_probes));
+        assert_eq!(budget, 3);
+        assert_eq!(
+            searches.take_budget_candidate(&context, at_241).as_deref(),
+            Some("plan")
+        );
+        searches.resume_note(&target, 77, budget as u16, at_241);
+        let after = searches.resume_begin(context.clone(), at_241);
+        assert_eq!(
+            after.remaining_probes,
+            R2O_DISCOVERY_RESUME_BUDGET.saturating_sub(budget as u16)
+        );
+        assert!(after.remaining_probes < R2O_DISCOVERY_RESUME_BUDGET);
+        assert_eq!(searches.take_budget_candidate(&context, at_241), None);
+    }
+
+    #[test]
+    fn budget_candidate_verification_is_multithreaded_and_one_shot() {
+        use super::{R2oDiscoveryResumeContext, R2oDiscoverySearches};
+        use std::sync::{Arc, Barrier, Mutex};
+        let target = DiscoveryTarget {
+            host: "candidate-thread.example".into(),
+            endpoint: "198.51.100.64:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let context = R2oDiscoveryResumeContext {
+            target: target.clone(),
+            route: Some([7; 16]),
+            network_generation: 1,
+            catalog_identity: 9,
+            send_cap: 1492,
+            client_profile_digest: 42,
+            probe_budget: 10,
+        };
+        for verified in [true, false] {
+            let now = std::time::Instant::now();
+            let searches = Arc::new(Mutex::new(R2oDiscoverySearches::default()));
+            {
+                let mut locked = searches.lock().unwrap();
+                let _ = locked.resume_begin(context.clone(), now);
+                locked.remember_budget_candidate(&context, "thread-plan", now);
+            }
+            let barrier = Arc::new(Barrier::new(2));
+            let (done_sender, done_receiver) = std::sync::mpsc::channel();
+            let worker_searches = Arc::clone(&searches);
+            let worker_context = context.clone();
+            let worker_barrier = Arc::clone(&barrier);
+            let worker = std::thread::spawn(move || {
+                let candidate =
+                    super::r2o_claim_budget_candidate(&worker_searches, &worker_context, now)
+                        .expect("кандидат должен быть получен");
+                // Сетевая проба идёт без удержания блокировки.
+                worker_barrier.wait();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let probes = if verified { 3 } else { 2 };
+                worker_searches.lock().unwrap().resume_note(
+                    &worker_context.target,
+                    91,
+                    probes,
+                    now,
+                );
+                if verified {
+                    worker_searches.lock().unwrap().resume_note_level(
+                        &worker_context.target,
+                        3,
+                        now,
+                    );
+                }
+                done_sender.send((candidate, verified)).unwrap();
+            });
+            let other_searches = Arc::clone(&searches);
+            let other_context = context.clone();
+            let other_barrier = Arc::clone(&barrier);
+            let other = std::thread::spawn(move || {
+                other_barrier.wait();
+                // Если бы guard удерживался во время пробы, этот захват завис бы.
+                let mut locked = other_searches.lock().unwrap();
+                assert_eq!(
+                    locked.take_budget_candidate(
+                        &other_context,
+                        now + std::time::Duration::from_millis(1)
+                    ),
+                    None
+                );
+            });
+            let (candidate, outcome) = done_receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("проверка кандидата зависла на блокировке");
+            assert_eq!(candidate, "thread-plan");
+            assert_eq!(outcome, verified);
+            worker.join().unwrap();
+            other.join().unwrap();
+            {
+                let mut locked = searches.lock().unwrap();
+                assert!(!locked.budget_candidate_available(&context, now));
+                assert_eq!(locked.take_budget_candidate(&context, now), None);
+            }
+            let resumed = searches.lock().unwrap().resume_begin(context.clone(), now);
+            assert_eq!(resumed.tried, vec![91]);
+            assert_eq!(resumed.achieved_level, if verified { 3 } else { 0 });
+            assert_eq!(resumed.remaining_probes, 10 - if verified { 3 } else { 2 });
+        }
     }
 
     #[test]
@@ -12048,6 +12333,9 @@ fn r2o_http_search_diagnostic_event(
 struct QuicTrialSignals {
     stall_cut: bool,
     direct_clear: bool,
+    /// Маршрут/поколение сети сменились во время измерения: доказательство
+    /// отброшено, отрицательное обучение и cooldown не применяются.
+    route_changed: bool,
 }
 
 #[cfg(unix)]
@@ -12110,6 +12398,29 @@ fn r2o_quic_proof_route(
     let route = r2o_controller::route_scope::r2o_route_scope_lookup_cached(server.ip(), mark)
         .map_or([0; 16], |lookup| lookup.path);
     (route, r2o_current_route_generation())
+}
+
+/// Зафиксировать реальное независимое наблюдение работоспособности QUIC
+/// (прямой HTTP/3 или DNS-ответ по QUIC) для контекстной диагностики
+/// TransportDivergence. Запись ограничена существующим DirectGuard.
+#[cfg(unix)]
+fn r2o_note_quic_direct_works(
+    host: &str,
+    server: std::net::SocketAddr,
+    class: r2o_core::direct_guard::DirectClass,
+) {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return;
+    }
+    let target = r2o_controller::discovery::DiscoveryTarget {
+        host: host.into(),
+        endpoint: server.to_string().into(),
+        family: if server.is_ipv4() { 4 } else { 6 },
+        shape: SHAPE_QUIC,
+        tcp_profile: 0,
+    };
+    r2o_controller::direct_protection::note_direct_target(&target, class);
 }
 
 #[cfg(unix)]
@@ -14642,9 +14953,20 @@ fn r2o_rx_volume_boundary(
         })
         .filter_map(|probe| probe.body_expected)
         .max();
-    let range = rx.range_bytes.map(|range| match expected {
-        Some(expected) => expected.min(range),
-        None => range,
+    let range = rx.range_bytes.map(|range| {
+        let confirmation = r2o_controller::r2o_volume::r2o_volume_confirmation_range(cut_bytes);
+        // Если обрыв уже выше запрошенного окна (сервер вернул 200 без Range),
+        // окно расширяется до достаточного cut+slack; иначе сужается.
+        let wanted = if cut_bytes >= range {
+            range.max(confirmation)
+        } else {
+            range.min(confirmation)
+        };
+        let wanted = wanted.min(r2o_controller::r2o_volume::R2O_VOLUME_RANGE_WINDOW);
+        match expected {
+            Some(expected) => expected.min(wanted),
+            None => wanted,
+        }
     });
     (cut_bytes, range)
 }
@@ -17146,7 +17468,7 @@ mod early_tcp_preflight_tests {
             ..Default::default()
         };
         let rx = R2oFetchVolumeRxResult {
-            first: Some(partial),
+            first: Some(partial.clone()),
             range_bytes: Some(32 * 1024),
             evidence: Some(R2oVolumeRxEvidence {
                 domain: R2oVolumeRxDomain::HttpBody,
@@ -17160,8 +17482,37 @@ mod early_tcp_preflight_tests {
         };
         assert_eq!(
             r2o_rx_volume_boundary(&rx, R2oVolumeRxDomain::HttpBody),
-            (16_000, Some(24_576))
+            (16_000, Some(18_000))
         );
+        // Условное окно: при базовом запросе 24 КиБ обрыв 8 КиБ сужает
+        // подтверждение до 9 КиБ, а обрыв 32 КиБ (выше запрошенного окна)
+        // расширяет его до 36 КиБ.
+        for (cut_bytes, expected_range) in [(8 * 1024_u64, 9 * 1024_u64), (32 * 1024, 36 * 1024)] {
+            let cut_kb = u32::try_from(cut_bytes / 1024).unwrap();
+            let mut partial = partial.clone();
+            partial.body_bytes = cut_bytes;
+            partial.body_expected = Some(64 * 1024);
+            partial.r2o_volume_observation.body_bytes = cut_bytes;
+            partial.r2o_volume_observation.body_expected = 64 * 1024;
+            let rx = R2oFetchVolumeRxResult {
+                first: Some(partial),
+                range_bytes: Some(24 * 1024),
+                evidence: Some(R2oVolumeRxEvidence {
+                    domain: R2oVolumeRxDomain::HttpBody,
+                    cut_kb,
+                    expected_kb: 64,
+                    cut_packets: 12,
+                    compressed_complete: false,
+                    reason: "тест".into(),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                r2o_rx_volume_boundary(&rx, R2oVolumeRxDomain::HttpBody),
+                (cut_bytes, Some(expected_range)),
+                "cut_kb={cut_kb}"
+            );
+        }
     }
 
     #[test]
@@ -23511,9 +23862,10 @@ impl R2oLateRxWorker {
                     let Some(_permit) = worker_gate.r2o_acquire_tcp(&worker_cancel) else {
                         break;
                     };
-                    r2o_controller::fetch::r2o_fetch_measure_rx_volume_with_fallback_path(
+                    r2o_controller::fetch::r2o_fetch_measure_rx_volume_with_fallback_path_and_known_cut(
                         &input.options,
                         input.alternate_path.as_deref(),
+                        input.known_cut_bytes,
                     )
                 };
                 if outcome_sender
@@ -24723,13 +25075,15 @@ impl R2oQuicDiscoveryWorker {
                 && outcome.signals.direct_clear
                 && matches!(outcome.result, Ok(None))
                 && r2o_quic_snapshot_ech(&outcome.snapshot, Some(&key.host)) == Some(false);
-            self.trial_cooldowns.insert(
-                key,
-                QuicCooldown {
-                    until: now + r2o_quic_discovery_cooldown(&outcome.result),
-                    allow_ech_retry,
-                },
-            );
+            if !outcome.signals.route_changed {
+                self.trial_cooldowns.insert(
+                    key,
+                    QuicCooldown {
+                        until: now + r2o_quic_discovery_cooldown(&outcome.result),
+                        allow_ech_retry,
+                    },
+                );
+            }
         }
         self.pending_snapshots
             .lock()
@@ -27703,6 +28057,10 @@ struct R2oDiscoveryResume {
     attempts_without_progress: u8,
     /// Максимальный достигнутый уровень подтверждения в этой задаче.
     achieved_level: i32,
+    /// Позиция и достигнутый уровень на старте предыдущей попытки: NoProgress
+    /// сравнивает именно изменение между попытками, а не абсолютные значения.
+    attempt_start_position: u16,
+    attempt_start_level: i32,
     expires_at: std::time::Instant,
     updated_at: std::time::Instant,
 }
@@ -27715,6 +28073,8 @@ struct R2oDiscoveryResumeView {
     position: u16,
     remaining_probes: u16,
     achieved_level: i32,
+    /// Позиция и достигнутый уровень выросли по сравнению с предыдущей попыткой.
+    progress_grew: bool,
     seed_whole: Option<r2o_controller::classify::SeedWhole>,
 }
 
@@ -27770,10 +28130,11 @@ fn r2o_resume_client_profile_digest(
 #[cfg(unix)]
 impl R2oDiscoverySearches {
     fn clear_task_auxiliary(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
+        // Resume (240 с), история свойств и сохранённый кандидат (900 с) имеют
+        // разные сроки жизни. Истечение resume не должно удалять живой кандидат;
+        // несовместимый контекст отсекается отдельно ниже по точному совпадению.
         self.props_history
             .retain(|_, history| history.context.target != *target);
-        self.budget_candidates
-            .retain(|candidate| candidate.context.target != *target);
     }
 
     fn resume_begin(
@@ -27793,6 +28154,8 @@ impl R2oDiscoverySearches {
                 .remove(&r2o_discovery_task_key(&target));
             self.clear_task_auxiliary(&target);
         }
+        self.budget_candidates
+            .retain(|candidate| candidate.expires_at > now);
         if let Some(entry) = self
             .resume
             .iter_mut()
@@ -27804,6 +28167,10 @@ impl R2oDiscoverySearches {
             if entry.attempted && !entry.progressed_this_attempt {
                 entry.attempts_without_progress = entry.attempts_without_progress.saturating_add(1);
             }
+            let progress_grew = entry.position > entry.attempt_start_position
+                || entry.achieved_level > entry.attempt_start_level;
+            entry.attempt_start_position = entry.position;
+            entry.attempt_start_level = entry.achieved_level;
             entry.attempted = true;
             entry.progressed_this_attempt = false;
             let stalled = entry.attempts_without_progress >= 2;
@@ -27813,6 +28180,7 @@ impl R2oDiscoverySearches {
                 position: entry.position,
                 remaining_probes: if stalled { 0 } else { entry.remaining_probes },
                 achieved_level: entry.achieved_level,
+                progress_grew,
                 seed_whole: entry.seed_whole.clone(),
             };
         }
@@ -27864,6 +28232,8 @@ impl R2oDiscoverySearches {
             progressed_this_attempt: false,
             attempts_without_progress: 0,
             achieved_level: 0,
+            attempt_start_position: 0,
+            attempt_start_level: 0,
             expires_at: now + R2O_DISCOVERY_RESUME_TTL,
             updated_at: now,
         });
@@ -27923,10 +28293,15 @@ impl R2oDiscoverySearches {
         else {
             return;
         };
+        let previous_level = entry.achieved_level;
         entry.achieved_level = r2o_controller::discovery_context::r2o_context_achieved_level(
             entry.achieved_level,
             level,
         );
+        if entry.achieved_level > previous_level {
+            entry.progressed_this_attempt = true;
+            entry.attempts_without_progress = 0;
+        }
         entry.updated_at = now;
     }
 
@@ -27976,6 +28351,16 @@ impl R2oDiscoverySearches {
         entry.expires_at = now + R2O_DISCOVERY_RESUME_TTL;
     }
 
+    fn resume_attempt_progress_grew(&self, context: &R2oDiscoveryResumeContext) -> bool {
+        self.resume
+            .iter()
+            .find(|entry| entry.context == *context)
+            .is_some_and(|entry| {
+                entry.position > entry.attempt_start_position
+                    || entry.achieved_level > entry.attempt_start_level
+            })
+    }
+
     fn resume_finish(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
         self.resume.retain(|entry| entry.context.target != *target);
         self.run_checkpoints.remove(&r2o_discovery_task_key(target));
@@ -27985,6 +28370,28 @@ impl R2oDiscoverySearches {
     fn resume_len(&self) -> usize {
         self.resume.len()
     }
+}
+
+/// Повторная проверка сохранённого кандидата ограничена тремя пробами и
+/// общим остатком бюджета задачи. Если остаток нулевой, кандидат ожидает
+/// нового события/нового возобновлённого контекста, не расходуя лишние пробы.
+#[cfg(unix)]
+fn r2o_budget_candidate_trial_budget(remaining_probes: usize) -> usize {
+    remaining_probes.min(R2O_DISCOVERY_BUDGET_CANDIDATE_BUDGET)
+}
+
+/// Забрать кандидата под коротким отдельным блокировочным участком. Guard
+/// обязан быть освобождён до сетевой пробы и record_attempt.
+#[cfg(unix)]
+fn r2o_claim_budget_candidate(
+    searches: &std::sync::Mutex<R2oDiscoverySearches>,
+    context: &R2oDiscoveryResumeContext,
+    now: std::time::Instant,
+) -> Option<String> {
+    let mut searches = searches
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    searches.take_budget_candidate(context, now)
 }
 
 #[cfg(unix)]
@@ -28943,6 +29350,20 @@ impl R2oDiscoverySearches {
 
     fn props_history_clear(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
         self.props_history.remove(&r2o_discovery_task_key(target));
+    }
+
+    fn budget_candidate_available(
+        &mut self,
+        context: &R2oDiscoveryResumeContext,
+        now: std::time::Instant,
+    ) -> bool {
+        self.budget_candidates.retain(|candidate| {
+            candidate.expires_at > now
+                && (candidate.context.target != context.target || candidate.context == *context)
+        });
+        self.budget_candidates
+            .iter()
+            .any(|candidate| candidate.context == *context)
     }
 
     fn take_budget_candidate(
@@ -34150,8 +34571,9 @@ impl DiscoveryWorker {
             let partial_progress_action = r2o_controller::discovery_context::r2o_context_action(
                 r2o_controller::discovery_context::R2oContextSignal::PartialProgressThenFailure,
                 r2o_controller::discovery_context::R2oContextEvidence {
-                    repeatable: resume_achieved_level > 0,
-                    independent_signal: !resume.tried.is_empty() || resume.position != 0,
+                    repeatable: resume_achieved_level > 0 || resume.progress_grew,
+                    independent_signal: resume.position != 0 || !resume.tried.is_empty(),
+                    progress_grew: resume.progress_grew,
                     dns_available: true,
                     cancelled: cancel.load(Ordering::Relaxed),
                     ..Default::default()
@@ -34169,16 +34591,25 @@ impl DiscoveryWorker {
             let mut own_probes = 0;
             let mut search_probe_cap = usize::from(resume.remaining_probes);
             let original_probe_cap = search_probe_cap;
-            if let Some(candidate) = runner_searches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_budget_candidate(&resume_context, std::time::Instant::now())
-            {
-                let candidate_budget = if original_probe_cap == 0 {
-                    R2O_DISCOVERY_BUDGET_CANDIDATE_BUDGET
-                } else {
-                    original_probe_cap.min(R2O_DISCOVERY_BUDGET_CANDIDATE_BUDGET)
-                };
+            let candidate_budget = r2o_budget_candidate_trial_budget(original_probe_cap);
+            let budget_candidate_pending = if candidate_budget == 0 {
+                let mut searches = runner_searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                searches.budget_candidate_available(&resume_context, std::time::Instant::now())
+            } else {
+                false
+            };
+            let budget_candidate = if candidate_budget > 0 {
+                r2o_claim_budget_candidate(
+                    &runner_searches,
+                    &resume_context,
+                    std::time::Instant::now(),
+                )
+            } else {
+                None
+            };
+            if let Some(candidate) = budget_candidate {
                 let (probe_path, _) = r2o_discovery_resource_probe_paths(
                     &target,
                     candidate_catalog.as_deref(),
@@ -34260,15 +34691,6 @@ impl DiscoveryWorker {
                         retry_after: None,
                     };
                 }
-                if original_probe_cap == 0 {
-                    let (_, last_result) =
-                        r2o_discovery_plan_result(&trial.result, trial.applied, false);
-                    let mut exhausted = r2o_own_first_exhausted_outcome(target.clone());
-                    exhausted.detail = format!(
-                        "сохранённый после исчерпания бюджета кандидат не подтверждён: {last_result}; достигнутый уровень={resume_achieved_level}"
-                    );
-                    return exhausted;
-                }
                 search_probe_cap = original_probe_cap.saturating_sub(trial.probes);
                 let candidate_hash = r2o_controller::r2o_fallback::tried_key(&candidate);
                 if !own_tried.contains(&candidate_hash) {
@@ -34276,12 +34698,16 @@ impl DiscoveryWorker {
                 }
             }
             if search_probe_cap == 0 {
+                let attempt_progress_grew = runner_searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .resume_attempt_progress_grew(&resume_context);
                 let no_progress_action = r2o_controller::discovery_context::r2o_context_action(
                     r2o_controller::discovery_context::R2oContextSignal::NoProgress,
                     r2o_controller::discovery_context::R2oContextEvidence {
-                        repeatable: resume_achieved_level == 0,
+                        repeatable: !resume.tried.is_empty() || resume.position > 0,
                         independent_signal: !resume.tried.is_empty(),
-                        progress_grew: resume.position != 0,
+                        progress_grew: attempt_progress_grew,
                         dns_available: true,
                         cancelled: cancel.load(Ordering::Relaxed),
                         ..Default::default()
@@ -34291,15 +34717,23 @@ impl DiscoveryWorker {
                 exhausted.detail = format!(
                     "исчерпан общий бюджет проб Discovery для сохранённого контекста; достигнутый уровень={resume_achieved_level}"
                 );
-                exhausted.retry_after = Some(
-                    if no_progress_action
-                        == r2o_controller::discovery_context::R2oContextAction::RecheckScopedTarget
-                    {
-                        R2O_DISCOVERY_INCOMPLETE_RETRY
-                    } else {
-                        R2O_DISCOVERY_TASK_LIFETIME
-                    },
-                );
+                if budget_candidate_pending {
+                    exhausted.detail.push_str("; ");
+                    exhausted
+                        .detail
+                        .push_str(R2O_DISCOVERY_BUDGET_CANDIDATE_MARKER);
+                    exhausted.retry_after = Some(R2O_DISCOVERY_TASK_LIFETIME);
+                } else {
+                    exhausted.retry_after = Some(
+                        if no_progress_action
+                            == r2o_controller::discovery_context::R2oContextAction::RecheckScopedTarget
+                        {
+                            R2O_DISCOVERY_INCOMPLETE_RETRY
+                        } else {
+                            R2O_DISCOVERY_TASK_LIFETIME
+                        },
+                    );
+                }
                 return exhausted;
             }
             let geneva_midpoint = if !trigger_planned
@@ -42947,9 +43381,13 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
         result.verdict,
         Verdict::LocalFailure | Verdict::LocalAddress
     );
+    let address_repeatable = !incomplete && result.probes >= 2;
     let address_action = r2o_controller::discovery_context::r2o_context_action(
         r2o_controller::discovery_context::R2oContextSignal::AddressSilentOtherAnswers,
         r2o_controller::discovery_context::R2oContextEvidence {
+            repeatable: address_repeatable,
+            independent_signal: address_repeatable
+                && (result.response.is_some() || result.raw_dials > 0 || result.trace.len() > 1),
             dns_available: true,
             local_error: context_local_error,
             slow_or_overloaded: timed_out,
@@ -42969,11 +43407,15 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             ..Default::default()
         },
     );
+    let other_transport_works =
+        r2o_controller::direct_protection::other_transport_direct_works(&target);
     let transport_action = r2o_controller::discovery_context::r2o_context_action(
         r2o_controller::discovery_context::R2oContextSignal::TransportDivergence,
         r2o_controller::discovery_context::R2oContextEvidence {
+            repeatable: !incomplete && result.probes >= 2,
+            independent_signal: other_transport_works,
             dns_available: true,
-            other_transport_works: result.verdict == Verdict::Clear,
+            other_transport_works,
             local_error: context_local_error,
             slow_or_overloaded: timed_out,
             cancelled: result.stopped,
@@ -43973,6 +44415,24 @@ struct QuicDiscoveryTrialOutcome {
     dns_level: i32,
     dns_status: i32,
     dns_reason: String,
+    /// Маршрут и поколение сети берутся для фактического candidate_server
+    /// непосредственно до и после измерения.
+    route_before: [u8; 16],
+    route_generation_before: u64,
+    route_after: [u8; 16],
+    route_generation_after: u64,
+}
+
+#[cfg(unix)]
+impl QuicDiscoveryTrialOutcome {
+    fn route_stable(&self) -> bool {
+        r2o_controller::quic_replay::r2o_quic_route_stable(
+            self.route_before,
+            self.route_generation_before,
+            self.route_after,
+            self.route_generation_after,
+        )
+    }
 }
 
 /// Исключить имя из общего плана после планового отказа. Если группы уже
@@ -48189,7 +48649,12 @@ impl ControlClient {
                     }
                     let family = if outcome.server.is_ipv4() { 4 } else { 6 };
                     if outcome.deny_recheck {
-                        if outcome.signals.stall_cut {
+                        if outcome.signals.route_changed {
+                            println!(
+                                "по {} (QUIC) маршрут изменился во время перепроверки: доказательство отброшено, временный запрет не изменяется",
+                                outcome.host
+                            );
+                        } else if outcome.signals.stall_cut {
                             if let Some((_, catalog, path, _)) = &mut discovery {
                                 match self.r2o_install_quic_deny(
                                     &outcome.host,
@@ -54146,6 +54611,7 @@ impl ControlClient {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_quic_discovery_candidate(
         commands: &dyn HttpSearchCommandSink,
         cancel: &AtomicBool,
@@ -54164,6 +54630,7 @@ impl ControlClient {
         started_at: std::time::Instant,
         measurement_permit: &mut r2o_controller::r2o_resource_limit::R2oMeasurementPermit,
         dns_service: Option<&r2o_core::dns_config::DnsService>,
+        r2o_mark: Option<u32>,
         progress: &dyn Fn(&str, usize),
     ) -> Result<Option<QuicDiscoveryTrialOutcome>, Box<dyn Error>> {
         use r2o_controller::quic_replay::{
@@ -54255,7 +54722,12 @@ impl ControlClient {
                 dns_level: r2o_controller::live::R2O_VER_NOT_MEASURED,
                 dns_status: 0,
                 dns_reason: String::new(),
+                route_before: [0; 16],
+                route_generation_before: 0,
+                route_after: [0; 16],
+                route_generation_after: 0,
             };
+            let capture_route = || r2o_quic_proof_route(sni, server, r2o_mark);
             for attempt in 0..attempts {
                 if r2o_quic_trial_remaining(started_at, measurement_permit).is_zero() {
                     return Err("истёк срок QUIC-испытания".into());
@@ -54266,6 +54738,9 @@ impl ControlClient {
                 if r2o_quic_trial_remaining(started_at, measurement_permit).is_zero() {
                     return Err("истёк срок QUIC-испытания".into());
                 }
+                let (route_before, route_generation_before) = capture_route();
+                outcome.route_before = route_before;
+                outcome.route_generation_before = route_generation_before;
                 if let Some(service) = dns_service {
                     // DNS-запрос идёт по сокету, для которого установлен кандидат.
                     let host = if service.sni.is_empty() {
@@ -54308,6 +54783,9 @@ impl ControlClient {
                     } else {
                         R2oQuicFilterDecision::Unknown
                     };
+                    let (route_after, route_generation_after) = capture_route();
+                    outcome.route_after = route_after;
+                    outcome.route_generation_after = route_generation_after;
                     return Ok(outcome);
                 }
                 let filter = probe.r2o_quic_probe_filter_with_plan(&plan, request_timeout, attempt);
@@ -54337,10 +54815,16 @@ impl ControlClient {
                     if outcome.decision == R2oQuicFilterDecision::Retry && attempt + 1 < attempts {
                         continue;
                     }
+                    let (route_after, route_generation_after) = capture_route();
+                    outcome.route_after = route_after;
+                    outcome.route_generation_after = route_generation_after;
                     return Ok::<_, Box<dyn Error>>(outcome);
                 }
                 if is_fragment_control {
                     outcome.decision = R2oQuicFilterDecision::Pass;
+                    let (route_after, route_generation_after) = capture_route();
+                    outcome.route_after = route_after;
+                    outcome.route_generation_after = route_generation_after;
                     return Ok(outcome);
                 }
 
@@ -54387,6 +54871,9 @@ impl ControlClient {
                 if outcome.decision == R2oQuicFilterDecision::Retry && attempt + 1 < attempts {
                     continue;
                 }
+                let (route_after, route_generation_after) = capture_route();
+                outcome.route_after = route_after;
+                outcome.route_generation_after = route_generation_after;
                 return Ok(outcome);
             }
             if r2o_quic_trial_remaining(started_at, measurement_permit).is_zero() {
@@ -54450,16 +54937,6 @@ impl ControlClient {
         hint_candidate: Option<&r2o_controller::quic_replay::R2oQuicDiscoveryCandidate>,
     ) -> Result<Option<(String, String, R2oQuicConfirmProof)>, Box<dyn Error>> {
         use r2o_controller::quic_replay::{QuicReplayProbe, r2o_quic_address_is_local};
-        let (route_before, route_generation_before) = r2o_quic_proof_route("", server, r2o_mark);
-        let route_unchanged = || {
-            let (route, generation) = r2o_quic_proof_route("", server, r2o_mark);
-            r2o_controller::quic_replay::r2o_quic_route_stable(
-                route_before,
-                route_generation_before,
-                route,
-                generation,
-            )
-        };
 
         // Тестовая программа r2o явно разрешает локальные цели для устройств обратной связи;
         // производство сохраняет значение по умолчанию `allow_local = false`.
@@ -54521,6 +54998,7 @@ impl ControlClient {
                 .build()?;
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let (route_before, generation_before) = r2o_quic_proof_route("", server, r2o_mark);
             let result = runtime.block_on(
                 r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                     probe.try_clone_socket()?,
@@ -54534,6 +55012,19 @@ impl ControlClient {
                     r2o_quic_trial_remaining(started_at, measurement_permit),
                 ),
             );
+            let (route_after, generation_after) = r2o_quic_proof_route("", server, r2o_mark);
+            if !r2o_controller::quic_replay::r2o_quic_route_stable(
+                route_before,
+                generation_before,
+                route_after,
+                generation_after,
+            ) {
+                signals.route_changed = true;
+                println!(
+                    "QUIC: маршрут/поколение сети изменились во время перепроверки {server} — доказательство отброшено без отрицательного обучения"
+                );
+                return Ok(None);
+            }
             let first_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&result);
             signals.stall_cut = false;
             if r2o_controller::quic_replay::r2o_quic_direct_data_action(first_verdict, None)
@@ -54549,6 +55040,8 @@ impl ControlClient {
                             server, r2o_mark,
                         )
                     {
+                        let (repeat_route_before, repeat_generation_before) =
+                            r2o_quic_proof_route("", server, r2o_mark);
                         let repeated = runtime.block_on(
                             r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                                 repeat_socket,
@@ -54562,6 +55055,20 @@ impl ControlClient {
                                 repeat_remaining,
                             ),
                         );
+                        let (repeat_route_after, repeat_generation_after) =
+                            r2o_quic_proof_route("", server, r2o_mark);
+                        if !r2o_controller::quic_replay::r2o_quic_route_stable(
+                            repeat_route_before,
+                            repeat_generation_before,
+                            repeat_route_after,
+                            repeat_generation_after,
+                        ) {
+                            signals.route_changed = true;
+                            println!(
+                                "QUIC: маршрут/поколение сети изменились во время повторной перепроверки {server} — доказательство отброшено без отрицательного обучения"
+                            );
+                            return Ok(None);
+                        }
                         let repeated_verdict =
                             r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&repeated);
                         signals.stall_cut = r2o_controller::quic_replay::r2o_quic_direct_data_action(
@@ -54673,34 +55180,74 @@ impl ControlClient {
                 0,
                 format!("Автоматически проверяется DNS-ответ {protocol}."),
             );
-            let check_direct = || -> Result<r2o_controller::dns_health::DnsHealthResult, String> {
-                let (socket, _) = r2o_controller::r2o_quic_http3::r2o_quic_http3_udp_socket_fresh(
-                    server,
-                    Some(dns.direct_mark),
-                )
-                .map_err(|error| error.source.to_string())?;
-                Ok(
-                    runtime.block_on(r2o_controller::dns_health::probe_quic_dns_on(
+            let check_direct =
+                || -> Result<(r2o_controller::dns_health::DnsHealthResult, bool), String> {
+                    let (socket, _) =
+                        r2o_controller::r2o_quic_http3::r2o_quic_http3_udp_socket_fresh(
+                            server,
+                            Some(dns.direct_mark),
+                        )
+                        .map_err(|error| error.source.to_string())?;
+                    let (route_before, generation_before) =
+                        r2o_quic_proof_route(host, server, r2o_mark);
+                    let result = runtime.block_on(r2o_controller::dns_health::probe_quic_dns_on(
                         socket,
                         server,
                         host,
                         service,
                         r2o_quic_trial_remaining(started_at, measurement_permit)
                             .min(std::time::Duration::from_secs(4)),
-                    )),
-                )
-            };
+                    ));
+                    let (route_after, generation_after) =
+                        r2o_quic_proof_route(host, server, r2o_mark);
+                    let route_stable = r2o_controller::quic_replay::r2o_quic_route_stable(
+                        route_before,
+                        generation_before,
+                        route_after,
+                        generation_after,
+                    );
+                    Ok((result, route_stable))
+                };
             use r2o_controller::dns_health::DnsHealthFailure;
-            let direct = check_direct();
             let network_failure = |result: &r2o_controller::dns_health::DnsHealthResult| {
                 result.failure == Some(DnsHealthFailure::Network)
             };
-            let repeated = direct.as_ref().is_ok_and(network_failure)
+            let direct = check_direct();
+            if direct
+                .as_ref()
+                .is_ok_and(|(_, route_stable)| !*route_stable)
+            {
+                signals.route_changed = true;
+                println!(
+                    "QUIC: маршрут/поколение сети изменились во время прямой DNS-проверки {server} — доказательство отброшено без отрицательного обучения"
+                );
+                return Ok(None);
+            }
+            let repeated = direct
+                .as_ref()
+                .is_ok_and(|(result, _)| network_failure(result))
                 && !cancel.load(Ordering::Relaxed)
                 && !r2o_quic_trial_remaining(started_at, measurement_permit).is_zero();
-            let direct = if repeated { check_direct() } else { direct };
+            let direct = if repeated {
+                let retry = check_direct();
+                if retry.as_ref().is_ok_and(|(_, route_stable)| !*route_stable) {
+                    signals.route_changed = true;
+                    println!(
+                        "QUIC: маршрут/поколение сети изменились во время повторной прямой DNS-проверки {server} — доказательство отброшено без отрицательного обучения"
+                    );
+                    return Ok(None);
+                }
+                retry
+            } else {
+                direct
+            };
             match direct {
-                Ok(result) if result.dns_reply => {
+                Ok((result, _)) if result.dns_reply => {
+                    r2o_note_quic_direct_works(
+                        host,
+                        server,
+                        r2o_core::direct_guard::DirectClass::Working,
+                    );
                     r2o_quic_dns_live_clear(server);
                     let gates = r2o_doq_direct_clear_gates();
                     debug_assert!(!gates.volume_proven && !gates.ech_trial);
@@ -54710,7 +55257,7 @@ impl ControlClient {
                     );
                     return Ok(None);
                 }
-                Ok(result) => {
+                Ok((result, _)) => {
                     let try_plan = repeated && network_failure(&result);
                     r2o_quic_dns_live_set(
                         service,
@@ -54820,6 +55367,7 @@ impl ControlClient {
                     started_at,
                     measurement_permit,
                     Some(service),
+                    r2o_mark,
                     progress,
                 ) {
                     Ok(Some(outcome)) => outcome,
@@ -54832,6 +55380,13 @@ impl ControlClient {
                         continue;
                     }
                 };
+                if !outcome.route_stable() {
+                    signals.route_changed = true;
+                    println!(
+                        "QUIC: маршрут/поколение сети изменились во время измерения {server} — доказательство отброшено без отрицательного обучения"
+                    );
+                    return Ok(None);
+                }
                 r2o_quic_dns_live_set(
                     service,
                     server,
@@ -54857,13 +55412,6 @@ impl ControlClient {
                         "{protocol} {server}: кандидат «{}» подтверждён DNS-ответом и точным APPLIED",
                         candidate.name
                     );
-                    if !route_unchanged() {
-                        println!(
-                            "QUIC: маршрут изменился во время измерения — доказательство отброшено"
-                        );
-                        return Ok(None);
-                    }
-                    let (route, route_generation) = r2o_quic_proof_route(host, server, r2o_mark);
                     return Ok(Some((
                         outcome.plan_text,
                         candidate.name,
@@ -54876,8 +55424,8 @@ impl ControlClient {
                                 outcome.dns_reply,
                             ),
                             probe_server: server,
-                            route,
-                            route_generation,
+                            route: outcome.route_after,
+                            route_generation: outcome.route_generation_after,
                         },
                     )));
                 }
@@ -55095,6 +55643,8 @@ impl ControlClient {
                     eprintln!("QUIC HTTP/3-проба пропущена: SO_MARK не подтверждён");
                     return Ok(None);
                 }
+                let (baseline_route_before, baseline_generation_before) =
+                    r2o_quic_proof_route("", server, r2o_mark);
                 let baseline_result = runtime.block_on(
                     r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                         probe.try_clone_socket()?,
@@ -55108,6 +55658,20 @@ impl ControlClient {
                         data_remaining,
                     ),
                 );
+                let (baseline_route_after, baseline_generation_after) =
+                    r2o_quic_proof_route("", server, r2o_mark);
+                if !r2o_controller::quic_replay::r2o_quic_route_stable(
+                    baseline_route_before,
+                    baseline_generation_before,
+                    baseline_route_after,
+                    baseline_generation_after,
+                ) {
+                    signals.route_changed = true;
+                    println!(
+                        "QUIC: маршрут/поколение сети изменились во время прямого измерения {server} — доказательство отброшено без отрицательного обучения"
+                    );
+                    return Ok(None);
+                }
                 let baseline_verdict =
                     r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&baseline_result);
                 let mut repeated_baseline = None;
@@ -55119,6 +55683,13 @@ impl ControlClient {
                         // Другие ветки Ok(None) включают тайм-ауты и локальные ошибки.
                         signals.direct_clear =
                             baseline_result.complete && !baseline_result.r2o_quic_stalled;
+                        if signals.direct_clear {
+                            r2o_note_quic_direct_works(
+                                &server_name,
+                                server,
+                                r2o_core::direct_guard::DirectClass::Working,
+                            );
+                        }
                         println!("прямой HTTP/3 GET проходит; QUIC-план не устанавливаю");
                         return Ok(None);
                     }
@@ -55150,6 +55721,8 @@ impl ControlClient {
                             );
                             return Ok(None);
                         }
+                        let (repeat_route_before, repeat_generation_before) =
+                            r2o_quic_proof_route("", server, r2o_mark);
                         let repeated_result = runtime.block_on(
                             r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                                 repeat_socket,
@@ -55163,6 +55736,20 @@ impl ControlClient {
                                 repeat_remaining,
                             ),
                         );
+                        let (repeat_route_after, repeat_generation_after) =
+                            r2o_quic_proof_route("", server, r2o_mark);
+                        if !r2o_controller::quic_replay::r2o_quic_route_stable(
+                            repeat_route_before,
+                            repeat_generation_before,
+                            repeat_route_after,
+                            repeat_generation_after,
+                        ) {
+                            signals.route_changed = true;
+                            println!(
+                                "QUIC: маршрут/поколение сети изменились во время повторного прямого измерения {server} — доказательство отброшено без отрицательного обучения"
+                            );
+                            return Ok(None);
+                        }
                         let repeated_verdict =
                             r2o_controller::quic_replay::r2o_quic_trial_data_verdict(
                                 &repeated_result,
@@ -55322,8 +55909,16 @@ impl ControlClient {
                 started_at,
                 measurement_permit,
                 None,
+                r2o_mark,
                 progress,
             ) {
+                if !outcome.route_stable() {
+                    signals.route_changed = true;
+                    println!(
+                        "QUIC: маршрут/поколение сети изменились во время измерения {server} — доказательство отброшено без отрицательного обучения"
+                    );
+                    return Ok(None);
+                }
                 signals.stall_cut |=
                     outcome.applied && outcome.data.as_ref().is_some_and(r2o_quic_data_cut);
                 if let Some(data) = outcome.data.as_ref() {
@@ -55356,22 +55951,14 @@ impl ControlClient {
                         data.handshake_confirmed,
                         data_verdict,
                     ) {
-                        if !route_unchanged() {
-                            println!(
-                                "QUIC: маршрут изменился во время измерения — доказательство отброшено"
-                            );
-                            return Ok(None);
-                        }
-                        let (route, route_generation) =
-                            r2o_quic_proof_route(&server_name, server, r2o_mark);
                         selected_plan = Some((
                             outcome.plan_text,
                             hint.name.clone(),
                             R2oQuicConfirmProof::confirmed_http3(
                                 data,
                                 server,
-                                route,
-                                route_generation,
+                                outcome.route_after,
+                                outcome.route_generation_after,
                             ),
                         ));
                     }
@@ -55444,6 +56031,7 @@ impl ControlClient {
                 started_at,
                 measurement_permit,
                 None,
+                r2o_mark,
                 progress,
             ) {
                 Ok(Some(outcome)) => outcome,
@@ -55459,6 +56047,13 @@ impl ControlClient {
                     continue;
                 }
             };
+            if !outcome.route_stable() {
+                signals.route_changed = true;
+                println!(
+                    "QUIC: маршрут/поколение сети изменились во время измерения {candidate_server} — доказательство отброшено без отрицательного обучения"
+                );
+                return Ok(None);
+            }
             signals.stall_cut |=
                 outcome.applied && outcome.data.as_ref().is_some_and(r2o_quic_data_cut);
             let decision = if outcome.applied {
@@ -55531,20 +56126,14 @@ impl ControlClient {
                 );
                 continue;
             }
-            if !route_unchanged() {
-                println!("QUIC: маршрут изменился во время измерения — доказательство отброшено");
-                return Ok(None);
-            }
-            let (route, route_generation) =
-                r2o_quic_proof_route(&server_name, candidate_server, r2o_mark);
             selected_plan = Some((
                 outcome.plan_text,
                 candidate.name,
                 R2oQuicConfirmProof::confirmed_http3(
                     data,
                     candidate_server,
-                    route,
-                    route_generation,
+                    outcome.route_after,
+                    outcome.route_generation_after,
                 ),
             ));
             break;
@@ -55617,6 +56206,7 @@ impl ControlClient {
                     started_at,
                     measurement_permit,
                     None,
+                    r2o_mark,
                     progress,
                 ) {
                     Ok(Some(outcome)) => outcome,
@@ -55632,6 +56222,13 @@ impl ControlClient {
                         continue;
                     }
                 };
+                if !outcome.route_stable() {
+                    signals.route_changed = true;
+                    println!(
+                        "QUIC: маршрут/поколение сети изменились во время измерения {candidate_server} — доказательство отброшено без отрицательного обучения"
+                    );
+                    return Ok(None);
+                }
                 signals.stall_cut |=
                     outcome.applied && outcome.data.as_ref().is_some_and(r2o_quic_data_cut);
                 if candidate.kind
@@ -55683,22 +56280,14 @@ impl ControlClient {
                     data.handshake_confirmed,
                     data_verdict,
                 ) {
-                    if !route_unchanged() {
-                        println!(
-                            "QUIC: маршрут изменился во время измерения — доказательство отброшено"
-                        );
-                        return Ok(None);
-                    }
-                    let (route, route_generation) =
-                        r2o_quic_proof_route(&server_name, candidate_server, r2o_mark);
                     selected_plan = Some((
                         outcome.plan_text,
                         candidate.name,
                         R2oQuicConfirmProof::confirmed_http3(
                             data,
                             candidate_server,
-                            route,
-                            route_generation,
+                            outcome.route_after,
+                            outcome.route_generation_after,
                         ),
                     ));
                     break;
@@ -55776,6 +56365,7 @@ impl ControlClient {
                     started_at,
                     measurement_permit,
                     None,
+                    r2o_mark,
                     progress,
                 ) {
                     Ok(Some(outcome)) => outcome,
@@ -55791,6 +56381,13 @@ impl ControlClient {
                         continue;
                     }
                 };
+                if !outcome.route_stable() {
+                    signals.route_changed = true;
+                    println!(
+                        "QUIC: маршрут/поколение сети изменились во время измерения {candidate_server} — доказательство отброшено без отрицательного обучения"
+                    );
+                    return Ok(None);
+                }
                 if candidate.kind
                     == r2o_controller::quic_replay::R2oQuicCandidateKind::FragmentControl
                 {
@@ -55862,22 +56459,14 @@ impl ControlClient {
                     data.handshake_confirmed,
                     data_verdict,
                 ) {
-                    if !route_unchanged() {
-                        println!(
-                            "QUIC: маршрут изменился во время измерения — доказательство отброшено"
-                        );
-                        return Ok(None);
-                    }
-                    let (route, route_generation) =
-                        r2o_quic_proof_route(&server_name, candidate_server, r2o_mark);
                     selected_plan = Some((
                         outcome.plan_text,
                         candidate.name,
                         R2oQuicConfirmProof::confirmed_http3(
                             data,
                             candidate_server,
-                            route,
-                            route_generation,
+                            outcome.route_after,
+                            outcome.route_generation_after,
                         ),
                     ));
                     break;
@@ -68323,6 +68912,8 @@ mod tests {
                     body_chunked: fields[5] != 0,
                     body_expected: fields[6],
                     body_bytes: fields[7],
+                    body_fingerprint: 0x51a7,
+                    body_digest: 0x51a7,
                     ..R2oVolumeObservation::default()
                 }
             })
@@ -87466,6 +88057,163 @@ group_block_proven: false,
             "разрез широкому клиенту записал план"
         );
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quic_candidate_route_uses_actual_cdn_server_and_detects_route_wan_and_ip_change() {
+        use r2o_controller::route_scope::{R2oRouteLookup, r2o_route_scope_test_insert};
+        let base: std::net::SocketAddr = "203.0.113.77:443".parse().unwrap();
+        let cdn: std::net::SocketAddr = "203.0.113.78:443".parse().unwrap();
+        let now = std::time::Instant::now();
+        let lookup = |path: u8| R2oRouteLookup {
+            interface: std::sync::Arc::from("wan0"),
+            gateway: Some("203.0.113.1".parse().unwrap()),
+            source: "203.0.113.2".parse().unwrap(),
+            path: [path; 16],
+        };
+        r2o_route_scope_test_insert(base.ip(), 0x2d, Some(lookup(7)), now);
+        r2o_route_scope_test_insert(cdn.ip(), 0x2d, Some(lookup(9)), now);
+        let (base_route, base_generation) = super::r2o_quic_proof_route("cdn.example", base, None);
+        let (cdn_route, cdn_generation) = super::r2o_quic_proof_route("cdn.example", cdn, None);
+        assert_eq!(base_route, [7; 16]);
+        assert_eq!(cdn_route, [9; 16]);
+        assert_eq!(base_generation, cdn_generation);
+        // Подтверждение на CDN-адресе не переносится на исходный адрес.
+        let proof = super::R2oQuicConfirmProof::confirmed_http3(
+            &r2o_controller::r2o_quic_http3::R2oQuicHttp3Result::default(),
+            cdn,
+            cdn_route,
+            cdn_generation,
+        );
+        assert!(proof.applies_to("cdn.example", cdn, None));
+        assert!(!proof.applies_to("cdn.example", base, None));
+        // Смена маршрута во время пробы (IP CDN получил другой путь) отбрасывает
+        // доказательство.
+        r2o_route_scope_test_insert(cdn.ip(), 0x2d, Some(lookup(8)), now);
+        let (changed_route, changed_generation) =
+            super::r2o_quic_proof_route("cdn.example", cdn, None);
+        assert!(!r2o_controller::quic_replay::r2o_quic_route_stable(
+            cdn_route,
+            cdn_generation,
+            changed_route,
+            changed_generation
+        ));
+        assert!(!proof.applies_to("cdn.example", cdn, None));
+        // Смена поколения сети (WAN) также отбрасывает доказательство.
+        let next_generation = cdn_generation.wrapping_add(1);
+        assert!(!r2o_controller::quic_replay::r2o_quic_route_stable(
+            cdn_route,
+            cdn_generation,
+            cdn_route,
+            next_generation
+        ));
+        // Outcome хранит маршрут до/после именно своей пробы.
+        let outcome =
+            |before, before_generation, after, after_generation| super::QuicDiscoveryTrialOutcome {
+                plan_text: String::new(),
+                data: None,
+                filter: r2o_controller::quic_replay::R2oQuicFilterResult {
+                    decision: r2o_controller::quic_replay::R2oQuicFilterDecision::Unknown,
+                    answered: 0,
+                    measured: 0,
+                    sent: 0,
+                },
+                decision: r2o_controller::quic_replay::R2oQuicFilterDecision::Unknown,
+                applied: false,
+                dns_probe: false,
+                dns_reply: false,
+                dns_level: r2o_controller::live::R2O_VER_NOT_MEASURED,
+                dns_status: 0,
+                dns_reason: String::new(),
+                route_before: before,
+                route_generation_before: before_generation,
+                route_after: after,
+                route_generation_after: after_generation,
+            };
+        assert!(outcome(cdn_route, cdn_generation, cdn_route, cdn_generation).route_stable());
+        assert!(
+            !outcome(cdn_route, cdn_generation, changed_route, changed_generation).route_stable()
+        );
+        assert!(!outcome(cdn_route, cdn_generation, cdn_route, next_generation).route_stable());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transport_divergence_uses_real_other_transport_observation_in_same_context() {
+        use r2o_controller::discovery_context::{
+            R2oContextAction, R2oContextEvidence, R2oContextSignal, r2o_context_action,
+        };
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x5555_6666_7777_8888,
+        ));
+        let server: std::net::SocketAddr = "198.51.100.77:443".parse().unwrap();
+        let tcp = DiscoveryTarget {
+            host: "divergence.example".into(),
+            endpoint: server.to_string().into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        assert!(!r2o_controller::direct_protection::other_transport_direct_works(&tcp));
+        super::r2o_note_quic_direct_works(
+            "divergence.example",
+            server,
+            r2o_core::direct_guard::DirectClass::Working,
+        );
+        assert!(r2o_controller::direct_protection::other_transport_direct_works(&tcp));
+        let strong = R2oContextEvidence {
+            repeatable: true,
+            independent_signal: true,
+            other_transport_works: true,
+            dns_available: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            r2o_context_action(R2oContextSignal::TransportDivergence, strong),
+            R2oContextAction::KeepConfirmed
+        );
+        assert_eq!(
+            r2o_context_action(
+                R2oContextSignal::TransportDivergence,
+                R2oContextEvidence {
+                    repeatable: false,
+                    ..strong
+                }
+            ),
+            R2oContextAction::ObserveOnly
+        );
+        // Другой IP CDN не наследует независимое наблюдение.
+        let other_cdn = DiscoveryTarget {
+            endpoint: "198.51.100.78:443".into(),
+            ..tcp.clone()
+        };
+        assert!(!r2o_controller::direct_protection::other_transport_direct_works(&other_cdn));
+        // NoProgress учитывает изменение между попытками, а не абсолютную позицию.
+        assert_eq!(
+            r2o_context_action(
+                R2oContextSignal::NoProgress,
+                R2oContextEvidence {
+                    repeatable: true,
+                    independent_signal: true,
+                    progress_grew: true,
+                    dns_available: true,
+                    ..Default::default()
+                }
+            ),
+            R2oContextAction::ObserveOnly
+        );
+        assert_eq!(
+            r2o_context_action(
+                R2oContextSignal::NoProgress,
+                R2oContextEvidence {
+                    progress_grew: false,
+                    ..strong
+                }
+            ),
+            R2oContextAction::RecheckScopedTarget
+        );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
     #[cfg(unix)]
