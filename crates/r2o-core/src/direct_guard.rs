@@ -125,6 +125,19 @@ impl GuardScope {
             && profile_fits(self.tcp_profile, other.tcp_profile)
             && network_fits(self.network_id, other.network_id)
     }
+
+    /// Точное совпадение области подтверждения без CDN-подсказки.
+    /// Используется для адресных записей вроде `SET_BYPASS`, которые
+    /// нельзя переносить на другой endpoint, порт, профиль или WAN.
+    pub fn same_exact_scope(&self, other: &Self) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host)
+            && self.endpoint == other.endpoint
+            && self.family == other.family
+            && self.transport == other.transport
+            && self.shape == other.shape
+            && self.tcp_profile == other.tcp_profile
+            && self.network_id == other.network_id
+    }
 }
 
 fn shape_fits(left: u8, right: u8) -> bool {
@@ -319,7 +332,39 @@ impl DirectGuard {
     /// подтверждённую работоспособность, а подтверждённый блок снимает её.
     pub fn note_direct(&mut self, scope: GuardScope, class: DirectClass, now_ms: u64) {
         self.prune(now_ms);
-        if class.uncertain() {
+        if class.uncertain() && class != DirectClass::TlsOnly {
+            return;
+        }
+        if class == DirectClass::TlsOnly {
+            // TLS-восстановление хранится отдельно от прикладного успеха:
+            // оно не защищает прямой путь и не считается блокировкой, но
+            // позволяет сравнить стадию плана с прямым замером. Более
+            // сильные подтверждения (Working/Reachable/Blocked) не понижаем.
+            if self.direct.iter().any(|record| {
+                record.expires_at_ms > now_ms
+                    && record.class != DirectClass::TlsOnly
+                    && record.scope.matches(&scope)
+            }) {
+                return;
+            }
+            if let Some(record) = self.direct.iter_mut().rev().find(|record| {
+                record.scope.matches(&scope)
+                    && record.class == DirectClass::TlsOnly
+                    && record.expires_at_ms > now_ms
+            }) {
+                record.expires_at_ms = record
+                    .expires_at_ms
+                    .max(now_ms.saturating_add(DIRECT_RECORD_TTL_MS));
+                return;
+            }
+            self.direct.push_back(DirectRecord {
+                scope,
+                class,
+                expires_at_ms: now_ms.saturating_add(DIRECT_RECORD_TTL_MS),
+            });
+            while self.direct.len() > DIRECT_RECORD_CAPACITY {
+                self.direct.pop_front();
+            }
             return;
         }
         if class == DirectClass::Blocked {
@@ -429,6 +474,24 @@ impl DirectGuard {
                 }
         })
     }
+
+    /// Есть ли подтверждённый прямой доступ того же имени в совместимом
+    /// транспорте/форме/профиле/WAN, но на другом endpoint (IP или порт).
+    /// Широкая именная привязка в таком конфликте не должна устанавливаться
+    /// автоматически и снимать защиту рабочего адреса.
+    pub fn other_endpoint_protected(&self, scope: &GuardScope, now_ms: u64) -> bool {
+        self.direct.iter().any(|record| {
+            record.expires_at_ms > now_ms
+                && record.class.protects_direct()
+                && record.scope.host.eq_ignore_ascii_case(&scope.host)
+                && record.scope.family == scope.family
+                && record.scope.transport == scope.transport
+                && shape_fits(record.scope.shape, scope.shape)
+                && profile_fits(record.scope.tcp_profile, scope.tcp_profile)
+                && network_fits(record.scope.network_id, scope.network_id)
+                && record.scope.endpoint != scope.endpoint
+        })
+    }
 }
 
 #[cfg(test)]
@@ -495,9 +558,15 @@ mod tests {
                 dns_error: true,
                 ..ProbeObservation::default()
             },
+            ProbeObservation::default(),
+            ProbeObservation {
+                server_hello: true,
+                ..ProbeObservation::default()
+            },
         ] {
             let class = classify_probe(&observation);
             assert!(!class.protects_direct());
+            assert_ne!(class, DirectClass::Blocked);
             assert!(class.uncertain());
         }
     }
@@ -553,6 +622,10 @@ mod tests {
             0,
         );
         assert!(!guard.direct_protected(&other_port, 11));
+        assert!(guard.other_endpoint_protected(&other_ip, 11));
+        assert!(guard.other_endpoint_protected(&other_port, 11));
+        assert!(!guard.other_endpoint_protected(&target, 11));
+        assert!(!guard.other_endpoint_protected(&scope("other.example", 6, 2), 11));
         let other_wan = GuardScope::new(
             "direct.example",
             Some("198.51.100.10:443".parse().unwrap()),
@@ -565,18 +638,44 @@ mod tests {
             0,
         );
         assert!(!guard.direct_protected(&other_wan, 11));
+        assert!(!guard.other_endpoint_protected(&other_wan, 11));
 
-        // Working не понижается до Reachable, неопределённый исход не стирает защиту.
+        // Working не понижается до Reachable/TlsOnly, неопределённый исход
+        // не стирает защиту.
         guard.note_direct(target.clone(), DirectClass::Working, 12);
         guard.note_direct(target.clone(), DirectClass::Reachable, 13);
         guard.note_direct(target.clone(), DirectClass::Timeout, 14);
+        guard.note_direct(target.clone(), DirectClass::TlsOnly, 14);
         assert_eq!(guard.direct_state(&target, 15), Some(DirectClass::Working));
+        assert!(guard.direct_protected(&target, 15));
 
-        // Подтверждённый блок снимает защиту, но не навсегда.
+        // TLS-only сохраняется только как стадия для сравнения, не защищает
+        // прямой путь и не является блокировкой.
+        let tls_only = GuardScope::new(
+            "tls-only.example",
+            Some("198.51.100.10:443".parse().unwrap()),
+            4,
+            6,
+            1,
+            2,
+            77,
+            0x300,
+            0,
+        );
+        guard.note_direct(tls_only.clone(), DirectClass::TlsOnly, 15);
+        assert_eq!(
+            guard.direct_state(&tls_only, 16),
+            Some(DirectClass::TlsOnly)
+        );
+        assert!(!guard.direct_protected(&tls_only, 16));
+
+        // Подтверждённый блок снимает защиту, но не навсегда; TLS-only его не
+        // понижает.
         guard.note_direct(target.clone(), DirectClass::Blocked, 16);
+        guard.note_direct(target.clone(), DirectClass::TlsOnly, 17);
         assert!(!guard.direct_protected(&target, 17));
         assert_eq!(guard.direct_state(&target, 17), Some(DirectClass::Blocked));
-        assert_eq!(guard.len(), 1);
+        assert_eq!(guard.len(), 2);
 
         // Срок действия ограничен.
         assert!(!guard.direct_protected(&target, 16 + DIRECT_RECORD_TTL_MS + 1));

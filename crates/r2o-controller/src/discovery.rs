@@ -304,9 +304,7 @@ fn find_bound_plan(catalog: &Catalog, target: &DiscoveryTarget, shape: u8) -> Op
     let mut legacy: Option<&Binding> = None;
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
-            if !binding.enabled
-                || binding.recheck_since.is_some_and(|since| since != 0)
-                || binding.level > 0 && binding.level < 3
+            if !binding.is_admitted()
                 || binding.kind != target_kind
                 || binding.target != target.host
                 || (binding.port != 0 && Some(binding.port) != target_port)
@@ -530,14 +528,17 @@ fn collect_own_plans(
                 (binding_shape == want || Some(binding_shape) == cross)
                     && binding.ech_origin.is_empty()
             };
-            // Для узла видеосети достаточно подтверждения уровня 2 по тому же
-            // кластеру (например, c.youtube.com на том же адресе): поиск
-            // должен иметь шанс проверить уже известный рабочий план, когда
-            // временная SYN-проба на новом имени не сработала.
+            // Слабые автопривязки уровня 2 без replay-рукопожатия остаются
+            // кандидатами для повторного подтверждения: поиск может проверить
+            // уже известный план, но не доверяет ему до второго успеха.
+            // В пределах видеосети слабый кандидат не переносится в другой
+            // CDN-кластер.
             let video_cluster_binding =
                 cluster.is_some_and(|label| cdn_node_cluster(&binding.target) == Some(label));
             let level_matches = binding.level >= 3
-                || (binding.level == 2 && video_cluster_binding && binding.verified_by != 6);
+                || (binding.level == 2
+                    && binding.verified_by != 6
+                    && (cluster.is_none() || video_cluster_binding));
             if !binding.enabled
                 || !level_matches
                 || binding.recheck_since.is_some()
@@ -1572,8 +1573,7 @@ pub fn r2o_ech_witness_candidates(
 
     for family_pass in [target.family, if target.family == 4 { 6 } else { 4 }] {
         for binding in catalog.boxes.iter().flat_map(|record| &record.bindings) {
-            if binding.enabled
-                && binding.level >= 3
+            if binding.is_admitted()
                 && binding.transport == 6
                 && binding.family == family_pass
                 && binding.target == target.host
@@ -1585,7 +1585,7 @@ pub fn r2o_ech_witness_candidates(
     }
 
     for binding in catalog.boxes.iter().flat_map(|record| &record.bindings) {
-        if binding.enabled && binding.level >= 3 && !binding.ech_origin.is_empty() {
+        if binding.is_admitted() && !binding.ech_origin.is_empty() {
             add(&binding.ech_origin);
         }
     }
@@ -1601,8 +1601,7 @@ pub fn r2o_ech_witness_candidates(
         .iter()
         .flat_map(|record| &record.bindings)
         .filter(|binding| {
-            binding.enabled
-                && binding.level >= 3
+            binding.is_admitted()
                 && binding.kind == "name"
                 && !binding.target.is_empty()
                 && binding.ech_origin.is_empty()
@@ -1688,9 +1687,7 @@ pub fn matches_confirmed_http_catalog_owner(
             .iter()
             .any(|plan| plan.enabled && plan.id.eq_ignore_ascii_case(&plan_id))
             && box_record.bindings.iter().any(|binding| {
-                binding.enabled
-                    && binding.recheck_since.is_none()
-                    && binding.level >= 3
+                binding.is_admitted()
                     && binding.kind == "name"
                     && crate::domain::normalize(&binding.target).is_ok_and(|target| target == host)
                     && binding.plan_id.eq_ignore_ascii_case(&plan_id)
@@ -1880,9 +1877,7 @@ pub fn has_covering_binding_for_shape(
                 binding.transport
             };
             let binding_shape = r2o_link_shape_tcp_base(binding.shape);
-            binding.enabled
-                && binding.level >= 3
-                && binding.recheck_since.is_none()
+            binding.is_admitted()
                 && binding.kind == target.binding_kind()
                 && binding.target == target.host
                 && target.matches_binding_port(binding)
@@ -1923,9 +1918,7 @@ pub fn has_confirmed_exact_binding(catalog: &Catalog, observation: &DomainObserv
             } else {
                 binding.shape == observation.key.shape
             };
-            binding.enabled
-                && binding.level >= 3
-                && binding.recheck_since.is_none()
+            binding.is_admitted()
                 && binding.kind == "name"
                 && binding.target == observation.name
                 && transport == observation.key.transport
@@ -1947,9 +1940,7 @@ fn has_usable_binding_with_input(
             // Старую профильную привязку можно перемерить по снимку,
             // если при её сохранении TCP-профиль ещё не записывался.
             let legacy_remeasure = input == Some(2) && binding_matches_tcp_profile(binding, 0);
-            if !binding.enabled
-                || matches!(binding.level, 1 | 2)
-                || binding.recheck_since.is_some()
+            if !binding.is_admitted()
                 || binding.kind != target.binding_kind()
                 || binding.target != target.host
                 || !target.matches_binding_port(binding)
@@ -2276,13 +2267,22 @@ pub fn bind_confirmed(
     }) {
         saved.successes = saved.successes.saturating_add(1);
         // Новая привязка начинается с level 2 и становится сильной
-        // только после второго независимого подтверждения.
-        if saved.level < 3 && saved.successes >= 2 {
+        // только после второго независимого прикладного подтверждения.
+        // Восстановление одного TLS/рукопожатия (verified_by 5 — probe
+        // handshake, 6 — replay handshake) остаётся отдельным слабым
+        // кандидатом и не повышается до сильной привязки.
+        let handshake_only = transport != 17 && matches!(verified_by, 5 | 6);
+        if saved.level < 3 && saved.successes >= 2 && !handshake_only {
             saved.level = 3;
         }
         saved.confirmed = at;
-        saved.recheck_since = None;
-        saved.recheck_mono = None;
+        // Подтверждённая запись уровня не ниже 3 сохраняет накопленный опыт
+        // и снимает пометку recheck; слабый TCP-кандидат остаётся ожидающим
+        // повторного подтверждения.
+        if saved.level >= 3 {
+            saved.recheck_since = None;
+            saved.recheck_mono = None;
+        }
         if !endpoint.is_empty() {
             saved.endpoint = endpoint.into();
         }
@@ -2308,9 +2308,13 @@ pub fn bind_confirmed(
         kind: kind.into(),
         target: target.into(),
         plan_id: plan_id.into(),
-        // `R2O_VERBY_CLIENT` = 2; replay-handshake (6) не даёт
-        // прикладного подтверждения и остаётся предварительным.
-        level: if input == R2O_INPUT_CLIENT || verified_by == 2 {
+        // `R2O_VERBY_CLIENT` = 2; для TCP рукопожатие/TLS-only (5, 6) не
+        // даёт прикладного подтверждения и остаётся слабым кандидатом.
+        // Для QUIC replay-рукопожатие — штатное подтверждение адресного
+        // плана, поэтому его сильный статус сохраняется.
+        level: if (transport == 17 || !matches!(verified_by, 5 | 6))
+            && (input == R2O_INPUT_CLIENT || verified_by == 2)
+        {
             3
         } else {
             2
@@ -2391,6 +2395,7 @@ pub fn add_measured_binding_with_fingerprint_in_box(
         observed_fingerprint,
         preferred_box_id,
         true,
+        None,
     )
 }
 
@@ -2415,6 +2420,34 @@ pub fn add_measured_binding_with_fingerprint_in_box_without_group(
         observed_fingerprint,
         preferred_box_id,
         false,
+        None,
+    )
+}
+
+/// Сохранить измеренную привязку с уже известным доказательством плана.
+/// `verified_by` должен попасть в `bind_confirmed` до повышения уровня, иначе
+/// TLS-only TCP ошибочно станет сильной привязкой на втором замере.
+#[allow(clippy::too_many_arguments)]
+pub fn add_measured_binding_with_fingerprint_in_box_without_group_verified(
+    catalog: &mut Catalog,
+    target: &DiscoveryTarget,
+    source_text: &str,
+    now: i64,
+    input: u8,
+    observed_fingerprint: Option<&crate::catalog::Fingerprint>,
+    preferred_box_id: Option<&str>,
+    verified_by: u8,
+) -> Result<String, String> {
+    add_measured_binding_with_fingerprint_in_box_learn(
+        catalog,
+        target,
+        source_text,
+        now,
+        input,
+        observed_fingerprint,
+        preferred_box_id,
+        false,
+        Some(verified_by),
     )
 }
 
@@ -2424,6 +2457,7 @@ pub const R2O_INPUT_CLIENT: u8 = 1;
 pub const R2O_INPUT_PROFILE: u8 = 2;
 pub const R2O_INPUT_TRANSFER: u8 = 3;
 
+#[allow(clippy::too_many_arguments)]
 fn add_measured_binding_with_fingerprint_in_box_learn(
     catalog: &mut Catalog,
     target: &DiscoveryTarget,
@@ -2433,6 +2467,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     observed_fingerprint: Option<&crate::catalog::Fingerprint>,
     preferred_box_id: Option<&str>,
     learn_group: bool,
+    verified_by: Option<u8>,
 ) -> Result<String, String> {
     if target.is_excluded() {
         return Err("Адрес исключён из Discovery".into());
@@ -2648,6 +2683,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
             .fingerprint
             .note_confirmed(observed);
     }
+    let verified_by = verified_by.unwrap_or(if address_target { 5 } else { 1 });
     bind_confirmed(
         catalog,
         &box_id,
@@ -2660,7 +2696,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         target.family,
         target.shape,
         target.tcp_profile(),
-        if address_target { 5 } else { 1 },
+        verified_by,
         input,
         now,
         port,
@@ -2699,7 +2735,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
                 evidence: 1,
                 at: now,
                 source: 1,
-                verified_by: if address_target { 5 } else { 1 },
+                verified_by,
                 // Прямая привязка подтверждена как минимум одной проверкой;
                 // точные cost_ms/probes приходят из основной записи Discovery.
                 cost_ms: 1,
@@ -2827,11 +2863,9 @@ pub(crate) fn has_confirmed_voice_endpoint_matching(
                 && binding.target == target
                 && binding.port == endpoint.port()
                 && binding.port != 0
-                && binding.enabled
-                && binding.level >= 3
+                && binding.is_admitted()
                 && matches!(binding.verified_by, 3 | 4)
                 && matches_source(binding)
-                && binding.recheck_since.unwrap_or(0) == 0
                 && record
                     .plans
                     .iter()
@@ -2862,10 +2896,8 @@ pub fn confirmed_dns_endpoint(
         .flat_map(|record| record.bindings.iter().map(move |binding| (record, binding)))
         .filter(|(_, binding)| {
             dns_endpoint_binding(binding, endpoint)
-                && binding.enabled
-                && binding.level >= 3
+                && binding.is_admitted()
                 && binding.verified_by == 1
-                && binding.recheck_since.unwrap_or(0) == 0
                 && r2o_core::dns_probe::is_dns_probe_wire_length(
                     usize::from(binding.dns_query_bytes),
                     endpoint.transport,
@@ -3088,8 +3120,7 @@ fn has_usable_quic_binding(catalog: &Catalog, endpoint: std::net::SocketAddr) ->
         record.bindings.iter().any(|binding| {
             quic_binding_key(binding, &target, family)
                 && binding.port == endpoint.port()
-                && binding.enabled
-                && binding.recheck_since.unwrap_or(0) == 0
+                && binding.is_admitted()
                 && binding.verified_by == 6
                 && binding.input == 1
                 && record
@@ -3404,8 +3435,13 @@ mod tests {
             101,
         )
         .unwrap();
-        assert!(super::has_usable_binding(&catalog, &target));
-        assert!(super::has_covering_binding(&catalog, &target));
+        // Повторное TLS-подтверждение без прикладного обмена не делает
+        // адресную привязку сильной: она остаётся кандидатом recheck.
+        assert!(!super::has_usable_binding(&catalog, &target));
+        assert!(!super::has_covering_binding(&catalog, &target));
+        assert_eq!(catalog.boxes[0].bindings[0].level, 2);
+        assert_eq!(catalog.boxes[0].bindings[0].successes, 2);
+        assert!(!catalog.boxes[0].bindings[0].is_admitted());
 
         let mut wrong_target = target.clone();
         wrong_target.host = "198.51.100.21".into();
@@ -3548,15 +3584,18 @@ mod tests {
             super::own_first_bound_plan_id(&catalog, &target, SHAPE_MODERN),
             None
         );
-        let plan_id = super::add_measured_binding(
+        let _plan_id = super::add_measured_binding(
             &mut catalog, &target,
             "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit payload_start +1\n",
             101,
         ).unwrap();
+        // TLS-only адресная привязка остаётся слабым кандидатом и не
+        // выбирается как сильная точная привязка до прикладного подтверждения.
         assert_eq!(
             super::own_first_bound_plan_id(&catalog, &target, SHAPE_MODERN),
-            Some(plan_id.clone())
+            None
         );
+        assert_eq!(catalog.boxes[0].bindings[0].level, 2);
         let mut peer = target.clone();
         peer.host = "198.51.100.21".into();
         peer.endpoint = "198.51.100.21:443".into();
@@ -4985,10 +5024,86 @@ mod tests {
             .unwrap();
         assert_eq!(catalog.boxes[0].bindings[0].level, 2);
         assert_eq!(catalog.boxes[0].bindings[0].successes, 1);
+        assert!(
+            !catalog.boxes[0].bindings[0].is_admitted(),
+            "первое подтверждение профилем остаётся кандидатом recheck"
+        );
         super::add_measured_binding_with_fingerprint(&mut catalog, &target, plan_a, 101, 2, None)
             .unwrap();
         assert_eq!(catalog.boxes[0].bindings[0].level, 3);
         assert_eq!(catalog.boxes[0].bindings[0].successes, 2);
+        assert!(catalog.boxes[0].bindings[0].is_admitted());
+    }
+
+    #[test]
+    fn tls_handshake_recovery_stays_separate_from_application_confirmation() {
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "tls-recovery.example.org".into(),
+            endpoint: "198.51.100.83:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let plan = "r2o-plan 1 11\nid 44444444444444444444444444444444\nproto tcp tls\nsplit sni_middle +0\n";
+        let mut catalog = crate::catalog::Catalog::default();
+        super::add_measured_binding_with_fingerprint(&mut catalog, &target, plan, 100, 2, None)
+            .unwrap();
+        let binding = &mut catalog.boxes[0].bindings[0];
+        binding.verified_by = 5;
+        binding.level = 2;
+        binding.successes = 1;
+        assert!(!binding.is_admitted());
+        let box_id = catalog.boxes[0].id.clone();
+        let plan_id = catalog.boxes[0].plans[0].id.clone();
+        let plan_text = catalog.boxes[0].plans[0].text.clone();
+        super::bind_confirmed(
+            &mut catalog,
+            &box_id,
+            &plan_id,
+            &plan_text,
+            "tls",
+            &target.host,
+            "name",
+            6,
+            target.family,
+            target.shape,
+            target.tcp_profile(),
+            5,
+            2,
+            101,
+            0,
+            &target.endpoint,
+            None,
+        )
+        .unwrap();
+        let binding = &catalog.boxes[0].bindings[0];
+        assert_eq!(binding.level, 2);
+        assert_eq!(binding.successes, 2);
+        assert!(!binding.is_admitted());
+        // Прикладное подтверждение того же плана допускает привязку.
+        super::bind_confirmed(
+            &mut catalog,
+            &box_id,
+            &plan_id,
+            &plan_text,
+            "tls",
+            &target.host,
+            "name",
+            6,
+            target.family,
+            target.shape,
+            target.tcp_profile(),
+            1,
+            2,
+            102,
+            0,
+            &target.endpoint,
+            None,
+        )
+        .unwrap();
+        let binding = &catalog.boxes[0].bindings[0];
+        assert_eq!(binding.level, 3);
+        assert!(binding.is_admitted());
     }
 
     #[test]

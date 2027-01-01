@@ -236,8 +236,7 @@ impl R2oVolumeNetworkCatalogIndex {
         for record in &catalog.boxes {
             let volume = volume_cut_info(&record.fingerprint.signals);
             for binding in &record.bindings {
-                if binding.enabled
-                    && binding.level >= 3
+                if binding.is_admitted()
                     && !binding.plan_id.is_empty()
                     && binding_transport(binding) == 6
                 {
@@ -261,8 +260,7 @@ impl R2oVolumeNetworkCatalogIndex {
                 let Some((volume_kb, volume_domain)) = volume else {
                     continue;
                 };
-                if !binding.enabled
-                    || binding.level < 3
+                if !binding.is_admitted()
                     || binding_transport(binding) != 6
                     || binding.port > 0 && binding.port != 443
                     || binding.confirmed <= 0

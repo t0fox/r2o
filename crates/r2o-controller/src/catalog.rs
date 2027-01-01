@@ -621,6 +621,16 @@ pub struct Binding {
     pub budget: u8,
 }
 
+impl Binding {
+    /// Единый критерий допуска привязки к установке и использованию в
+    /// раннем выборе: только включённая, не ожидающая перепроверки и
+    /// подтверждённая запись уровня не ниже 3. Слабые записи уровней 1–2
+    /// остаются в каталоге кандидатами для повторного подтверждения.
+    pub fn is_admitted(&self) -> bool {
+        self.enabled && !self.recheck_since.is_some_and(|since| since != 0) && self.level >= 3
+    }
+}
+
 /// Ноль означает
 /// «форма не измерена» и совместим с любой формой; иначе требуется
 /// точное равенство.
@@ -1232,7 +1242,6 @@ impl Catalog {
             state.restore()?;
         }
         catalog.prune_unavailable_domain_groups();
-        catalog.prune_weak_generic_bindings();
         catalog.merge_voice_boxes();
         catalog.prune_empty_boxes();
         catalog.intern_shared_strings();
@@ -1579,20 +1588,6 @@ impl Catalog {
                 })
             })
         });
-    }
-
-    /// Replay handshake не доказывает приложение. В безымянной коробке
-    /// одиночное такое подтверждение не должно закреплять здоровый домен
-    /// в обходе; при загрузке такие привязки удаляются.
-    fn prune_weak_generic_bindings(&mut self) {
-        for box_record in &mut self.boxes {
-            if !box_record.fingerprint.signals.is_empty() {
-                continue;
-            }
-            box_record
-                .bindings
-                .retain(|binding| !(binding.verified_by == 6 && binding.successes < 2));
-        }
     }
 
     /// Свести голосовые auto-коробки в одну. Каждый голосовой канал
@@ -2566,47 +2561,57 @@ fn legacy_cluster_id_bridges_old_context_records_without_cross_subnet_leak() {
 
 #[cfg(test)]
 #[test]
-fn replay_only_generic_bindings_are_pruned_on_load() {
+fn weak_generic_bindings_survive_reload_as_recheck_candidates() {
     let binding = Binding {
         kind: "name".into(),
         target: "healthy.example.org".into(),
         plan_id: "p".into(),
+        level: 2,
         verified_by: 6,
         successes: 1,
+        enabled: true,
         transport: 6,
         family: 4,
         shape: 1,
         ..Binding::default()
     };
-    let mut fingerprinted = BoxRecord {
-        id: "fingerprinted".into(),
-        created: 1,
-        updated: 1,
-        bindings: vec![binding.clone()],
-        ..BoxRecord::default()
-    };
-    fingerprinted.fingerprint.signals.push(Signal {
-        kind: "rst".into(),
-        ..Signal::default()
-    });
+    assert!(!binding.is_admitted());
     let catalog = Catalog {
-        boxes: vec![
-            BoxRecord {
-                id: "generic".into(),
-                created: 1,
-                updated: 1,
-                bindings: vec![binding],
-                ..BoxRecord::default()
-            },
-            fingerprinted,
-        ],
+        boxes: vec![BoxRecord {
+            id: "generic".into(),
+            created: 1,
+            updated: 1,
+            bindings: vec![binding.clone()],
+            ..BoxRecord::default()
+        }],
         ..Catalog::default()
     };
     let encoded = catalog.to_json_at(1_700_000_000).unwrap();
     let parsed = Catalog::parse(encoded.as_bytes()).unwrap();
     assert_eq!(parsed.boxes.len(), 1);
-    assert_eq!(parsed.boxes[0].id, "fingerprinted");
     assert_eq!(parsed.boxes[0].bindings.len(), 1);
+    assert_eq!(parsed.boxes[0].bindings[0].target, binding.target);
+    assert!(!parsed.boxes[0].bindings[0].is_admitted());
+
+    // Подтверждённая запись того же формата проходит единый критерий и
+    // сохраняется после повторной загрузки.
+    let mut admitted = binding;
+    admitted.level = 3;
+    assert!(admitted.is_admitted());
+    let catalog = Catalog {
+        boxes: vec![BoxRecord {
+            id: "confirmed".into(),
+            created: 1,
+            updated: 1,
+            bindings: vec![admitted],
+            ..BoxRecord::default()
+        }],
+        ..Catalog::default()
+    };
+    let encoded = catalog.to_json_at(1_700_000_000).unwrap();
+    let parsed = Catalog::parse(encoded.as_bytes()).unwrap();
+    assert_eq!(parsed.boxes[0].bindings.len(), 1);
+    assert!(parsed.boxes[0].bindings[0].is_admitted());
 }
 
 #[cfg(test)]

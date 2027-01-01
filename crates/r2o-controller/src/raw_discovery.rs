@@ -66,9 +66,7 @@ fn plan_text(cut: u16, id: [u8; 16]) -> String {
 fn compatible(binding: &Binding, endpoint: SocketAddr, profile: Profile) -> bool {
     valid_binding(binding)
         && binding.verified_by == VERIFIED_REPLY
-        && binding.enabled
-        && binding.level >= 3
-        && binding.recheck_since.is_none()
+        && binding.is_admitted()
         && binding.port == endpoint.port()
         && binding.target.parse::<IpAddr>().ok() == Some(endpoint.ip())
         && binding_profile(binding) == Some(profile)

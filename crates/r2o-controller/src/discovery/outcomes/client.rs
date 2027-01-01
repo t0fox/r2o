@@ -268,9 +268,7 @@ impl Outcomes {
         let Some(plan) = catalog.boxes.iter().find_map(|box_record| {
             // Привязка настоящего имени и ее программа должны принадлежать этому ящику.
             if !box_record.bindings.iter().any(|binding| {
-                binding.enabled
-                    && binding.level >= 3
-                    && binding.recheck_since.is_none()
+                binding.is_admitted()
                     && binding.kind == "name"
                     && binding.target == target.host
                     && binding.family == target.family

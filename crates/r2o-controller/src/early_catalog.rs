@@ -58,13 +58,11 @@ impl R2oEarlyTcpCatalogIndex {
         let mut sequence = 0_usize;
         for record in &catalog.boxes {
             for binding in &record.bindings {
-                if !binding.enabled
-                    || binding.level < 3
+                if !binding.is_admitted()
                     || binding.kind != "name"
                     || (binding.transport != 0 && binding.transport != 6)
                     || binding.port > 443
                     || binding.port != 0 && binding.port != 443
-                    || binding.recheck_since.is_some()
                     || !binding.ech_origin.is_empty()
                 {
                     continue;

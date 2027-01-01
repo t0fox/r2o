@@ -194,8 +194,10 @@ fn r2o_volume_content_range_ok(observation: &R2oVolumeObservation) -> bool {
 /// Валидаторы представления или, если оба отсутствуют, отпечаток общего
 /// участка тела одинаковой длины. При равной длине проверяется весь доступный
 /// префикс до 36 КиБ; при разной — наибольший общий промежуточный отпечаток
-/// на границе целого КиБ, не превышающей общий участок. Пустой отпечаток или
-/// отсутствие общей границы — неопределённость, а не совпадение.
+/// на границе целого КиБ. Если общий участок не заканчивается на границе
+/// отпечатка, последний неполный КиБ нельзя проверить по префиксам: это
+/// неопределённость, а не совпадение. Пустой отпечаток или отсутствие общей
+/// границы также дают нейтральный отказ.
 fn r2o_volume_representation_identity_agrees(
     first: &R2oVolumeObservation,
     second: &R2oVolumeObservation,
@@ -230,7 +232,14 @@ fn r2o_volume_representation_identity_agrees(
         let checkpoints = (first.body_bytes / R2O_VOLUME_FINGERPRINT_STEP as u64) as usize;
         return prefixes_agree(checkpoints.min(R2O_VOLUME_FINGERPRINT_SLOTS));
     }
-    let checkpoints = (common / R2O_VOLUME_FINGERPRINT_STEP as u64) as usize;
+    let step = R2O_VOLUME_FINGERPRINT_STEP as u64;
+    // Отпечатки фиксируются только на целых КиБ. Неполный последний КиБ
+    // общего участка не входит ни в один ненулевой префикс, поэтому
+    // одинаковость тела разной длины в этом случае не доказана.
+    if !common.is_multiple_of(step) {
+        return false;
+    }
+    let checkpoints = (common / step) as usize;
     if checkpoints == 0 || checkpoints > R2O_VOLUME_FINGERPRINT_SLOTS {
         return false;
     }
@@ -994,7 +1003,6 @@ mod tests {
         };
         for (first_len, second_len, common_kib) in [
             (7 * 1024, 7 * 1024 + 256, 7_usize),
-            (7900, 8250, 7),
             (8 * 1024, 8 * 1024 + 512, 8),
             (9 * 1024, 10 * 1024, 9),
             (16 * 1024, 18 * 1024, 16),
@@ -1049,6 +1057,30 @@ mod tests {
             &tiny_first,
             &tiny_second
         ));
+        // Последний неполный КиБ общего участка нельзя проверить префиксами.
+        // 7900/8250: изменение от 7200; 9200/9450: изменение от 8200.
+        // Неопределённость обязана давать нейтральный отказ даже при
+        // одинаковых префиксах до последней целой границы.
+        for (first_len, second_len, common_kib, changed_from) in [
+            (7900_u64, 8250_u64, 7_usize, 7200_u64),
+            (9200_u64, 9450_u64, 8_usize, 8200_u64),
+        ] {
+            let first = observation(first_len, 0x1111);
+            let same = observation(second_len, 0x1111);
+            assert!(
+                !r2o_volume_representation_identity_agrees(&first, &same),
+                "{first_len}/{second_len}: неполный общий КиБ — нейтральный исход"
+            );
+            let mut changed = observation(second_len, 0x2222);
+            // Префиксы до последней целой границы совпадают: изменение лежит
+            // именно в неполном хвосте общего участка.
+            assert_ne!(first.body_prefixes[common_kib - 1], 0);
+            changed.body_prefixes = first.body_prefixes;
+            assert!(
+                !r2o_volume_representation_identity_agrees(&first, &changed),
+                "{first_len}/{second_len}: изменение от {changed_from} не пропущено"
+            );
+        }
     }
 
     #[test]

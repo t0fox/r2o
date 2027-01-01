@@ -6,7 +6,7 @@
 //! каталога; при появлении нового доказанного блока она снимается.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use r2o_core::control::SHAPE_QUIC;
@@ -92,10 +92,8 @@ const DIRECT_BYPASS_CAPACITY: usize = 256;
 
 #[derive(Clone, Debug)]
 struct DirectBypassRecord {
-    host: Arc<str>,
-    family: u8,
-    transport: u8,
-    shape: u8,
+    scope: GuardScope,
+    wire_shape: u8,
 }
 
 #[derive(Default)]
@@ -128,45 +126,40 @@ pub fn note_direct_target(target: &DiscoveryTarget, class: DirectClass) {
     with_runtime(|runtime| runtime.guard.note_direct(scope, class, now_ms()));
 }
 
-/// Запомнить выставленный вручную `SET_BYPASS`, чтобы снять его при
-/// подтверждённом новом плане, даже если групповой записи в каталоге нет.
-pub fn note_direct_bypass(host: &str, family: u8, transport: u8, shape: u8) {
-    let host: Arc<str> = Arc::from(host.trim_end_matches('.').to_ascii_lowercase());
+/// Запомнить выставленный прямой `SET_BYPASS` вместе с точной областью
+/// подтверждения: hostname, IP, порт, семейство, транспорт, форма, профиль
+/// и WAN. Запись нужна только для снятия по свежему доказательству блока
+/// той же области, а не по плану другого endpoint.
+pub fn note_direct_bypass(target: &DiscoveryTarget, wire_shape: u8) {
+    let scope = guard_scope(target);
     with_runtime(|runtime| {
         runtime.bypasses.retain(|record| {
-            !(record.host.as_ref() == host.as_ref()
-                && record.family == family
-                && record.transport == transport
-                && record.shape == shape)
+            !(record.scope.same_exact_scope(&scope) && record.wire_shape == wire_shape)
         });
-        runtime.bypasses.push_back(DirectBypassRecord {
-            host,
-            family,
-            transport,
-            shape,
-        });
+        runtime
+            .bypasses
+            .push_back(DirectBypassRecord { scope, wire_shape });
         while runtime.bypasses.len() > DIRECT_BYPASS_CAPACITY {
             runtime.bypasses.pop_front();
         }
     });
 }
 
-/// Забрать запомненные прямые `SET_BYPASS` совместимой области для снятия
-/// перед применением подтверждённого плана.
-pub fn take_direct_bypasses(host: &str, family: u8, transport: u8, shapes: &[u8]) -> Vec<u8> {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+/// Забрать запомненные прямые `SET_BYPASS` только точной области цели.
+/// Вызывается после свежего доказательства блока; совместимые по одному
+/// имени, но другие IP/порт/профиль/WAN записи остаются нетронутыми.
+pub fn take_direct_bypasses(target: &DiscoveryTarget, shapes: &[u8]) -> Vec<u8> {
+    let scope = guard_scope(target);
     with_runtime(|runtime| {
         let mut taken = Vec::new();
         runtime.bypasses.retain(|record| {
-            let matches = record.host.eq_ignore_ascii_case(&host)
-                && record.family == family
-                && record.transport == transport
-                && shapes.contains(&record.shape);
+            let matches =
+                record.scope.same_exact_scope(&scope) && shapes.contains(&record.wire_shape);
             if !matches {
                 return true;
             }
-            if !taken.contains(&record.shape) {
-                taken.push(record.shape);
+            if !taken.contains(&record.wire_shape) {
+                taken.push(record.wire_shape);
             }
             false
         });
@@ -189,6 +182,23 @@ pub fn target_direct_blocked(target: &DiscoveryTarget) -> bool {
     let scope = guard_scope(target);
     let now = now_ms();
     with_runtime(|runtime| runtime.guard.direct_state(&scope, now) == Some(DirectClass::Blocked))
+}
+
+/// Последний прямой исход для точной области цели. Нужен для сравнения
+/// стадии плана с прямым соединением без расширения области по CDN.
+pub fn target_direct_state(target: &DiscoveryTarget) -> Option<DirectClass> {
+    let scope = guard_scope(target);
+    let now = now_ms();
+    with_runtime(|runtime| runtime.guard.direct_state(&scope, now))
+}
+
+/// Подтверждённый прямой доступ другого endpoint того же имени/транспорта,
+/// формы, профиля и WAN. Широкая автоматическая установка именного плана в
+/// этом случае запрещена, чтобы не затронуть рабочий адрес.
+pub fn target_direct_conflict(target: &DiscoveryTarget) -> bool {
+    let scope = guard_scope(target);
+    let now = now_ms();
+    with_runtime(|runtime| runtime.guard.other_endpoint_protected(&scope, now))
 }
 
 /// Реальное независимое наблюдение другого транспорта (TCP против QUIC) в
@@ -468,6 +478,84 @@ mod tests {
         crate::network_scope::r2o_network_scope_set_test_override(Some(0x7777_6666_5555_4444));
         assert!(!other_transport_direct_works(&tcp));
         assert!(!other_transport_direct_works(&quic));
+        crate::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[test]
+    fn direct_bypasses_keep_exact_endpoint_profile_and_wan_scope() {
+        use r2o_core::control::SHAPE_MODERN_TS;
+        crate::network_scope::r2o_network_scope_set_test_override(Some(0x5555_1234_5678_9abc));
+        let target = make_target(
+            "bypass-scope.example.com",
+            "198.51.100.30:443",
+            SHAPE_MODERN,
+            2,
+        );
+        note_direct_bypass(&target, SHAPE_MODERN_TS);
+        let other_ip = make_target(
+            "bypass-scope.example.com",
+            "198.51.100.31:443",
+            SHAPE_MODERN,
+            2,
+        );
+        let other_port = make_target(
+            "bypass-scope.example.com",
+            "198.51.100.30:8443",
+            SHAPE_MODERN,
+            2,
+        );
+        let other_profile = make_target(
+            "bypass-scope.example.com",
+            "198.51.100.30:443",
+            SHAPE_MODERN,
+            1,
+        );
+        assert!(take_direct_bypasses(&other_ip, &[SHAPE_MODERN_TS]).is_empty());
+        assert!(take_direct_bypasses(&other_port, &[SHAPE_MODERN_TS]).is_empty());
+        assert!(take_direct_bypasses(&other_profile, &[SHAPE_MODERN_TS]).is_empty());
+        assert_eq!(
+            take_direct_bypasses(&target, &[SHAPE_MODERN_TS]),
+            vec![SHAPE_MODERN_TS]
+        );
+        assert!(
+            take_direct_bypasses(&target, &[SHAPE_MODERN_TS]).is_empty(),
+            "снятый bypass не возвращается повторно"
+        );
+
+        note_direct_bypass(&target, SHAPE_MODERN_TS);
+        crate::network_scope::r2o_network_scope_set_test_override(Some(0x9999_1234_5678_9abc));
+        assert!(
+            take_direct_bypasses(&target, &[SHAPE_MODERN_TS]).is_empty(),
+            "другой WAN не снимает bypass прежней области"
+        );
+        crate::network_scope::r2o_network_scope_set_test_override(Some(0x5555_1234_5678_9abc));
+        assert_eq!(
+            take_direct_bypasses(&target, &[SHAPE_MODERN_TS]),
+            vec![SHAPE_MODERN_TS]
+        );
+        crate::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[test]
+    fn inconclusive_direct_result_neither_protects_nor_blocks() {
+        crate::network_scope::r2o_network_scope_set_test_override(Some(0x2222_aaaa_bbbb_cccc));
+        let target = make_target(
+            "inconclusive.example.com",
+            "198.51.100.32:443",
+            SHAPE_MODERN,
+            2,
+        );
+        for class in [
+            DirectClass::Inconclusive,
+            DirectClass::Incomplete,
+            DirectClass::Timeout,
+            DirectClass::LocalError,
+            DirectClass::DnsFailure,
+        ] {
+            note_direct_target(&target, class);
+            assert!(!target_direct_protected(&Catalog::default(), &target));
+            assert!(!target_direct_blocked(&target));
+        }
         crate::network_scope::r2o_network_scope_set_test_override(None);
     }
 
