@@ -20467,6 +20467,23 @@ fn family_protocol_verified(fetch: &r2o_controller::fetch::FetchResult) -> bool 
     fetch.verified_tls_only() || r2o_verified_http_response(fetch)
 }
 
+/// TCP-восстановление только TLS/рукопожатия остаётся слабым кандидатом:
+/// его нельзя считать рабочим планом или завершать по нему перебор.
+#[cfg(unix)]
+fn r2o_family_recovery_weak_tls_candidate(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    result: &Result<r2o_controller::fetch::FetchResult, String>,
+) -> bool {
+    if target.shape == SHAPE_QUIC {
+        return false;
+    }
+    result.as_ref().is_ok_and(|fetch| {
+        (fetch.verified_tls_only() || fetch.r2o_volume_observation.replay_proof)
+            && !fetch.verified_dns_reply()
+            && !r2o_verified_http_response(fetch)
+    })
+}
+
 #[cfg(unix)]
 fn r2o_family_recovery_decision(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
@@ -21400,7 +21417,8 @@ fn r2o_family_recovery_run(
                 R2O_GROUP_REJECTED.fetch_add(1, Ordering::Relaxed);
             }
         }
-        if decision == R2oFamilyRecoveryDecision::Verified {
+        let weak_tls = r2o_family_recovery_weak_tls_candidate(&task.target, &outcome.result);
+        if decision == R2oFamilyRecoveryDecision::Verified && !weak_tls {
             let elapsed = task.queued_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
             if matches!(
                 task.mode,
@@ -21425,6 +21443,10 @@ fn r2o_family_recovery_run(
             if !candidate.group_plan {
                 outcome.temporary_candidate = Some(candidate);
                 outcome.client_input = task.client_hello.is_some();
+                if !remaining.is_empty() {
+                    task.candidates = remaining.into_iter().collect();
+                    outcome.requeue = Some(Box::new(task));
+                }
             }
             return outcome;
         }
@@ -48234,12 +48256,15 @@ impl ControlClient {
                     })
                 {
                     let mut outcome = outcome;
-                    let requeue_progress = outcome.requeue.is_some()
+                    let requeue_progress = outcome.temporary_candidate.is_none()
+                        && outcome.requeue.is_some()
                         && r2o_volume_search_record_progress(&mut volume_network_history, &outcome);
                     if requeue_progress {
                         volume_network_dirty = true;
                     }
-                    if let Some(task) = outcome.requeue.take() {
+                    if outcome.temporary_candidate.is_none()
+                        && let Some(task) = outcome.requeue.take()
+                    {
                         let requeued = family_recovery
                             .as_mut()
                             .is_some_and(|worker| worker.requeue_task(*task));
@@ -48466,6 +48491,8 @@ impl ControlClient {
                         continue;
                     }
                     let mut decision = outcome.decision();
+                    let mut weak_publication = false;
+                    let mut weak_remaining = None;
                     if decision == R2oFamilyRecoveryDecision::Verified
                         && let Some(candidate) = &outcome.temporary_candidate
                     {
@@ -48493,6 +48520,7 @@ impl ControlClient {
                             };
                             match publication {
                                 Ok(Some(mut compiled)) => {
+                                    let admitted = compiled.confirmation.is_some();
                                     queued_catalog_confirmation = compiled.confirmation.take();
                                     pending_catalog_sync = Some(CatalogSyncRequest::Prepared {
                                         compiled,
@@ -48502,10 +48530,18 @@ impl ControlClient {
                                         send_cap: self.send_cap.load(Ordering::Relaxed),
                                         queued_at: std::time::Instant::now(),
                                     });
-                                    worker.record_confirmation();
+                                    // Слабый кандидат сохраняется для recheck,
+                                    // но не считается рабочим планом и не
+                                    // завершает перебор оставшихся кандидатов.
+                                    if admitted {
+                                        worker.record_confirmation();
+                                    } else {
+                                        weak_publication = true;
+                                        weak_remaining = outcome.requeue.take();
+                                    }
                                     worker.catalog_changed(catalog, &active_groups);
                                     volume_network_next_sync = std::time::Instant::now();
-                                    true
+                                    admitted
                                 }
                                 Ok(None) => false,
                                 Err(error) => {
@@ -48519,6 +48555,38 @@ impl ControlClient {
                         } else {
                             false
                         };
+                        if weak_publication {
+                            if let Some(task) = weak_remaining {
+                                let requeued = family_recovery
+                                    .as_mut()
+                                    .is_some_and(|worker| worker.requeue_task(*task));
+                                if !requeued {
+                                    if let Some(worker) = &mut family_recovery {
+                                        worker.complete(&outcome.target);
+                                    }
+                                }
+                                println!(
+                                    "семейный план {:02x?} для {} сохранён слабым кандидатом для повторной проверки; {}",
+                                    outcome.plan_id,
+                                    outcome.target.host,
+                                    if requeued {
+                                        "перебор продолжает оставшиеся кандидаты"
+                                    } else {
+                                        "следующие кандидаты не возобновлены"
+                                    }
+                                );
+                            } else {
+                                if let Some(worker) = &mut family_recovery {
+                                    worker.complete(&outcome.target);
+                                }
+                                println!(
+                                    "семейный план {:02x?} для {} сохранён слабым кандидатом для повторной проверки; кандидаты исчерпаны",
+                                    outcome.plan_id, outcome.target.host
+                                );
+                            }
+                            std::io::stdout().flush()?;
+                            continue;
+                        }
                         if !queued {
                             decision = R2oFamilyRecoveryDecision::Reclassify;
                         }
@@ -53695,6 +53763,11 @@ impl ControlClient {
                     && (binding.family == target.family
                         || binding.family == 0 && target.family == 4)
                     && control::r2o_link_shape_tcp_base(binding.shape) == shape
+                    && (binding.endpoint.is_empty() || binding.endpoint == target.endpoint)
+                    && (binding.port == 0
+                        || target
+                            .address_endpoint()
+                            .is_some_and(|endpoint| endpoint.port() == binding.port))
                     && (r2o_controller::discovery::binding_matches_tcp_profile(binding, profile)
                         // На первом SYN профиль ещё не измерен (0). Привязка
                         // той же базовой формы с известным профилем остаётся
@@ -58288,10 +58361,15 @@ impl ControlClient {
         };
         let mut binding_target = outcome.target.clone();
         binding_target.shape = r2o_plan_wire_shape(binding_target.shape, has_timestamp);
+        // Область плана определяется до проверки конфликта CDN: точный
+        // endpoint-scoped tcpord разрешён при работающем соседнем IP, а
+        // широкая именная привязка при таком конфликте запрещена.
+        let scoped_order_plan = source_text.lines().any(|line| line.starts_with("scope "));
         // Широкая именная привязка не должна автоматически устанавливаться
         // при конфликте с подтверждённым прямым доступом другого endpoint
         // того же имени в совместимом контексте.
-        if binding_target.address_key().is_none()
+        if !scoped_order_plan
+            && binding_target.address_key().is_none()
             && r2o_controller::direct_protection::target_direct_conflict(&binding_target)
         {
             println!(
@@ -58356,7 +58434,8 @@ impl ControlClient {
             );
             return Ok(None);
         }
-        if binding_target.address_key().is_none()
+        if !scoped_order_plan
+            && binding_target.address_key().is_none()
             && let Some(other_endpoint) =
                 r2o_catalog_other_endpoint_binding_conflict(&previous, &binding_target)
         {
@@ -67365,6 +67444,167 @@ mod tests {
         );
         let _ = peer.take_error();
         std::fs::remove_dir_all(work).unwrap();
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_tcp_order_is_saved_with_working_cdn_neighbor_in_both_orders() {
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_controller::tcp_order::MultiCutOrder;
+        use r2o_core::direct_guard::DirectClass;
+
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(
+            0x9191_2222_3333_4444,
+        ));
+        let wire_shape = r2o_controller::discovery::r2o_binding_wire_shape(SHAPE_MODERN, 6, 2);
+        let apply_case = |name: &str,
+                          working_endpoint: &str,
+                          blocked_endpoint: &str,
+                          working_first: bool| {
+            let host = format!("{name}.example.com");
+            let working = DiscoveryTarget {
+                host: host.clone().into(),
+                endpoint: working_endpoint.into(),
+                family: 4,
+                shape: SHAPE_MODERN,
+                tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+            };
+            let blocked = DiscoveryTarget {
+                endpoint: blocked_endpoint.into(),
+                ..working.clone()
+            };
+            let work = std::env::temp_dir().join(format!(
+                "r2o-scoped-cdn-order-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&work).unwrap();
+            let path = work.join("catalog.json");
+            Catalog::default().save_atomic(&path, 1).unwrap();
+            let (mut client, _peer) = direct_protection_test_client();
+            let mut catalog = Catalog::default();
+            if working_first {
+                r2o_controller::direct_protection::note_direct_target(
+                    &working,
+                    DirectClass::Reachable,
+                );
+                r2o_controller::direct_protection::note_direct_bypass(&working, wire_shape);
+            }
+            let plan_text = MultiCutOrder::new(0, &[(1, 0)], &[2, 1])
+                .unwrap()
+                .recipe_text(blocked.endpoint.parse().unwrap(), &host, 1400)
+                .unwrap();
+            let mut confirmed = false;
+            client
+                .apply_confirmed_discovery_outcome(
+                    direct_protection_test_outcome(&blocked, Some(plan_text.clone()), false),
+                    &mut catalog,
+                    &path,
+                    r2o_controller::discovery::R2O_INPUT_CLIENT,
+                    Some(true),
+                    Some("/"),
+                    &mut confirmed,
+                    None,
+                    Some(super::R2O_VERBY_PROBE),
+                    false,
+                )
+                .unwrap();
+            assert!(
+                confirmed,
+                "точный scoped tcpord должен установиться: {name}"
+            );
+            let saved = Catalog::load(&path).unwrap();
+            let binding = saved
+                .boxes
+                .iter()
+                .flat_map(|record| &record.bindings)
+                .find(|binding| binding.kind == "tcpord")
+                .expect("scoped tcpord binding");
+            assert_eq!(binding.endpoint, blocked.endpoint);
+            assert_eq!(binding.target, host);
+            assert!(
+                saved
+                    .boxes
+                    .iter()
+                    .flat_map(|record| &record.plans)
+                    .any(|plan| plan.id == binding.plan_id)
+            );
+            if !working_first {
+                r2o_controller::direct_protection::note_direct_target(
+                    &working,
+                    DirectClass::Reachable,
+                );
+                r2o_controller::direct_protection::note_direct_bypass(&working, wire_shape);
+            }
+            assert!(super::r2o_direct_target_protected(&saved, &working));
+            assert_eq!(
+                r2o_controller::direct_protection::take_direct_bypasses(&working, &[wire_shape]),
+                vec![wire_shape],
+                "рабочий сосед сохраняет SET_BYPASS независимо от порядка"
+            );
+            // Широкая именная привязка того же имени при рабочем соседе
+            // по-прежнему запрещена.
+            let wide = direct_protection_test_outcome(
+                &blocked,
+                Some("r2o-plan 1 11\nid 59595959595959595959595959595959\nproto tcp tls\nsplit sni_middle +0\n".into()),
+                false,
+            );
+            let mut wide_catalog = Catalog::default();
+            let mut wide_confirmed = false;
+            client
+                .apply_confirmed_discovery_outcome(
+                    wide,
+                    &mut wide_catalog,
+                    &path,
+                    r2o_controller::discovery::R2O_INPUT_CLIENT,
+                    Some(true),
+                    Some("/"),
+                    &mut wide_confirmed,
+                    None,
+                    Some(super::R2O_VERBY_PROBE),
+                    false,
+                )
+                .unwrap();
+            assert!(!wide_confirmed);
+            assert!(wide_catalog.boxes.is_empty());
+            // Расширение области на рабочий endpoint запрещено.
+            let expanded = MultiCutOrder::new(0, &[(1, 0)], &[2, 1])
+                .unwrap()
+                .recipe_text(working.endpoint.parse().unwrap(), &host, 1400)
+                .unwrap();
+            let mut expanded_catalog = Catalog::default();
+            let result = client.apply_confirmed_discovery_outcome(
+                direct_protection_test_outcome(&blocked, Some(expanded), false),
+                &mut expanded_catalog,
+                &path,
+                r2o_controller::discovery::R2O_INPUT_CLIENT,
+                Some(true),
+                Some("/"),
+                &mut wide_confirmed,
+                None,
+                Some(super::R2O_VERBY_PROBE),
+                false,
+            );
+            assert!(result.is_err(), "scope другого endpoint должен отвергаться");
+            assert!(expanded_catalog.boxes.is_empty());
+            std::fs::remove_dir_all(work).unwrap();
+        };
+        apply_case(
+            "scoped-cdn-forward",
+            "198.51.100.60:443",
+            "198.51.100.61:443",
+            true,
+        );
+        apply_case(
+            "scoped-cdn-reverse",
+            "198.51.100.62:443",
+            "198.51.100.63:443",
+            false,
+        );
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
 
@@ -85974,6 +86214,114 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn weak_tls_family_candidate_stays_candidate_without_counting_confirmations() {
+        let work = std::env::temp_dir().join(format!(
+            "r2o-family-weak-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("catalog.json");
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "family-weak.example.com".into(),
+            endpoint: "198.51.100.20:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+        };
+        let candidate = super::R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id: [0x47; 16],
+            plan_text: "r2o-plan 1 1\nid 47474747474747474747474747474747\nproto tcp tls\nsplit sni_middle +0\n".into(),
+            group_plan: false,
+            probe_path: "/".into(),
+            origin: super::R2oFamilyCandidateOrigin::Catalog,
+            generator_index: None,
+            generator_len: 0,
+        };
+        let mut handshake = r2o_test_handshake_result();
+        handshake.tls = Some("1.3");
+        handshake.peer_name_ok = Some(true);
+        assert!(handshake.verified_tls_only());
+        assert!(super::r2o_family_recovery_weak_tls_candidate(
+            &target,
+            &Ok(handshake.clone())
+        ));
+        let mut quic_target = target.clone();
+        quic_target.shape = SHAPE_QUIC;
+        assert!(
+            !super::r2o_family_recovery_weak_tls_candidate(&quic_target, &Ok(handshake.clone())),
+            "QUIC replay-рукопожатие остаётся сильным подтверждением"
+        );
+        let mut outcome = super::R2oFamilyRecoveryOutcome {
+            route: None,
+            route_generation: None,
+            route_mark: None,
+            requeue: None,
+            target: target.clone(),
+            plan_id: candidate.plan_id,
+            result: Ok(handshake),
+            applied: true,
+            bootstrap: false,
+            mode: super::R2oFamilyRecoveryMode::Fast {
+                deadline: std::time::Instant::now() + super::R2O_FAST_FAMILY_BUDGET,
+                saved_probes: 0,
+            },
+            rtc_recheck_confirmed: false,
+            temporary_candidate: Some(candidate.clone()),
+            client_input: true,
+            queue_expired: false,
+            failure: None,
+            attempted_candidates: 1,
+            probed_generated: [0; super::R2O_FAMILY_RECOVERY_CANDIDATES_CAP],
+            probed_generated_count: 0,
+            generated_len: 0,
+        };
+        r2o_controller::direct_protection::note_direct_target(
+            &target,
+            r2o_core::direct_guard::DirectClass::Blocked,
+        );
+        let (mut client, _peer) = direct_protection_test_client();
+        let mut catalog = Catalog::default();
+        for _ in 0..3 {
+            let compiled = client
+                .apply_family_recovery_candidate(&outcome, &mut catalog, &path, None)
+                .unwrap()
+                .expect("слабый кандидат сохраняется для recheck");
+            assert!(
+                compiled.confirmation.is_none(),
+                "TLS-only не допускается и не завершает подбор"
+            );
+            let saved = Catalog::load(&path).unwrap();
+            let binding = &saved.boxes[0].bindings[0];
+            assert_eq!(binding.level, 2);
+            assert_eq!(binding.successes, 0, "слабый кандидат не растёт в счётчике");
+            assert_eq!(binding.verified_by, super::R2O_VERBY_PROBE_HANDSHAKE);
+            assert!(!binding.is_admitted());
+        }
+        // Прикладное подтверждение клиента допускает план и только тогда
+        // счётчик подтверждений становится равен единице.
+        outcome.result = Ok(r2o_test_fetch_result());
+        outcome.failure = None;
+        let compiled = client
+            .apply_family_recovery_candidate(&outcome, &mut catalog, &path, None)
+            .unwrap()
+            .expect("прикладное подтверждение сохраняется");
+        assert!(compiled.confirmation.is_some());
+        let saved = Catalog::load(&path).unwrap();
+        let binding = &saved.boxes[0].bindings[0];
+        assert_eq!(binding.level, 3);
+        assert_eq!(binding.successes, 1);
+        assert!(binding.is_admitted());
+        assert_eq!(binding.verified_by, super::R2O_VERBY_PROBE);
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn family_candidate_with_complete_protocol_response_saves_binding() {
         let work =
             std::env::temp_dir().join(format!("r2o-family-protocol-save-{}", std::process::id()));
@@ -91465,6 +91813,85 @@ group_block_proven: false,
         assert!(
             super::ControlClient::r2o_exact_name_syn_candidate(&catalog, &target).is_none(),
             "level 1 is not a candidate"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_name_syn_candidate_keeps_confirmed_endpoint_and_port_scope() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan as SavedPlan};
+
+        let plan_id = "57575757575757575757575757575757";
+        let binding = Binding {
+            kind: "name".into(),
+            target: "syn-scope.example.com".into(),
+            plan_id: plan_id.into(),
+            level: 3,
+            confirmed: 100,
+            successes: 2,
+            enabled: true,
+            endpoint: "198.51.100.80:443".into(),
+            transport: 6,
+            family: 4,
+            shape: r2o_core::control::SHAPE_MODERN_TS,
+            tcp_profile: 2,
+            ..Binding::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![SavedPlan {
+                    id: plan_id.into(),
+                    proto: "tls".into(),
+                    text: format!(
+                        "r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +0\n"
+                    )
+                    .into(),
+                    enabled: true,
+                    ..SavedPlan::default()
+                }],
+                bindings: vec![binding],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let target = |endpoint: &str| r2o_controller::discovery::DiscoveryTarget {
+            host: "syn-scope.example.com".into(),
+            endpoint: endpoint.into(),
+            family: 4,
+            shape: r2o_core::control::SHAPE_MODERN_TS,
+            tcp_profile: 2,
+        };
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(
+                &catalog,
+                &target("198.51.100.80:443")
+            )
+            .is_some()
+        );
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(
+                &catalog,
+                &target("198.51.100.81:443")
+            )
+            .is_none(),
+            "план одного IP не должен выбираться для другого IP"
+        );
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(
+                &catalog,
+                &target("198.51.100.80:8443")
+            )
+            .is_none(),
+            "план одного порта не должен выбираться для другого порта"
+        );
+        // Старые записи без endpoint остаются совместимым wildcard.
+        catalog.boxes[0].bindings[0].endpoint = "".into();
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(
+                &catalog,
+                &target("198.51.100.81:443")
+            )
+            .is_some()
         );
     }
 

@@ -60,9 +60,26 @@ impl DatapathLog {
     }
 
     fn selected_id(&self, host: &str) -> Option<[u8; 16]> {
+        self.selected_id_at(host, endpoint_for_host(host))
+    }
+
+    fn selected_id_at(&self, host: &str, endpoint: &str) -> Option<[u8; 16]> {
         self.plans
-            .select(&tcp_client_hello(host))
+            .select(&tcp_client_hello_at(host, endpoint))
             .map(|plan| plan.id)
+    }
+}
+
+fn endpoint_for_host(host: &str) -> &'static str {
+    match host {
+        "blocked.example.com" => "198.51.100.10:443",
+        "cdn.example.com" => "198.51.100.20:443",
+        "weak.example.com" => "198.51.100.11:443",
+        "other.example.com" => "198.51.100.30:443",
+        "http-403.example.com" => "198.51.100.40:443",
+        "http-404.example.com" => "198.51.100.41:443",
+        "http-503.example.com" => "198.51.100.42:443",
+        _ => panic!("нет тестового endpoint для {host}"),
     }
 }
 
@@ -373,7 +390,11 @@ fn base_catalog(direct_hosts: &[&str]) -> Catalog {
     }
 }
 
-fn tcp_client_hello(host: &str) -> Vec<u8> {
+fn tcp_client_hello_at(host: &str, endpoint: &str) -> Vec<u8> {
+    let endpoint: std::net::SocketAddr = endpoint.parse().unwrap();
+    let std::net::IpAddr::V4(destination) = endpoint.ip() else {
+        panic!("тестовый пакет поддерживает IPv4 endpoint");
+    };
     let host = host.as_bytes();
     let mut server_name = Vec::with_capacity(host.len() + 5);
     server_name.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
@@ -412,9 +433,9 @@ fn tcp_client_hello(host: &str) -> Vec<u8> {
     packet[8] = 64;
     packet[9] = 6;
     packet[12..16].copy_from_slice(&[192, 0, 2, 1]);
-    packet[16..20].copy_from_slice(&[198, 51, 100, 10]);
+    packet[16..20].copy_from_slice(&destination.octets());
     packet[20..22].copy_from_slice(&50_000_u16.to_be_bytes());
-    packet[22..24].copy_from_slice(&443_u16.to_be_bytes());
+    packet[22..24].copy_from_slice(&endpoint.port().to_be_bytes());
     packet[32] = 5 << 4;
     packet[33] = 0x18;
     packet[40..].copy_from_slice(&payload);
@@ -512,6 +533,65 @@ fn real_controller_apply_catalog_keeps_working_cdn_bypass_and_weak_candidates() 
             .any(|binding| { binding.target == "blocked.example.com" && binding.is_admitted() })
     );
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn real_controller_catalog_order_keeps_working_cdn_and_blocked_host_plans() {
+    for working_first in [false, true] {
+        let label = if working_first {
+            "order-working-first"
+        } else {
+            "order-blocked-first"
+        };
+        let directory = temporary_directory(label);
+        let catalog_path = directory.join("catalog.json");
+        let mut catalog = base_catalog(&["cdn.example.com"]);
+        if working_first {
+            // В base_catalog «рабочий» CDN идёт после заблокированного хоста.
+            catalog.boxes.swap(0, 1);
+        }
+        write_catalog(&catalog_path, &catalog);
+        let harness = DatapathHarness::start(&directory);
+        let log = harness.log();
+        let output = run_controller(
+            &[
+                "--apply-catalog",
+                harness.socket.to_str().unwrap(),
+                catalog_path.to_str().unwrap(),
+            ],
+            &log,
+            3,
+        );
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let state = harness.finish();
+        let state = state.lock().unwrap();
+        assert!(
+            state.saw_name("blocked.example.com"),
+            "{label}: заблокированный хост получает план"
+        );
+        assert_eq!(
+            state.selected_id_at("blocked.example.com", "198.51.100.10:443"),
+            Some(decode_plan_id(MODERN_PLAN_ID)),
+            "{label}"
+        );
+        assert!(
+            state.saw_bypass("cdn.example.com"),
+            "{label}: рабочий CDN сохраняет SET_BYPASS"
+        );
+        assert_eq!(
+            state.selected_id_at("cdn.example.com", "198.51.100.20:443"),
+            None,
+            "{label}: рабочий CDN не получает автоматический план"
+        );
+        assert!(!state.saw_name("weak.example.com"), "{label}");
+        assert_eq!(state.plans.r2o_plan_count(), 2, "{label}");
+        drop(state);
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 #[test]
@@ -644,13 +724,14 @@ fn real_controller_serve_restart_reload_handles_ip_change_and_bypass_conflict() 
     let second_log = second.log();
     let second_child = spawn_serve(&second.socket, &second_catalog_path, &second_log, |log| {
         log.saw_name("cdn.example.com")
-            && log.selected_id("cdn.example.com") == Some(decode_plan_id(CDN_PLAN_ID))
+            && log.selected_id_at("cdn.example.com", "198.51.100.99:443")
+                == Some(decode_plan_id(CDN_PLAN_ID))
     });
     stop_child(second_child);
     let second_state = second.finish();
     let second_state = second_state.lock().unwrap();
     assert_eq!(
-        second_state.selected_id("cdn.example.com"),
+        second_state.selected_id_at("cdn.example.com", "198.51.100.99:443"),
         Some(decode_plan_id(CDN_PLAN_ID)),
         "после смены IP и свежей проверки план применяется к новому адресу"
     );

@@ -2240,7 +2240,23 @@ pub fn bind_confirmed(
         }
     }
     selected.updated = at;
-    if let Some(saved) = selected.plans.iter_mut().find(|plan| plan.id == plan_id) {
+    // Слабый TLS-кандидат не увеличивает счётчик подтверждений.
+    // Для TCP рукопожатие/TLS-only (5, 6) не даёт прикладного обмена;
+    // QUIC replay-рукопожатие остаётся штатным подтверждением адресного плана.
+    let handshake_only = transport != 17 && matches!(verified_by, 5 | 6);
+    let strong_immediate = !handshake_only && (input == R2O_INPUT_CLIENT || verified_by == 2);
+    if handshake_only {
+        if selected.plans.iter().all(|plan| plan.id != plan_id) {
+            selected.plans.push(Plan {
+                id: plan_id.into(),
+                proto: proto.into(),
+                text: plan_text.into(),
+                added: at,
+                successes: 0,
+                enabled: true,
+            });
+        }
+    } else if let Some(saved) = selected.plans.iter_mut().find(|plan| plan.id == plan_id) {
         saved.successes = saved.successes.saturating_add(1);
     } else {
         selected.plans.push(Plan {
@@ -2252,7 +2268,10 @@ pub fn bind_confirmed(
             enabled: true,
         });
     }
-    if let Some(saved) = selected.bindings.iter_mut().find(|binding| {
+    // Сопоставление идёт только с той же точной областью: endpoint, порт,
+    // транспорт, семейство, форма и TCP-профиль. Иначе successes и level
+    // суммировались бы между разными адресами или профилями.
+    let same_scope = |binding: &Binding| {
         binding.transport == transport
             && binding.port == port
             && binding.target == target
@@ -2264,44 +2283,73 @@ pub fn bind_confirmed(
             }) == family
             && binding.tcp_profile == tcp_profile
             && crate::catalog::binding_shape_fits(binding.shape, shape)
-    }) {
-        saved.successes = saved.successes.saturating_add(1);
-        // Новая привязка начинается с level 2 и становится сильной
-        // только после второго независимого прикладного подтверждения.
-        // Восстановление одного TLS/рукопожатия (verified_by 5 — probe
-        // handshake, 6 — replay handshake) остаётся отдельным слабым
-        // кандидатом и не повышается до сильной привязки.
-        let handshake_only = transport != 17 && matches!(verified_by, 5 | 6);
-        if saved.level < 3 && saved.successes >= 2 && !handshake_only {
-            saved.level = 3;
+            && binding.endpoint.as_str() == endpoint
+    };
+    if let Some(index) = selected
+        .bindings
+        .iter()
+        .position(|binding| same_scope(binding) && binding.plan_id == plan_id)
+    {
+        let saved = &mut selected.bindings[index];
+        if !handshake_only {
+            saved.successes = saved.successes.saturating_add(1);
+            // Новая привязка начинается с level 2 и становится сильной
+            // только после второго независимого прикладного подтверждения
+            // той же точной области либо сразу при клиентском подтверждении.
+            if saved.level < 3 && (strong_immediate || saved.successes >= 2) {
+                saved.level = 3;
+            }
+            saved.confirmed = at;
+            if saved.level >= 3 {
+                saved.recheck_since = None;
+                saved.recheck_mono = None;
+            }
+            if verified_by != 0 {
+                saved.verified_by = verified_by;
+            }
+            // Полнота входа пишется только сильнее прежней: замер байтами
+            // клиента отменяет прежнюю заготовку, обратное — нет.
+            if input == 1 || saved.input == 0 {
+                saved.input = input;
+            }
+        } else if saved.level < 3 {
+            saved.confirmed = at;
+            if verified_by != 0 {
+                saved.verified_by = verified_by;
+            }
         }
-        saved.confirmed = at;
-        // Подтверждённая запись уровня не ниже 3 сохраняет накопленный опыт
-        // и снимает пометку recheck; слабый TCP-кандидат остаётся ожидающим
-        // повторного подтверждения.
-        if saved.level >= 3 {
-            saved.recheck_since = None;
-            saved.recheck_mono = None;
-        }
-        if !endpoint.is_empty() {
-            saved.endpoint = endpoint.into();
-        }
-        if saved.plan_id != plan_id {
-            saved.budget = 0;
-        }
-        saved.plan_id = plan_id.into();
         if shape != 0 {
             saved.shape = shape;
         }
         saved.tcp_profile = tcp_profile;
-        if verified_by != 0 {
-            saved.verified_by = verified_by;
+        return Ok(());
+    }
+    // Новая программа в той же области не наследует доказательства прежней.
+    // Полностью подтверждённая замена (клиентское/сильное подтверждение) может
+    // заменить прежнюю запись; слабый или первый профильный кандидат остаётся
+    // отдельной записью, а прежний рабочий план продолжает действовать.
+    let previous_other_plan = selected
+        .bindings
+        .iter()
+        .position(|binding| same_scope(binding) && binding.plan_id != plan_id);
+    if strong_immediate && let Some(index) = previous_other_plan {
+        let saved = &mut selected.bindings[index];
+        saved.plan_id = plan_id.into();
+        saved.level = 3;
+        saved.confirmed = at;
+        saved.successes = 1;
+        saved.enabled = true;
+        saved.budget = 0;
+        saved.verified_by = verified_by;
+        saved.input = input;
+        saved.recheck_since = None;
+        saved.recheck_mono = None;
+        saved.probe_path = Default::default();
+        saved.ech_origin = Default::default();
+        if shape != 0 {
+            saved.shape = shape;
         }
-        // Полнота входа пишется только сильнее прежней: замер байтами
-        // клиента отменяет прежнюю заготовку, обратное — нет.
-        if input == 1 || saved.input == 0 {
-            saved.input = input;
-        }
+        saved.tcp_profile = tcp_profile;
         return Ok(());
     }
     selected.bindings.push(Binding {
@@ -2312,15 +2360,9 @@ pub fn bind_confirmed(
         // даёт прикладного подтверждения и остаётся слабым кандидатом.
         // Для QUIC replay-рукопожатие — штатное подтверждение адресного
         // плана, поэтому его сильный статус сохраняется.
-        level: if (transport == 17 || !matches!(verified_by, 5 | 6))
-            && (input == R2O_INPUT_CLIENT || verified_by == 2)
-        {
-            3
-        } else {
-            2
-        },
+        level: if strong_immediate { 3 } else { 2 },
         confirmed: at,
-        successes: 1,
+        successes: if handshake_only { 0 } else { 1 },
         enabled: true,
         transport,
         port,
@@ -3440,7 +3482,7 @@ mod tests {
         assert!(!super::has_usable_binding(&catalog, &target));
         assert!(!super::has_covering_binding(&catalog, &target));
         assert_eq!(catalog.boxes[0].bindings[0].level, 2);
-        assert_eq!(catalog.boxes[0].bindings[0].successes, 2);
+        assert_eq!(catalog.boxes[0].bindings[0].successes, 0);
         assert!(!catalog.boxes[0].bindings[0].is_admitted());
 
         let mut wrong_target = target.clone();
@@ -5078,7 +5120,7 @@ mod tests {
         .unwrap();
         let binding = &catalog.boxes[0].bindings[0];
         assert_eq!(binding.level, 2);
-        assert_eq!(binding.successes, 2);
+        assert_eq!(binding.successes, 1, "слабое рукопожатие не подтверждение");
         assert!(!binding.is_admitted());
         // Прикладное подтверждение того же плана допускает привязку.
         super::bind_confirmed(
@@ -5104,6 +5146,344 @@ mod tests {
         let binding = &catalog.boxes[0].bindings[0];
         assert_eq!(binding.level, 3);
         assert!(binding.is_admitted());
+    }
+
+    #[test]
+    fn bind_confirmed_isolates_scope_plan_change_and_weak_counter() {
+        use crate::catalog::Catalog;
+
+        fn plan(id: &str, text: &str) -> String {
+            format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +0\n{text}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn confirm(
+            catalog: &mut Catalog,
+            target: &str,
+            kind: &str,
+            port: u16,
+            endpoint: &str,
+            plan_id: &str,
+            profile: u8,
+            verified_by: u8,
+            input: u8,
+            at: i64,
+        ) {
+            let text = plan(plan_id, "");
+            super::bind_confirmed(
+                catalog,
+                "box-scope",
+                plan_id,
+                &text,
+                "tls",
+                target,
+                kind,
+                6,
+                4,
+                SHAPE_MODERN,
+                profile,
+                verified_by,
+                input,
+                at,
+                port,
+                endpoint,
+                None,
+            )
+            .unwrap();
+        }
+
+        let mut catalog = Catalog::default();
+        let host = "scope.example.org";
+        let endpoint = "198.51.100.10:443";
+        confirm(
+            &mut catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-a",
+            2,
+            1,
+            2,
+            100,
+        );
+        assert_eq!(catalog.boxes[0].bindings[0].level, 2);
+        assert_eq!(catalog.boxes[0].bindings[0].successes, 1);
+        confirm(
+            &mut catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-a",
+            2,
+            1,
+            2,
+            101,
+        );
+        let strong = &catalog.boxes[0].bindings[0];
+        assert_eq!(strong.level, 3);
+        assert_eq!(strong.successes, 2);
+        assert!(strong.is_admitted());
+
+        // Другой endpoint, профиль или программа не делят successes/level.
+        confirm(
+            &mut catalog,
+            host,
+            "name",
+            0,
+            "198.51.100.11:443",
+            "plan-a",
+            2,
+            1,
+            2,
+            102,
+        );
+        confirm(
+            &mut catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-a",
+            1,
+            1,
+            2,
+            103,
+        );
+        confirm(
+            &mut catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-b",
+            2,
+            5,
+            2,
+            104,
+        );
+        assert_eq!(catalog.boxes[0].bindings.len(), 4);
+        let bindings = &catalog.boxes[0].bindings;
+        assert_eq!(
+            bindings
+                .iter()
+                .filter(|binding| binding.plan_id == "plan-a"
+                    && binding.endpoint == endpoint
+                    && binding.tcp_profile == 2)
+                .count(),
+            1
+        );
+        assert!(
+            bindings
+                .iter()
+                .all(|binding| { !binding.is_admitted() || binding.plan_id == "plan-a" })
+        );
+        let weak = bindings
+            .iter()
+            .find(|binding| binding.plan_id == "plan-b")
+            .unwrap();
+        assert_eq!(weak.level, 2);
+        assert_eq!(weak.successes, 0, "TLS-only не увеличивает подтверждения");
+        let plan_b = catalog.boxes[0]
+            .plans
+            .iter()
+            .find(|plan| plan.id == "plan-b")
+            .unwrap();
+        assert_eq!(plan_b.successes, 0);
+        // Повторное слабое рукопожатие той же области и плана не меняет счётчик.
+        confirm(
+            &mut catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-b",
+            2,
+            5,
+            2,
+            105,
+        );
+        let weak = catalog.boxes[0]
+            .bindings
+            .iter()
+            .find(|binding| binding.plan_id == "plan-b")
+            .unwrap();
+        assert_eq!(weak.successes, 0);
+        assert_eq!(weak.level, 2);
+        // Прежний рабочий план ещё действует, пока замена не подтверждена
+        // прикладным обменом дважды в той же точной области.
+        let strong = catalog.boxes[0]
+            .bindings
+            .iter()
+            .find(|binding| {
+                binding.plan_id == "plan-a"
+                    && binding.endpoint == endpoint
+                    && binding.tcp_profile == 2
+            })
+            .unwrap();
+        assert!(strong.is_admitted());
+        confirm(
+            &mut catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-b",
+            2,
+            1,
+            2,
+            106,
+        );
+        let weak = catalog.boxes[0]
+            .bindings
+            .iter()
+            .find(|binding| binding.plan_id == "plan-b")
+            .unwrap();
+        assert_eq!(weak.successes, 1);
+        assert_eq!(weak.level, 2);
+        assert!(!weak.is_admitted());
+        confirm(
+            &mut catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-b",
+            2,
+            1,
+            2,
+            107,
+        );
+        let replacement = catalog.boxes[0]
+            .bindings
+            .iter()
+            .find(|binding| binding.plan_id == "plan-b")
+            .unwrap();
+        assert_eq!(replacement.successes, 2);
+        assert_eq!(replacement.level, 3);
+        assert!(replacement.is_admitted());
+        assert_eq!(
+            catalog.boxes[0]
+                .plans
+                .iter()
+                .find(|plan| plan.id == "plan-b")
+                .unwrap()
+                .successes,
+            2,
+            "слабые попытки не вошли в счётчик подтверждений плана"
+        );
+
+        // Разные порты адресной привязки не делят доказательства.
+        let mut ports = Catalog::default();
+        confirm(
+            &mut ports,
+            "198.51.100.10",
+            "addr",
+            443,
+            "198.51.100.10:443",
+            "port-plan",
+            2,
+            2,
+            1,
+            200,
+        );
+        confirm(
+            &mut ports,
+            "198.51.100.10",
+            "addr",
+            8443,
+            "198.51.100.10:8443",
+            "port-plan",
+            2,
+            2,
+            1,
+            201,
+        );
+        assert_eq!(ports.boxes[0].bindings.len(), 2);
+        assert!(
+            ports.boxes[0]
+                .bindings
+                .iter()
+                .all(|binding| { binding.level == 3 && binding.successes == 1 })
+        );
+
+        // Полностью подтверждённая замена (клиентский вход) не наследует
+        // successes/verified_by/input прежнего плана.
+        let mut replacement_catalog = Catalog::default();
+        confirm(
+            &mut replacement_catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-a",
+            2,
+            1,
+            2,
+            300,
+        );
+        confirm(
+            &mut replacement_catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-a",
+            2,
+            1,
+            2,
+            301,
+        );
+        confirm(
+            &mut replacement_catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-c",
+            2,
+            2,
+            1,
+            302,
+        );
+        let replaced = replacement_catalog.boxes[0]
+            .bindings
+            .iter()
+            .find(|binding| binding.plan_id == "plan-c")
+            .unwrap();
+        assert_eq!(replaced.level, 3);
+        assert_eq!(replaced.successes, 1);
+        assert_eq!(replaced.verified_by, 2);
+        assert_eq!(replaced.input, 1);
+        // TLS-only от клиента всё равно остаётся слабым кандидатом и не
+        // перетирает подтверждённую замену.
+        confirm(
+            &mut replacement_catalog,
+            host,
+            "name",
+            0,
+            endpoint,
+            "plan-d",
+            2,
+            5,
+            1,
+            303,
+        );
+        let weak = replacement_catalog.boxes[0]
+            .bindings
+            .iter()
+            .find(|binding| binding.plan_id == "plan-d")
+            .unwrap();
+        assert_eq!(weak.level, 2);
+        assert_eq!(weak.successes, 0);
+        assert!(!weak.is_admitted());
+        assert!(
+            replacement_catalog.boxes[0]
+                .bindings
+                .iter()
+                .any(|binding| binding.plan_id == "plan-c" && binding.is_admitted())
+        );
     }
 
     #[test]
@@ -5526,8 +5906,9 @@ mod tests {
         assert_eq!(binding.recheck_since, None);
         assert_eq!(binding.budget, 3);
 
-        // Смена плана снимает отметку бюджета и добавляет новый план, не
-        // трогая прежний.
+        // Смена плана не наследует level/successes/verified_by прежней
+        // программы: первый профильный кандидат сохраняется отдельной
+        // записью, а прежний рабочий план продолжает действовать.
         super::bind_confirmed(
             &mut catalog,
             "box-1",
@@ -5548,10 +5929,23 @@ mod tests {
             None,
         )
         .unwrap();
-        let binding = &catalog.boxes[0].bindings[0];
-        assert_eq!(binding.plan_id, "plan-2");
-        assert_eq!(binding.budget, 0);
-        assert_eq!(binding.successes, 6);
+        assert_eq!(catalog.boxes[0].bindings.len(), 2);
+        let old = catalog.boxes[0]
+            .bindings
+            .iter()
+            .find(|binding| binding.plan_id == "plan-1")
+            .unwrap();
+        assert_eq!(old.level, 5);
+        assert_eq!(old.successes, 5);
+        assert_eq!(old.verified_by, 1);
+        let new = catalog.boxes[0]
+            .bindings
+            .iter()
+            .find(|binding| binding.plan_id == "plan-2")
+            .unwrap();
+        assert_eq!(new.level, 2);
+        assert_eq!(new.successes, 1, "доказательства plan-1 не наследуются");
+        assert_eq!(new.verified_by, 1);
         assert_eq!(catalog.boxes[0].plans.len(), 2);
         assert_eq!(catalog.boxes[0].plans[0].successes, 5);
         assert_eq!(catalog.boxes[0].plans[1].successes, 1);
@@ -7074,7 +7468,7 @@ mod tests {
         assert_eq!(observed_box.fingerprint.signals[0].seen, 2);
         assert_eq!(observed_box.bindings.len(), 2);
         assert_eq!(observed_box.bindings[0].port, 443);
-        assert_eq!(observed_box.bindings[0].successes, 2);
+        assert_eq!(observed_box.bindings[0].successes, 0);
         assert_eq!(observed_box.bindings[0].input, super::R2O_INPUT_CLIENT);
         assert_eq!(observed_box.bindings[0].probe_path, "/saved");
         assert_eq!(catalog.boxes[0].bindings.len(), 1);
