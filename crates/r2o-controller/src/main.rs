@@ -26392,14 +26392,6 @@ fn r2o_save_syn_probe_binding<C: R2oCatalogTarget + ?Sized>(
     {
         return;
     }
-    // Успех базовой SYN-пробы сам по себе не доказывает блокировку: проба
-    // ставится на первый SYN до ClientHello и обычно мягкая, поэтому реальный
-    // обмен с ней проходит и у сайтов, которые работают напрямую. Сохранять
-    // кандидата можно только при подтверждённом DirectGuard сбое именно этой
-    // точной области, иначе рабочие сайты попадают в коробки.
-    if !r2o_direct_target_blocked(&target) {
-        return;
-    }
     let google = r2o_first_syn_google(server.ip());
     let plan_id: String = probe
         .plan_id
@@ -26417,19 +26409,16 @@ fn r2o_save_syn_probe_binding<C: R2oCatalogTarget + ?Sized>(
     let Some(plan_text) = plan_text else {
         return;
     };
-    // Кандидат SYN-пробы сохраняется без неявного группового голоса: успех
-    // мягкой пробы не доказывает блокировку имени, а групповую запись отдельно
-    // делает подтверждённый исход Discovery с допущенной привязкой.
-    let verified_by = if target.address_key().is_some() { 5 } else { 1 };
-    if r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group_verified(
+    // Подтверждённый обмен реального клиента с SYN-пробой снова пополняет
+    // коробку и семейство: иначе при пустом каталоге рабочий обход (например,
+    // YouTube через базовую Google-пробу) открывает сайт, но ничего не
+    // сохраняет. Прямо подтверждённые DirectGuard цели отсекаются выше.
+    if r2o_controller::discovery::add_measured_binding_with_input(
         catalog.r2o_catalog_mut(),
         &target,
         &plan_text,
         now,
         2,
-        None,
-        None,
-        verified_by,
     )
     .is_err()
     {
@@ -68604,48 +68593,15 @@ mod tests {
             "прямая защита запрещает provisional level=2 привязку"
         );
 
-        // Без подтверждённого блока успех мягкой SYN-пробы не сохраняет
-        // кандидата: иначе работающий напрямую сайт попадает в коробки.
-        let server: std::net::SocketAddr = "198.51.100.88:443".parse().unwrap();
-        let unproven_target = DiscoveryTarget {
-            host: "probe-unproven.example.com".into(),
-            endpoint: server.to_string().into(),
-            ..target.clone()
-        };
-        let mut unproven_cache = super::R2oTcpHelloCache::default();
-        unproven_cache
-            .by_endpoint
-            .put(server, (unproven_target, Instant::now()));
-        let unproven_probe = super::R2oSynProbe {
-            host: server.to_string().into(),
-            probe_host: server.to_string().into(),
-            ..probe
-        };
-        let mut unproven_catalog = Catalog::default();
-        super::r2o_save_syn_probe_binding(
-            &unproven_probe,
-            &unproven_cache,
-            &mut unproven_catalog,
-            None,
-            100,
-        );
-        assert!(
-            unproven_catalog.boxes.is_empty(),
-            "без подтверждённого блока SYN-проба не создаёт привязку и голос группы"
-        );
-
-        // Контроль: подтверждённый блок той же точной области (как его
-        // выставляет классификатор) разрешает сохранить кандидата.
+        // Контроль: без прямой защиты подтверждённый SYN-пробой обмен снова
+        // пополняет коробку и семейство (иначе при открывающемся YouTube
+        // каталог оставался бы пустым).
         let server: std::net::SocketAddr = "198.51.100.87:443".parse().unwrap();
         let control_target = DiscoveryTarget {
             host: "probe-control.example.com".into(),
             endpoint: server.to_string().into(),
             ..target.clone()
         };
-        r2o_controller::direct_protection::note_direct_target(
-            &control_target,
-            DirectClass::Blocked,
-        );
         let mut control_cache = super::R2oTcpHelloCache::default();
         control_cache
             .by_endpoint
@@ -68665,7 +68621,11 @@ mod tests {
         );
         assert!(
             !control_catalog.boxes.is_empty(),
-            "подтверждённый блок по-прежнему сохраняет кандидата"
+            "подтверждённая SYN-проба пополняет коробку"
+        );
+        assert!(
+            control_catalog.domain_state.is_some(),
+            "подтверждённая SYN-проба снова даёт голос семейству"
         );
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
