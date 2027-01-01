@@ -130,11 +130,21 @@ const MAX_SUFFIX_PLANS: usize = 64;
 const MAX_DOMAIN_BYPASSES: usize = 256;
 const MAX_INITIAL_HTTPS_DIRECT: usize = 256;
 
+/// Точная область автоматической именной привязки в datapath.
+/// `endpoint = None`, профиль 0 и сеть 0 — legacy/wildcard-запись.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+struct NameScopeKey {
+    endpoint: Option<SocketAddr>,
+    tcp_profile: u8,
+    network_id: u64,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct NamePlanKey {
     host: CompactString,
     family: u8,
     shape: u8,
+    scope: NameScopeKey,
 }
 
 /// Заимствованный ключ для поиска имени без временной строки.
@@ -143,6 +153,7 @@ struct NamePlanRef<'a> {
     host: &'a str,
     family: u8,
     shape: u8,
+    scope: NameScopeKey,
 }
 
 impl Hash for NamePlanRef<'_> {
@@ -150,12 +161,16 @@ impl Hash for NamePlanRef<'_> {
         self.host.hash(state);
         self.family.hash(state);
         self.shape.hash(state);
+        self.scope.hash(state);
     }
 }
 
 impl Equivalent<NamePlanKey> for NamePlanRef<'_> {
     fn equivalent(&self, key: &NamePlanKey) -> bool {
-        self.host == key.host && self.family == key.family && self.shape == key.shape
+        self.host == key.host
+            && self.family == key.family
+            && self.shape == key.shape
+            && self.scope == key.scope
     }
 }
 
@@ -178,6 +193,7 @@ struct NameProbeRef<'a> {
     family: u8,
     shape: u8,
     source_port: u16,
+    scope: NameScopeKey,
 }
 
 impl Hash for NameProbeRef<'_> {
@@ -185,6 +201,7 @@ impl Hash for NameProbeRef<'_> {
         self.host.hash(state);
         self.family.hash(state);
         self.shape.hash(state);
+        self.scope.hash(state);
         self.source_port.hash(state);
     }
 }
@@ -195,6 +212,7 @@ impl Equivalent<NameProbeKey> for NameProbeRef<'_> {
             && self.family == key.name.family
             && self.shape == key.name.shape
             && self.source_port == key.source_port
+            && self.scope == key.name.scope
     }
 }
 
@@ -213,12 +231,20 @@ struct SuffixPlanKey {
     shape: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+struct BypassScopeKey {
+    endpoint: Option<SocketAddr>,
+    tcp_profile: u8,
+    network_id: u64,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DomainBypassKey {
     name: CompactString,
     transport: u8,
     family: u8,
     shape: u8,
+    scope: BypassScopeKey,
 }
 
 #[derive(Clone, Copy)]
@@ -227,6 +253,7 @@ struct DomainBypassRef<'a> {
     transport: u8,
     family: u8,
     shape: u8,
+    scope: BypassScopeKey,
 }
 
 impl Hash for DomainBypassRef<'_> {
@@ -235,6 +262,7 @@ impl Hash for DomainBypassRef<'_> {
         self.transport.hash(state);
         self.family.hash(state);
         self.shape.hash(state);
+        self.scope.hash(state);
     }
 }
 
@@ -244,6 +272,7 @@ impl Equivalent<DomainBypassKey> for DomainBypassRef<'_> {
             && self.transport == key.transport
             && self.family == key.family
             && self.shape == key.shape
+            && self.scope == key.scope
     }
 }
 
@@ -526,6 +555,9 @@ impl VolumeNetworkPrefix {
 
 pub struct NamePlans {
     plans: R2oMap<NamePlanKey, InstalledPlan>,
+    /// Количество точных endpoint-scoped именных планов: позволяет не
+    /// выполнять их поиск, когда в datapath используются только legacy-планы.
+    scoped_plan_count: usize,
     /// Общие неизменяемые разобранные планы по id и точным wire-байтам.
     plan_defs: PlanDefs,
     has_tcp_order: bool,
@@ -535,6 +567,8 @@ pub struct NamePlans {
     addr_plans: R2oMap<AddrPlanKey, InstalledPlan>,
     suffix_plans: R2oMap<SuffixPlanKey, InstalledPlan>,
     domain_bypasses: R2oSet<DomainBypassKey>,
+    /// Текущая сеть/WAN для адреса назначения, обновляется контроллером.
+    endpoint_networks: R2oMap<Address, u64>,
     domain_exclusions: r2o_core::cidr::Domains,
     initial_https_direct: R2oMap<(IpAddr, u8), Vec<DirectHttpsName>>,
     probes: R2oMap<NameProbeKey, ProbePlan>,
@@ -844,6 +878,7 @@ impl NamePlans {
         }
         Self {
             plans: r2o_map(),
+            scoped_plan_count: 0,
             plan_defs: PlanDefs::default(),
             has_tcp_order: false,
             tls_record_available: false,
@@ -852,6 +887,7 @@ impl NamePlans {
             addr_plans: r2o_map(),
             suffix_plans: r2o_map(),
             domain_bypasses: r2o_set(),
+            endpoint_networks: r2o_map(),
             domain_exclusions: Default::default(),
             initial_https_direct: r2o_map(),
             probes: r2o_map(),
@@ -1145,9 +1181,16 @@ impl NamePlans {
         let new_record = Self::tls_record_endpoint(&entry.plan);
         let used = entry.last_used.get();
         let generation = entry.generation;
-        if let Some(old) = self.plans.insert(key.clone(), entry) {
+        let was_scoped = key.scope.endpoint.is_some();
+        let replaced = if let Some(old) = self.plans.insert(key.clone(), entry) {
             self.index_plan_remove(&key, &old);
             self.release_plan_ref(&old.plan);
+            true
+        } else {
+            false
+        };
+        if was_scoped && !replaced {
+            self.scoped_plan_count += 1;
         }
         if let Some(slot) = Self::family_slot(key.family) {
             if new_tls {
@@ -1168,6 +1211,9 @@ impl NamePlans {
 
     fn remove_plan_key(&mut self, key: &NamePlanKey) -> Option<InstalledPlan> {
         let entry = self.plans.remove(key)?;
+        if key.scope.endpoint.is_some() {
+            self.scoped_plan_count = self.scoped_plan_count.saturating_sub(1);
+        }
         self.index_plan_remove(key, &entry);
         self.release_plan_ref(&entry.plan);
         self.maybe_trim_exact_lru();
@@ -1487,7 +1533,12 @@ impl NamePlans {
         let endpoint_bound = frame.kind == control::COMMAND_SET_ENDPOINT_BOUND || dns_endpoint;
         let area_command = matches!(
             frame.kind,
-            COMMAND_SET_SUFFIX | COMMAND_DEL_SUFFIX | COMMAND_SET_BYPASS | COMMAND_DEL_BYPASS
+            COMMAND_SET_SUFFIX
+                | COMMAND_DEL_SUFFIX
+                | COMMAND_SET_BYPASS
+                | COMMAND_DEL_BYPASS
+                | control::COMMAND_SET_BYPASS_SCOPED
+                | control::COMMAND_DEL_BYPASS_SCOPED
         );
         let trial_id = if addr_probe {
             frame
@@ -1541,6 +1592,11 @@ impl NamePlans {
         } else {
             match frame.kind {
                 COMMAND_SET_NAME => self.set_name(body, false),
+                control::COMMAND_SET_NAME_SCOPED => self.set_name_scoped(body),
+                control::COMMAND_DEL_NAME_SCOPED => self.delete_name_scoped(body),
+                control::COMMAND_SET_BYPASS_SCOPED => self.set_domain_bypass_scoped(body),
+                control::COMMAND_DEL_BYPASS_SCOPED => self.delete_domain_bypass_scoped(body),
+                control::COMMAND_SET_NETWORK_SCOPE => self.set_network_scope(body),
                 COMMAND_SET_NAME_BOUND => self.set_name_bound(body),
                 COMMAND_SET_ADDR => self.set_addr(body),
                 control::COMMAND_SET_ENDPOINT
@@ -1578,6 +1634,7 @@ impl NamePlans {
                 }
                 COMMAND_CLEAR if frame.body.is_empty() => {
                     self.plans.clear();
+                    self.scoped_plan_count = 0;
                     self.plan_defs.clear();
                     self.has_tcp_order = false;
                     self.volume_network_prefixes.clear();
@@ -1585,6 +1642,7 @@ impl NamePlans {
                     self.addr_plans.clear();
                     self.suffix_plans.clear();
                     self.domain_bypasses.clear();
+                    self.endpoint_networks.clear();
                     self.initial_https_direct.clear();
                     self.probes.clear();
                     self.voice_addr_plans.clear();
@@ -1634,6 +1692,8 @@ impl NamePlans {
                 })
             } else if ok && frame.kind == COMMAND_SET_NAME {
                 self.name_binding_context(body, false)
+            } else if ok && frame.kind == control::COMMAND_SET_NAME_SCOPED {
+                self.scoped_name_binding_context(body)
             } else if ok && frame.kind == COMMAND_SET_NAME_PROBE {
                 self.probe_binding_context(body, trial_id)
             } else {
@@ -1657,6 +1717,7 @@ impl NamePlans {
         };
         (ack.ok, ack.reason) = match kind {
             COMMAND_SET_NAME => self.set_name(payload, false),
+            control::COMMAND_SET_NAME_SCOPED => self.set_name_scoped(payload),
             COMMAND_SET_ADDR => self.set_addr(payload),
             control::COMMAND_SET_ENDPOINT => self.set_endpoint(payload, false),
             _ => unreachable!(),
@@ -1665,6 +1726,8 @@ impl NamePlans {
             self.revision = self.revision.wrapping_add(1);
             if kind == COMMAND_SET_NAME {
                 ack.binding_context = self.name_binding_context(payload, false);
+            } else if kind == control::COMMAND_SET_NAME_SCOPED {
+                ack.binding_context = self.scoped_name_binding_context(payload);
             }
         }
         ack
@@ -1702,6 +1765,7 @@ impl NamePlans {
             host: host.into(),
             family,
             shape,
+            scope: Default::default(),
         };
         let installed = if shape == SHAPE_HTTP {
             self.plans.get(&key)?
@@ -1744,6 +1808,7 @@ impl NamePlans {
                 host: host.into(),
                 family,
                 shape,
+                scope: Default::default(),
             },
             source_port,
         };
@@ -1969,13 +2034,38 @@ impl NamePlans {
             return if let Some(quic_host) = quic_host {
                 let host = canonical_name_cow(quic_host);
                 let host_str = host.as_deref();
+                let endpoint = SocketAddr::new(view.dst.as_ip_addr(), destination_port);
+                let active_network = self.active_network_id(view.dst);
                 if host_str.is_some_and(|host| {
-                    self.name_is_bypassed_for_shape(host, view.family, SHAPE_QUIC, 17)
+                    self.name_is_bypassed_for_shape_scoped(
+                        host,
+                        view.family,
+                        SHAPE_QUIC,
+                        17,
+                        Some(endpoint),
+                        0,
+                        active_network,
+                    )
                 }) {
                     return None;
                 }
                 let plan = host_str
-                    .and_then(|host| self.find_exact_host(host, view.family, SHAPE_QUIC))
+                    .and_then(|host| {
+                        let entry = self.scoped_plan_entry(
+                            host,
+                            view.family,
+                            SHAPE_QUIC,
+                            endpoint,
+                            0,
+                            active_network,
+                        )?;
+                        Self::touch(entry, self.next_plan_clock());
+                        Some(entry.selected(SHAPE_QUIC))
+                    })
+                    .or_else(|| {
+                        host_str
+                            .and_then(|host| self.find_exact_host(host, view.family, SHAPE_QUIC))
+                    })
                     .or_else(|| {
                         host_str.and_then(|host| {
                             self.find_in_domain_host(host, view.family, SHAPE_QUIC, 17)
@@ -2059,13 +2149,26 @@ impl NamePlans {
             SHAPE_ECH_TS => Some(SHAPE_MODERN_TS),
             _ => None,
         };
+        let endpoint = SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port);
+        let observed_profile = packet.get(tcp.options.clone()).map_or(
+            TCP_PROFILE_UNKNOWN,
+            PacketView::tcp_options_timestamp_profile,
+        );
+        let active_network = self.active_network_id(view.dst);
         // Подтверждённый прямой проход (`SET_BYPASS`) сильнее любых
         // автоматических планов точного имени, суффикса, пробы и адреса.
-        // Статический/ручной план вне этого множества остаётся fallback
-        // главного цикла datapath и не отключается.
+        // Точная область bypass не затрагивает соседний endpoint/порт/WAN.
         if !controller_probe
             && let Some(host) = sni.and_then(canonical_name_cow)
-            && self.name_is_bypassed_for_shape(&host, view.family, shape, 6)
+            && self.name_is_bypassed_for_shape_scoped(
+                &host,
+                view.family,
+                shape,
+                6,
+                Some(endpoint),
+                observed_profile,
+                active_network,
+            )
         {
             return None;
         }
@@ -2198,9 +2301,24 @@ impl NamePlans {
         {
             return Some(plan);
         }
-        let exact = |shape: u8| match &sni_host {
-            Some(host) => self.find_exact_host(host, view.family, shape),
-            None => self.find_exact(sni, view.family, shape),
+        let scoped_exact = |shape: u8| {
+            let host = sni_host.as_deref()?;
+            let entry = self.scoped_plan_entry(
+                host,
+                view.family,
+                shape,
+                endpoint,
+                observed_profile,
+                active_network,
+            )?;
+            Self::touch(entry, self.next_plan_clock());
+            Some(entry.selected(shape))
+        };
+        let exact = |shape: u8| {
+            scoped_exact(shape).or_else(|| match &sni_host {
+                Some(host) => self.find_exact_host(host, view.family, shape),
+                None => self.find_exact(sni, view.family, shape),
+            })
         };
         let in_domain = |shape: u8| match &sni_host {
             Some(host) => self.find_in_domain_host(host, view.family, shape, 6),
@@ -2235,19 +2353,39 @@ impl NamePlans {
                     SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port),
                     sni,
                 )?;
-                self.find_exact_host(&host, view.family, shape).or_else(|| {
-                    self.plans.iter().find_map(|(key, entry)| {
-                        if key.host == host
-                            && key.family == view.family
-                            && entry.plan.scoped_tls_target().is_some()
-                        {
-                            Self::touch(entry, self.next_plan_clock());
-                            Some(entry.selected(key.shape))
-                        } else {
-                            None
-                        }
+                let scoped_order = |lookup_shape: u8| {
+                    let entry = self.scoped_plan_entry(
+                        &host,
+                        view.family,
+                        lookup_shape,
+                        endpoint,
+                        observed_profile,
+                        active_network,
+                    )?;
+                    Self::touch(entry, self.next_plan_clock());
+                    Some(entry.selected(lookup_shape))
+                };
+                scoped_order(shape)
+                    .or_else(|| {
+                        (bridge_shape != shape)
+                            .then(|| scoped_order(bridge_shape))
+                            .flatten()
                     })
-                })
+                    .or_else(|| self.find_exact_host(&host, view.family, shape))
+                    .or_else(|| {
+                        self.plans.iter().find_map(|(key, entry)| {
+                            if key.host == host
+                                && key.family == view.family
+                                && key.scope == NameScopeKey::default()
+                                && entry.plan.scoped_tls_target().is_some()
+                            {
+                                Self::touch(entry, self.next_plan_clock());
+                                Some(entry.selected(key.shape))
+                            } else {
+                                None
+                            }
+                        })
+                    })
             })
             .or_else(|| {
                 if let Some(host) = sni_host.as_deref() {
@@ -2456,6 +2594,7 @@ impl NamePlans {
                         host: endpoint.to_string().into(),
                         family: if endpoint.is_ipv4() { 4 } else { 6 },
                         shape: 0,
+                        scope: Default::default(),
                     },
                     source_port,
                 })
@@ -2608,6 +2747,29 @@ impl NamePlans {
         if host_str.is_some_and(|host| self.name_is_bypassed_tls_any(host, family)) {
             return false;
         }
+        if let (Some(host), Some(address)) = (host_str, address)
+            && address.family() == family
+            && destination_port != 0
+        {
+            let endpoint = SocketAddr::new(address.as_ip_addr(), destination_port);
+            let network = self.active_network_id(address);
+            let scoped_bypassed = [0_u8, 1, 2, 6, 8, 9, 10, 11, 12, 13].iter().any(|&shape| {
+                [0_u8, 1, 2].iter().any(|&profile| {
+                    self.name_is_bypassed_scope(
+                        host,
+                        family,
+                        shape,
+                        6,
+                        Some(endpoint),
+                        profile,
+                        network,
+                    )
+                })
+            });
+            if scoped_bypassed {
+                return false;
+            }
+        }
         let scoped = self.has_tcp_order
             && address.zip(name).is_some_and(|(address, name)| {
                 control::tcp_order_plan_key(
@@ -2617,6 +2779,41 @@ impl NamePlans {
                 .is_some_and(|host| self.plan_name_exists(&host, family))
             });
         let exact = host_str.is_some_and(|host| self.name_has_tls_stream(host, family));
+        let endpoint_plan = address
+            .filter(|address| address.family() == family)
+            .is_some_and(|address| {
+                let endpoint = SocketAddr::new(address.as_ip_addr(), destination_port);
+                let network = self.active_network_id(address);
+                let order_key = self
+                    .has_tcp_order
+                    .then(|| name.and_then(|name| control::tcp_order_plan_key(endpoint, name)))
+                    .flatten();
+                self.plans.iter().any(|(key, entry)| {
+                    if key.family != family
+                        || key.scope.endpoint != Some(endpoint)
+                        || (key.scope.network_id != 0 && key.scope.network_id != network)
+                        || !entry.plan.stream_input()
+                    {
+                        return false;
+                    }
+                    let name_match = host_str.is_some_and(|host| key.host == host)
+                        || order_key.as_deref() == Some(key.host.as_str());
+                    if !name_match {
+                        return false;
+                    }
+                    host_str.is_none_or(|host| {
+                        !self.name_is_bypassed_for_shape_scoped(
+                            host,
+                            family,
+                            key.shape,
+                            6,
+                            Some(endpoint),
+                            key.scope.tcp_profile,
+                            network,
+                        )
+                    })
+                })
+            });
         let endpoint_host = if source_port != 0
             && !self.probes.is_empty()
             && name.is_none_or(|name| name.is_empty())
@@ -2661,7 +2858,7 @@ impl NamePlans {
             }
             false
         });
-        exact || probes || suffix || addr || scoped
+        exact || probes || suffix || addr || scoped || endpoint_plan
     }
 
     /// При `sport==0` подходит постоянная
@@ -2953,6 +3150,7 @@ impl NamePlans {
             host: host.into(),
             family,
             shape,
+            scope: Default::default(),
         };
         let plan = match self.parse_plan_cached(&body[fields_end..]) {
             Ok(plan) => plan,
@@ -3120,6 +3318,200 @@ impl NamePlans {
             },
         );
         (true, control::ACK_OK)
+    }
+
+    fn parse_scoped_host(bytes: &[u8], shape: u8) -> Option<String> {
+        if tcp_order_shape(shape) && control::tcp_order_plan_endpoint(bytes).is_some() {
+            let host = std::str::from_utf8(bytes).ok()?;
+            return Some(host.to_owned());
+        }
+        canonical_name(bytes)
+    }
+
+    fn parse_scoped_name(body: &[u8]) -> Option<(NamePlanKey, &[u8], u8, u8)> {
+        let name_len = usize::from(*body.first()?);
+        let fields_end = 3_usize.checked_add(name_len)?;
+        let scope_end = fields_end.checked_add(control::BINDING_SCOPE_LEN)?;
+        if name_len == 0 || body.len() <= scope_end {
+            return None;
+        }
+        let shape = *body.get(1 + name_len)?;
+        let family = *body.get(2 + name_len)?;
+        if !matches!(family, 4 | 6) || !control::scoped_binding_shape(shape) {
+            return None;
+        }
+        let host = Self::parse_scoped_host(&body[1..1 + name_len], shape)?;
+        let (endpoint, tcp_profile, network_id) =
+            control::decode_binding_scope(&body[fields_end..scope_end], family, shape)?;
+        Some((
+            NamePlanKey {
+                host: host.into(),
+                family,
+                shape,
+                scope: NameScopeKey {
+                    endpoint: Some(endpoint),
+                    tcp_profile,
+                    network_id,
+                },
+            },
+            &body[scope_end..],
+            shape,
+            family,
+        ))
+    }
+
+    fn set_name_scoped(&mut self, body: &[u8]) -> (bool, u8) {
+        let Some((key, plan_records, shape, family)) = Self::parse_scoped_name(body) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let Ok(plan) = self.parse_plan_cached(plan_records) else {
+            return (false, control::ACK_BAD_PLAN);
+        };
+        let compatible = match r2o_link_shape_tcp_base(shape) {
+            SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.transport == 6 && plan.proto == 1,
+            SHAPE_QUIC => valid_quic_plan(&plan),
+            _ => false,
+        };
+        let scoped = control::tcp_order_plan_endpoint(key.host.as_bytes());
+        let scope_matches = match (scoped, plan.scoped_tls_target()) {
+            (None, None) => true,
+            (Some(endpoint), Some((plan_endpoint, host)))
+                if tcp_order_shape(shape)
+                    && (if endpoint.is_ipv4() { 4 } else { 6 }) == family
+                    && endpoint == plan_endpoint
+                    && control::tcp_order_plan_key(endpoint, host.as_bytes()).as_deref()
+                        == Some(key.host.as_str()) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !compatible
+            || !scope_matches
+            || !self.r2o_plan_valid(&plan)
+            || !key
+                .scope
+                .endpoint
+                .is_some_and(|endpoint| endpoint.is_ipv4() == (family == 4))
+        {
+            self.release_plan_ref(&plan);
+            return (false, control::ACK_BAD_PLAN);
+        }
+        if let Some(endpoint) = Self::tls_record_endpoint(&plan)
+            && !self.tls_record_plans.contains_key(&endpoint)
+            && !r2o_try_reserve(&mut self.tls_record_plans, 1)
+        {
+            self.release_plan_ref(&plan);
+            return (false, control::ACK_NO_ROOM);
+        }
+        if !self.plans.contains_key(&key) {
+            if !r2o_try_reserve(&mut self.plans, 1) {
+                self.release_plan_ref(&plan);
+                return (false, control::ACK_NO_ROOM);
+            }
+            if !self.make_room_exact() {
+                self.release_plan_ref(&plan);
+                return (false, control::ACK_NO_ROOM);
+            }
+        }
+        let generation = self.next_generation();
+        let last_used = Cell::new(self.next_plan_clock());
+        self.has_tcp_order |= scoped.is_some();
+        self.insert_plan_entry(
+            key,
+            InstalledPlan {
+                dns_query_len: 0,
+                plan,
+                generation,
+                last_used,
+            },
+        );
+        (true, control::ACK_OK)
+    }
+
+    fn delete_name_scoped(&mut self, body: &[u8]) -> (bool, u8) {
+        let Some(name_len) = body.first().copied().map(usize::from) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let Some(expected) = name_len
+            .checked_add(4)
+            .and_then(|len| len.checked_add(control::BINDING_SCOPE_LEN))
+        else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        if name_len == 0 || body.len() != expected {
+            return (false, control::ACK_BAD_ARGS);
+        }
+        let transport = body[1 + name_len];
+        let shape = body[2 + name_len];
+        let family = body[3 + name_len];
+        let Some(host) = Self::parse_scoped_host(&body[1..1 + name_len], shape) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        if !matches!(family, 4 | 6)
+            || !matches!(transport, 6 | 17)
+            || !control::scoped_binding_shape(shape)
+            || transport == 6 && shape == SHAPE_QUIC
+            || transport == 17 && shape != SHAPE_QUIC
+        {
+            return (false, control::ACK_BAD_ARGS);
+        }
+        let Some((endpoint, tcp_profile, network_id)) =
+            control::decode_binding_scope(&body[4 + name_len..], family, shape)
+        else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        self.remove_exact_name(&NamePlanKey {
+            host: host.into(),
+            family,
+            shape,
+            scope: NameScopeKey {
+                endpoint: Some(endpoint),
+                tcp_profile,
+                network_id,
+            },
+        });
+        (true, control::ACK_OK)
+    }
+
+    fn scoped_name_binding_context(&self, body: &[u8]) -> Option<control::BindingContext> {
+        let (key, _, shape, family) = Self::parse_scoped_name(body)?;
+        let installed = self.plans.get(&key)?;
+        Some(control::BindingContext {
+            generation: installed.generation,
+            kind: if shape == SHAPE_QUIC { 2 } else { 1 },
+            family,
+            shape,
+            temporary: false,
+            epoch: self.epoch,
+        })
+    }
+
+    fn set_network_scope(&mut self, body: &[u8]) -> (bool, u8) {
+        let Some((key, network)) = body.split_at_checked(control::ENDPOINT_KEY_LEN) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let Some((endpoint, _shape)) = control::decode_endpoint_key(key) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let Ok(network): Result<[u8; 8], _> = network.try_into() else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let network = u64::from_be_bytes(network);
+        let address = Address::new(endpoint.ip());
+        if !self.endpoint_networks.contains_key(&address) {
+            if self.endpoint_networks.len() >= 512
+                || !r2o_try_reserve(&mut self.endpoint_networks, 1)
+            {
+                return (false, control::ACK_NO_ROOM);
+            }
+        }
+        self.endpoint_networks.insert(address, network);
+        (true, control::ACK_OK)
+    }
+
+    fn active_network_id(&self, address: Address) -> u64 {
+        self.endpoint_networks.get(&address).copied().unwrap_or(0)
     }
 
     fn set_addr(&mut self, body: &[u8]) -> (bool, u8) {
@@ -3355,6 +3747,7 @@ impl NamePlans {
             transport,
             family,
             shape,
+            scope: Default::default(),
         };
         if !self.domain_bypasses.contains(&key) && self.domain_bypasses.len() >= MAX_DOMAIN_BYPASSES
         {
@@ -3364,6 +3757,96 @@ impl NamePlans {
             return (false, control::ACK_NO_ROOM);
         }
         self.domain_bypasses.insert(key);
+        (true, control::ACK_OK)
+    }
+
+    fn set_domain_bypass_scoped(&mut self, body: &[u8]) -> (bool, u8) {
+        let Some(name_len) = body.first().copied().map(usize::from) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let Some(expected) = name_len
+            .checked_add(4)
+            .and_then(|len| len.checked_add(control::BINDING_SCOPE_LEN))
+        else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() != expected {
+            return (false, control::ACK_BAD_ARGS);
+        }
+        let Some(name) = canonical_area_name(&body[1..1 + name_len]) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let transport = body[1 + name_len];
+        let shape = body[2 + name_len];
+        let family = body[3 + name_len];
+        if !valid_domain_area_context(transport, shape, family) {
+            return (false, control::ACK_BAD_ARGS);
+        }
+        let Some((endpoint, tcp_profile, network_id)) =
+            control::decode_binding_scope(&body[4 + name_len..], family, shape)
+        else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let key = DomainBypassKey {
+            name: name.into(),
+            transport,
+            family,
+            shape,
+            scope: BypassScopeKey {
+                endpoint: Some(endpoint),
+                tcp_profile,
+                network_id,
+            },
+        };
+        if !self.domain_bypasses.contains(&key) && self.domain_bypasses.len() >= MAX_DOMAIN_BYPASSES
+        {
+            return (false, control::ACK_NO_ROOM);
+        }
+        if self.domain_bypasses.try_reserve(1).is_err() {
+            return (false, control::ACK_NO_ROOM);
+        }
+        self.domain_bypasses.insert(key);
+        (true, control::ACK_OK)
+    }
+
+    fn delete_domain_bypass_scoped(&mut self, body: &[u8]) -> (bool, u8) {
+        let Some(name_len) = body.first().copied().map(usize::from) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let Some(expected) = name_len
+            .checked_add(4)
+            .and_then(|len| len.checked_add(control::BINDING_SCOPE_LEN))
+        else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() != expected {
+            return (false, control::ACK_BAD_ARGS);
+        }
+        let Some(name) = canonical_area_name(&body[1..1 + name_len]) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        let transport = body[1 + name_len];
+        let shape = body[2 + name_len];
+        let family = body[3 + name_len];
+        if !valid_domain_area_context(transport, shape, family) {
+            return (false, control::ACK_BAD_ARGS);
+        }
+        let Some((endpoint, tcp_profile, network_id)) =
+            control::decode_binding_scope(&body[4 + name_len..], family, shape)
+        else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        self.domain_bypasses.remove(&DomainBypassKey {
+            name: name.into(),
+            transport,
+            family,
+            shape,
+            scope: BypassScopeKey {
+                endpoint: Some(endpoint),
+                tcp_profile,
+                network_id,
+            },
+        });
         (true, control::ACK_OK)
     }
 
@@ -3466,6 +3949,7 @@ impl NamePlans {
                 transport,
                 family,
                 shape,
+                scope: Default::default(),
             });
         }
         (true, control::ACK_OK)
@@ -3555,6 +4039,7 @@ impl NamePlans {
                 host: host.into(),
                 family,
                 shape,
+                scope: Default::default(),
             },
             source_port,
         };
@@ -4017,6 +4502,7 @@ impl NamePlans {
                 host: host.into(),
                 family,
                 shape,
+                scope: Default::default(),
             },
             source_port,
         };
@@ -4049,6 +4535,7 @@ impl NamePlans {
             host: host.into(),
             family,
             shape,
+            scope: Default::default(),
         });
         (true, control::ACK_OK)
     }
@@ -4096,6 +4583,7 @@ impl NamePlans {
             host: host.into(),
             family: binding.family,
             shape: binding.shape,
+            scope: Default::default(),
         };
         let installed = self
             .plans
@@ -4151,7 +4639,53 @@ impl NamePlans {
             host,
             family,
             shape,
+            scope: Default::default(),
         })
+    }
+
+    fn scoped_plan_entry(
+        &self,
+        host: &str,
+        family: u8,
+        shape: u8,
+        endpoint: SocketAddr,
+        tcp_profile: u8,
+        network_id: u64,
+    ) -> Option<&InstalledPlan> {
+        if self.scoped_plan_count == 0
+            || endpoint.port() == 0
+            || endpoint.is_ipv4() != (family == 4)
+        {
+            return None;
+        }
+        let profiles: &[u8] = if tcp_profile == 0 {
+            &[0]
+        } else {
+            &[tcp_profile, 0]
+        };
+        let networks: &[u64] = if network_id == 0 {
+            &[0]
+        } else {
+            &[network_id, 0]
+        };
+        for &profile in profiles {
+            for &network in networks {
+                let key = NamePlanRef {
+                    host,
+                    family,
+                    shape,
+                    scope: NameScopeKey {
+                        endpoint: Some(endpoint),
+                        tcp_profile: profile,
+                        network_id: network,
+                    },
+                };
+                if let Some(entry) = self.plans.get(&key) {
+                    return Some(entry);
+                }
+            }
+        }
+        None
     }
 
     fn probe_entry(
@@ -4166,6 +4700,7 @@ impl NamePlans {
             family,
             shape,
             source_port,
+            scope: Default::default(),
         })
     }
 
@@ -4278,6 +4813,7 @@ impl NamePlans {
                     host: host.to_owned().into(),
                     family,
                     shape,
+                    scope: Default::default(),
                 });
             }
         }
@@ -4308,6 +4844,7 @@ impl NamePlans {
                     host: host.to_owned().into(),
                     family,
                     shape,
+                    scope: Default::default(),
                 });
             }
         }
@@ -4451,6 +4988,7 @@ impl NamePlans {
             host: control::dns_tcp_plan_key(endpoint, sni)?.into(),
             family: if endpoint.is_ipv4() { 4 } else { 6 },
             shape,
+            scope: Default::default(),
         };
         let now = Instant::now();
         let (matched_shape, entry) =
@@ -4528,6 +5066,7 @@ impl NamePlans {
             host: host.into(),
             family: if endpoint.is_ipv4() { 4 } else { 6 },
             shape: SHAPE_QUIC,
+            scope: Default::default(),
         };
         let entry = self
             .dns_plans
@@ -5042,26 +5581,89 @@ impl NamePlans {
             transport,
             family,
             shape,
+            scope: Default::default(),
         })
     }
 
-    /// Проверить `SET_BYPASS` с учётом точной формы и TCP-профиля (контексты
-    /// 8–13) и пары ECH↔обычный TLS 1.3 того же профиля. `SET_BYPASS` —
-    /// подтверждённый прямой проход: автоматический план имени/суффикса/адреса
-    /// не должен его перекрывать. Базовая форма 1/2/6 без профиля не
-    /// переносится на контекст 8–13 другого TCP-профиля (этап 5). Ручные и
-    /// статические правила datapath остаются отдельным fallback главного цикла
-    /// и этим множеством не отключаются.
-    fn name_is_bypassed_for_shape(&self, name: &str, family: u8, shape: u8, transport: u8) -> bool {
+    fn name_is_bypassed_scope(
+        &self,
+        name: &str,
+        family: u8,
+        shape: u8,
+        transport: u8,
+        endpoint: Option<SocketAddr>,
+        tcp_profile: u8,
+        network_id: u64,
+    ) -> bool {
+        if self.name_is_bypassed_host(name, family, shape, transport) {
+            return true;
+        }
+        let Some(endpoint) = endpoint else {
+            return false;
+        };
+        if endpoint.is_ipv4() != (family == 4) {
+            return false;
+        }
+        let profiles: &[u8] = if tcp_profile == 0 {
+            &[0]
+        } else {
+            &[tcp_profile, 0]
+        };
+        let networks: &[u64] = if network_id == 0 {
+            &[0]
+        } else {
+            &[network_id, 0]
+        };
+        profiles.iter().any(|&profile| {
+            networks.iter().any(|&network| {
+                self.domain_bypasses.contains(&DomainBypassRef {
+                    name,
+                    transport,
+                    family,
+                    shape,
+                    scope: BypassScopeKey {
+                        endpoint: Some(endpoint),
+                        tcp_profile: profile,
+                        network_id: network,
+                    },
+                })
+            })
+        })
+    }
+
+    /// Проверить `SET_BYPASS` с учётом точной формы, endpoint/порта,
+    /// TCP-профиля и WAN, а также пары ECH↔обычный TLS 1.3 того же профиля.
+    /// Legacy-записи без области остаются host-wide и не затрагивают точные
+    /// записи другого endpoint.
+    fn name_is_bypassed_for_shape_scoped(
+        &self,
+        name: &str,
+        family: u8,
+        shape: u8,
+        transport: u8,
+        endpoint: Option<SocketAddr>,
+        tcp_profile: u8,
+        network_id: u64,
+    ) -> bool {
         if self.domain_bypasses.is_empty() {
             return false;
         }
+        let check = |candidate: u8| {
+            self.name_is_bypassed_scope(
+                name,
+                family,
+                candidate,
+                transport,
+                endpoint,
+                tcp_profile,
+                network_id,
+            )
+        };
         if shape == 0 {
             return [0_u8, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13]
                 .iter()
-                .any(|&candidate| self.name_is_bypassed_host(name, family, candidate, transport));
+                .any(|&candidate| check(candidate));
         }
-        let check = |candidate: u8| self.name_is_bypassed_host(name, family, candidate, transport);
         if check(shape) {
             return true;
         }
@@ -5075,6 +5677,10 @@ impl NamePlans {
             _ => None,
         };
         paired.is_some_and(&check)
+    }
+
+    fn name_is_bypassed_for_shape(&self, name: &str, family: u8, shape: u8, transport: u8) -> bool {
+        self.name_is_bypassed_for_shape_scoped(name, family, shape, transport, None, 0, 0)
     }
 
     fn name_is_bypassed_tls_any(&self, name: &str, family: u8) -> bool {
@@ -7479,11 +8085,13 @@ mod tests {
             host: "a.example".into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         let key_b = NamePlanKey {
             host: "b.example".into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         let generation_a = plans.plans[&key_a].generation;
         let generation_b = plans.plans[&key_b].generation;
@@ -7539,6 +8147,7 @@ mod tests {
             host: "c.example".into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         assert!(!Arc::ptr_eq(
             &plans.plans[&key_b].plan,
@@ -7672,11 +8281,13 @@ mod tests {
             host: "ok.example".into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         let second_key = NamePlanKey {
             host: "second.example".into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         assert!(!Arc::ptr_eq(
             &plans.plans[&ok_key].plan,
@@ -7707,6 +8318,7 @@ mod tests {
                 host: host.clone().into(),
                 family: 4,
                 shape: SHAPE_MODERN,
+                scope: Default::default(),
             };
             let first = tls_plan_records_with_payload(id, (round | 1).max(1));
             assert!(
@@ -7921,6 +8533,7 @@ mod tests {
             host: "old.example".into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         let old_name_ptr = Arc::as_ptr(&plans.plans[&old_name_key].plan);
         let old_name_generation = plans.plans[&old_name_key].generation;
@@ -8008,6 +8621,7 @@ mod tests {
                 host: "198.51.100.20:443".into(),
                 family: 4,
                 shape: SHAPE_MODERN,
+                scope: Default::default(),
             },
             source_port: 40_000,
         };
@@ -8372,6 +8986,7 @@ mod tests {
             host: "hold.example".into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         plans.insert_plan_entry(
             key.clone(),
@@ -8442,6 +9057,7 @@ mod tests {
                 host: host.into(),
                 family: 4,
                 shape: SHAPE_MODERN,
+                scope: Default::default(),
             })
         };
         assert!(has("n0.example"));
@@ -10818,6 +11434,7 @@ mod tests {
             host: host.to_owned().into(),
             family: 4,
             shape: SHAPE_HTTP,
+            scope: Default::default(),
         };
         assert!(plans.plans.contains_key(&key));
 
@@ -11007,6 +11624,7 @@ mod tests {
                     host: ip_only.into(),
                     family,
                     shape: SHAPE_MODERN,
+                    scope: Default::default(),
                 })
                 .unwrap();
             assert!(lease.expires > Instant::now());
@@ -12108,6 +12726,7 @@ mod tests {
                 host: "permanent.example".into(),
                 family: 4,
                 shape: SHAPE_HTTP,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -12125,6 +12744,7 @@ mod tests {
                     host: "probe.example".into(),
                     family: 4,
                     shape: SHAPE_HTTP,
+                    scope: Default::default(),
                 },
                 source_port: 40_000,
             },
@@ -12175,6 +12795,7 @@ mod tests {
                 host: "probe.example".into(),
                 family: 4,
                 shape: SHAPE_MODERN,
+                scope: Default::default(),
             },
             source_port: 40_000,
         };
@@ -12224,6 +12845,7 @@ mod tests {
                     host: "probe.example".into(),
                     family: 4,
                     shape: SHAPE_MODERN,
+                    scope: Default::default(),
                 },
                 source_port: 40_000,
             },
@@ -13035,6 +13657,7 @@ mod tests {
                 host: "hold.example".into(),
                 family: 4,
                 shape: r2o_core::control::SHAPE_MODERN,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13066,6 +13689,7 @@ mod tests {
             transport: 6,
             family: 4,
             shape: r2o_core::control::SHAPE_MODERN,
+            scope: Default::default(),
         });
         assert!(!plans.has_tls_candidate_target(Some(b"sub.hold.example"), None, 4, 0));
 
@@ -13340,6 +13964,7 @@ mod tests {
                 host: "any.example".into(),
                 family: 4,
                 shape: 0,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13369,6 +13994,7 @@ mod tests {
                 host: "entry.example".into(),
                 family: 4,
                 shape: SHAPE_LEGACY,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13398,6 +14024,7 @@ mod tests {
                     host: "probe.example".into(),
                     family: 4,
                     shape: SHAPE_MODERN,
+                    scope: Default::default(),
                 },
                 source_port: 40_000,
             },
@@ -13435,6 +14062,7 @@ mod tests {
                 host: "v6.example".into(),
                 family: 6,
                 shape: SHAPE_QUIC,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13461,6 +14089,7 @@ mod tests {
                 host: "cross.example".into(),
                 family: 4,
                 shape: SHAPE_MODERN,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13517,6 +14146,7 @@ mod tests {
                 host: "voice.example".into(),
                 family: 4,
                 shape: r2o_core::control::SHAPE_MODERN,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13563,6 +14193,7 @@ mod tests {
                 host: "voice.example".into(),
                 family: 4,
                 shape: r2o_core::control::SHAPE_VOICE,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13586,6 +14217,7 @@ mod tests {
                 host: "voice.example".into(),
                 family: 4,
                 shape: r2o_core::control::SHAPE_LEGACY,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13710,6 +14342,7 @@ mod tests {
             transport: 6,
             family: 4,
             shape: r2o_core::control::SHAPE_ECH_TS,
+            scope: Default::default(),
         });
         assert!(!plans.has_ech_target(Some(b"bypass.example"), None, 4, 0));
     }
@@ -13741,6 +14374,7 @@ mod tests {
                 host: "grand.example".into(),
                 family: 4,
                 shape: r2o_core::control::SHAPE_MODERN,
+                scope: Default::default(),
             }]
                 .plan
                 .id,
@@ -13750,6 +14384,7 @@ mod tests {
             host: "grand.example".into(),
             family: 4,
             shape: r2o_core::control::SHAPE_GRANDFATHER,
+            scope: Default::default(),
         }));
 
         plans.insert_plan_entry(
@@ -13757,6 +14392,7 @@ mod tests {
                 host: "http.example".into(),
                 family: 4,
                 shape: r2o_core::control::SHAPE_HTTP,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -13834,6 +14470,7 @@ mod tests {
                 host: host.into(),
                 family: 4,
                 shape: r2o_core::control::SHAPE_MODERN,
+                scope: Default::default(),
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -14053,6 +14690,7 @@ mod tests {
             host: host.into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         plans.insert_plan_entry(key("a.example"), inst(simple(), 1, 1));
         plans.insert_plan_entry(key("b.example"), inst(simple(), 2, 2));
@@ -14107,6 +14745,7 @@ mod tests {
             host: "scope.example".into(),
             family: 4,
             shape: SHAPE_MODERN,
+            scope: Default::default(),
         };
         plans.insert_plan_entry(key.clone(), inst(Arc::new(plan.clone()), 1, 1));
         assert!(plans.has_tls_record_candidate(endpoint, 0, false));
@@ -14127,6 +14766,7 @@ mod tests {
                 host: "198.51.100.8:443".into(),
                 family: 4,
                 shape: SHAPE_MODERN,
+                scope: Default::default(),
             },
             source_port: 44_444,
         };
@@ -14156,11 +14796,13 @@ mod tests {
             host: host.into(),
             family: 4,
             shape: SHAPE_QUIC,
+            scope: Default::default(),
         };
         let grandfather_key = |host: &str| NamePlanKey {
             host: host.into(),
             family: 4,
             shape: SHAPE_GRANDFATHER,
+            scope: Default::default(),
         };
 
         let host = "mixed-quic-first.example";
@@ -14220,16 +14862,19 @@ mod tests {
             host: "hot.example".into(),
             family: 4,
             shape: seen,
+            scope: Default::default(),
         };
         let grandfather_key = NamePlanKey {
             host: "hot.example".into(),
             family: 4,
             shape: SHAPE_GRANDFATHER,
+            scope: Default::default(),
         };
         let other_key = NamePlanKey {
             host: "other.example".into(),
             family: 4,
             shape: seen,
+            scope: Default::default(),
         };
         let plan = |id: u8| {
             Arc::new(Plan {
@@ -14283,6 +14928,7 @@ mod tests {
             host: host.into(),
             family: 4,
             shape: scoped_shape,
+            scope: Default::default(),
         };
         plans.insert_plan_entry(key.clone(), inst(Arc::new(plan), 1, 0));
 

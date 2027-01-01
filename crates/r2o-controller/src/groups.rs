@@ -55,6 +55,7 @@ pub(crate) fn restore(state: &mut DomainState) -> Result<(), CatalogError> {
         for prior in prior_observations {
             if prior.name == observation.name
                 && prior.key == observation.key
+                && prior.endpoint == observation.endpoint
                 && (prior.plan_id == observation.plan_id
                     || ((prior.evidence | observation.evidence) & PLAN_FAILED == 0))
             {
@@ -119,6 +120,7 @@ pub(crate) fn learn(
     if state.observations.iter().any(|old| {
         old.name == observation.name
             && old.key == observation.key
+            && (old.endpoint.is_empty() || old.endpoint == observation.endpoint)
             && old.evidence & OPERATOR_REJECT != 0
     }) {
         // Операторский запрет снимается только правкой каталога, а не
@@ -132,7 +134,10 @@ pub(crate) fn learn(
     let mut any = None;
     let mut replace = None;
     for (index, old) in state.observations.iter().enumerate() {
-        if old.name != observation.name || old.key != observation.key {
+        if old.name != observation.name
+            || old.key != observation.key
+            || old.endpoint != observation.endpoint
+        {
             continue;
         }
         if old.plan_id == observation.plan_id {
@@ -262,6 +267,7 @@ pub(crate) fn learn(
             if index != slot
                 && other.name == observation.name
                 && other.key == observation.key
+                && other.endpoint == observation.endpoint
                 && other.evidence & PLAN_FAILED == 0
             {
                 let last = state.observations.len() - 1;
@@ -396,6 +402,26 @@ pub(crate) fn match_domain<'a>(
     name: &str,
     key: &GroupKey,
 ) -> Option<&'a DomainGroup> {
+    match_domain_scope(state, name, key, None)
+}
+
+/// Как `match_domain`, но исключения с точным endpoint действуют только на
+/// свою область; legacy-наблюдения без endpoint остаются group-wide.
+pub(crate) fn match_domain_for_endpoint<'a>(
+    state: &'a DomainState,
+    name: &str,
+    key: &GroupKey,
+    endpoint: &str,
+) -> Option<&'a DomainGroup> {
+    match_domain_scope(state, name, key, Some(endpoint))
+}
+
+fn match_domain_scope<'a>(
+    state: &'a DomainState,
+    name: &str,
+    key: &GroupKey,
+    endpoint: Option<&str>,
+) -> Option<&'a DomainGroup> {
     if state.disabled
         || state.groups.len() > MAX_GROUPS
         || state.observations.len() > MAX_OBSERVATIONS
@@ -411,6 +437,9 @@ pub(crate) fn match_domain<'a>(
         let excluded = state.observations.iter().any(|observation| {
             observation.name == name
                 && observation.key.fits(key)
+                && endpoint.is_none_or(|endpoint| {
+                    observation.endpoint.is_empty() || observation.endpoint == endpoint
+                })
                 && (observation.evidence & (DIRECT_CLEAR | OPERATOR_REJECT) != 0
                     || (observation.evidence & PLAN_FAILED != 0
                         && observation.plan_id == group.plan_id))
@@ -834,6 +863,64 @@ mod tests {
         assert!(match_domain(&state, "new.youtube.com", &cluster7).is_some());
         assert!(match_domain(&state, "new.youtube.com", &cluster8).is_none());
         assert!(match_domain(&state, "new.youtube.com", &wildcard).is_some());
+    }
+
+    #[test]
+    fn endpoint_observations_are_isolated_within_same_group_key() {
+        let plan = "plan";
+        let key = key(1);
+        let mut blocked_a = observation("a.example.org", plan, BLOCKED, 10, &key);
+        blocked_a.endpoint = "198.51.100.10:443".into();
+        let mut blocked_b = observation("b.example.org", plan, BLOCKED, 10, &key);
+        blocked_b.endpoint = "198.51.100.11:443".into();
+        let mut blocked_c = observation("c.example.org", plan, BLOCKED, 10, &key);
+        blocked_c.endpoint = "198.51.100.12:443".into();
+        let mut state = state(vec![blocked_a, blocked_b, blocked_c]);
+        rebuild(&mut state);
+        assert_eq!(state.groups.len(), 1);
+
+        let mut clear_a = observation("a.example.org", plan, DIRECT_CLEAR, 20, &key);
+        clear_a.endpoint = "198.51.100.10:443".into();
+        assert!(learn(&mut state, clear_a.clone()).unwrap());
+        assert_eq!(
+            match_domain_for_endpoint(&state, "a.example.org", &key, "198.51.100.11:443")
+                .map(|group| group.suffix.as_str()),
+            Some("example.org"),
+            "DIRECT_CLEAR endpoint A не исключает группу для endpoint B"
+        );
+        assert!(
+            match_domain_for_endpoint(&state, "a.example.org", &key, "198.51.100.10:443").is_none(),
+            "DIRECT_CLEAR endpoint A исключает только свой endpoint"
+        );
+
+        // Одно имя и один ключ в разных endpoint хранятся независимо:
+        // прямой доступ endpoint A не стирает подтверждённый блок endpoint B.
+        let mut blocked_same = observation("same.example.org", plan, BLOCKED, 30, &key);
+        blocked_same.endpoint = "198.51.100.20:443".into();
+        learn(&mut state, blocked_same).unwrap();
+        let mut clear_same = observation("same.example.org", plan, DIRECT_CLEAR, 40, &key);
+        clear_same.endpoint = "198.51.100.21:443".into();
+        learn(&mut state, clear_same.clone()).unwrap();
+        let same: Vec<_> = state
+            .observations
+            .iter()
+            .filter(|observation| observation.name == "same.example.org")
+            .collect();
+        assert_eq!(same.len(), 2, "наблюдения разных endpoint сосуществуют");
+        assert!(same.iter().any(|observation| {
+            observation.endpoint == "198.51.100.20:443" && observation.evidence == BLOCKED
+        }));
+        assert!(same.iter().any(|observation| {
+            observation.endpoint == "198.51.100.21:443" && observation.evidence & DIRECT_CLEAR != 0
+        }));
+
+        // Restore принимает обе записи и по-прежнему отвергает дубль той же области.
+        let mut restored = state.clone();
+        restore(&mut restored).unwrap();
+        let mut duplicate = clear_same;
+        duplicate.at = 41;
+        restored.observations.push(duplicate);
+        assert!(restore(&mut restored).is_err());
     }
 
     fn trace_state(tag: &str, rc: i32, state: &DomainState) -> String {

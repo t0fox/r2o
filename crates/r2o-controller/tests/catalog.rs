@@ -47,7 +47,7 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
                 binding(first, "one.test", 443, 1),
                 binding(second, "two.test", 8443, 2),
                 binding(different, "three.test", 443, 1),
-                binding(conflicting, "one.test", 443, 2),
+                binding(conflicting, "one.test", 443, 1),
             ],
             ..BoxRecord::default()
         }],

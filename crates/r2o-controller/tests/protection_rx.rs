@@ -5,10 +5,11 @@ use r2o_controller::catalog::{
 };
 use r2o_core::control::{
     COMMAND_DEL_NAME, COMMAND_INSTALL_CATALOG_BINDING, COMMAND_SET_BYPASS, COMMAND_SET_NAME,
-    SHAPE_MODERN, TCP_PROFILE_NO_TS,
+    SHAPE_MODERN, SHAPE_MODERN_TS, TCP_PROFILE_NO_TS,
 };
 use r2o_datapath::control::{ControlServer, NamePlans};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,11 +39,14 @@ impl DatapathLog {
                 && body.get(1..1 + host.len()) == Some(host)
         };
         self.frames.iter().any(|(kind, body)| {
-            (*kind == COMMAND_SET_NAME && body_has_host(body))
+            (*kind == COMMAND_SET_NAME || *kind == r2o_core::control::COMMAND_SET_NAME_SCOPED)
+                && body_has_host(body)
                 || (*kind == COMMAND_INSTALL_CATALOG_BINDING
                     && r2o_core::control::decode_catalog_binding_install(body).is_some_and(
                         |(_, inner_kind, payload)| {
-                            inner_kind == COMMAND_SET_NAME && body_has_host(payload)
+                            (inner_kind == COMMAND_SET_NAME
+                                || inner_kind == r2o_core::control::COMMAND_SET_NAME_SCOPED)
+                                && body_has_host(payload)
                         },
                     ))
         })
@@ -51,7 +55,7 @@ impl DatapathLog {
     fn saw_bypass(&self, host: &str) -> bool {
         let host = host.as_bytes();
         self.frames.iter().any(|(kind, body)| {
-            *kind == COMMAND_SET_BYPASS
+            (*kind == COMMAND_SET_BYPASS || *kind == r2o_core::control::COMMAND_SET_BYPASS_SCOPED)
                 && body
                     .first()
                     .is_some_and(|length| usize::from(*length) == host.len())
@@ -64,8 +68,17 @@ impl DatapathLog {
     }
 
     fn selected_id_at(&self, host: &str, endpoint: &str) -> Option<[u8; 16]> {
+        self.selected_id_at_profile(host, endpoint, false)
+    }
+
+    fn selected_id_at_profile(
+        &self,
+        host: &str,
+        endpoint: &str,
+        timestamps: bool,
+    ) -> Option<[u8; 16]> {
         self.plans
-            .select(&tcp_client_hello_at(host, endpoint))
+            .select(&tcp_client_hello_at_profile(host, endpoint, timestamps))
             .map(|plan| plan.id)
     }
 }
@@ -314,6 +327,7 @@ fn binding(
 fn direct_clear(host: &str) -> DomainObservation {
     DomainObservation {
         name: host.into(),
+        endpoint: endpoint_for_host(host).into(),
         key: GroupKey {
             transport: 6,
             family: 4,
@@ -390,7 +404,7 @@ fn base_catalog(direct_hosts: &[&str]) -> Catalog {
     }
 }
 
-fn tcp_client_hello_at(host: &str, endpoint: &str) -> Vec<u8> {
+fn tcp_client_hello_at_profile(host: &str, endpoint: &str, timestamps: bool) -> Vec<u8> {
     let endpoint: std::net::SocketAddr = endpoint.parse().unwrap();
     let std::net::IpAddr::V4(destination) = endpoint.ip() else {
         panic!("тестовый пакет поддерживает IPv4 endpoint");
@@ -426,7 +440,13 @@ fn tcp_client_hello_at(host: &str, endpoint: &str) -> Vec<u8> {
     payload.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
     payload.extend_from_slice(&handshake);
 
-    let mut packet = vec![0_u8; 40 + payload.len()];
+    let options: &[u8] = if timestamps {
+        &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2]
+    } else {
+        &[]
+    };
+    let payload_offset = 40 + options.len();
+    let mut packet = vec![0_u8; payload_offset + payload.len()];
     packet[0] = 0x45;
     let total = packet.len() as u16;
     packet[2..4].copy_from_slice(&total.to_be_bytes());
@@ -436,9 +456,10 @@ fn tcp_client_hello_at(host: &str, endpoint: &str) -> Vec<u8> {
     packet[16..20].copy_from_slice(&destination.octets());
     packet[20..22].copy_from_slice(&50_000_u16.to_be_bytes());
     packet[22..24].copy_from_slice(&endpoint.port().to_be_bytes());
-    packet[32] = 5 << 4;
+    packet[32] = (((20 + options.len()) / 4) as u8) << 4;
     packet[33] = 0x18;
-    packet[40..].copy_from_slice(&payload);
+    packet[40..payload_offset].copy_from_slice(options);
+    packet[payload_offset..].copy_from_slice(&payload);
     packet
 }
 
@@ -461,6 +482,206 @@ fn decode_plan_id(id: &str) -> [u8; 16] {
         *byte = u8::from_str_radix(&id[index * 2..index * 2 + 2], 16).unwrap();
     }
     out
+}
+
+fn plan_wire_records(id: &str) -> Vec<u8> {
+    r2o_controller::plan_text::compile_text(&format!(
+        "r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +0\n"
+    ))
+    .unwrap()
+}
+
+fn handle_frame(plans: &mut NamePlans, bytes: Vec<u8>) {
+    let mut frame = r2o_core::control::read_frame(&mut Cursor::new(bytes)).unwrap();
+    if matches!(
+        frame.kind,
+        r2o_core::control::COMMAND_SET_BYPASS
+            | r2o_core::control::COMMAND_DEL_BYPASS
+            | r2o_core::control::COMMAND_SET_BYPASS_SCOPED
+            | r2o_core::control::COMMAND_DEL_BYPASS_SCOPED
+    ) {
+        let mut body = frame.body.to_vec();
+        body.extend_from_slice(&[0; 16]);
+        frame = r2o_core::control::Frame {
+            kind: frame.kind,
+            body: body.into(),
+        };
+    }
+    let ack = plans.handle(&frame);
+    assert!(
+        ack.ok,
+        "control frame {:#06x} rejected: {}",
+        frame.kind, ack.reason
+    );
+}
+
+fn selected_plan_id(
+    plans: &NamePlans,
+    host: &str,
+    endpoint: &str,
+    timestamps: bool,
+) -> Option<[u8; 16]> {
+    plans
+        .select(&tcp_client_hello_at_profile(host, endpoint, timestamps))
+        .map(|plan| plan.id)
+}
+
+#[test]
+fn datapath_scoped_name_bypass_keeps_endpoint_port_profile_wan_and_tcp_order() {
+    use r2o_core::control::{
+        encode_delete_bypass_scoped, encode_delete_name_scoped, encode_set_bypass_scoped,
+        encode_set_name, encode_set_name_scoped, encode_set_network_scope, tcp_order_plan_key,
+    };
+
+    let host = "scope.example.com";
+    let plan_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let plan_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let endpoint_a: std::net::SocketAddr = "198.51.100.10:443".parse().unwrap();
+    let endpoint_b: std::net::SocketAddr = "198.51.100.11:443".parse().unwrap();
+    let other_port = "198.51.100.10:8443";
+    let network_a = 0x1111_2222_3333_4444_u64;
+    let network_b = 0x5555_6666_7777_8888_u64;
+
+    let mut plans = NamePlans::default();
+    handle_frame(
+        &mut plans,
+        encode_set_network_scope(endpoint_a, SHAPE_MODERN_TS, network_a).unwrap(),
+    );
+    handle_frame(
+        &mut plans,
+        encode_set_network_scope(endpoint_b, SHAPE_MODERN_TS, network_a).unwrap(),
+    );
+
+    let id_a = decode_plan_id(plan_a);
+    let id_b = decode_plan_id(plan_b);
+    handle_frame(
+        &mut plans,
+        encode_set_name_scoped(
+            host,
+            SHAPE_MODERN_TS,
+            4,
+            endpoint_a,
+            2,
+            network_a,
+            &plan_wire_records(plan_a),
+        )
+        .unwrap(),
+    );
+    handle_frame(
+        &mut plans,
+        encode_set_name_scoped(
+            host,
+            SHAPE_MODERN_TS,
+            4,
+            endpoint_b,
+            2,
+            network_a,
+            &plan_wire_records(plan_b),
+        )
+        .unwrap(),
+    );
+
+    // Точный endpoint/порт/профиль/WAN: тот же hostname не получает чужой план.
+    let a = "198.51.100.10:443";
+    let b = "198.51.100.11:443";
+    assert_eq!(selected_plan_id(&plans, host, a, true), Some(id_a));
+    assert_eq!(selected_plan_id(&plans, host, b, true), Some(id_b));
+    assert_eq!(
+        selected_plan_id(&plans, host, other_port, true),
+        None,
+        "другой порт того же IP не получает план"
+    );
+    assert_eq!(
+        selected_plan_id(&plans, host, a, false),
+        None,
+        "план профиля с TCP timestamps не применяется к потоку без timestamps"
+    );
+
+    // Смена WAN инвалидирует только точную область этого адреса.
+    handle_frame(
+        &mut plans,
+        encode_set_network_scope(endpoint_a, SHAPE_MODERN_TS, network_b).unwrap(),
+    );
+    assert_eq!(
+        selected_plan_id(&plans, host, a, true),
+        None,
+        "план другой WAN не применяется"
+    );
+    assert_eq!(
+        selected_plan_id(&plans, host, b, true),
+        Some(id_b),
+        "соседний IP в прежней WAN сохраняет план"
+    );
+    handle_frame(
+        &mut plans,
+        encode_set_network_scope(endpoint_a, SHAPE_MODERN_TS, network_a).unwrap(),
+    );
+    assert_eq!(selected_plan_id(&plans, host, a, true), Some(id_a));
+
+    // Точный SET_BYPASS рабочего endpoint не блокирует соседний endpoint и
+    // не мешает scoped tcpord на нём.
+    handle_frame(
+        &mut plans,
+        encode_set_bypass_scoped(host, 6, SHAPE_MODERN_TS, 4, endpoint_a, 2, network_a).unwrap(),
+    );
+    assert_eq!(
+        selected_plan_id(&plans, host, a, true),
+        None,
+        "подтверждённый прямой проход блокирует только свой endpoint"
+    );
+    assert_eq!(
+        selected_plan_id(&plans, host, b, true),
+        Some(id_b),
+        "SET_BYPASS соседнего endpoint не блокирует план этого endpoint"
+    );
+    handle_frame(
+        &mut plans,
+        encode_delete_name_scoped(host, 6, SHAPE_MODERN_TS, 4, endpoint_b, 2, network_a).unwrap(),
+    );
+    assert_eq!(
+        selected_plan_id(&plans, host, b, true),
+        None,
+        "scoped DEL_NAME удаляет только свою область"
+    );
+    // Ставим scoped tcpord на соседний endpoint при действующем bypass соседа.
+    let tcpord_text = r2o_controller::tcp_order::MultiCutOrder::new(0, &[(1, 0)], &[2, 1])
+        .unwrap()
+        .recipe_text(endpoint_b, host, 1400)
+        .unwrap();
+    let tcpord_records = r2o_controller::plan_text::compile_text(&tcpord_text).unwrap();
+    let tcpord_key = tcp_order_plan_key(endpoint_b, host.as_bytes()).unwrap();
+    handle_frame(
+        &mut plans,
+        encode_set_name(&tcpord_key, SHAPE_MODERN_TS, 4, &tcpord_records).unwrap(),
+    );
+    let selected = plans
+        .select(&tcp_client_hello_at_profile(host, b, true))
+        .expect("scoped tcpord должен выбираться при bypass соседнего endpoint");
+    assert_eq!(
+        selected
+            .plan()
+            .scoped_tls_target()
+            .map(|(endpoint, host)| (endpoint, host.to_owned())),
+        Some((endpoint_b, host.to_owned()))
+    );
+    assert_eq!(
+        selected_plan_id(&plans, host, a, true),
+        None,
+        "рабочий endpoint остаётся под SET_BYPASS"
+    );
+
+    // Снятие точного bypass возвращает план только своему endpoint.
+    handle_frame(
+        &mut plans,
+        encode_delete_bypass_scoped(host, 6, SHAPE_MODERN_TS, 4, endpoint_a, 2, network_a).unwrap(),
+    );
+    assert_eq!(selected_plan_id(&plans, host, a, true), Some(id_a));
+    assert!(
+        plans
+            .select(&tcp_client_hello_at_profile(host, b, true))
+            .is_some(),
+        "снятие bypass соседа не затрагивает scoped tcpord"
+    );
 }
 
 #[test]
@@ -531,6 +752,160 @@ fn real_controller_apply_catalog_keeps_working_cdn_bypass_and_weak_candidates() 
         bindings
             .iter()
             .any(|binding| { binding.target == "blocked.example.com" && binding.is_admitted() })
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn real_controller_scoped_hostname_survives_restart_with_working_neighbor_and_tcpord() {
+    let directory = temporary_directory("scoped-restart");
+    let catalog_path = directory.join("catalog.json");
+    let host = "multi.example.com";
+    let name_plan_id = "66666666666666666666666666666666";
+    let tcpord_plan_id = "77777777777777777777777777777777";
+    let endpoint_working = "198.51.100.50:443";
+    let endpoint_name = "198.51.100.51:443";
+    let endpoint_order = "198.51.100.52:443";
+    let other_ip = "198.51.100.53:443";
+    let tcpord_text = r2o_controller::tcp_order::MultiCutOrder::new(0, &[(1, 0)], &[2, 1])
+        .unwrap()
+        .recipe_text(endpoint_order.parse().unwrap(), host, 1400)
+        .unwrap()
+        .replace(
+            "id 00000000000000000000000000000000",
+            &format!("id {tcpord_plan_id}"),
+        );
+    let mut tcp_profile_binding = binding(host, name_plan_id, endpoint_name, 3, 1, 1);
+    tcp_profile_binding.shape = SHAPE_MODERN;
+    tcp_profile_binding.tcp_profile = 0;
+    let tcpord_binding = Binding {
+        kind: "tcpord".into(),
+        target: host.into(),
+        plan_id: tcpord_plan_id.into(),
+        level: 3,
+        confirmed: now_secs() - 60,
+        successes: 2,
+        enabled: true,
+        port: 443,
+        endpoint: endpoint_order.into(),
+        transport: 6,
+        family: 4,
+        shape: SHAPE_MODERN_TS,
+        tcp_profile: 2,
+        verified_by: 1,
+        input: 1,
+        ..Binding::default()
+    };
+    let mut domain = DomainState::default();
+    domain
+        .learn(DomainObservation {
+            name: host.into(),
+            endpoint: endpoint_working.into(),
+            key: GroupKey {
+                transport: 6,
+                family: 4,
+                shape: SHAPE_MODERN,
+                probe_path: "/".into(),
+                client_profile: 2,
+                ..GroupKey::default()
+            },
+            evidence: 2,
+            at: now_secs() - 30,
+            ..DomainObservation::default()
+        })
+        .unwrap();
+    let catalog = Catalog {
+        boxes: vec![
+            BoxRecord {
+                id: "box-scoped-name".into(),
+                created: now_secs() - 100,
+                updated: now_secs() - 60,
+                plans: vec![plan(name_plan_id)],
+                bindings: vec![tcp_profile_binding],
+                ..BoxRecord::default()
+            },
+            BoxRecord {
+                id: "box-scoped-order".into(),
+                created: now_secs() - 100,
+                updated: now_secs() - 60,
+                plans: vec![Plan {
+                    id: tcpord_plan_id.into(),
+                    proto: "tls".into(),
+                    text: tcpord_text.into(),
+                    added: now_secs() - 120,
+                    successes: 2,
+                    enabled: true,
+                }],
+                bindings: vec![tcpord_binding],
+                ..BoxRecord::default()
+            },
+        ],
+        domain_state: Some(domain),
+        ..Catalog::default()
+    };
+    write_catalog(&catalog_path, &catalog);
+
+    for restart in 0..2 {
+        let subdir = directory.join(format!("run-{restart}"));
+        fs::create_dir(&subdir).unwrap();
+        let active_path = subdir.join("catalog.json");
+        write_catalog(&active_path, &catalog);
+        fs::write(subdir.join(".r2o-direct-clear-regression-88c94d7"), b"1").unwrap();
+        let harness = DatapathHarness::start(&subdir);
+        let log = harness.log();
+        let child = spawn_serve(&harness.socket, &active_path, &log, |state| {
+            state.selected_id_at_profile(host, endpoint_order, true)
+                == Some(decode_plan_id(tcpord_plan_id))
+                && state.selected_id_at_profile(host, endpoint_name, false)
+                    == Some(decode_plan_id(name_plan_id))
+                && state.saw_bypass(host)
+        });
+        stop_child(child);
+        let state = harness.finish();
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.selected_id_at_profile(host, endpoint_working, true),
+            None,
+            "рабочий IP остаётся под точным SET_BYPASS (restart {restart})"
+        );
+        assert_eq!(
+            state.selected_id_at_profile(host, endpoint_name, false),
+            Some(decode_plan_id(name_plan_id)),
+            "именной план применяется только к своему endpoint"
+        );
+        assert_eq!(
+            state.selected_id_at_profile(host, endpoint_order, true),
+            Some(decode_plan_id(tcpord_plan_id)),
+            "scoped tcpord выбирается при рабочем соседнем endpoint"
+        );
+        assert_eq!(
+            state.selected_id_at_profile(host, other_ip, false),
+            None,
+            "другой IP того же hostname не получает план"
+        );
+        assert_eq!(
+            state.selected_id_at_profile(host, "198.51.100.52:8443", true),
+            None,
+            "другой порт не получает tcpord"
+        );
+        assert_eq!(
+            state.selected_id_at_profile(host, endpoint_order, false),
+            None,
+            "другой TCP-профиль не получает tcpord"
+        );
+        drop(state);
+        fs::remove_dir_all(&subdir).unwrap();
+    }
+    let reloaded = Catalog::load(&catalog_path).unwrap();
+    assert!(
+        reloaded
+            .boxes
+            .iter()
+            .flat_map(|record| &record.bindings)
+            .any(|binding| binding.kind == "tcpord"
+                && binding.endpoint == endpoint_order
+                && binding.tcp_profile == 2
+                && binding.is_admitted())
     );
     fs::remove_dir_all(directory).unwrap();
 }
@@ -808,11 +1183,9 @@ fn real_controller_recheck_removes_runtime_plan_and_reload_preserves_experience(
         String::from_utf8_lossy(&recheck.stderr)
     );
     wait_for(&log, |state| {
-        state
-            .frames
-            .iter()
-            .any(|(kind, _)| *kind == COMMAND_DEL_NAME)
-            && state.selected_id("blocked.example.com").is_none()
+        state.frames.iter().any(|(kind, _)| {
+            *kind == COMMAND_DEL_NAME || *kind == r2o_core::control::COMMAND_DEL_NAME_SCOPED
+        }) && state.selected_id("blocked.example.com").is_none()
     });
     let persisted = Catalog::load(&catalog_path).unwrap();
     let blocked = persisted

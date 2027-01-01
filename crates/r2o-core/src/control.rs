@@ -216,6 +216,65 @@ pub const COMMAND_SET_ENDPOINT: u16 = 0x00a0;
 pub const COMMAND_DEL_ENDPOINT: u16 = 0x00a1;
 pub const COMMAND_SET_ENDPOINT_BOUND: u16 = 0x00a2;
 pub const COMMAND_INSTALL_CATALOG_BINDING: u16 = 0x00a3;
+/// Установка автоматического именного плана в точной области
+/// endpoint+port+TCP-профиль+WAN.
+pub const COMMAND_SET_NAME_SCOPED: u16 = 0x00b2;
+/// Снятие точной именной привязки.
+pub const COMMAND_DEL_NAME_SCOPED: u16 = 0x00b3;
+/// Подтверждённый прямой проход в точной области endpoint+port+профиль+WAN.
+pub const COMMAND_SET_BYPASS_SCOPED: u16 = 0x00b4;
+/// Снятие точного прямого прохода.
+pub const COMMAND_DEL_BYPASS_SCOPED: u16 = 0x00b5;
+/// Текущая сеть (WAN) для адреса назначения в datapath.
+pub const COMMAND_SET_NETWORK_SCOPE: u16 = 0x00b6;
+
+/// Размер точной области привязки: ENDPOINT_KEY_LEN + tcp_profile + network_id.
+pub const BINDING_SCOPE_LEN: usize = ENDPOINT_KEY_LEN + 9;
+
+/// Кодировать точную область привязки для проводного протокола.
+pub fn encode_binding_scope(
+    endpoint: SocketAddr,
+    shape: u8,
+    tcp_profile: u8,
+    network_id: u64,
+) -> Result<[u8; BINDING_SCOPE_LEN], &'static str> {
+    if tcp_profile > 2 || !scoped_binding_shape(shape) {
+        return Err("неверная форма или TCP-профиль точной области");
+    }
+    let key = endpoint_key(endpoint, shape)?;
+    let mut scope = [0_u8; BINDING_SCOPE_LEN];
+    scope[..ENDPOINT_KEY_LEN].copy_from_slice(&key);
+    scope[ENDPOINT_KEY_LEN] = tcp_profile;
+    scope[ENDPOINT_KEY_LEN + 1..].copy_from_slice(&network_id.to_be_bytes());
+    Ok(scope)
+}
+
+/// Разобрать точную область привязки и сверить её форму/семейство с заголовком.
+pub fn decode_binding_scope(bytes: &[u8], family: u8, shape: u8) -> Option<(SocketAddr, u8, u64)> {
+    let key: &[u8; ENDPOINT_KEY_LEN] = bytes.get(..ENDPOINT_KEY_LEN)?.try_into().ok()?;
+    let (endpoint, decoded_shape) = decode_endpoint_key(key)?;
+    let tcp_profile = *bytes.get(ENDPOINT_KEY_LEN)?;
+    let network: [u8; 8] = bytes
+        .get(ENDPOINT_KEY_LEN + 1..BINDING_SCOPE_LEN)?
+        .try_into()
+        .ok()?;
+    let network_id = u64::from_be_bytes(network);
+    if decoded_shape != shape
+        || tcp_profile > 2
+        || (endpoint.is_ipv4() != (family == 4))
+        || !scoped_binding_shape(shape)
+    {
+        return None;
+    }
+    Some((endpoint, tcp_profile, network_id))
+}
+
+pub const fn scoped_binding_shape(shape: u8) -> bool {
+    matches!(
+        shape,
+        SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP | SHAPE_QUIC
+    ) || is_tcp_context_shape(shape)
+}
 
 /// Установка постоянной привязки с идентификатором запроса.
 pub fn encode_catalog_binding_install(
@@ -237,7 +296,7 @@ pub fn decode_catalog_binding_install(body: &[u8]) -> Option<([u8; 16], u16, &[u
     (request != [0; 16]
         && matches!(
             kind,
-            COMMAND_SET_NAME | COMMAND_SET_ADDR | COMMAND_SET_ENDPOINT
+            COMMAND_SET_NAME | COMMAND_SET_NAME_SCOPED | COMMAND_SET_ADDR | COMMAND_SET_ENDPOINT
         ))
     .then_some((request, kind, payload))
 }
@@ -1848,6 +1907,74 @@ pub fn encode_set_name(
     Ok(frame)
 }
 
+/// Установить автоматический именной план в точной области
+/// endpoint+port+TCP-профиль+WAN.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_set_name_scoped(
+    name: &str,
+    shape: u8,
+    family: u8,
+    endpoint: SocketAddr,
+    tcp_profile: u8,
+    network_id: u64,
+    plan_records: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    if name.is_empty() || name.len() > u8::MAX as usize {
+        return Err("имя должно занимать от 1 до 255 байт");
+    }
+    if !matches!(family, 4 | 6) {
+        return Err("семейство должно быть 4 или 6");
+    }
+    let scope = encode_binding_scope(endpoint, shape, tcp_profile, network_id)?;
+    let mut frame = start_frame(
+        COMMAND_SET_NAME_SCOPED,
+        3 + name.len() + scope.len() + plan_records.len(),
+    )?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[shape, family]);
+    frame.extend_from_slice(&scope);
+    frame.extend_from_slice(plan_records);
+    Ok(frame)
+}
+
+/// Снять точный именной план, не затрагивая другие endpoint/профиль/WAN.
+pub fn encode_delete_name_scoped(
+    name: &str,
+    transport: u8,
+    shape: u8,
+    family: u8,
+    endpoint: SocketAddr,
+    tcp_profile: u8,
+    network_id: u64,
+) -> Result<Vec<u8>, &'static str> {
+    if name.is_empty() || name.len() > u8::MAX as usize {
+        return Err("имя должно занимать от 1 до 255 байт");
+    }
+    if !matches!(family, 4 | 6) || !matches!(transport, 6 | 17) {
+        return Err("привязка требует поддерживаемые транспорт и семейство");
+    }
+    let scope = encode_binding_scope(endpoint, shape, tcp_profile, network_id)?;
+    let mut frame = start_frame(COMMAND_DEL_NAME_SCOPED, 4 + name.len() + scope.len())?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[transport, shape, family]);
+    frame.extend_from_slice(&scope);
+    Ok(frame)
+}
+
+pub fn encode_set_network_scope(
+    endpoint: SocketAddr,
+    shape: u8,
+    network_id: u64,
+) -> Result<Vec<u8>, &'static str> {
+    let key = endpoint_key(endpoint, shape)?;
+    let mut frame = start_frame(COMMAND_SET_NETWORK_SCOPE, key.len() + 8)?;
+    frame.extend_from_slice(&key);
+    frame.extend_from_slice(&network_id.to_be_bytes());
+    Ok(frame)
+}
+
 /// При нулевом порте источника формирует SET_NAME, иначе SET_NAME_PROBE.
 pub fn encode_set_name_family(
     name: &str,
@@ -1913,7 +2040,13 @@ pub fn decode_endpoint_key(bytes: &[u8]) -> Option<(SocketAddr, u8)> {
 const fn endpoint_shape_valid(shape: u8) -> bool {
     matches!(
         shape,
-        SHAPE_MODERN | SHAPE_LEGACY | SHAPE_QUIC | SHAPE_VOICE | SHAPE_DNS_PROBE | SHAPE_DNS_TCP
+        SHAPE_MODERN
+            | SHAPE_LEGACY
+            | SHAPE_QUIC
+            | SHAPE_VOICE
+            | SHAPE_ECH_TCP
+            | SHAPE_DNS_PROBE
+            | SHAPE_DNS_TCP
     ) || is_tcp_context_shape(shape)
 }
 
@@ -2164,6 +2297,78 @@ pub fn encode_delete_bypass(
     family: u8,
 ) -> Result<Vec<u8>, &'static str> {
     encode_domain_area_key(COMMAND_DEL_BYPASS, name, transport, shape, family)
+}
+
+/// Подтверждённый прямой проход только для точной области endpoint+port+profile+WAN.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_set_bypass_scoped(
+    name: &str,
+    transport: u8,
+    shape: u8,
+    family: u8,
+    endpoint: SocketAddr,
+    tcp_profile: u8,
+    network_id: u64,
+) -> Result<Vec<u8>, &'static str> {
+    encode_scoped_domain_area(
+        COMMAND_SET_BYPASS_SCOPED,
+        name,
+        transport,
+        shape,
+        family,
+        endpoint,
+        tcp_profile,
+        network_id,
+    )
+}
+
+/// Снять точный прямой проход, не затрагивая соседний endpoint/порт/WAN.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_delete_bypass_scoped(
+    name: &str,
+    transport: u8,
+    shape: u8,
+    family: u8,
+    endpoint: SocketAddr,
+    tcp_profile: u8,
+    network_id: u64,
+) -> Result<Vec<u8>, &'static str> {
+    encode_scoped_domain_area(
+        COMMAND_DEL_BYPASS_SCOPED,
+        name,
+        transport,
+        shape,
+        family,
+        endpoint,
+        tcp_profile,
+        network_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_scoped_domain_area(
+    command: u16,
+    name: &str,
+    transport: u8,
+    shape: u8,
+    family: u8,
+    endpoint: SocketAddr,
+    tcp_profile: u8,
+    network_id: u64,
+) -> Result<Vec<u8>, &'static str> {
+    if name.is_empty() || name.len() > MAX_DNS_NAME_LEN {
+        return Err("имя области должно занимать от 1 до 253 байт");
+    }
+    if !valid_domain_area_context(transport, shape, family) {
+        return Err("область требует поддерживаемые транспорт, форму и семейство");
+    }
+    let scope = encode_binding_scope(endpoint, shape, tcp_profile, network_id)?;
+    let mut frame = start_frame(command, 4 + name.len() + scope.len())?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[transport, shape, family]);
+    frame.extend_from_slice(&scope);
+    Ok(frame)
 }
 
 fn encode_domain_area_key(
@@ -2777,6 +2982,8 @@ pub fn encode_ack_with_identifiers_profile(
                 | COMMAND_DEL_SUFFIX
                 | COMMAND_SET_BYPASS
                 | COMMAND_DEL_BYPASS
+                | COMMAND_SET_BYPASS_SCOPED
+                | COMMAND_DEL_BYPASS_SCOPED
                 | COMMAND_INSTALL_CATALOG_BINDING
         )
     {
@@ -2792,7 +2999,10 @@ pub fn encode_ack_with_identifiers_profile(
             || (trial_id.is_some() && command != COMMAND_SET_NAME_PROBE)
             || !matches!(
                 command,
-                COMMAND_SET_NAME | COMMAND_INSTALL_CATALOG_BINDING | COMMAND_SET_NAME_PROBE
+                COMMAND_SET_NAME
+                    | COMMAND_SET_NAME_SCOPED
+                    | COMMAND_INSTALL_CATALOG_BINDING
+                    | COMMAND_SET_NAME_PROBE
             )
             || !valid_binding
         {
@@ -2881,6 +3091,8 @@ pub fn decode_ack_profile(profile: WireProfile, frame: &Frame) -> Result<Ack, &'
             | COMMAND_DEL_SUFFIX
             | COMMAND_SET_BYPASS
             | COMMAND_DEL_BYPASS
+            | COMMAND_SET_BYPASS_SCOPED
+            | COMMAND_DEL_BYPASS_SCOPED
             | COMMAND_INSTALL_CATALOG_BINDING
     );
     let mut cursor = KEY_LEN + 4;
@@ -2916,7 +3128,10 @@ pub fn decode_ack_profile(profile: WireProfile, frame: &Frame) -> Result<Ack, &'
     } else if bound_install
         || matches!(
             command,
-            COMMAND_SET_NAME | COMMAND_INSTALL_CATALOG_BINDING | COMMAND_SET_NAME_PROBE
+            COMMAND_SET_NAME
+                | COMMAND_SET_NAME_SCOPED
+                | COMMAND_INSTALL_CATALOG_BINDING
+                | COMMAND_SET_NAME_PROBE
         )
     {
         let context = if frame.body.len() == cursor + ACK_BINDING_CONTEXT_LEN
@@ -2990,8 +3205,13 @@ fn valid_install_ack_binding(command: u16, binding: &BindingContext) -> bool {
                 (binding.kind, binding.shape),
                 (2, SHAPE_DNS_PROBE) | (1, SHAPE_DNS_TCP)
             ),
-            COMMAND_SET_NAME_BOUND => {
+            COMMAND_SET_NAME_BOUND | COMMAND_SET_NAME_SCOPED => {
                 binding.kind == 1 && is_tcp_plan_shape(binding.shape)
+                    || binding.kind == 2 && binding.shape == SHAPE_QUIC
+            }
+            COMMAND_INSTALL_CATALOG_BINDING => {
+                binding.kind == 1
+                    && (binding.shape == SHAPE_HTTP || is_tcp_plan_shape(binding.shape))
                     || binding.kind == 2 && binding.shape == SHAPE_QUIC
             }
             _ => binding.kind == 1 && binding.shape == SHAPE_HTTP,

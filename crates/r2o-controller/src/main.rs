@@ -92,10 +92,11 @@ use r2o_core::control::{
     decode_r2o_tcp_repeat, decode_r2o_tcp_rst_after_app, decode_r2o_tcp_rst_cut_signal,
     decode_r2o_tcp_silence, decode_r2o_tcp_stall, decode_r2o_tcp_syn, decode_r2o_voice_proof,
     decode_r2o_voice_suspect, decode_refused, encode_arm_shape, encode_delete_addr,
-    encode_delete_addr_probe, encode_delete_name, encode_delete_name_bound,
-    encode_delete_name_probe, encode_delete_voice_addr_probe, encode_set_addr,
-    encode_set_addr_probe, encode_set_bypass, encode_set_https, encode_set_name,
-    encode_set_name_bound, encode_set_name_family, encode_set_name_probe, encode_set_suffix,
+    encode_delete_addr_probe, encode_delete_bypass_scoped, encode_delete_name,
+    encode_delete_name_bound, encode_delete_name_probe, encode_delete_name_scoped,
+    encode_delete_voice_addr_probe, encode_set_addr, encode_set_addr_probe, encode_set_bypass,
+    encode_set_bypass_scoped, encode_set_https, encode_set_name, encode_set_name_bound,
+    encode_set_name_family, encode_set_name_probe, encode_set_name_scoped, encode_set_suffix,
     encode_set_tcp_stall_budgets, encode_set_voice_addr, encode_set_voice_addr_probe,
     encode_set_volume_network_prefixes, read_frame,
 };
@@ -2740,7 +2741,14 @@ fn r2o_compiled_catalog_has_bypass(
     family: u8,
 ) -> bool {
     compiled.commands.iter().any(|(_, command)| {
-        if command.get(4..6) != Some(&control::COMMAND_SET_BYPASS.to_be_bytes()) {
+        let kind = command
+            .get(4..6)
+            .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+            .map(u16::from_be_bytes);
+        if !matches!(
+            kind,
+            Some(control::COMMAND_SET_BYPASS | control::COMMAND_SET_BYPASS_SCOPED)
+        ) {
             return false;
         }
         let Some(body) = command.get(6..) else {
@@ -5170,6 +5178,32 @@ impl CatalogConfirmation {
                     (host.as_bytes() == name).then_some(records)
                 }
             }
+            control::COMMAND_SET_NAME_SCOPED => {
+                let (&name_len, rest) = body.split_first()?;
+                let (name, rest) = rest.split_at_checked(usize::from(name_len))?;
+                let (&[wire_shape, family], rest) = rest.split_first_chunk::<2>()?;
+                if wire_shape != shape || family != self.target.family {
+                    return None;
+                }
+                let (scope, records) = rest.split_at_checked(control::BINDING_SCOPE_LEN)?;
+                let endpoint = self.target.endpoint.parse::<std::net::SocketAddr>().ok()?;
+                let (scope_endpoint, profile, network_id) =
+                    control::decode_binding_scope(scope, family, wire_shape)?;
+                let current_network = r2o_controller::network_scope::r2o_network_id_for_endpoint(
+                    &self.target.endpoint,
+                );
+                let name_matches = if self.scoped {
+                    control::tcp_order_plan_key(endpoint, host.as_bytes())
+                        .is_some_and(|key| name == key.as_bytes())
+                } else {
+                    name == host.as_bytes()
+                };
+                (name_matches
+                    && scope_endpoint == endpoint
+                    && profile == self.target.tcp_profile()
+                    && (network_id == 0 || network_id == current_network))
+                    .then_some(records)
+            }
             control::COMMAND_SET_ENDPOINT if self.target.address_key().is_some() => {
                 let (key, records) = body.split_at_checked(control::ENDPOINT_KEY_LEN)?;
                 let (endpoint, wire_shape) = control::decode_endpoint_key(key)?;
@@ -5528,6 +5562,8 @@ fn r2o_newer_name_binding(
                         .is_none_or(|recheck_since| recheck_since == 0)
                         && other.kind == binding.kind
                         && other.port == binding.port
+                        && other.endpoint == binding.endpoint
+                        && other.network_id == binding.network_id
                         && r2o_catalog_binding_beats(other, binding)
                         && r2o_catalog_binding_transport(other)
                             == r2o_catalog_binding_transport(binding)
@@ -5589,6 +5625,75 @@ fn catalog_commands_with_send_cap(
     let mut skipped = 0_usize;
     let name_bindings = r2o_catalog_name_binding_index(catalog);
     let mut unfit = HashMap::new();
+    // Текущая сеть/WAN для адресов назначения отправляется до планов и
+    // bypass: datapath сверяет с ней точную область привязки.
+    let mut seen_network_scopes = HashSet::new();
+    let mut scope_endpoints = Vec::new();
+    for binding in catalog
+        .boxes
+        .iter()
+        .flat_map(|box_record| &box_record.bindings)
+        .filter(|binding| {
+            binding.enabled
+                && binding.is_admitted()
+                && binding.recheck_since.is_none()
+                && !binding.endpoint.is_empty()
+        })
+    {
+        let Ok(endpoint) = binding.endpoint.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        let current_network =
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint.to_string());
+        if binding.network_id != 0 && current_network != 0 && binding.network_id != current_network
+        {
+            continue;
+        }
+        let transport = r2o_catalog_binding_transport(binding);
+        let shape = r2o_controller::discovery::r2o_binding_wire_shape(
+            binding.shape,
+            transport,
+            binding.tcp_profile,
+        );
+        if control::scoped_binding_shape(shape) {
+            scope_endpoints.push((endpoint, shape));
+        }
+    }
+    if let Some(state) = catalog.domain_state.as_ref() {
+        for observation in &state.observations {
+            if observation.endpoint.is_empty()
+                || observation.evidence
+                    & (DOMAIN_DIRECT_CLEAR | DOMAIN_OPERATOR_REJECT | DOMAIN_PLAN_FAILED)
+                    == 0
+            {
+                continue;
+            }
+            let Ok(endpoint) = observation.endpoint.parse::<std::net::SocketAddr>() else {
+                continue;
+            };
+            let shape = r2o_controller::discovery::r2o_binding_wire_shape(
+                observation.key.shape,
+                observation.key.transport,
+                u8::try_from(observation.key.client_profile).unwrap_or(0),
+            );
+            if control::scoped_binding_shape(shape) {
+                scope_endpoints.push((endpoint, shape));
+            }
+        }
+    }
+    for (endpoint, shape) in scope_endpoints {
+        if !seen_network_scopes.insert(endpoint.ip()) {
+            continue;
+        }
+        let network_id =
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint.to_string());
+        let Ok(command) = control::encode_set_network_scope(endpoint, shape, network_id) else {
+            skipped += 1;
+            continue;
+        };
+        commands.push((endpoint.ip().to_string(), command));
+        install_order.push(CatalogInstallOp::Command(commands.len() - 1));
+    }
     for (box_index, box_record) in catalog.boxes.iter().enumerate() {
         // C `box_injects_rst(b)`: примета коробки, не привязки.
         let box_injects_rst = r2o_box_injects_rst(box_record);
@@ -5600,6 +5705,18 @@ fn catalog_commands_with_send_cap(
                 continue;
             }
             if r2o_newer_name_binding(catalog, &name_bindings, &unfit, binding) {
+                continue;
+            }
+            let binding_endpoint = binding.endpoint.parse::<std::net::SocketAddr>().ok();
+            let binding_network = binding_endpoint.map_or(0, |endpoint| {
+                r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint.to_string())
+            });
+            if binding.network_id != 0
+                && binding_network != 0
+                && binding.network_id != binding_network
+            {
+                // Эта привязка подтверждена в другой сети/WAN.
+                skipped += 1;
                 continue;
             }
             if binding.transport == 17 && binding.verified_by == R2O_VERBY_CLIENT {
@@ -5639,8 +5756,24 @@ fn catalog_commands_with_send_cap(
                             && (send_cap == 0 || plan.max_emit() <= send_cap)
                     })
                     .and_then(|key| {
-                        encode_set_name(&key, binding.shape, binding.family, compiled.records())
+                        if let Some(endpoint) = binding_endpoint.filter(|endpoint| {
+                            endpoint.is_ipv4() == (binding.family == 4)
+                                && control::scoped_binding_shape(binding.shape)
+                        }) {
+                            encode_set_name_scoped(
+                                &key,
+                                binding.shape,
+                                binding.family,
+                                endpoint,
+                                binding.tcp_profile,
+                                binding.network_id,
+                                compiled.records(),
+                            )
                             .ok()
+                        } else {
+                            encode_set_name(&key, binding.shape, binding.family, compiled.records())
+                                .ok()
+                        }
                     });
                 if let Some(command) = command {
                     commands.push((binding.target.to_string(), command));
@@ -5758,6 +5891,18 @@ fn catalog_commands_with_send_cap(
                 binding.transport,
                 binding.tcp_profile,
             );
+            let endpoint = binding.endpoint.parse::<std::net::SocketAddr>().ok();
+            let current_network = endpoint.map_or(0, |endpoint| {
+                r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint.to_string())
+            });
+            if binding.network_id != 0
+                && current_network != 0
+                && binding.network_id != current_network
+            {
+                // Эта привязка подтверждена в другой сети/WAN.
+                skipped += 1;
+                continue;
+            }
             let Ok(host) = normalize_plan_target(&binding.target, stored_shape) else {
                 skipped += 1;
                 continue;
@@ -5782,16 +5927,27 @@ fn catalog_commands_with_send_cap(
             };
             if plan.exceeds_send_cap(send_cap) {
                 unfit.insert((box_index, binding_index), std::time::Instant::now());
-                if let Ok(delete) = encode_delete_name(
-                    &binding.target,
-                    r2o_catalog_binding_transport(binding),
-                    r2o_controller::discovery::r2o_binding_wire_shape(
-                        binding.shape,
-                        binding.transport,
+                let delete = if let Some(endpoint) = endpoint.filter(|endpoint| {
+                    endpoint.is_ipv4() == (family == 4) && control::scoped_binding_shape(shape)
+                }) {
+                    encode_delete_name_scoped(
+                        &binding.target,
+                        r2o_catalog_binding_transport(binding),
+                        shape,
+                        r2o_catalog_binding_family(binding),
+                        endpoint,
                         binding.tcp_profile,
-                    ),
-                    r2o_catalog_binding_family(binding),
-                ) {
+                        binding.network_id,
+                    )
+                } else {
+                    encode_delete_name(
+                        &binding.target,
+                        r2o_catalog_binding_transport(binding),
+                        shape,
+                        r2o_catalog_binding_family(binding),
+                    )
+                };
+                if let Ok(delete) = delete {
                     install_order.push(CatalogInstallOp::CleanupName {
                         host: binding.target.to_string(),
                         command: delete,
@@ -5804,7 +5960,22 @@ fn catalog_commands_with_send_cap(
                 skipped += 1;
                 continue;
             };
-            let Ok(command) = encode_set_name(&host, shape, family, wire_records) else {
+            let command = if let Some(endpoint) = endpoint.filter(|endpoint| {
+                endpoint.is_ipv4() == (family == 4) && control::scoped_binding_shape(shape)
+            }) {
+                encode_set_name_scoped(
+                    &host,
+                    shape,
+                    family,
+                    endpoint,
+                    binding.tcp_profile,
+                    binding.network_id,
+                    wire_records,
+                )
+            } else {
+                encode_set_name(&host, shape, family, wire_records)
+            };
+            let Ok(command) = command else {
                 skipped += 1;
                 continue;
             };
@@ -5928,17 +6099,47 @@ fn catalog_commands_with_send_cap(
                     ech_origin: binding.ech_origin.clone(),
                     ..GroupKey::default()
                 };
-                let Some(group) = domain_state.match_domain(&name, &key) else {
+                let Some(group) =
+                    domain_state.match_domain_for_endpoint(&name, &key, binding.endpoint.as_str())
+                else {
                     continue;
                 };
                 if group.plan_id != binding.plan_id {
                     continue;
                 }
-                let wire_key = (name.clone(), 6, shape, family);
+                let bypass_shape = r2o_controller::discovery::r2o_binding_wire_shape(
+                    shape,
+                    6,
+                    binding.tcp_profile,
+                );
+                let endpoint = binding.endpoint.parse::<std::net::SocketAddr>().ok();
+                let wire_key = (
+                    name.clone(),
+                    6,
+                    bypass_shape,
+                    family,
+                    endpoint,
+                    binding.tcp_profile,
+                    binding.network_id,
+                );
                 if !seen_bypasses.insert(wire_key) {
                     continue;
                 }
-                let command = encode_set_bypass(&name, 6, shape, family)
+                let command = endpoint
+                    .map_or_else(
+                        || encode_set_bypass(&name, 6, bypass_shape, family),
+                        |endpoint| {
+                            encode_set_bypass_scoped(
+                                &name,
+                                6,
+                                bypass_shape,
+                                family,
+                                endpoint,
+                                binding.tcp_profile,
+                                binding.network_id,
+                            )
+                        },
+                    )
                     .map_err(|error| format!("SET_BYPASS для recheck {name}: {error}"))?;
                 bypass_commands.push((format!("исключение {name}"), command));
             }
@@ -5969,21 +6170,39 @@ fn catalog_commands_with_send_cap(
                 observation.key.transport,
                 profile,
             );
+            let endpoint = observation.endpoint.parse::<std::net::SocketAddr>().ok();
             let wire_key = (
                 observation.name.to_string(),
                 observation.key.transport,
                 bypass_shape,
                 observation.key.family,
+                endpoint,
+                profile,
+                observation.key.network_id,
             );
             if !seen_bypasses.insert(wire_key) {
                 continue;
             }
-            let command = encode_set_bypass(
-                &observation.name,
-                observation.key.transport,
-                bypass_shape,
-                observation.key.family,
-            )
+            let command = if let Some(endpoint) =
+                endpoint.filter(|_| control::scoped_binding_shape(bypass_shape))
+            {
+                encode_set_bypass_scoped(
+                    &observation.name,
+                    observation.key.transport,
+                    bypass_shape,
+                    observation.key.family,
+                    endpoint,
+                    profile,
+                    observation.key.network_id,
+                )
+            } else {
+                encode_set_bypass(
+                    &observation.name,
+                    observation.key.transport,
+                    bypass_shape,
+                    observation.key.family,
+                )
+            }
             .map_err(|error| format!("SET_BYPASS для {}: {error}", observation.name))?;
             bypass_commands.push((format!("исключение {}", observation.name), command));
         }
@@ -6085,6 +6304,20 @@ fn r2o_target_delete_command(
 ) -> Result<(Vec<u8>, u16), &'static str> {
     if let Some(address) = target.address_key() {
         encode_delete_addr(address, shape).map(|command| (command, control::COMMAND_DEL_ADDR))
+    } else if let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>()
+        && control::scoped_binding_shape(shape)
+        && shape != SHAPE_HTTP
+    {
+        encode_delete_name_scoped(
+            &target.host,
+            transport,
+            shape,
+            target.family,
+            endpoint,
+            target.tcp_profile(),
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+        )
+        .map(|command| (command, control::COMMAND_DEL_NAME_SCOPED))
     } else {
         encode_delete_name(&target.host, transport, shape, target.family)
             .map(|command| (command, control::COMMAND_DEL_NAME))
@@ -6463,6 +6696,9 @@ fn r2o_domain_learn(
         return Ok(true);
     }
     observation.key.network_id = network_id;
+    if observation.endpoint.is_empty() && !endpoint.is_empty() {
+        observation.endpoint = endpoint.to_owned().into();
+    }
     state.learn(observation)
 }
 
@@ -6496,6 +6732,7 @@ fn r2o_group_record(
     let observation = r2o_controller::catalog::DomainObservation {
         name: target.host.clone(),
         plan_id: plan_id.to_owned().into(),
+        endpoint: target.endpoint.clone(),
         key: r2o_controller::catalog::GroupKey {
             transport,
             family,
@@ -7362,7 +7599,11 @@ fn r2o_binding_same_endpoint_or_legacy(
     if binding.endpoint.is_empty() {
         return true;
     }
+    let current_network =
+        r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
     binding.endpoint == target.endpoint
+        && (binding.network_id == 0
+            || current_network != 0 && binding.network_id == current_network)
 }
 
 /// Проверить конфликт широкой именной автоматической привязки с уже
@@ -7621,7 +7862,7 @@ fn matching_domain_group<'a>(
         ..GroupKey::default()
     };
     let domain_state = catalog.domain_state.as_ref()?;
-    let group = domain_state.match_domain(&target.host, &key)?;
+    let group = domain_state.match_domain_for_endpoint(&target.host, &key, &target.endpoint)?;
     let probe_path = group_path(group.key.transport, &group.key.probe_path);
     if probe_path != "/" && !r2o_controller::r2o_resource::r2o_resource_path_ok(probe_path) {
         return None;
@@ -7669,7 +7910,7 @@ fn r2o_installed_family_group(
             && key.family == target.family
             && key.shape == target.shape
             && state
-                .match_domain(&target.host, key)
+                .match_domain_for_endpoint(&target.host, key, &target.endpoint)
                 .is_some_and(|matched| std::ptr::eq(matched, *group))
             && active_groups.contains(&r2o_controller::live::LiveGroupKey::from(*group))
     })?;
@@ -10184,6 +10425,9 @@ struct CatalogAreaKey {
     transport: u8,
     shape: u8,
     family: u8,
+    endpoint: Option<std::net::SocketAddr>,
+    tcp_profile: u8,
+    network_id: u64,
 }
 
 #[cfg(unix)]
@@ -10383,7 +10627,9 @@ fn catalog_area_action(
     };
     if !matches!(
         kind,
-        control::COMMAND_SET_SUFFIX | control::COMMAND_SET_BYPASS
+        control::COMMAND_SET_SUFFIX
+            | control::COMMAND_SET_BYPASS
+            | control::COMMAND_SET_BYPASS_SCOPED
     ) {
         return Ok(None);
     }
@@ -10416,15 +10662,33 @@ fn catalog_area_action(
                     transport,
                     shape: context[0],
                     family: context[1],
+                    endpoint: None,
+                    tcp_profile: 0,
+                    network_id: 0,
                 },
                 group.as_ref().map(|group| group.plan_id.clone()),
                 group,
             )
         }
-        control::COMMAND_SET_BYPASS => {
+        control::COMMAND_SET_BYPASS | control::COMMAND_SET_BYPASS_SCOPED => {
             let context = body
                 .get(name_end..name_end + 3)
                 .ok_or("контекст исключения каталога обрезан")?;
+            let (endpoint, tcp_profile, network_id) = if kind == control::COMMAND_SET_BYPASS_SCOPED
+            {
+                let scope = body
+                    .get(name_end + 3..name_end + 3 + control::BINDING_SCOPE_LEN)
+                    .ok_or("точная область исключения каталога обрезана")?;
+                if body.len() != name_end + 3 + control::BINDING_SCOPE_LEN {
+                    return Err("точная область исключения каталога имеет лишние байты".into());
+                }
+                let (endpoint, profile, network) =
+                    control::decode_binding_scope(scope, context[2], context[1])
+                        .ok_or("неверная точная область исключения каталога")?;
+                (Some(endpoint), profile, network)
+            } else {
+                (None, 0, 0)
+            };
             (
                 CatalogAreaKey {
                     kind: CatalogAreaKind::Bypass,
@@ -10432,6 +10696,9 @@ fn catalog_area_action(
                     transport: context[0],
                     shape: context[1],
                     family: context[2],
+                    endpoint,
+                    tcp_profile,
+                    network_id,
                 },
                 None,
                 None,
@@ -10451,7 +10718,19 @@ fn catalog_area_delete_command(key: &CatalogAreaKey) -> Result<Vec<u8>, Box<dyn 
             control::encode_delete_suffix(&key.name, key.transport, key.shape, key.family)?
         }
         CatalogAreaKind::Bypass => {
-            control::encode_delete_bypass(&key.name, key.transport, key.shape, key.family)?
+            if let Some(endpoint) = key.endpoint {
+                encode_delete_bypass_scoped(
+                    &key.name,
+                    key.transport,
+                    key.shape,
+                    key.family,
+                    endpoint,
+                    key.tcp_profile,
+                    key.network_id,
+                )?
+            } else {
+                control::encode_delete_bypass(&key.name, key.transport, key.shape, key.family)?
+            }
         }
     })
 }
@@ -10538,6 +10817,9 @@ fn catalog_area_queue_stale_deletes(
             area_action: Some(CatalogAreaAction::Delete(key.clone())),
             expected_ack: Some(match key.kind {
                 CatalogAreaKind::Suffix => control::COMMAND_DEL_SUFFIX,
+                CatalogAreaKind::Bypass if key.endpoint.is_some() => {
+                    control::COMMAND_DEL_BYPASS_SCOPED
+                }
                 CatalogAreaKind::Bypass => control::COMMAND_DEL_BYPASS,
             }),
             expected_area_id: Some(area_id),
@@ -10625,6 +10907,8 @@ impl CatalogSyncCursor {
                                 | control::COMMAND_DEL_SUFFIX
                                 | control::COMMAND_SET_BYPASS
                                 | control::COMMAND_DEL_BYPASS
+                                | control::COMMAND_SET_BYPASS_SCOPED
+                                | control::COMMAND_DEL_BYPASS_SCOPED
                         )
                     });
                     let area_action = catalog_area_action(command, groups.get(&index).cloned())?;
@@ -10663,7 +10947,11 @@ impl CatalogSyncCursor {
                         expected_area_id,
                         counts_toward_chunk: matches!(
                             kind,
-                            Some(COMMAND_SET_NAME | COMMAND_SET_ADDR)
+                            Some(
+                                COMMAND_SET_NAME
+                                    | COMMAND_SET_ADDR
+                                    | control::COMMAND_SET_NAME_SCOPED
+                            )
                         ),
                         stall_budgets: None,
                     });
@@ -45101,12 +45389,14 @@ fn r2o_exclude_failed_group_with_policy(
     let group = catalog
         .domain_state
         .as_ref()
-        .and_then(|state| state.match_domain(&target.host, &key))
+        .and_then(|state| state.match_domain_for_endpoint(&target.host, &key, &target.endpoint))
         .cloned();
     let plan_id = group
         .as_ref()
         .map(|group| group.plan_id.clone())
         .or_else(|| {
+            let current_network =
+                r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
             catalog.boxes.iter().find_map(|box_record| {
                 let binding = box_record.bindings.iter().find(|binding| {
                     binding.enabled
@@ -45114,6 +45404,11 @@ fn r2o_exclude_failed_group_with_policy(
                         && binding.target == target.host
                         && (binding.transport == 0 || binding.transport == 6)
                         && (binding.family == 0 || binding.family == target.family)
+                        && (binding.endpoint.is_empty() || binding.endpoint == target.endpoint)
+                        && (binding.network_id == 0
+                            || current_network != 0 && binding.network_id == current_network)
+                        && (target.tcp_profile() == 0
+                            || binding.tcp_profile == target.tcp_profile())
                         && (binding.shape == 0
                             || group_shape_fits(binding.shape, target.shape)
                             || binding.shape == SHAPE_MODERN && r2o_is_ech_shape(target.shape))
@@ -45147,6 +45442,7 @@ fn r2o_exclude_failed_group_with_policy(
     let observation = DomainObservation {
         name: target.host.clone(),
         plan_id: plan_id.clone(),
+        endpoint: target.endpoint.clone(),
         key: key.clone(),
         evidence: if operator_reject {
             DOMAIN_BLOCKED | DOMAIN_PLAN_FAILED | DOMAIN_OPERATOR_REJECT
@@ -50086,6 +50382,10 @@ impl ControlClient {
                         }
                         volume_network_catalog_stale = true;
                         volume_network_next_sync = std::time::Instant::now();
+                        if catalog_sync.is_some() || pending_catalog_sync.is_some() {
+                            // Точная область привязок и bypass зависит от WAN.
+                            pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
+                        }
                     }
                     continue;
                 } else if frame.kind == control::EVENT_STATS {
@@ -53649,11 +53949,15 @@ impl ControlClient {
     /// Для адреса уже есть scoped tcpord-план: SYN-проба не нужна.
     #[cfg(unix)]
     fn r2o_catalog_has_scoped_plan_for(catalog: &Catalog, server: std::net::SocketAddr) -> bool {
+        let current_network =
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&server.to_string());
         for box_record in &catalog.boxes {
             for binding in &box_record.bindings {
                 if !binding.enabled
                     || binding.kind != "tcpord"
                     || binding.family != if server.is_ipv4() { 4 } else { 6 }
+                    || (binding.network_id != 0
+                        && (current_network == 0 || binding.network_id != current_network))
                 {
                     continue;
                 }
@@ -53695,11 +53999,14 @@ impl ControlClient {
         let ru_endpoint = r2o_ru_ip(server.ip());
         let endpoint = server.to_string();
         let family = if server.is_ipv4() { 4 } else { 6 };
+        let current_network = r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint);
         let mut best: Option<(i32, i32, r2o_controller::discovery::DiscoveryTarget)> = None;
         for box_record in &catalog.boxes {
             for binding in &box_record.bindings {
                 if !binding.is_admitted()
                     || binding.endpoint != endpoint
+                    || binding.network_id != 0
+                        && (current_network == 0 || binding.network_id != current_network)
                     || r2o_is_ru_host(&binding.target)
                     || (ru_endpoint && r2o_cdn_node_cluster(&binding.target).is_none())
                     || binding.kind != "name"
@@ -53753,6 +54060,8 @@ impl ControlClient {
         let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
         let shape = control::r2o_link_shape_tcp_base(target.shape);
         let profile = target.tcp_profile();
+        let current_network =
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
         let exact = catalog.boxes.iter().find_map(|box_record| {
             box_record.bindings.iter().find_map(|binding| {
                 if !(binding.is_admitted()
@@ -53764,6 +54073,8 @@ impl ControlClient {
                         || binding.family == 0 && target.family == 4)
                     && control::r2o_link_shape_tcp_base(binding.shape) == shape
                     && (binding.endpoint.is_empty() || binding.endpoint == target.endpoint)
+                    && (binding.network_id == 0
+                        || current_network != 0 && binding.network_id == current_network)
                     && (binding.port == 0
                         || target
                             .address_endpoint()
@@ -58658,6 +58969,42 @@ impl ControlClient {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
+        let target_shape = control::r2o_link_shape_tcp_base(target.shape);
+        let target_network =
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
+        let scoped_deletes = catalog
+            .boxes
+            .iter()
+            .flat_map(|record| &record.bindings)
+            .filter(|binding| {
+                binding.is_admitted()
+                    && binding.kind == "name"
+                    && binding.target == target.host
+                    && r2o_catalog_binding_family(binding) == target.family
+                    && control::r2o_link_shape_tcp_base(binding.shape) == target_shape
+                    && (target.endpoint.is_empty() || binding.endpoint == target.endpoint)
+                    && (binding.network_id == 0
+                        || target_network != 0 && binding.network_id == target_network)
+            })
+            .filter_map(|binding| {
+                let endpoint = binding.endpoint.parse::<std::net::SocketAddr>().ok()?;
+                let shape = r2o_controller::discovery::r2o_binding_wire_shape(
+                    binding.shape,
+                    r2o_catalog_binding_transport(binding),
+                    binding.tcp_profile,
+                );
+                encode_delete_name_scoped(
+                    &binding.target,
+                    r2o_catalog_binding_transport(binding),
+                    shape,
+                    target.family,
+                    endpoint,
+                    binding.tcp_profile,
+                    binding.network_id,
+                )
+                .ok()
+            })
+            .collect::<Vec<_>>();
         let mut updated = catalog.clone();
         let (result, group_exception) =
             r2o_update_recheck_catalog(&mut updated, target, now, false);
@@ -58691,6 +59038,14 @@ impl ControlClient {
                     );
                 }
             }
+            for command in scoped_deletes {
+                if let Err(error) = self.send_command(&command, control::COMMAND_DEL_NAME_SCOPED) {
+                    eprintln!(
+                        "снятие точной привязки для {} не подтверждено: {error}",
+                        target.host
+                    );
+                }
+            }
         }
         if let Some(group) = group_exception.as_ref() {
             self.r2o_apply_group_bypass(target, group)?;
@@ -58707,6 +59062,21 @@ impl ControlClient {
         Ok(true)
     }
 
+    fn r2o_target_bypass_scope(
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        shape: u8,
+    ) -> Option<(std::net::SocketAddr, u8, u64)> {
+        let endpoint = target.endpoint.parse::<std::net::SocketAddr>().ok()?;
+        if endpoint.is_ipv4() != (target.family == 4) || !control::scoped_binding_shape(shape) {
+            return None;
+        }
+        Some((
+            endpoint,
+            target.tcp_profile(),
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+        ))
+    }
+
     fn r2o_queue_direct_bypass(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
         if target.is_excluded() || target.host.parse::<std::net::IpAddr>().is_ok() {
             return;
@@ -58717,7 +59087,21 @@ impl ControlClient {
             transport,
             target.tcp_profile(),
         );
-        let Ok(command) = encode_set_bypass(&target.host, transport, shape, target.family) else {
+        let command = Self::r2o_target_bypass_scope(target, shape).map_or_else(
+            || encode_set_bypass(&target.host, transport, shape, target.family),
+            |(endpoint, profile, network_id)| {
+                encode_set_bypass_scoped(
+                    &target.host,
+                    transport,
+                    shape,
+                    target.family,
+                    endpoint,
+                    profile,
+                    network_id,
+                )
+            },
+        );
+        let Ok(command) = command else {
             return;
         };
         let Ok(command) = control_frame_with_area_id(&command, [0; 16]) else {
@@ -58743,9 +59127,21 @@ impl ControlClient {
         }
         let transport = r2o_discovery_transport(target);
         for &shape in shapes {
-            let Ok(command) =
-                control::encode_delete_bypass(&target.host, transport, shape, target.family)
-            else {
+            let command = Self::r2o_target_bypass_scope(target, shape).map_or_else(
+                || control::encode_delete_bypass(&target.host, transport, shape, target.family),
+                |(endpoint, profile, network_id)| {
+                    encode_delete_bypass_scoped(
+                        &target.host,
+                        transport,
+                        shape,
+                        target.family,
+                        endpoint,
+                        profile,
+                        network_id,
+                    )
+                },
+            );
+            let Ok(command) = command else {
                 continue;
             };
             let Ok(command) = control_frame_with_area_id(&command, [0; 16]) else {
@@ -58770,10 +59166,21 @@ impl ControlClient {
             6,
             target.tcp_profile(),
         );
-        let command = control_frame_with_area_id(
-            &encode_set_bypass(&target.host, 6, shape, target.family)?,
-            random_id()?,
+        let bypass = Self::r2o_target_bypass_scope(target, shape).map_or_else(
+            || encode_set_bypass(&target.host, 6, shape, target.family),
+            |(endpoint, profile, network_id)| {
+                encode_set_bypass_scoped(
+                    &target.host,
+                    6,
+                    shape,
+                    target.family,
+                    endpoint,
+                    profile,
+                    network_id,
+                )
+            },
         )?;
+        let command = control_frame_with_area_id(&bypass, random_id()?)?;
         self.send_command(&command, control::COMMAND_SET_BYPASS)?;
         println!(
             "{}: план {} исключён из runtime{} и сохранён как неудачный",
@@ -67104,7 +67511,10 @@ mod tests {
         );
 
         let frame = read_frame(&mut peer).unwrap();
-        assert_eq!(frame.kind, r2o_core::control::COMMAND_SET_BYPASS);
+        assert!(
+            frame.kind == r2o_core::control::COMMAND_SET_BYPASS
+                || frame.kind == r2o_core::control::COMMAND_SET_BYPASS_SCOPED
+        );
         let (name, transport, shape, family) = direct_protection_test_bypass_frame(&frame);
         assert_eq!(name, target.host);
         assert_eq!(transport, 6);
@@ -67114,6 +67524,19 @@ mod tests {
             "bypass использует контекстную форму профиля"
         );
         assert_eq!(family, 4);
+        assert_eq!(
+            frame.kind,
+            r2o_core::control::COMMAND_SET_BYPASS_SCOPED,
+            "bypass обязан сохранить точную область endpoint"
+        );
+        let scope = &frame.body[1 + target.host.len() + 3..];
+        let endpoint = target.endpoint.parse::<std::net::SocketAddr>().unwrap();
+        let current_network =
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
+        assert_eq!(
+            r2o_core::control::decode_binding_scope(scope, target.family, shape),
+            Some((endpoint, target.tcp_profile(), current_network))
+        );
 
         assert!(super::r2o_direct_target_protected(&catalog, &target));
         assert!(!super::r2o_direct_target_protected(
@@ -67182,7 +67605,10 @@ mod tests {
                 .any(|observation| observation.evidence & super::DOMAIN_DIRECT_CLEAR != 0)
         );
         let set = read_frame(&mut peer).unwrap();
-        assert_eq!(set.kind, r2o_core::control::COMMAND_SET_BYPASS);
+        assert!(
+            set.kind == r2o_core::control::COMMAND_SET_BYPASS
+                || set.kind == r2o_core::control::COMMAND_SET_BYPASS_SCOPED
+        );
 
         // Пока блок не доказан, прямой доступ защищает цель.
         assert!(
@@ -67235,15 +67661,19 @@ mod tests {
             "новый подтверждённый план сохранён"
         );
         assert!(
-            !compiled
-                .commands
-                .iter()
-                .any(|(_, command)| command.get(4..6)
-                    == Some(&r2o_core::control::COMMAND_SET_BYPASS.to_be_bytes())),
+            !compiled.commands.iter().any(|(_, command)| matches!(
+                command.get(4..6),
+                Some(bytes)
+                    if bytes == &r2o_core::control::COMMAND_SET_BYPASS.to_be_bytes()
+                        || bytes == &r2o_core::control::COMMAND_SET_BYPASS_SCOPED.to_be_bytes()
+            )),
             "каталог больше не требует SET_BYPASS для этой цели"
         );
         let frame = read_frame(&mut peer).unwrap();
-        assert_eq!(frame.kind, r2o_core::control::COMMAND_DEL_BYPASS);
+        assert!(
+            frame.kind == r2o_core::control::COMMAND_DEL_BYPASS
+                || frame.kind == r2o_core::control::COMMAND_DEL_BYPASS_SCOPED
+        );
         let (name, transport, shape, family) = direct_protection_test_bypass_frame(&frame);
         assert_eq!(name, target.host);
         assert_eq!(transport, 6);
@@ -67606,6 +68036,86 @@ mod tests {
             false,
         );
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_confirmed_isolates_wan_and_persists_network_id() {
+        use r2o_controller::catalog::{Binding, Catalog};
+        use r2o_controller::discovery::DiscoveryTarget;
+
+        let wa = 0x1212_3434_5656_7878_u64;
+        let wb = 0x9090_abab_cdcd_efef_u64;
+        let work = std::env::temp_dir().join(format!(
+            "r2o-bind-wan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("catalog.json");
+        let target = DiscoveryTarget {
+            host: "wan-scope.example.org".into(),
+            endpoint: "198.51.100.90:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+        };
+        let text = "r2o-plan 1 11\nid 77777777777777777777777777777777\nproto tcp tls\nsplit sni_middle +0\n";
+        let mut catalog = Catalog::default();
+        let confirm = |catalog: &mut Catalog, at: i64| {
+            r2o_controller::discovery::bind_confirmed(
+                catalog,
+                "box-wan",
+                "77777777777777777777777777777777",
+                text,
+                "tls",
+                &target.host,
+                "name",
+                6,
+                target.family,
+                target.shape,
+                target.tcp_profile(),
+                1,
+                2,
+                at,
+                0,
+                &target.endpoint,
+                None,
+            )
+            .unwrap();
+        };
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(wa));
+        confirm(&mut catalog, 100);
+        assert_eq!(catalog.boxes[0].bindings.len(), 1);
+        assert_eq!(catalog.boxes[0].bindings[0].network_id, wa);
+        assert_eq!(catalog.boxes[0].bindings[0].successes, 1);
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(wb));
+        confirm(&mut catalog, 101);
+        assert_eq!(
+            catalog.boxes[0].bindings.len(),
+            2,
+            "подтверждение в другой WAN создаёт отдельную точную запись"
+        );
+        assert_eq!(catalog.boxes[0].bindings[0].network_id, wa);
+        assert_eq!(catalog.boxes[0].bindings[0].successes, 1);
+        assert_eq!(catalog.boxes[0].bindings[1].network_id, wb);
+        assert_eq!(catalog.boxes[0].bindings[1].successes, 1);
+        assert_eq!(catalog.boxes[0].bindings[1].level, 2);
+        catalog.save_atomic(&path, 102).unwrap();
+        let loaded = Catalog::load(&path).unwrap();
+        let networks = loaded
+            .boxes
+            .iter()
+            .flat_map(|record| &record.bindings)
+            .filter(|binding: &&Binding| binding.target == target.host)
+            .map(|binding| binding.network_id)
+            .collect::<Vec<_>>();
+        assert_eq!(networks, vec![wa, wb]);
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     #[cfg(unix)]
@@ -69337,6 +69847,9 @@ mod tests {
                     transport: 6,
                     shape: super::SHAPE_MODERN,
                     family: 4,
+                    endpoint: None,
+                    tcp_profile: 0,
+                    network_id: 0,
                 },
                 None,
                 None,
@@ -72664,7 +73177,9 @@ mod tests {
         let mut bypass_names = Vec::new();
         for (_, bytes) in &compiled.commands {
             let frame = read_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap();
-            if frame.kind == r2o_core::control::COMMAND_SET_BYPASS {
+            if frame.kind == r2o_core::control::COMMAND_SET_BYPASS
+                || frame.kind == r2o_core::control::COMMAND_SET_BYPASS_SCOPED
+            {
                 let name_len = usize::from(frame.body[0]);
                 if frame.body.len() >= name_len + 1 {
                     bypass_names
@@ -75740,7 +76255,9 @@ mod tests {
         let mut bypass = false;
         for (_, bytes) in &compiled.commands {
             let frame = read_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap();
-            if frame.kind != r2o_core::control::COMMAND_SET_BYPASS {
+            if frame.kind != r2o_core::control::COMMAND_SET_BYPASS
+                && frame.kind != r2o_core::control::COMMAND_SET_BYPASS_SCOPED
+            {
                 continue;
             }
             let name_len = usize::from(frame.body[0]);
@@ -86183,31 +86700,39 @@ mod tests {
         assert!(binding.is_admitted());
         assert_eq!(binding.verified_by, super::R2O_VERBY_PROBE);
         assert_eq!(binding.probe_path, "/main.css");
+        let expected_endpoint = target.endpoint.parse::<std::net::SocketAddr>().unwrap();
+        let expected_network = binding.network_id;
         let commands = super::catalog_commands_with_send_cap(&mut saved, 0, 0).unwrap();
         let mut plans = r2o_datapath::control::NamePlans::default();
+        let mut installed = Vec::new();
         for (_, bytes) in commands.commands {
             let frame = read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
+            if (frame.kind == r2o_core::control::COMMAND_SET_NAME
+                || frame.kind == r2o_core::control::COMMAND_SET_NAME_SCOPED)
+                && let Some(&name_len) = frame.body.first()
+            {
+                let name_len = usize::from(name_len);
+                if frame.body.get(1..1 + name_len) == Some(target.host.as_bytes()) {
+                    let shape = frame.body[1 + name_len];
+                    let scope =
+                        (frame.kind == r2o_core::control::COMMAND_SET_NAME_SCOPED).then(|| {
+                            r2o_core::control::decode_binding_scope(
+                                &frame.body[3 + name_len
+                                    ..3 + name_len + r2o_core::control::BINDING_SCOPE_LEN],
+                                target.family,
+                                shape,
+                            )
+                        });
+                    installed.push((shape, scope));
+                }
+            }
             assert!(plans.handle(&frame).ok);
         }
-        assert!(
-            plans
-                .find_sport(
-                    Some(target.host.as_bytes()),
-                    None,
-                    r2o_core::control::SHAPE_MODERN_TS,
-                    41_001
-                )
-                .is_some()
-        );
-        assert!(
-            plans
-                .find_sport(
-                    Some(target.host.as_bytes()),
-                    None,
-                    r2o_core::control::SHAPE_MODERN_NO_TS,
-                    41_001
-                )
-                .is_none()
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].0, r2o_core::control::SHAPE_MODERN_TS);
+        assert_eq!(
+            installed[0].1.flatten(),
+            Some((expected_endpoint, target.tcp_profile(), expected_network))
         );
         std::fs::remove_dir_all(work).unwrap();
     }
@@ -91884,6 +92409,29 @@ group_block_proven: false,
             .is_none(),
             "план одного порта не должен выбираться для другого порта"
         );
+        // Смена WAN инвалидирует SYN-кандидат той же точной привязки.
+        let wan_a = 0x1111_2222_3333_4444_u64;
+        let wan_b = 0x5555_6666_7777_8888_u64;
+        catalog.boxes[0].bindings[0].network_id = wan_a;
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(wan_a));
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(
+                &catalog,
+                &target("198.51.100.80:443")
+            )
+            .is_some()
+        );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(wan_b));
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(
+                &catalog,
+                &target("198.51.100.80:443")
+            )
+            .is_none(),
+            "план другой WAN не должен выбираться как SYN-кандидат"
+        );
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+        catalog.boxes[0].bindings[0].network_id = 0;
         // Старые записи без endpoint остаются совместимым wildcard.
         catalog.boxes[0].bindings[0].endpoint = "".into();
         assert!(
@@ -100734,10 +101282,22 @@ group_block_proven: false,
             .unwrap();
 
         let deleted = server.join().unwrap();
-        assert_eq!(deleted.kind, r2o_core::control::COMMAND_DEL_NAME);
+        assert_eq!(deleted.kind, r2o_core::control::COMMAND_DEL_NAME_SCOPED);
+        let endpoint = target.endpoint.parse::<std::net::SocketAddr>().unwrap();
+        let current_network =
+            r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
         assert_eq!(
             deleted.body,
-            super::encode_delete_name(&target.host, 6, SHAPE_MODERN, 4).unwrap()[6..]
+            super::encode_delete_name_scoped(
+                &target.host,
+                6,
+                SHAPE_MODERN,
+                4,
+                endpoint,
+                target.tcp_profile(),
+                current_network,
+            )
+            .unwrap()[6..]
         );
         assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
         assert!(catalog.boxes[0].bindings[0].recheck_mono.is_some());
@@ -100836,7 +101396,7 @@ group_block_proven: false,
         );
         assert_eq!(
             server.join().unwrap().kind,
-            r2o_core::control::COMMAND_DEL_NAME
+            r2o_core::control::COMMAND_DEL_NAME_SCOPED
         );
         assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
         assert!(catalog_commands(&catalog).unwrap().commands.is_empty());

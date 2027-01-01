@@ -84,6 +84,9 @@ fn observation_matches_target(observation: &DomainObservation, target: &Discover
     if !observation.name.eq_ignore_ascii_case(&target.host) {
         return false;
     }
+    if !observation.endpoint.is_empty() && observation.endpoint != target.endpoint {
+        return false;
+    }
     let query = target_group_key(target);
     observation.key.execution_scope_fits(&query)
 }

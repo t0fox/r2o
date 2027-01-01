@@ -132,6 +132,7 @@ impl BoxRecord {
             hash.bool(binding.enabled);
             hash.u16(binding.port);
             hash.bytes(binding.endpoint.as_bytes());
+            hash.u64(binding.network_id);
             hash.u16(binding.dns_query_bytes);
             hash.bytes(binding.raw_profile.as_bytes());
             hash.u8(binding.transport);
@@ -203,6 +204,7 @@ impl Catalog {
                 hash.bool(binding.enabled);
                 hash.u16(binding.port);
                 hash.bytes(binding.endpoint.as_bytes());
+                hash.u64(binding.network_id);
                 hash.u16(binding.dns_query_bytes);
                 hash.bytes(binding.raw_profile.as_bytes());
                 hash.u8(binding.transport);
@@ -232,6 +234,7 @@ impl Catalog {
                 hash.bytes(observation.name.as_bytes());
                 hash.bytes(observation.plan_id.as_bytes());
                 observation.key.fingerprint(&mut hash);
+                hash.bytes(observation.endpoint.as_bytes());
                 hash.u8(observation.evidence);
             }
         } else {
@@ -590,6 +593,10 @@ pub struct Binding {
     /// Нужен холодному SYN, чтобы применить именную привязку до появления SNI.
     #[serde(default, skip_serializing_if = "ArcStr::is_empty")]
     pub endpoint: ArcStr,
+    /// Сеть/WAN, в которой подтверждена эта точная привязка. Ноль — wildcard
+    /// старых записей; новая привязка хранит `network_id` endpoint.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub network_id: u64,
     /// Измеренное число байтов запроса обычного DNS.
     #[serde(skip_serializing_if = "is_zero")]
     pub dns_query_bytes: u16,
@@ -825,6 +832,10 @@ pub struct DomainObservation {
     pub plan_id: ArcStr,
     #[serde(flatten)]
     pub key: GroupKey,
+    /// Точный endpoint наблюдения. Пустое значение — legacy-запись,
+    /// действовавшая на всё имя; новые наблюдения сохраняют endpoint.
+    #[serde(default, skip_serializing_if = "ArcStr::is_empty")]
+    pub endpoint: ArcStr,
     pub evidence: u8,
     #[serde(with = "timestamp")]
     pub at: i64,
@@ -928,6 +939,15 @@ impl DomainState {
     /// Найти самую точную активную группу, охватывающую имя узла.
     pub fn match_domain(&self, name: &str, key: &GroupKey) -> Option<&DomainGroup> {
         crate::groups::match_domain(self, name, key)
+    }
+
+    pub fn match_domain_for_endpoint(
+        &self,
+        name: &str,
+        key: &GroupKey,
+        endpoint: &str,
+    ) -> Option<&DomainGroup> {
+        crate::groups::match_domain_for_endpoint(self, name, key, endpoint)
     }
 
     /// Сохранить измеренное наблюдение и обновить производный рабочий кеш.
@@ -1302,6 +1322,7 @@ impl Catalog {
                 intern(&mut observation.name);
                 intern(&mut observation.plan_id);
                 intern(&mut observation.key.ech_origin);
+                intern(&mut observation.endpoint);
             }
         }
         if let Some(network) = &mut self.network_whitelist {
@@ -2059,7 +2080,22 @@ fn merge_plan(base: Option<&Plan>, local: &Plan, latest: &Plan) -> Plan {
     }
 }
 
-fn binding_merge_key(binding: &Binding) -> (&str, &str, &str, u8, u8, u8, u16, &str, &str) {
+type BindingMergeKey<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    u8,
+    u8,
+    u8,
+    u16,
+    &'a str,
+    &'a str,
+    &'a str,
+    u8,
+    u64,
+);
+
+fn binding_merge_key(binding: &Binding) -> BindingMergeKey<'_> {
     (
         binding.kind.as_str(),
         binding.target.as_str(),
@@ -2070,6 +2106,9 @@ fn binding_merge_key(binding: &Binding) -> (&str, &str, &str, u8, u8, u8, u16, &
         binding.port,
         binding.probe_path.as_str(),
         binding.ech_origin.as_str(),
+        binding.endpoint.as_str(),
+        binding.tcp_profile,
+        binding.network_id,
     )
 }
 
@@ -2097,6 +2136,11 @@ fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> B
         } else {
             latest.endpoint.clone()
         },
+        network_id: merge_field(
+            base.map(|base| &base.network_id),
+            &local.network_id,
+            &latest.network_id,
+        ),
         dns_query_bytes: merge_field(
             base.map(|base| &base.dns_query_bytes),
             &local.dns_query_bytes,
@@ -2152,11 +2196,12 @@ fn merge_optional_timestamp(
     }
 }
 
-fn domain_observation_key(observation: &DomainObservation) -> (&str, &str, &GroupKey) {
+fn domain_observation_key(observation: &DomainObservation) -> (&str, &str, &GroupKey, &str) {
     (
         observation.name.as_str(),
         observation.plan_id.as_str(),
         &observation.key,
+        observation.endpoint.as_str(),
     )
 }
 
@@ -2198,6 +2243,7 @@ fn merge_domain_state(
             && let Some(slot) = normalized.iter().position(|previous: &DomainObservation| {
                 previous.name == observation.name
                     && previous.key == observation.key
+                    && previous.endpoint == observation.endpoint
                     && previous.evidence & 4 == 0
             })
         {
@@ -3166,6 +3212,7 @@ mod discovery_identity_tests {
             .learn(DomainObservation {
                 name: "stat.example.com".into(),
                 plan_id: "11111111111111111111111111111111".into(),
+                endpoint: Default::default(),
                 key: GroupKey {
                     transport: 6,
                     family: 4,
@@ -3238,13 +3285,13 @@ mod layout_tests {
             assert_eq!(std::mem::align_of::<super::Catalog>(), 8);
             assert_eq!(std::mem::size_of::<super::BoxRecord>(), 104);
             assert_eq!(std::mem::align_of::<super::BoxRecord>(), 8);
-            assert_eq!(std::mem::size_of::<super::Binding>(), 152);
+            assert_eq!(std::mem::size_of::<super::Binding>(), 160);
             assert_eq!(std::mem::align_of::<super::Binding>(), 8);
             assert_eq!(std::mem::size_of::<super::Plan>(), 56);
             assert_eq!(std::mem::align_of::<super::Plan>(), 8);
             assert_eq!(std::mem::size_of::<super::GroupKey>(), 56);
             assert_eq!(std::mem::align_of::<super::GroupKey>(), 8);
-            assert_eq!(std::mem::size_of::<super::DomainObservation>(), 96);
+            assert_eq!(std::mem::size_of::<super::DomainObservation>(), 104);
             assert_eq!(std::mem::align_of::<super::DomainObservation>(), 8);
             assert_eq!(std::mem::size_of::<super::Signal>(), 48);
             assert_eq!(std::mem::align_of::<super::Signal>(), 8);
@@ -3258,13 +3305,13 @@ mod layout_tests {
             assert_eq!(std::mem::align_of::<super::Catalog>(), 4);
             assert_eq!(std::mem::size_of::<super::BoxRecord>(), 60);
             assert_eq!(std::mem::align_of::<super::BoxRecord>(), 4);
-            assert_eq!(std::mem::size_of::<super::Binding>(), 96);
+            assert_eq!(std::mem::size_of::<super::Binding>(), 104);
             assert_eq!(std::mem::align_of::<super::Binding>(), 4);
             assert_eq!(std::mem::size_of::<super::Plan>(), 36);
             assert_eq!(std::mem::align_of::<super::Plan>(), 4);
             assert_eq!(std::mem::size_of::<super::GroupKey>(), 40);
             assert_eq!(std::mem::align_of::<super::GroupKey>(), 4);
-            assert_eq!(std::mem::size_of::<super::DomainObservation>(), 72);
+            assert_eq!(std::mem::size_of::<super::DomainObservation>(), 76);
             assert_eq!(std::mem::align_of::<super::DomainObservation>(), 4);
             assert_eq!(std::mem::size_of::<super::Signal>(), 32);
             assert_eq!(std::mem::align_of::<super::Signal>(), 4);
