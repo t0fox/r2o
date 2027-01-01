@@ -2676,6 +2676,76 @@ fn r2o_direct_clear_regression_marker(catalog_path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn r2o_unproven_group_votes_marker(catalog_path: &Path) -> PathBuf {
+    catalog_path.with_file_name(".r2o-unproven-group-votes-0101")
+}
+
+/// Очистить доменные голоса BLOCKED без допущенной привязки и слабые
+/// привязки, сохранённые подтверждением базовой SYN-пробы. Успех мягкой
+/// SYN-пробы не доказывает блокировку, но такие голоса складывались в
+/// доменные группы и ставили общий план на весь суффикс сайтам, которые
+/// работают напрямую.
+#[cfg(unix)]
+fn r2o_purge_unproven_group_votes(
+    catalog: &mut Catalog,
+) -> Result<(usize, usize), r2o_controller::catalog::CatalogError> {
+    let admitted: std::collections::HashSet<(String, String)> = catalog
+        .boxes
+        .iter()
+        .flat_map(|record| &record.bindings)
+        .filter(|binding| binding.is_admitted())
+        .map(|binding| (binding.target.to_string(), binding.plan_id.to_string()))
+        .collect();
+    let Some(state) = catalog.domain_state.as_mut() else {
+        return Ok((0, 0));
+    };
+    let before = state.observations.len();
+    let mut purged = Vec::new();
+    state.observations.retain(|observation| {
+        let unproven_vote = observation.evidence & DOMAIN_BLOCKED != 0
+            && observation.evidence
+                & (DOMAIN_DIRECT_CLEAR | DOMAIN_PLAN_FAILED | DOMAIN_OPERATOR_REJECT)
+                == 0
+            && !admitted.contains(&(
+                observation.name.to_string(),
+                observation.plan_id.to_string(),
+            ));
+        if unproven_vote {
+            purged.push((
+                observation.name.to_string(),
+                observation.plan_id.to_string(),
+                observation.endpoint.to_string(),
+            ));
+            false
+        } else {
+            true
+        }
+    });
+    let removed_observations = before - state.observations.len();
+    if removed_observations != 0 {
+        state.restore()?;
+    }
+    let mut removed_bindings = 0_usize;
+    if !purged.is_empty() {
+        for record in &mut catalog.boxes {
+            let before = record.bindings.len();
+            record.bindings.retain(|binding| {
+                !(binding.kind == "name"
+                    && !binding.is_admitted()
+                    && binding.recheck_since.is_none()
+                    && purged.iter().any(|(name, plan_id, endpoint)| {
+                        binding.target == name.as_str()
+                            && binding.plan_id == plan_id.as_str()
+                            && binding.endpoint == endpoint.as_str()
+                    }))
+            });
+            removed_bindings += before - record.bindings.len();
+        }
+    }
+    Ok((removed_observations, removed_bindings))
+}
+
+#[cfg(unix)]
 fn r2o_direct_target_protected(
     catalog: &Catalog,
     target: &r2o_controller::discovery::DiscoveryTarget,
@@ -2769,14 +2839,21 @@ fn r2o_compiled_catalog_has_bypass(
 }
 
 #[cfg(unix)]
-fn r2o_write_direct_clear_regression_marker(catalog_path: &Path) {
-    let marker = r2o_direct_clear_regression_marker(catalog_path);
+fn r2o_write_migration_marker(marker: PathBuf, what: &str) {
     if let Err(error) = std::fs::write(&marker, b"1\n") {
         eprintln!(
-            "Не удалось сохранить отметку очистки DIRECT_CLEAR {}: {error}",
+            "Не удалось сохранить отметку {what} {}: {error}",
             marker.display()
         );
     }
+}
+
+#[cfg(unix)]
+fn r2o_write_direct_clear_regression_marker(catalog_path: &Path) {
+    r2o_write_migration_marker(
+        r2o_direct_clear_regression_marker(catalog_path),
+        "очистки DIRECT_CLEAR",
+    );
 }
 
 #[cfg(unix)]
@@ -2790,6 +2867,12 @@ fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::cata
     } else {
         0
     };
+    let group_votes_migration_pending = !r2o_unproven_group_votes_marker(path).exists();
+    let (purged_group_votes, purged_group_bindings) = if group_votes_migration_pending {
+        r2o_purge_unproven_group_votes(&mut catalog)?
+    } else {
+        (0, 0)
+    };
     let Ok(_lock) = lock else {
         return Ok(catalog);
     };
@@ -2800,9 +2883,20 @@ fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::cata
         r2o_write_http_plans(path, &catalog, now);
     }
     let removed = catalog.fold_equivalent_plans();
-    if removed == 0 && excluded_count == 0 && purged_direct_clears == 0 {
+    if removed == 0
+        && excluded_count == 0
+        && purged_direct_clears == 0
+        && purged_group_votes == 0
+        && purged_group_bindings == 0
+    {
         if direct_clear_migration_pending {
             r2o_write_direct_clear_regression_marker(path);
+        }
+        if group_votes_migration_pending {
+            r2o_write_migration_marker(
+                r2o_unproven_group_votes_marker(path),
+                "очистки недоказанных групповых голосов",
+            );
         }
         return Ok(catalog);
     }
@@ -2814,13 +2908,22 @@ fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::cata
         if direct_clear_migration_pending {
             r2o_purge_stale_direct_clear_observations(&mut previous)?;
         }
+        if group_votes_migration_pending {
+            r2o_purge_unproven_group_votes(&mut previous)?;
+        }
         return Ok(previous);
     }
     if direct_clear_migration_pending {
         r2o_write_direct_clear_regression_marker(path);
     }
+    if group_votes_migration_pending {
+        r2o_write_migration_marker(
+            r2o_unproven_group_votes_marker(path),
+            "очистки недоказанных групповых голосов",
+        );
+    }
     println!(
-        "Discovery: удалено повторяющихся записей плана: {removed}, исключённых привязок: {excluded_count}, устаревших прямых отметок: {purged_direct_clears}"
+        "Discovery: удалено повторяющихся записей плана: {removed}, исключённых привязок: {excluded_count}, устаревших прямых отметок: {purged_direct_clears}, недоказанных групповых голосов: {purged_group_votes}, слабых привязок SYN-пробы: {purged_group_bindings}"
     );
     Ok(catalog)
 }
@@ -26287,6 +26390,15 @@ fn r2o_save_syn_probe_binding<C: R2oCatalogTarget + ?Sized>(
             &server.to_string(),
         )
     {
+        return;
+    }
+    // Успех базовой SYN-пробы сам по себе не доказывает блокировку: проба
+    // ставится на первый SYN до ClientHello и обычно мягкая, поэтому реальный
+    // обмен с ней проходит и у сайтов, которые работают напрямую. Сохранять
+    // привязку и голос BLOCKED можно только при подтверждённом DirectGuard
+    // сбое именно этой точной области, иначе рабочие сайты попадают в коробки
+    // и создают групповые планы для чужих доменов.
+    if !r2o_direct_target_blocked(&target) {
         return;
     }
     let google = r2o_first_syn_google(server.ip());
@@ -58686,8 +58798,11 @@ impl ControlClient {
         let (measurement_cost_ms, measurement_probes) = measurement
             .as_ref()
             .map_or((1, 1), |meta| (meta.cost_ms.max(1), meta.probes.max(1)));
+        // DirectGuard сильнее успеха плана: `group_block_proven` выставляется и
+        // в объёмном восстановлении, где план просто сработал на цели, которая
+        // могла работать напрямую. Снять защиту прямого доступа может только
+        // свежий подтверждённый блок той же точной области (`Blocked`).
         if r2o_direct_target_protected(catalog.r2o_catalog(), &outcome.target)
-            && !outcome.group_block_proven
             && !r2o_direct_target_blocked(&outcome.target)
         {
             println!(
@@ -58697,7 +58812,6 @@ impl ControlClient {
             return Ok(None);
         }
         let confirmed_at = std::time::Instant::now();
-        let group_block_proven = outcome.group_block_proven;
         let budget_mark = outcome.budget_mark;
         let transferred_own_plan = outcome.transferred_own_plan;
         let bound_plan_id = outcome.bound_plan_id.clone();
@@ -58865,14 +58979,9 @@ impl ControlClient {
         // Свежее доказательство блока соответствующей точной области
         // снимает Working/Reachable, устаревший каталожный DIRECT_CLEAR и
         // прямой SET_BYPASS. Сохранение плана само по себе DirectGuard::Blocked
-        // не выставляет: нужен явный признак доказанного блока.
-        if group_block_proven {
-            r2o_controller::direct_protection::note_direct_target(
-                &binding_target,
-                r2o_core::direct_guard::DirectClass::Blocked,
-            );
-        }
-        let fresh_block_proof = group_block_proven || r2o_direct_target_blocked(&binding_target);
+        // не выставляет: нужен явный признак доказанного блока (его ставит
+        // классификатор прямого соединения, а не успех пробного плана).
+        let fresh_block_proof = r2o_direct_target_blocked(&binding_target);
         if fresh_block_proof {
             let _ = r2o_controller::direct_protection::forget_catalog_direct_clear(
                 &mut updated,
@@ -58901,7 +59010,7 @@ impl ControlClient {
         if let Some(verified_by) = verified_by {
             r2o_store_confirmed_verified_by(&mut updated, &binding_target, &plan_id, verified_by);
         }
-        if group_block_proven
+        if fresh_block_proof
             && admitted
             && let Err(error) = r2o_group_record_confirmed(
                 &mut updated,
@@ -67176,6 +67285,11 @@ mod tests {
         assert!(!confirmed);
         assert!(catalog.boxes.is_empty());
         assert!(!rejected_path.exists());
+        // Классификатор прямой пробы выставляет Blocked до применения плана.
+        r2o_controller::direct_protection::note_direct_target(
+            &target,
+            r2o_core::direct_guard::DirectClass::Blocked,
+        );
         client
             .apply_discovery_outcome_with_input_and_persistence(
                 outcome(&target),
@@ -67277,6 +67391,11 @@ mod tests {
                 endpoint: "198.51.100.213:443".into(),
                 ..target.clone()
             };
+            // Классификатор прямой пробы выставляет Blocked до применения плана.
+            r2o_controller::direct_protection::note_direct_target(
+                &cold_target,
+                r2o_core::direct_guard::DirectClass::Blocked,
+            );
             let cold_ip = "198.51.100.213".parse::<std::net::IpAddr>().unwrap();
             let known = 0x5555_6666_7777_8888;
             r2o_network_scope_test_seed_cache(cold_ip, R2O_NETWORK_ID_UNKNOWN);
@@ -67674,8 +67793,28 @@ mod tests {
                 .any(|observation| observation.evidence & super::DOMAIN_DIRECT_CLEAR != 0)
         );
 
+        // Успех пробного плана (`group_block_proven`) без явного блока
+        // DirectGuard не снимает защиту прямого доступа и не сохраняет план.
+        assert!(
+            client
+                .apply_discovery_outcome_with_input(
+                    direct_protection_test_outcome(&target, Some(plan.into()), true),
+                    &mut catalog,
+                    &catalog_path,
+                    2,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(catalog.boxes.is_empty());
+        assert!(super::r2o_direct_target_protected(&catalog, &target));
+
         // Доказанная блокировка (Prefix/Whole/Opaque) снимает старый
         // DIRECT_CLEAR и очищает прежний прямой bypass перед новым планом.
+        r2o_controller::direct_protection::note_direct_target(
+            &target,
+            r2o_core::direct_guard::DirectClass::Blocked,
+        );
         let mut saved = catalog;
         let compiled = client
             .apply_discovery_outcome_with_input(
@@ -68458,13 +68597,48 @@ mod tests {
             "прямая защита запрещает provisional level=2 привязку"
         );
 
-        // Контроль: без прямой защиты тот же путь сохраняет кандидата.
+        // Без подтверждённого блока успех мягкой SYN-пробы не сохраняет
+        // кандидата: иначе работающий напрямую сайт попадает в коробки.
+        let server: std::net::SocketAddr = "198.51.100.88:443".parse().unwrap();
+        let unproven_target = DiscoveryTarget {
+            host: "probe-unproven.example.com".into(),
+            endpoint: server.to_string().into(),
+            ..target.clone()
+        };
+        let mut unproven_cache = super::R2oTcpHelloCache::default();
+        unproven_cache
+            .by_endpoint
+            .put(server, (unproven_target, Instant::now()));
+        let unproven_probe = super::R2oSynProbe {
+            host: server.to_string().into(),
+            probe_host: server.to_string().into(),
+            ..probe
+        };
+        let mut unproven_catalog = Catalog::default();
+        super::r2o_save_syn_probe_binding(
+            &unproven_probe,
+            &unproven_cache,
+            &mut unproven_catalog,
+            None,
+            100,
+        );
+        assert!(
+            unproven_catalog.boxes.is_empty(),
+            "без подтверждённого блока SYN-проба не создаёт привязку и голос группы"
+        );
+
+        // Контроль: подтверждённый блок той же точной области (как его
+        // выставляет классификатор) разрешает сохранить кандидата.
         let server: std::net::SocketAddr = "198.51.100.87:443".parse().unwrap();
         let control_target = DiscoveryTarget {
             host: "probe-control.example.com".into(),
             endpoint: server.to_string().into(),
             ..target.clone()
         };
+        r2o_controller::direct_protection::note_direct_target(
+            &control_target,
+            DirectClass::Blocked,
+        );
         let mut control_cache = super::R2oTcpHelloCache::default();
         control_cache
             .by_endpoint
@@ -68484,7 +68658,7 @@ mod tests {
         );
         assert!(
             !control_catalog.boxes.is_empty(),
-            "незащищённая цель по-прежнему получает кандидата"
+            "подтверждённый блок по-прежнему сохраняет кандидата"
         );
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
     }
@@ -84129,6 +84303,10 @@ mod tests {
             r2o_controller::r2o_volume::R2oVolumePacketBudget::Passed;
         let mut confirmed_outcome = outcome(&t, plan_text());
         confirmed_outcome.group_block_proven = true;
+        r2o_controller::direct_protection::note_direct_target(
+            &t,
+            r2o_core::direct_guard::DirectClass::Blocked,
+        );
         scenarios.push(snapshot(
             "https_full_group_proven",
             &apply(
@@ -107815,6 +107993,28 @@ mod control_deferred_write_tests {
             ..Default::default()
         };
         let catalog = Catalog {
+            boxes: vec![r2o_controller::catalog::BoxRecord {
+                plans: vec![r2o_controller::catalog::Plan {
+                    id: "plan-id".into(),
+                    proto: "tls".into(),
+                    text: "plan".into(),
+                    enabled: true,
+                    ..Default::default()
+                }],
+                bindings: vec![r2o_controller::catalog::Binding {
+                    kind: "name".into(),
+                    target: "blocked.example.com".into(),
+                    plan_id: "plan-id".into(),
+                    level: 3,
+                    confirmed: 100,
+                    enabled: true,
+                    transport: 6,
+                    family: 4,
+                    shape: SHAPE_LEGACY,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
             domain_state: Some(DomainState {
                 observations: vec![
                     observation("clear.example.com", super::DOMAIN_DIRECT_CLEAR),
@@ -107861,5 +108061,113 @@ mod control_deferred_write_tests {
             "повторный запуск не удаляет новые наблюдения DIRECT_CLEAR"
         );
         std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unproven_group_votes_and_weak_syn_bindings_are_purged() {
+        use r2o_controller::catalog::{
+            Binding, BoxRecord, Catalog, DomainObservation, DomainState, GroupKey, Plan,
+        };
+        use r2o_core::control::{SHAPE_MODERN, TCP_PROFILE_TS};
+
+        let key = GroupKey {
+            transport: 6,
+            family: 4,
+            shape: SHAPE_MODERN,
+            client_profile: u16::from(TCP_PROFILE_TS),
+            ..Default::default()
+        };
+        let vote = |name: &str, plan: &str, endpoint: &str| DomainObservation {
+            name: name.into(),
+            plan_id: plan.into(),
+            endpoint: endpoint.into(),
+            key: key.clone(),
+            evidence: super::DOMAIN_BLOCKED,
+            at: 100,
+            source: 1,
+            verified_by: 1,
+            cost_ms: 1,
+            probes: 1,
+            last_success: 100,
+            ..Default::default()
+        };
+        let binding = |name: &str, plan: &str, endpoint: &str, level: i32, input: u8| Binding {
+            kind: "name".into(),
+            target: name.into(),
+            plan_id: plan.into(),
+            level,
+            confirmed: 100,
+            successes: if level >= 3 { 2 } else { 1 },
+            enabled: true,
+            endpoint: endpoint.into(),
+            transport: 6,
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+            verified_by: 1,
+            input,
+            ..Default::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![
+                    Plan {
+                        id: "seed".into(),
+                        proto: "tls".into(),
+                        text: "plan seed".into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    Plan {
+                        id: "real".into(),
+                        proto: "tls".into(),
+                        text: "plan real".into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ],
+                bindings: vec![
+                    // Слабые привязки SYN-пробы: два имени под одним суффиксом.
+                    binding("a.example.com", "seed", "198.51.100.10:443", 2, 2),
+                    binding("b.example.com", "seed", "198.51.100.11:443", 2, 2),
+                    // Допущенная привязка с законным голосом.
+                    binding("real.example.com", "real", "198.51.100.12:443", 3, 1),
+                ],
+                ..Default::default()
+            }],
+            domain_state: Some(DomainState {
+                observations: vec![
+                    vote("a.example.com", "seed", "198.51.100.10:443"),
+                    vote("b.example.com", "seed", "198.51.100.11:443"),
+                    vote("real.example.com", "real", "198.51.100.12:443"),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        catalog.domain_state.as_mut().unwrap().restore().unwrap();
+        assert_eq!(
+            catalog.domain_state.as_ref().unwrap().groups.len(),
+            1,
+            "до очистки слабые голоса образуют группу"
+        );
+        let (votes, bindings) = super::r2o_purge_unproven_group_votes(&mut catalog).unwrap();
+        assert_eq!((votes, bindings), (2, 2));
+        let state = catalog.domain_state.as_ref().unwrap();
+        assert_eq!(state.observations.len(), 1);
+        assert_eq!(state.observations[0].name, "real.example.com");
+        assert!(
+            state.groups.is_empty(),
+            "без двух допущенных голосов группа не остаётся"
+        );
+        let saved = &catalog.boxes[0].bindings;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].target, "real.example.com");
+        assert_eq!(
+            super::r2o_purge_unproven_group_votes(&mut catalog).unwrap(),
+            (0, 0),
+            "повторная очистка ничего не меняет"
+        );
     }
 }

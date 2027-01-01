@@ -384,11 +384,16 @@ fn group_exception_status(
         .filter(|observation| desired_exception(catalog, group, groups, observation))
     {
         found = true;
+        // Исключение устанавливается scoped-командой в форме провода с
+        // TCP-профилем (контекст 8–13), а группа хранит базовую форму 1/2/6.
+        // Сравниваем базовые формы, иначе подтверждённое исключение навсегда
+        // остаётся «pending», а группа — «removing» с possibly_active.
+        let group_base = r2o_core::control::r2o_link_shape_tcp_base(group.key.shape);
         let installed = areas.iter().find(|area| {
             area.kind == 2
                 && area.name == observation.name
                 && area.transport == group.key.transport
-                && area.shape == group.key.shape
+                && r2o_core::control::r2o_link_shape_tcp_base(area.shape) == group_base
                 && area.family == group.key.family
         });
         if let Some(area) = installed
@@ -659,7 +664,12 @@ fn live_groups(
         state.groups.iter().map(|group| {
             let evidence = state.observations.iter().filter(|observation| group_evidence(group, observation))
                 .map(|observation| Value::String(observation.name.to_string())).collect::<Vec<_>>();
-            let exceptions = state.observations.iter().filter(|observation| group_exception(catalog, group, observation))
+            let mut exception_names = HashSet::new();
+            let exceptions = state
+                .observations
+                .iter()
+                .filter(|observation| group_exception(catalog, group, observation))
+                .filter(|observation| exception_names.insert(observation.name.as_str()))
                 .map(|observation| json!({
                     "name": observation.name,
                     "reason": if observation.evidence & DOMAIN_DIRECT_CLEAR != 0 { "Напрямую работает" } else { "Общий план не подошёл" }
@@ -3017,6 +3027,98 @@ mod tests {
             unavailable["groups"][0]["install_reason"],
             "plan_unavailable"
         );
+    }
+
+    #[test]
+    fn live_group_scoped_exception_in_wire_shape_is_active() {
+        let key = crate::catalog::GroupKey {
+            transport: 6,
+            family: 4,
+            shape: 1,
+            ..Default::default()
+        };
+        let group = DomainGroup {
+            suffix: "example.com".into(),
+            plan_id: "plan-1".into(),
+            key: key.clone(),
+            evidence_count: 1,
+            at: 1,
+            ..Default::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![Plan {
+                    id: "plan-1".into(),
+                    proto: "tls".into(),
+                    text: "plan".into(),
+                    enabled: true,
+                    ..Plan::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            domain_state: Some(DomainState {
+                groups: vec![group],
+                observations: vec![
+                    DomainObservation {
+                        name: "a.example.com".into(),
+                        plan_id: "plan-1".into(),
+                        key: key.clone(),
+                        evidence: DOMAIN_BLOCKED,
+                        at: 1,
+                        ..Default::default()
+                    },
+                    DomainObservation {
+                        name: "direct.example.com".into(),
+                        plan_id: "".into(),
+                        key: key.clone(),
+                        endpoint: "198.51.100.5:443".into(),
+                        evidence: DOMAIN_DIRECT_CLEAR | 16,
+                        at: 2,
+                        ..Default::default()
+                    },
+                ],
+                ..DomainState::default()
+            }),
+            ..Catalog::default()
+        };
+        let group_area = LiveAreaState {
+            kind: 1,
+            name: "example.com".into(),
+            transport: 6,
+            shape: 1,
+            family: 4,
+            plan_id: Some("plan-1".into()),
+            confirmed: true,
+            ..LiveAreaState::default()
+        };
+        // Исключение поставлено scoped-командой в форме провода (TLS 1.3 с TCP
+        // timestamp, контекст 11), а группа хранит базовую форму 1.
+        let exception_area = LiveAreaState {
+            kind: 2,
+            name: "direct.example.com".into(),
+            transport: 6,
+            shape: r2o_core::control::SHAPE_MODERN_TS,
+            family: 4,
+            confirmed: true,
+            ..LiveAreaState::default()
+        };
+        let snapshot = snapshot_with_areas(
+            &catalog,
+            Path::new("/state/catalog.json"),
+            &HashSet::new(),
+            Vec::new(),
+            json!({}),
+            DiscoveryStatus::default(),
+            &[group_area, exception_area],
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot["groups"][0]["exception_install_state"], "active",
+            "scoped-исключение в форме провода должно считаться установленным"
+        );
+        assert_eq!(snapshot["groups"][0]["install_state"], "active");
+        assert_eq!(snapshot["groups"][0]["active"], true);
+        assert_eq!(snapshot["groups"][0]["possibly_active"], false);
     }
 
     #[test]
