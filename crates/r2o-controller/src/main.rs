@@ -67391,14 +67391,15 @@ mod tests {
                 endpoint: "198.51.100.213:443".into(),
                 ..target.clone()
             };
-            // Классификатор прямой пробы выставляет Blocked до применения плана.
+            let cold_ip = "198.51.100.213".parse::<std::net::IpAddr>().unwrap();
+            let known = 0x5555_6666_7777_8888;
+            r2o_network_scope_test_seed_cache(cold_ip, R2O_NETWORK_ID_UNKNOWN);
+            // Классификатор прямой пробы выставляет Blocked до применения плана
+            // и видит ту же неизвестную сеть, что и последующее сохранение.
             r2o_controller::direct_protection::note_direct_target(
                 &cold_target,
                 r2o_core::direct_guard::DirectClass::Blocked,
             );
-            let cold_ip = "198.51.100.213".parse::<std::net::IpAddr>().unwrap();
-            let known = 0x5555_6666_7777_8888;
-            r2o_network_scope_test_seed_cache(cold_ip, R2O_NETWORK_ID_UNKNOWN);
             Catalog::default().save_atomic(&catalog_path, 1).unwrap();
             let mut cold_catalog = Catalog::default();
             let mut cold_confirmed = false;
