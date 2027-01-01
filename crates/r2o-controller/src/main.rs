@@ -58403,8 +58403,13 @@ impl ControlClient {
             .iter()
             .flat_map(|box_record| &box_record.bindings)
             .any(|binding| {
+                let kind_matches = match binding_kind {
+                    "name" => matches!(binding.kind.as_str(), "name" | "tcpord"),
+                    "addr" => matches!(binding.kind.as_str(), "addr" | "raw"),
+                    _ => false,
+                };
                 binding.is_admitted()
-                    && binding.kind == binding_kind
+                    && kind_matches
                     && binding.target == binding_target.host
                     && binding.plan_id == plan_id
                     && binding.endpoint == binding_target.endpoint
@@ -67413,6 +67418,69 @@ mod tests {
             super::R2oFamilyRecoveryDecision::Verified
         );
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tcp_order_scoped_plan_is_confirmed_when_binding_admitted() {
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_controller::tcp_order::MultiCutOrder;
+
+        let work = std::env::temp_dir().join(format!(
+            "r2o-tcp-order-confirm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("catalog.json");
+        Catalog::default().save_atomic(&path, 1).unwrap();
+        let target = DiscoveryTarget {
+            host: "order-scope.example.com".into(),
+            endpoint: "198.51.100.90:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+        };
+        let plan_text = MultiCutOrder::new(0, &[(1, 0)], &[2, 1])
+            .unwrap()
+            .recipe_text(target.endpoint.parse().unwrap(), &target.host, 1400)
+            .unwrap();
+        assert!(plan_text.lines().any(|line| line.starts_with("scope ")));
+        let outcome = direct_protection_test_outcome(&target, Some(plan_text), false);
+        let (mut client, _peer) = direct_protection_test_client();
+        let mut catalog = Catalog::default();
+        let mut confirmed = false;
+        client
+            .apply_confirmed_discovery_outcome(
+                outcome,
+                &mut catalog,
+                &path,
+                r2o_controller::discovery::R2O_INPUT_CLIENT,
+                Some(true),
+                Some("/"),
+                &mut confirmed,
+                None,
+                Some(super::R2O_VERBY_PROBE),
+                false,
+            )
+            .unwrap();
+        assert!(
+            confirmed,
+            "подтверждённая scoped-привязка tcpord должна ставиться"
+        );
+        let binding = catalog
+            .boxes
+            .iter()
+            .flat_map(|record| &record.bindings)
+            .find(|binding| binding.kind == "tcpord")
+            .expect("tcpord binding");
+        assert_eq!(binding.target, target.host);
+        assert_eq!(binding.level, 3);
+        assert!(binding.is_admitted());
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     #[cfg(unix)]
