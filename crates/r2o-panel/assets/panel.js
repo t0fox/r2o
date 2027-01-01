@@ -5062,6 +5062,11 @@
     function controls(wait) {
       busy = wait;
       writable = !!(self.exclusionText != null && self.m && self.m.snap.controls_enabled);
+      // Быстрое исключение из коробки использует тот же список. Пока он
+      // занят, подтверждение диалога не смогло бы сохранить изменение.
+      doc.querySelectorAll(".exclude-ip").forEach(function (button) {
+        button.disabled = busy || !writable;
+      });
       field.disabled = download.disabled = busy || self.exclusionText == null;
       field.readOnly = !writable;
       address.disabled = comment.disabled = busy || !writable;
@@ -5297,7 +5302,7 @@
     var button = el(this.doc, "button", "btn exclude-ip", "Не трогать");
     button.type = "button";
     button.setAttribute("aria-label", "Не трогать " + (host || ip));
-    button.disabled = !this.m.snap.controls_enabled;
+    button.disabled = !this.m.snap.controls_enabled || this.$("exclusion-text").disabled;
     if (ip && ip !== binding.target) cell.appendChild(el(this.doc, "small", "", ip));
     button.onclick = function () {
       if (self.unsavedExclusions()) {

@@ -909,7 +909,23 @@ esac
   await waitFor(() => evaluate("!document.querySelector('#memory-components [data-memory=warp]')"),
     "после удаления WARP исчезает из блока памяти");
   await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-  await evaluate(`document.querySelector('a[href="#boxes"]').click()`);
+  // Задерживаем только первый GET, чтобы воспроизвести быстрое открытие
+  // диалога на медленном роутере без зависимости от скорости браузера.
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.fetch = (url, opts) => {
+      if (url !== "/api/exclusions" || opts?.method === "POST") return original(url, opts);
+      window.fetch = original;
+      return new Promise(resolve => {
+        window.finishExclusionLoad = () => resolve(original(url, opts));
+      });
+    };
+    document.querySelector('a[href="#boxes"]').click();
+  })()`);
+  await waitFor(() => evaluate("!!window.finishExclusionLoad && !!document.querySelector('#boxes-body .exclude-ip')"), "список исключений запрошен");
+  assert.equal(await evaluate("document.querySelector('#boxes-body .exclude-ip').disabled"), true);
+  await evaluate("window.finishExclusionLoad(); delete window.finishExclusionLoad");
+  await waitFor(() => evaluate("document.querySelector('#boxes-body .exclude-ip')?.disabled === false && !document.querySelector('#exclusion-text').disabled"), "список исключений готов");
   await evaluate("document.querySelector('#boxes-body .exclude-ip').click()");
   await waitFor(() => evaluate("document.querySelector('#ask').open"), "исключается адрес сервера");
   assert.match(await evaluate("document.querySelector('#ask-title').textContent"), /2001:db8::a/);
