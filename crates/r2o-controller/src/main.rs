@@ -5201,8 +5201,11 @@ impl CatalogConfirmation {
                 (name_matches
                     && scope_endpoint == endpoint
                     && profile == self.target.tcp_profile()
-                    && (network_id == 0 || network_id == current_network))
-                    .then_some(records)
+                    && r2o_controller::network_scope::r2o_network_scope_matches(
+                        network_id,
+                        current_network,
+                    ))
+                .then_some(records)
             }
             control::COMMAND_SET_ENDPOINT if self.target.address_key().is_some() => {
                 let (key, records) = body.split_at_checked(control::ENDPOINT_KEY_LEN)?;
@@ -5612,6 +5615,15 @@ fn catalog_commands_for_runtime(
 }
 
 #[cfg(unix)]
+fn r2o_wire_network_id(network_id: u64) -> u64 {
+    if r2o_controller::network_scope::r2o_network_scope_known(network_id) {
+        network_id
+    } else {
+        0
+    }
+}
+
+#[cfg(unix)]
 fn catalog_commands_with_send_cap(
     catalog: &mut Catalog,
     send_cap: usize,
@@ -5645,7 +5657,9 @@ fn catalog_commands_with_send_cap(
         };
         let current_network =
             r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint.to_string());
-        if binding.network_id != 0 && current_network != 0 && binding.network_id != current_network
+        if r2o_controller::network_scope::r2o_network_scope_known(binding.network_id)
+            && r2o_controller::network_scope::r2o_network_scope_known(current_network)
+            && binding.network_id != current_network
         {
             continue;
         }
@@ -5656,7 +5670,7 @@ fn catalog_commands_with_send_cap(
             binding.tcp_profile,
         );
         if control::scoped_binding_shape(shape) {
-            scope_endpoints.push((endpoint, shape));
+            scope_endpoints.push((endpoint, shape, r2o_wire_network_id(binding.network_id)));
         }
     }
     if let Some(state) = catalog.domain_state.as_ref() {
@@ -5677,16 +5691,31 @@ fn catalog_commands_with_send_cap(
                 u8::try_from(observation.key.client_profile).unwrap_or(0),
             );
             if control::scoped_binding_shape(shape) {
-                scope_endpoints.push((endpoint, shape));
+                scope_endpoints.push((
+                    endpoint,
+                    shape,
+                    r2o_wire_network_id(observation.key.network_id),
+                ));
             }
         }
     }
-    for (endpoint, shape) in scope_endpoints {
+    for &(endpoint, shape, stored_network) in &scope_endpoints {
         if !seen_network_scopes.insert(endpoint.ip()) {
             continue;
         }
-        let network_id =
+        let current_network =
             r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint.to_string());
+        let network_id = if r2o_controller::network_scope::r2o_network_scope_known(current_network)
+        {
+            current_network
+        } else {
+            scope_endpoints
+                .iter()
+                .filter(|(candidate, _, _)| candidate.ip() == endpoint.ip())
+                .map(|&(_, _, stored)| stored)
+                .find(|&stored| r2o_controller::network_scope::r2o_network_scope_known(stored))
+                .unwrap_or(stored_network)
+        };
         let Ok(command) = control::encode_set_network_scope(endpoint, shape, network_id) else {
             skipped += 1;
             continue;
@@ -5711,8 +5740,8 @@ fn catalog_commands_with_send_cap(
             let binding_network = binding_endpoint.map_or(0, |endpoint| {
                 r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint.to_string())
             });
-            if binding.network_id != 0
-                && binding_network != 0
+            if r2o_controller::network_scope::r2o_network_scope_known(binding.network_id)
+                && r2o_controller::network_scope::r2o_network_scope_known(binding_network)
                 && binding.network_id != binding_network
             {
                 // Эта привязка подтверждена в другой сети/WAN.
@@ -5766,7 +5795,7 @@ fn catalog_commands_with_send_cap(
                                 binding.family,
                                 endpoint,
                                 binding.tcp_profile,
-                                binding.network_id,
+                                r2o_wire_network_id(binding.network_id),
                                 compiled.records(),
                             )
                             .ok()
@@ -5895,8 +5924,8 @@ fn catalog_commands_with_send_cap(
             let current_network = endpoint.map_or(0, |endpoint| {
                 r2o_controller::network_scope::r2o_network_id_for_endpoint(&endpoint.to_string())
             });
-            if binding.network_id != 0
-                && current_network != 0
+            if r2o_controller::network_scope::r2o_network_scope_known(binding.network_id)
+                && r2o_controller::network_scope::r2o_network_scope_known(current_network)
                 && binding.network_id != current_network
             {
                 // Эта привязка подтверждена в другой сети/WAN.
@@ -5937,7 +5966,7 @@ fn catalog_commands_with_send_cap(
                         r2o_catalog_binding_family(binding),
                         endpoint,
                         binding.tcp_profile,
-                        binding.network_id,
+                        r2o_wire_network_id(binding.network_id),
                     )
                 } else {
                     encode_delete_name(
@@ -5969,7 +5998,7 @@ fn catalog_commands_with_send_cap(
                     family,
                     endpoint,
                     binding.tcp_profile,
-                    binding.network_id,
+                    r2o_wire_network_id(binding.network_id),
                     wire_records,
                 )
             } else {
@@ -6136,7 +6165,7 @@ fn catalog_commands_with_send_cap(
                                 family,
                                 endpoint,
                                 binding.tcp_profile,
-                                binding.network_id,
+                                r2o_wire_network_id(binding.network_id),
                             )
                         },
                     )
@@ -6193,7 +6222,7 @@ fn catalog_commands_with_send_cap(
                     observation.key.family,
                     endpoint,
                     profile,
-                    observation.key.network_id,
+                    r2o_wire_network_id(observation.key.network_id),
                 )
             } else {
                 encode_set_bypass(
@@ -7602,8 +7631,10 @@ fn r2o_binding_same_endpoint_or_legacy(
     let current_network =
         r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
     binding.endpoint == target.endpoint
-        && (binding.network_id == 0
-            || current_network != 0 && binding.network_id == current_network)
+        && r2o_controller::network_scope::r2o_network_scope_matches(
+            binding.network_id,
+            current_network,
+        )
 }
 
 /// Проверить конфликт широкой именной автоматической привязки с уже
@@ -45405,8 +45436,10 @@ fn r2o_exclude_failed_group_with_policy(
                         && (binding.transport == 0 || binding.transport == 6)
                         && (binding.family == 0 || binding.family == target.family)
                         && (binding.endpoint.is_empty() || binding.endpoint == target.endpoint)
-                        && (binding.network_id == 0
-                            || current_network != 0 && binding.network_id == current_network)
+                        && r2o_controller::network_scope::r2o_network_scope_matches(
+                            binding.network_id,
+                            current_network,
+                        )
                         && (target.tcp_profile() == 0
                             || binding.tcp_profile == target.tcp_profile())
                         && (binding.shape == 0
@@ -53956,8 +53989,10 @@ impl ControlClient {
                 if !binding.enabled
                     || binding.kind != "tcpord"
                     || binding.family != if server.is_ipv4() { 4 } else { 6 }
-                    || (binding.network_id != 0
-                        && (current_network == 0 || binding.network_id != current_network))
+                    || !r2o_controller::network_scope::r2o_network_scope_matches(
+                        binding.network_id,
+                        current_network,
+                    )
                 {
                     continue;
                 }
@@ -54005,8 +54040,10 @@ impl ControlClient {
             for binding in &box_record.bindings {
                 if !binding.is_admitted()
                     || binding.endpoint != endpoint
-                    || binding.network_id != 0
-                        && (current_network == 0 || binding.network_id != current_network)
+                    || !r2o_controller::network_scope::r2o_network_scope_matches(
+                        binding.network_id,
+                        current_network,
+                    )
                     || r2o_is_ru_host(&binding.target)
                     || (ru_endpoint && r2o_cdn_node_cluster(&binding.target).is_none())
                     || binding.kind != "name"
@@ -54073,8 +54110,10 @@ impl ControlClient {
                         || binding.family == 0 && target.family == 4)
                     && control::r2o_link_shape_tcp_base(binding.shape) == shape
                     && (binding.endpoint.is_empty() || binding.endpoint == target.endpoint)
-                    && (binding.network_id == 0
-                        || current_network != 0 && binding.network_id == current_network)
+                    && r2o_controller::network_scope::r2o_network_scope_matches(
+                        binding.network_id,
+                        current_network,
+                    )
                     && (binding.port == 0
                         || target
                             .address_endpoint()
@@ -58983,8 +59022,10 @@ impl ControlClient {
                     && r2o_catalog_binding_family(binding) == target.family
                     && control::r2o_link_shape_tcp_base(binding.shape) == target_shape
                     && (target.endpoint.is_empty() || binding.endpoint == target.endpoint)
-                    && (binding.network_id == 0
-                        || target_network != 0 && binding.network_id == target_network)
+                    && r2o_controller::network_scope::r2o_network_scope_matches(
+                        binding.network_id,
+                        target_network,
+                    )
             })
             .filter_map(|binding| {
                 let endpoint = binding.endpoint.parse::<std::net::SocketAddr>().ok()?;
@@ -59000,7 +59041,7 @@ impl ControlClient {
                     target.family,
                     endpoint,
                     binding.tcp_profile,
-                    binding.network_id,
+                    r2o_wire_network_id(binding.network_id),
                 )
                 .ok()
             })
@@ -68116,6 +68157,145 @@ mod tests {
         assert_eq!(networks, vec![wa, wb]);
         r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_unknown_network_keeps_scoped_plan_and_restores_known_wan() {
+        use super::control;
+        use r2o_controller::catalog::Catalog;
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_controller::network_scope::{
+            R2O_NETWORK_ID_UNKNOWN, r2o_network_scope_set_test_override,
+        };
+
+        let wan = 0x2323_4545_6767_8989_u64;
+        let target = DiscoveryTarget {
+            host: "wan-cold.example.org".into(),
+            endpoint: "198.51.100.91:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+        };
+        let text = "r2o-plan 1 11\nid 88888888888888888888888888888888\nproto tcp tls\nsplit sni_middle +0\n";
+        let mut catalog = Catalog::default();
+        r2o_network_scope_set_test_override(Some(wan));
+        r2o_controller::discovery::bind_confirmed(
+            &mut catalog,
+            "box-cold",
+            "88888888888888888888888888888888",
+            text,
+            "tls",
+            &target.host,
+            "name",
+            6,
+            target.family,
+            target.shape,
+            target.tcp_profile(),
+            2,
+            1,
+            100,
+            0,
+            &target.endpoint,
+            None,
+        )
+        .unwrap();
+        assert_eq!(catalog.boxes[0].bindings[0].network_id, wan);
+        assert!(catalog.boxes[0].bindings[0].is_admitted());
+        r2o_network_scope_set_test_override(Some(R2O_NETWORK_ID_UNKNOWN));
+        let mut saved = catalog.clone();
+        let compiled = super::catalog_commands_with_send_cap(&mut saved, 0, 0).unwrap();
+        let mut scope_network = None;
+        let mut plan_network = None;
+        for (_, bytes) in &compiled.commands {
+            let frame = read_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap();
+            match frame.kind {
+                control::COMMAND_SET_NETWORK_SCOPE => {
+                    let (endpoint, _) =
+                        control::decode_endpoint_key(&frame.body[..control::ENDPOINT_KEY_LEN])
+                            .unwrap();
+                    assert_eq!(endpoint, target.endpoint.parse().unwrap());
+                    let network = u64::from_be_bytes(
+                        frame.body[control::ENDPOINT_KEY_LEN..].try_into().unwrap(),
+                    );
+                    scope_network = Some(network);
+                }
+                control::COMMAND_SET_NAME_SCOPED => {
+                    let name_len = usize::from(frame.body[0]);
+                    let shape = frame.body[1 + name_len];
+                    let (endpoint, profile, network) = control::decode_binding_scope(
+                        &frame.body[3 + name_len..3 + name_len + control::BINDING_SCOPE_LEN],
+                        target.family,
+                        shape,
+                    )
+                    .unwrap();
+                    assert_eq!(endpoint, target.endpoint.parse().unwrap());
+                    assert_eq!(profile, target.tcp_profile());
+                    plan_network = Some(network);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            scope_network,
+            Some(wan),
+            "холодный старт использует сохранённую WAN"
+        );
+        assert_eq!(plan_network, Some(wan), "план сохраняет точную область WAN");
+
+        // Подтверждение при неизвестной сети не фиксирует случайную WAN,
+        // а последующее известное подтверждение обновляет ту же запись.
+        let cold_target = DiscoveryTarget {
+            host: "wan-cold2.example.org".into(),
+            ..target.clone()
+        };
+        let mut cold = Catalog::default();
+        r2o_network_scope_set_test_override(Some(R2O_NETWORK_ID_UNKNOWN));
+        r2o_controller::discovery::bind_confirmed(
+            &mut cold,
+            "box-cold",
+            "88888888888888888888888888888888",
+            text,
+            "tls",
+            &cold_target.host,
+            "name",
+            6,
+            cold_target.family,
+            cold_target.shape,
+            cold_target.tcp_profile(),
+            2,
+            1,
+            100,
+            0,
+            &cold_target.endpoint,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cold.boxes[0].bindings[0].network_id, 0);
+        r2o_network_scope_set_test_override(Some(wan));
+        r2o_controller::discovery::bind_confirmed(
+            &mut cold,
+            "box-cold",
+            "88888888888888888888888888888888",
+            text,
+            "tls",
+            &cold_target.host,
+            "name",
+            6,
+            cold_target.family,
+            cold_target.shape,
+            cold_target.tcp_profile(),
+            2,
+            1,
+            101,
+            0,
+            &cold_target.endpoint,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cold.boxes[0].bindings.len(), 1);
+        assert_eq!(cold.boxes[0].bindings[0].network_id, wan);
+        r2o_network_scope_set_test_override(None);
     }
 
     #[cfg(unix)]

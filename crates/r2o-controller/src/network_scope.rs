@@ -354,6 +354,23 @@ pub fn r2o_client_profile(tcp_profile: u8) -> u16 {
     u16::from(tcp_profile)
 }
 
+/// Известный сетевой идентификатор: ноль и маркер неопределённости
+/// означают, что WAN ещё не измерен и не может считаться отдельной сетью.
+pub fn r2o_network_scope_known(network_id: u64) -> bool {
+    network_id != 0 && network_id != R2O_NETWORK_ID_UNKNOWN
+}
+
+/// Совместимость сохранённой и текущей области WAN. Неизвестная сеть не
+/// отбрасывает подтверждённую привязку при холодном старте, но две известные
+/// разные WAN не смешиваются.
+pub fn r2o_network_scope_matches(saved: u64, current: u64) -> bool {
+    saved == current
+        || saved == 0
+        || current == 0
+        || saved == R2O_NETWORK_ID_UNKNOWN
+        || current == R2O_NETWORK_ID_UNKNOWN
+}
+
 #[cfg(test)]
 fn compute_r2o_network_id(_ip: IpAddr) -> Option<u64> {
     // В тестах не зависим от гонки с фоновым прогревом route_scope и

@@ -309,9 +309,10 @@ fn find_bound_plan(catalog: &Catalog, target: &DiscoveryTarget, shape: u8) -> Op
                 || binding.target != target.host
                 || (binding.port != 0 && Some(binding.port) != target_port)
                 || (!binding.endpoint.is_empty() && binding.endpoint != target.endpoint)
-                || (binding.network_id != 0
-                    && crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint)
-                        != binding.network_id)
+                || !crate::network_scope::r2o_network_scope_matches(
+                    binding.network_id,
+                    crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+                )
                 || normalized_transport(binding.transport) != target_transport
                 || normalized_family(binding.family) != target.family
                 || binding.shape != shape
@@ -546,9 +547,10 @@ fn collect_own_plans(
             if !binding.enabled
                 || !level_matches
                 || binding.recheck_since.is_some()
-                || (binding.network_id != 0
-                    && crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint)
-                        != binding.network_id)
+                || !crate::network_scope::r2o_network_scope_matches(
+                    binding.network_id,
+                    crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+                )
                 || (binding.target == target.host
                     && !binding.endpoint.is_empty()
                     && binding.endpoint != target.endpoint)
@@ -1892,9 +1894,10 @@ pub fn has_covering_binding_for_shape(
                 && binding.target == target.host
                 && target.matches_binding_port(binding)
                 && (binding.endpoint.is_empty() || binding.endpoint == target.endpoint)
-                && (binding.network_id == 0
-                    || crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint)
-                        == binding.network_id)
+                && crate::network_scope::r2o_network_scope_matches(
+                    binding.network_id,
+                    crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+                )
                 && family == target.family
                 && transport == 6
                 && binding_matches_tcp_profile(binding, tcp_profile)
@@ -1938,9 +1941,10 @@ pub fn has_confirmed_exact_binding(catalog: &Catalog, observation: &DomainObserv
                 && (observation.endpoint.is_empty()
                     || binding.endpoint.is_empty()
                     || binding.endpoint == observation.endpoint)
-                && (observation.key.network_id == 0
-                    || binding.network_id == 0
-                    || binding.network_id == observation.key.network_id)
+                && crate::network_scope::r2o_network_scope_matches(
+                    binding.network_id,
+                    observation.key.network_id,
+                )
                 && transport == observation.key.transport
                 && family == observation.key.family
                 && shape_matches
@@ -1965,9 +1969,10 @@ fn has_usable_binding_with_input(
                 || binding.target != target.host
                 || !target.matches_binding_port(binding)
                 || !(binding.endpoint.is_empty() || binding.endpoint == target.endpoint)
-                || !(binding.network_id == 0
-                    || crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint)
-                        == binding.network_id)
+                || !crate::network_scope::r2o_network_scope_matches(
+                    binding.network_id,
+                    crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+                )
                 || !(binding.family == target.family || binding.family == 0 && target.family == 4)
                 || !(binding.transport == 6 || binding.transport == 0)
                 || !(binding.shape == 0
@@ -2278,7 +2283,12 @@ pub fn bind_confirmed(
         }
     }
     selected.updated = at;
-    let network_id = crate::network_scope::r2o_network_id_for_endpoint(endpoint);
+    let raw_network_id = crate::network_scope::r2o_network_id_for_endpoint(endpoint);
+    let network_id = if crate::network_scope::r2o_network_scope_known(raw_network_id) {
+        raw_network_id
+    } else {
+        0
+    };
     // Слабый TLS-кандидат не увеличивает счётчик подтверждений.
     // Для TCP рукопожатие/TLS-only (5, 6) не даёт прикладного обмена;
     // QUIC replay-рукопожатие остаётся штатным подтверждением адресного плана.
@@ -2321,7 +2331,7 @@ pub fn bind_confirmed(
                 binding.family
             }) == family
             && binding.tcp_profile == tcp_profile
-            && binding.network_id == network_id
+            && (binding.network_id == network_id || (network_id != 0 && binding.network_id == 0))
             && crate::catalog::binding_shape_fits(binding.shape, shape)
             && binding.endpoint.as_str() == endpoint
     };
@@ -2362,6 +2372,9 @@ pub fn bind_confirmed(
             saved.shape = shape;
         }
         saved.tcp_profile = tcp_profile;
+        if network_id != 0 && saved.network_id == 0 {
+            saved.network_id = network_id;
+        }
         return Ok(());
     }
     // Новая программа в той же области не наследует доказательства прежней.
