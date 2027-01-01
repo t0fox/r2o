@@ -231,7 +231,7 @@ pub fn regrade_ech_grease(target: &mut DiscoveryTarget) -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirectClearBindingUpdate {
     pub marked: usize,
     pub removed: usize,
@@ -241,6 +241,8 @@ pub struct DirectClearBindingUpdate {
     /// `binding_wire_shape`), чтобы DEL_NAME шёл точной формой привязки.
     pub delete_shape_mask: u32,
     pub delete_endpoint_shape_mask: u32,
+    /// Точные ключи именных планов, которые действительно помечены в этом проходе.
+    pub delete_scoped_names: Vec<(std::net::SocketAddr, u8, u8, u64)>,
 }
 
 impl DirectClearBindingUpdate {
@@ -2098,6 +2100,8 @@ pub fn update_direct_clear_bindings(
     // события приходит базовой формой 1/2/6 и отдельным tcp_profile.
     let measured_shape =
         r2o_binding_wire_shape(target.shape, target_transport, target.tcp_profile());
+    let target_endpoint = !target.endpoint.is_empty();
+    let current_network = crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint);
 
     for box_record in &mut catalog.boxes {
         let mut changed = false;
@@ -2120,12 +2124,6 @@ pub fn update_direct_clear_bindings(
                 target.tcp_profile(),
                 measured_shape,
             );
-            let target_endpoint = !target.endpoint.is_empty();
-            let current_network = if target_endpoint {
-                crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint)
-            } else {
-                0
-            };
             if !matches_target
                 || !target.matches_binding_port(binding)
                 || (target_endpoint
@@ -2163,6 +2161,24 @@ pub fn update_direct_clear_bindings(
             let wire_shape =
                 r2o_binding_wire_shape(binding.shape, binding.transport, binding.tcp_profile);
             update.delete_runtime = true;
+            if binding.kind == "name"
+                && !binding.endpoint.is_empty()
+                && r2o_core::control::scoped_binding_shape(wire_shape)
+            {
+                if let Ok(endpoint) = binding.endpoint.parse::<std::net::SocketAddr>()
+                    && endpoint.is_ipv4() == (target.family == 4)
+                    && endpoint.port() != 0
+                {
+                    update.delete_scoped_names.push((
+                        endpoint,
+                        wire_shape,
+                        binding.tcp_profile,
+                        binding.network_id,
+                    ));
+                }
+                index += 1;
+                continue;
+            }
             let mask = if binding.port == 0 {
                 &mut update.delete_shape_mask
             } else {
@@ -2335,12 +2351,22 @@ pub fn bind_confirmed(
             && crate::catalog::binding_shape_fits(binding.shape, shape)
             && binding.endpoint.as_str() == endpoint
     };
+    if kind == "tcpord" {
+        // Один ожидающий рецепт рядом с рабочим в каждой точной области.
+        selected
+            .bindings
+            .retain(|b| !same_scope(b) || b.plan_id == plan_id || b.level >= 3);
+    }
     if let Some(index) = selected
         .bindings
         .iter()
         .position(|binding| same_scope(binding) && binding.plan_id == plan_id)
     {
         let saved = &mut selected.bindings[index];
+        // Не суммируем слабые пробы неизвестной и уже определённой WAN.
+        if saved.network_id != network_id && saved.level < 3 {
+            saved.successes = 0;
+        }
         if !handshake_only {
             saved.successes = saved.successes.saturating_add(1);
             // Новая привязка начинается с level 2 и становится сильной
@@ -2374,6 +2400,11 @@ pub fn bind_confirmed(
         saved.tcp_profile = tcp_profile;
         if network_id != 0 && saved.network_id == 0 {
             saved.network_id = network_id;
+        }
+        if kind == "tcpord" && saved.is_admitted() && !handshake_only {
+            selected
+                .bindings
+                .retain(|b| !same_scope(b) || b.plan_id == plan_id);
         }
         return Ok(());
     }
@@ -2451,6 +2482,27 @@ pub fn add_measured_binding_with_input(
     input: u8,
 ) -> Result<String, String> {
     add_measured_binding_with_fingerprint(catalog, target, source_text, now, input, None)
+}
+
+/// SYN-проба пополняет коробку и семейство, но до прикладного ответа
+/// повторные ServerHello не повышают уровень именной привязки.
+pub fn add_syn_probe_binding(
+    catalog: &mut Catalog,
+    target: &DiscoveryTarget,
+    source_text: &str,
+    now: i64,
+) -> Result<String, String> {
+    add_measured_binding_with_fingerprint_in_box_learn(
+        catalog,
+        target,
+        source_text,
+        now,
+        R2O_INPUT_PROFILE,
+        None,
+        None,
+        true,
+        Some(5),
+    )
 }
 
 /// Сохранить план и связать его с отпечатком, подтверждённым тем же замером.
@@ -2621,7 +2673,14 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         .lines()
         .any(|line| line.starts_with("scope "))
     {
-        return crate::tcp_order::save(catalog, target, &canonical_text, now, input);
+        return crate::tcp_order::save(
+            catalog,
+            target,
+            &canonical_text,
+            now,
+            input,
+            verified_by.unwrap_or(1),
+        );
     }
     let compatible_boxes: Vec<usize> = observed_fingerprint
         .map(|observed| {
@@ -2752,9 +2811,17 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     if let Some(observed) = transfer_observed {
         if let Some(source) = preferred_box_index.filter(|&index| index != box_index) {
             // Переносим лишь заново подтверждённую привязку той же программы
-            // в точной области. Соседние порты, профили и формы остаются на месте.
+            // в точной области. Соседние адреса, сети и профили остаются на месте.
+            let network = crate::network_scope::r2o_network_id_for_ip(endpoint.ip());
+            let network = if crate::network_scope::r2o_network_scope_known(network) {
+                network
+            } else {
+                0
+            };
             let same_scope = |binding: &Binding| {
                 binding.target == target.host
+                    && binding.endpoint == target.endpoint
+                    && binding.network_id == network
                     && binding.kind == kind
                     && binding.transport == 6
                     && binding.port == port
@@ -7531,6 +7598,11 @@ mod tests {
         assert_eq!(catalog.boxes[0].bindings[0].port, 8443);
 
         let donor = observed_box.id.clone();
+        // Первым идёт сосед, которого перенос не должен затронуть.
+        let mut neighbor = observed_box.bindings[1].clone();
+        neighbor.endpoint = "192.0.2.91:443".into();
+        neighbor.probe_path = "/neighbor".into();
+        catalog.boxes[1].bindings.insert(0, neighbor);
         assert_eq!(
             super::add_measured_binding_with_fingerprint_in_box_without_group(
                 &mut catalog,
@@ -7544,8 +7616,11 @@ mod tests {
             .unwrap(),
             plan_id
         );
-        assert_eq!(catalog.boxes[1].bindings.len(), 1);
-        assert_eq!(catalog.boxes[1].bindings[0].port, 443);
+        assert_eq!(catalog.boxes[1].bindings.len(), 2);
+        assert_eq!(catalog.boxes[1].bindings[0].endpoint, "192.0.2.91:443");
+        assert_eq!(catalog.boxes[1].bindings[0].probe_path, "/neighbor");
+        assert_eq!(catalog.boxes[1].bindings[1].port, 443);
+        assert_eq!(catalog.boxes[2].bindings[0].endpoint, other_name.endpoint);
         assert_eq!(catalog.boxes[2].fingerprint, reset);
         assert_eq!(catalog.boxes[2].bindings[0].target, other_name.host);
         assert_eq!(catalog.boxes[2].bindings[0].successes, 2);

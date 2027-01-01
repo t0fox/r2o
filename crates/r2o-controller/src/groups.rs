@@ -68,6 +68,12 @@ pub(crate) fn restore(state: &mut DomainState) -> Result<(), CatalogError> {
     Ok(())
 }
 
+fn handshake_only(observation: &DomainObservation) -> bool {
+    observation.key.transport == 6
+        && matches!(observation.verified_by, 5 | 6)
+        && observation.evidence == BLOCKED
+}
+
 pub(crate) fn learn(
     state: &mut DomainState,
     mut observation: DomainObservation,
@@ -139,6 +145,11 @@ pub(crate) fn learn(
             || old.endpoint != observation.endpoint
         {
             continue;
+        }
+        // Даже более свежий ServerHello не отменяет прямой доступ,
+        // провал плана или прикладное подтверждение для того же адреса.
+        if handshake_only(&observation) && !handshake_only(old) && old.evidence != INCONCLUSIVE {
+            return Ok(false);
         }
         if old.plan_id == observation.plan_id {
             slot = Some(index);
@@ -370,7 +381,7 @@ fn rebuild(state: &mut DomainState) {
         let Some(base) = registrable_domain_normalized(&observation.name) else {
             continue;
         };
-        let mut best: Option<(String, u32, i64)> = None;
+        let mut best: Option<(String, GroupVotes, i64)> = None;
         let labels: Vec<_> = observation.name.split('.').collect();
         for start in 1..labels.len() {
             let suffix = labels[start..].join(".");
@@ -378,7 +389,10 @@ fn rebuild(state: &mut DomainState) {
                 continue;
             }
             let count = votes_in(observations, &suffix, observation);
-            if count != 0 {
+            if count.weight != 0
+                && !(count.trial_only
+                    && best.as_ref().is_some_and(|(_, votes, _)| !votes.trial_only))
+            {
                 let latest = latest_vote_in(observations, &suffix, observation);
                 best = Some((suffix, count, latest));
             }
@@ -554,13 +568,32 @@ fn oldest_expired(
 
 #[cfg(test)]
 fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
-    votes_in(&state.observations, suffix, seed)
+    votes_in(&state.observations, suffix, seed).weight
 }
 
-fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObservation) -> u32 {
+#[derive(Default)]
+struct GroupVotes {
+    weight: u32,
+    trial_only: bool,
+}
+
+#[derive(Default)]
+struct HostVote {
+    live: u8,
+    failed: u8,
+    confirmed: u8,
+    specific: bool,
+    confirmed_specific: bool,
+}
+
+fn votes_in(
+    observations: &[DomainObservation],
+    suffix: &str,
+    seed: &DomainObservation,
+) -> GroupVotes {
     // Голос каждой независимой цели учитывается один раз, даже если та же
     // цель подтверждена в нескольких совместимых формах (ECH и TLS 1.3).
-    let mut hosts: Vec<(&str, u8, u8, bool)> = Vec::new();
+    let mut hosts: Vec<(&str, HostVote)> = Vec::new();
     let mut has_direct_clear = false;
     for observation in observations {
         if !observation.key.fits(&seed.key) || !member(&observation.name, suffix) {
@@ -593,37 +626,48 @@ fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObser
         };
         let slot = match hosts
             .iter_mut()
-            .find(|(name, _, _, _)| *name == observation.name.as_str())
+            .find(|(name, _)| *name == observation.name.as_str())
         {
-            Some(slot) => slot,
+            Some((_, vote)) => vote,
             None => {
-                hosts.push((observation.name.as_str(), 0, 0, !wildcard));
-                hosts.last_mut().expect("added host vote")
+                hosts.push((observation.name.as_str(), HostVote::default()));
+                &mut hosts.last_mut().expect("added host vote").1
             }
         };
-        slot.3 |= !wildcard;
+        slot.specific |= !wildcard;
         if observation.evidence & (PLAN_FAILED | DIRECT_CLEAR) != 0 {
-            slot.2 = slot.2.max(weight);
+            slot.failed = slot.failed.max(weight);
         } else {
-            slot.1 = slot.1.max(weight);
+            slot.live = slot.live.max(weight);
+            if !handshake_only(observation) {
+                slot.confirmed = slot.confirmed.max(weight);
+                slot.confirmed_specific |= !wildcard;
+            }
         }
     }
     if has_direct_clear {
-        return 0;
+        return GroupVotes::default();
     }
     let mut live_names = 0_u32;
     let mut specific_names = 0_u32;
     let mut live = 0_u32;
     let mut stale = 0_u32;
-    for (_, live_weight, stale_weight, specific) in hosts {
-        if live_weight != 0 {
-            live_names = live_names.saturating_add(1);
-            if specific {
-                specific_names = specific_names.saturating_add(1);
-            }
-            live = live.saturating_add(u32::from(live_weight));
+    let mut confirmed_names = 0_u32;
+    let mut confirmed = 0_u32;
+    let mut failed = 0_u32;
+    for (_, vote) in hosts {
+        if vote.live != 0 {
+            live_names += 1;
+            specific_names += u32::from(vote.specific);
+            live += u32::from(vote.live);
         } else {
-            stale = stale.saturating_add(u32::from(stale_weight));
+            stale += u32::from(vote.failed);
+        }
+        if vote.confirmed != 0 {
+            confirmed_names += u32::from(seed.key.cluster_id == 0 || vote.confirmed_specific);
+            confirmed += u32::from(vote.confirmed);
+        } else {
+            failed += u32::from(vote.failed);
         }
     }
     let enough_independent = if seed.key.cluster_id != 0 {
@@ -634,10 +678,15 @@ fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObser
     } else {
         live_names >= 2
     };
-    if enough_independent && live > stale {
-        live
-    } else {
-        0
+    if !enough_independent || live <= stale {
+        return GroupVotes::default();
+    }
+    // Два независимых имени с прикладным подтверждением нужны для SET_SUFFIX.
+    // Остальные голоса оставляем в каталоге для подбора следующей пробы.
+    let trial_only = confirmed_names < 2 || confirmed <= failed;
+    GroupVotes {
+        weight: if trial_only { live } else { confirmed },
+        trial_only,
     }
 }
 #[cfg(test)]
@@ -701,7 +750,10 @@ fn add_group(
         &state.observations,
         suffix,
         seed,
-        evidence_count,
+        GroupVotes {
+            weight: evidence_count,
+            trial_only: false,
+        },
         at,
     );
 }
@@ -712,9 +764,13 @@ fn add_group_in(
     observations: &[DomainObservation],
     suffix: &str,
     seed: &DomainObservation,
-    evidence_count: u32,
+    votes: GroupVotes,
     at: i64,
 ) {
+    let GroupVotes {
+        weight: evidence_count,
+        trial_only,
+    } = votes;
     if let Some(index) = groups
         .iter()
         .position(|group| group.key.fits(&seed.key) && group.suffix == suffix)
@@ -728,10 +784,11 @@ fn add_group_in(
                     || (evidence_count == existing.evidence_count
                         && (at > existing.at
                             || (at == existing.at && seed.plan_id < existing.plan_id)))));
-        if better {
+        if (existing.trial_only && !trial_only) || (existing.trial_only == trial_only && better) {
             let existing = &mut groups[index];
             existing.plan_id.clone_from(&seed.plan_id);
             existing.evidence_count = evidence_count;
+            existing.trial_only = trial_only;
             existing.at = at;
             existing.last_success = existing.last_success.max(seed.last_success.max(seed.at));
             existing.source = existing.source.max(seed.source);
@@ -740,18 +797,25 @@ fn add_group_in(
     }
 
     if groups.iter().any(|group| {
-        group.key == seed.key && group.plan_id == seed.plan_id && member(suffix, &group.suffix)
+        (!group.trial_only || trial_only)
+            && group.key == seed.key
+            && group.plan_id == seed.plan_id
+            && member(suffix, &group.suffix)
     }) {
         return;
     }
     groups.retain(|group| {
-        !(group.key == seed.key && group.plan_id == seed.plan_id && member(&group.suffix, suffix))
+        !((!trial_only || group.trial_only)
+            && group.key == seed.key
+            && group.plan_id == seed.plan_id
+            && member(&group.suffix, suffix))
     });
     if groups.len() == MAX_GROUPS {
         *frozen = true;
         return;
     }
     groups.push(DomainGroup {
+        trial_only,
         suffix: suffix.into(),
         plan_id: seed.plan_id.clone(),
         key: seed.key.clone(),
@@ -1261,6 +1325,31 @@ mod tests {
         assert_eq!(failures(&s, "example.org", &k, "p2"), 1);
         assert_eq!(failures(&s, "sub.example.org", &k, "p1"), 1);
         assert_eq!(failures(&s, "example.org", &key(2), "p1"), 0);
+    }
+
+    #[test]
+    fn handshake_votes_keep_family_hint_without_authorizing_suffix() {
+        let k = key(1);
+        let mut state = state(vec![]);
+        for name in ["a.example.org", "b.example.org", "c.example.org"] {
+            let mut weak = observation(name, "p1", BLOCKED, 10, &k);
+            weak.verified_by = 5;
+            learn(&mut state, weak).unwrap();
+        }
+        assert_eq!(state.groups.len(), 1);
+        assert!(state.groups[0].trial_only);
+        for (i, name) in ["a.example.org", "b.example.org"].into_iter().enumerate() {
+            let mut confirmed = observation(name, "p1", BLOCKED, 20, &k);
+            confirmed.verified_by = 1;
+            learn(&mut state, confirmed).unwrap();
+            assert_eq!(state.groups[0].trial_only, i == 0);
+            let mut weak = observation(name, "p2", BLOCKED, 30, &k);
+            weak.verified_by = 6;
+            assert!(!learn(&mut state, weak).unwrap());
+        }
+        restore(&mut state).unwrap();
+        assert!(!state.groups[0].trial_only);
+        assert_eq!(state.groups[0].evidence_count, 2);
     }
 
     #[test]

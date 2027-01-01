@@ -856,6 +856,10 @@ pub struct DomainObservation {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DomainGroup {
+    /// Вычисляется из наблюдений при перестроении. Семейство только из
+    /// TLS-подсказок участвует в подборе, но не устанавливается на весь суффикс.
+    #[serde(skip)]
+    pub trial_only: bool,
     pub suffix: ArcStr,
     pub plan_id: ArcStr,
     #[serde(flatten)]

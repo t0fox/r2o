@@ -831,6 +831,7 @@ pub(crate) fn save(
     canonical_text: &str,
     now: i64,
     input: u8,
+    verified_by: u8,
 ) -> Result<String, String> {
     use crate::discovery::{bind_confirmed, stable_plan_id, text_with_id};
     let plan = crate::plan_text::compile_plan(canonical_text)?;
@@ -872,7 +873,6 @@ pub(crate) fn save(
         {
             return Err("measured TCP scope collides with an existing box".into());
         }
-        record.plans.retain(|saved| saved.id == id);
     } else {
         let scoped = catalog.boxes.iter().enumerate().filter(|(_, record)| {
             !record.bindings.is_empty() && record.bindings.iter().all(|b| b.kind == "tcpord")
@@ -895,13 +895,26 @@ pub(crate) fn save(
         target.family,
         shape,
         target.tcp_profile(),
-        1,
+        // Для tcpord рабочая привязка требует пробы. Рукопожатие
+        // оставляем слабым даже при наличии ClientHello клиента.
+        if matches!(verified_by, 5 | 6) {
+            verified_by
+        } else {
+            1
+        },
         input,
         now,
         endpoint.port(),
         &endpoint.to_string(),
         None,
     )?;
+    // Удаляем лишь программы без привязок. Первый слабый кандидат не
+    // должен оставлять рабочий план или соседнюю WAN без текста рецепта.
+    if let Some(record) = catalog.boxes.iter_mut().find(|record| record.id == box_id) {
+        record
+            .plans
+            .retain(|saved| record.bindings.iter().any(|b| b.plan_id == saved.id));
+    }
     Ok(id)
 }
 
@@ -1012,7 +1025,7 @@ mod tests {
 
     #[test]
     fn ech_cold_experiment_saves_recipe_without_measured_input() {
-        let host = "ech-order.example";
+        let host = "ech-order.example.com";
         let hello = crate::hello::modern_client_hello(host).unwrap();
         let sni = r2o_core::tls::complete_sni(&hello).unwrap();
         let target = DiscoveryTarget {
@@ -1051,7 +1064,7 @@ mod tests {
         }
 
         let mut catalog = Catalog::default();
-        let id = save(&mut catalog, &target, &texts[0], 100, 2).unwrap();
+        let id = save(&mut catalog, &target, &texts[0], 100, 2, 1).unwrap();
         let binding = catalog
             .boxes
             .iter()
@@ -1070,6 +1083,24 @@ mod tests {
             .expect("saved recipe");
         assert!(saved.text.contains("split sni_start"));
         assert!(saved.text.contains("split sni_end"));
+        save(&mut catalog, &target, &texts[0], 101, 2, 1).unwrap();
+        assert!(catalog.boxes[0].bindings[0].is_admitted());
+        for at in [102, 103] {
+            let weak = crate::discovery::add_measured_binding_with_fingerprint_in_box_without_group_verified(
+                &mut catalog, &target, &texts[1], at, 1, None, None, 5,
+            ).unwrap();
+            let record = &catalog.boxes[0];
+            assert!(record.plans.iter().any(|plan| plan.id == id));
+            let candidate = record.bindings.iter().find(|b| b.plan_id == weak).unwrap();
+            assert_eq!(candidate.successes, 0);
+            assert!(!candidate.is_admitted());
+        }
+        let next = save(&mut catalog, &target, &texts[2], 104, 2, 1).unwrap();
+        assert_eq!(catalog.boxes[0].plans.len(), 2);
+        save(&mut catalog, &target, &texts[2], 105, 2, 1).unwrap();
+        assert_eq!(catalog.boxes[0].plans.len(), 1);
+        assert_eq!(catalog.boxes[0].plans[0].id, next);
+        assert!(catalog.boxes[0].bindings[0].is_admitted());
     }
 
     #[test]

@@ -554,6 +554,31 @@ fn datapath_scoped_name_bypass_keeps_endpoint_port_profile_wan_and_tcp_order() {
 
     let id_a = decode_plan_id(plan_a);
     let id_b = decode_plan_id(plan_b);
+    let mut fresh = NamePlans::default();
+    handle_frame(
+        &mut fresh,
+        encode_set_name(host, SHAPE_MODERN_TS, 4, &plan_wire_records(plan_a)).unwrap(),
+    );
+    let direct =
+        encode_set_bypass_scoped(host, 6, SHAPE_MODERN_TS, 4, endpoint_a, 2, network_a).unwrap();
+    handle_frame(&mut fresh, direct.clone());
+    assert_eq!(
+        selected_plan_id(&fresh, host, "198.51.100.10:443", true),
+        None
+    );
+    assert_eq!(
+        selected_plan_id(&fresh, host, "198.51.100.11:443", true),
+        Some(id_a)
+    );
+    handle_frame(
+        &mut fresh,
+        encode_set_network_scope(endpoint_a, SHAPE_MODERN_TS, network_b).unwrap(),
+    );
+    handle_frame(&mut fresh, direct);
+    assert_eq!(
+        selected_plan_id(&fresh, host, "198.51.100.10:443", true),
+        Some(id_a)
+    );
     handle_frame(
         &mut plans,
         encode_set_name_scoped(
@@ -629,6 +654,28 @@ fn datapath_scoped_name_bypass_keeps_endpoint_port_profile_wan_and_tcp_order() {
         None,
         "подтверждённый прямой проход блокирует только свой endpoint"
     );
+    handle_frame(
+        &mut plans,
+        r2o_core::control::encode_set_volume_network_prefixes(&[(
+            "198.51.100.0".parse().unwrap(),
+            24,
+        )])
+        .unwrap(),
+    );
+    assert!(plans.has_early_tcp_candidate(
+        Some(host.as_bytes()),
+        r2o_core::addr::Address::new(endpoint_b.ip()),
+        4,
+        50000,
+        443
+    ));
+    assert!(!plans.has_early_tcp_candidate(
+        Some(host.as_bytes()),
+        r2o_core::addr::Address::new(endpoint_a.ip()),
+        4,
+        50000,
+        443
+    ));
     assert_eq!(
         selected_plan_id(&plans, host, b, true),
         Some(id_b),
@@ -650,6 +697,18 @@ fn datapath_scoped_name_bypass_keeps_endpoint_port_profile_wan_and_tcp_order() {
         .unwrap();
     let tcpord_records = r2o_controller::plan_text::compile_text(&tcpord_text).unwrap();
     let tcpord_key = tcp_order_plan_key(endpoint_b, host.as_bytes()).unwrap();
+    let wrong = encode_set_name_scoped(
+        &tcpord_key,
+        SHAPE_MODERN_TS,
+        4,
+        endpoint_a,
+        2,
+        network_a,
+        &tcpord_records,
+    )
+    .unwrap();
+    let frame = r2o_core::control::read_frame(&mut Cursor::new(wrong)).unwrap();
+    assert!(!plans.handle(&frame).ok);
     handle_frame(
         &mut plans,
         encode_set_name(&tcpord_key, SHAPE_MODERN_TS, 4, &tcpord_records).unwrap(),

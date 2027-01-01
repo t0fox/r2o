@@ -558,6 +558,10 @@ pub struct NamePlans {
     /// Количество точных endpoint-scoped именных планов: позволяет не
     /// выполнять их поиск, когда в datapath используются только legacy-планы.
     scoped_plan_count: usize,
+    /// По маске форм на TCP-профиль (0, 1, 2). После удаления лишний бит
+    /// лишь добавляет проверку ключа, окончательное решение всегда по таблице.
+    scoped_stream_shapes: [u16; 3],
+    scoped_bypass_shapes: [u16; 3],
     /// Общие неизменяемые разобранные планы по id и точным wire-байтам.
     plan_defs: PlanDefs,
     has_tcp_order: bool,
@@ -879,6 +883,8 @@ impl NamePlans {
         Self {
             plans: r2o_map(),
             scoped_plan_count: 0,
+            scoped_stream_shapes: [0; 3],
+            scoped_bypass_shapes: [0; 3],
             plan_defs: PlanDefs::default(),
             has_tcp_order: false,
             tls_record_available: false,
@@ -1182,6 +1188,9 @@ impl NamePlans {
         let used = entry.last_used.get();
         let generation = entry.generation;
         let was_scoped = key.scope.endpoint.is_some();
+        if was_scoped && entry.plan.stream_input() {
+            self.scoped_stream_shapes[usize::from(key.scope.tcp_profile)] |= 1 << key.shape;
+        }
         let replaced = if let Some(old) = self.plans.insert(key.clone(), entry) {
             self.index_plan_remove(&key, &old);
             self.release_plan_ref(&old.plan);
@@ -1213,6 +1222,9 @@ impl NamePlans {
         let entry = self.plans.remove(key)?;
         if key.scope.endpoint.is_some() {
             self.scoped_plan_count = self.scoped_plan_count.saturating_sub(1);
+            if self.scoped_plan_count == 0 {
+                self.scoped_stream_shapes = [0; 3];
+            }
         }
         self.index_plan_remove(key, &entry);
         self.release_plan_ref(&entry.plan);
@@ -1635,6 +1647,8 @@ impl NamePlans {
                 COMMAND_CLEAR if frame.body.is_empty() => {
                     self.plans.clear();
                     self.scoped_plan_count = 0;
+                    self.scoped_stream_shapes = [0; 3];
+                    self.scoped_bypass_shapes = [0; 3];
                     self.plan_defs.clear();
                     self.has_tcp_order = false;
                     self.volume_network_prefixes.clear();
@@ -2621,7 +2635,7 @@ impl NamePlans {
         if let Some(host) = name
             .filter(|host| !host.is_empty())
             .and_then(canonical_name_cow)
-            && self.name_is_bypassed_tls_any(&host, family)
+            && self.tls_bypassed_at(&host, family, Some(address), destination_port)
         {
             return false;
         }
@@ -2744,74 +2758,37 @@ impl NamePlans {
         }
         let host = name.and_then(canonical_name_cow);
         let host_str = host.as_deref();
-        if host_str.is_some_and(|host| self.name_is_bypassed_tls_any(host, family)) {
+        if host_str
+            .is_some_and(|host| self.tls_bypassed_at(host, family, address, destination_port))
+        {
             return false;
         }
-        if let (Some(host), Some(address)) = (host_str, address)
-            && address.family() == family
-            && destination_port != 0
-        {
-            let endpoint = SocketAddr::new(address.as_ip_addr(), destination_port);
-            let network = self.active_network_id(address);
-            let scoped_bypassed = [0_u8, 1, 2, 6, 8, 9, 10, 11, 12, 13].iter().any(|&shape| {
-                [0_u8, 1, 2].iter().any(|&profile| {
-                    self.name_is_bypassed_scope(
-                        host,
-                        family,
-                        shape,
-                        6,
-                        Some(endpoint),
-                        profile,
-                        network,
-                    )
-                })
-            });
-            if scoped_bypassed {
-                return false;
-            }
-        }
-        let scoped = self.has_tcp_order
-            && address.zip(name).is_some_and(|(address, name)| {
-                control::tcp_order_plan_key(
-                    SocketAddr::new(address.as_ip_addr(), destination_port),
-                    name,
-                )
-                .is_some_and(|host| self.plan_name_exists(&host, family))
-            });
         let exact = host_str.is_some_and(|host| self.name_has_tls_stream(host, family));
-        let endpoint_plan = address
-            .filter(|address| address.family() == family)
-            .is_some_and(|address| {
+        let endpoint_plan = host_str
+            .zip(address)
+            .filter(|(_, address)| address.family() == family && destination_port != 0)
+            .is_some_and(|(host, address)| {
                 let endpoint = SocketAddr::new(address.as_ip_addr(), destination_port);
-                let network = self.active_network_id(address);
                 let order_key = self
                     .has_tcp_order
-                    .then(|| name.and_then(|name| control::tcp_order_plan_key(endpoint, name)))
+                    .then(|| control::tcp_order_plan_key(endpoint, host.as_bytes()))
                     .flatten();
-                self.plans.iter().any(|(key, entry)| {
-                    if key.family != family
-                        || key.scope.endpoint != Some(endpoint)
-                        || (key.scope.network_id != 0 && key.scope.network_id != network)
-                        || !entry.plan.stream_input()
-                    {
-                        return false;
-                    }
-                    let name_match = host_str.is_some_and(|host| key.host == host)
-                        || order_key.as_deref() == Some(key.host.as_str());
-                    if !name_match {
-                        return false;
-                    }
-                    host_str.is_none_or(|host| {
-                        !self.name_is_bypassed_for_shape_scoped(
-                            host,
-                            family,
-                            key.shape,
-                            6,
-                            Some(endpoint),
-                            key.scope.tcp_profile,
-                            network,
-                        )
-                    })
+                if order_key
+                    .as_deref()
+                    .is_some_and(|key| self.plan_name_exists(key, family))
+                {
+                    return true;
+                }
+                if self.scoped_plan_count == 0 {
+                    return false;
+                }
+                let network = self.active_network_id(address);
+                Self::any_scoped_shape(&self.scoped_stream_shapes, |shape, profile| {
+                    let stream = |key: &str| {
+                        self.scoped_plan_entry(key, family, shape, endpoint, profile, network)
+                            .is_some_and(|entry| entry.plan.stream_input())
+                    };
+                    stream(host) || order_key.as_deref().is_some_and(stream)
                 })
             });
         let endpoint_host = if source_port != 0
@@ -2858,7 +2835,7 @@ impl NamePlans {
             }
             false
         });
-        exact || probes || suffix || addr || scoped || endpoint_plan
+        exact || probes || suffix || addr || endpoint_plan
     }
 
     /// При `sport==0` подходит постоянная
@@ -3379,6 +3356,7 @@ impl NamePlans {
                 if tcp_order_shape(shape)
                     && (if endpoint.is_ipv4() { 4 } else { 6 }) == family
                     && endpoint == plan_endpoint
+                    && key.scope.endpoint == Some(endpoint)
                     && control::tcp_order_plan_key(endpoint, host.as_bytes()).as_deref()
                         == Some(key.host.as_str()) =>
             {
@@ -3497,17 +3475,22 @@ impl NamePlans {
         let Ok(network): Result<[u8; 8], _> = network.try_into() else {
             return (false, control::ACK_BAD_ARGS);
         };
-        let network = u64::from_be_bytes(network);
-        let address = Address::new(endpoint.ip());
-        if !self.endpoint_networks.contains_key(&address) {
-            if self.endpoint_networks.len() >= 512
-                || !r2o_try_reserve(&mut self.endpoint_networks, 1)
-            {
-                return (false, control::ACK_NO_ROOM);
-            }
+        if self.remember_network(Address::new(endpoint.ip()), u64::from_be_bytes(network)) {
+            (true, control::ACK_OK)
+        } else {
+            (false, control::ACK_NO_ROOM)
+        }
+    }
+
+    fn remember_network(&mut self, address: Address, network: u64) -> bool {
+        if !self.endpoint_networks.contains_key(&address)
+            && (self.endpoint_networks.len() >= 512
+                || !r2o_try_reserve(&mut self.endpoint_networks, 1))
+        {
+            return false;
         }
         self.endpoint_networks.insert(address, network);
-        (true, control::ACK_OK)
+        true
     }
 
     fn active_network_id(&self, address: Address) -> u64 {
@@ -3804,6 +3787,18 @@ impl NamePlans {
         }
         if self.domain_bypasses.try_reserve(1).is_err() {
             return (false, control::ACK_NO_ROOM);
+        }
+        // Первый прямой ответ может прийти до синхронизации каталога.
+        // Уже установленную WAN не меняем запоздавшим BYPASS.
+        let address = Address::new(endpoint.ip());
+        if network_id != 0
+            && !self.endpoint_networks.contains_key(&address)
+            && !self.remember_network(address, network_id)
+        {
+            return (false, control::ACK_NO_ROOM);
+        }
+        if transport == 6 {
+            self.scoped_bypass_shapes[usize::from(tcp_profile)] |= 1 << shape;
         }
         self.domain_bypasses.insert(key);
         (true, control::ACK_OK)
@@ -5681,6 +5676,40 @@ impl NamePlans {
 
     fn name_is_bypassed_for_shape(&self, name: &str, family: u8, shape: u8, transport: u8) -> bool {
         self.name_is_bypassed_for_shape_scoped(name, family, shape, transport, None, 0, 0)
+    }
+
+    fn any_scoped_shape(masks: &[u16; 3], mut matches: impl FnMut(u8, u8) -> bool) -> bool {
+        for (profile, &mask) in masks.iter().enumerate() {
+            let mut bits = mask;
+            while bits != 0 {
+                let shape = bits.trailing_zeros() as u8;
+                bits &= bits - 1;
+                if matches(shape, profile as u8) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // До ClientHello точный профиль ещё неизвестен. Не удерживаем SYN
+    // рабочего адреса даже при наличии плана соседа или префикса Volume.
+    fn tls_bypassed_at(&self, host: &str, family: u8, address: Option<Address>, port: u16) -> bool {
+        if self.domain_bypasses.is_empty() {
+            return false;
+        }
+        if self.name_is_bypassed_tls_any(host, family) {
+            return true;
+        }
+        let Some(address) = address.filter(|address| address.family() == family && port != 0)
+        else {
+            return false;
+        };
+        let endpoint = SocketAddr::new(address.as_ip_addr(), port);
+        let network = self.active_network_id(address);
+        Self::any_scoped_shape(&self.scoped_bypass_shapes, |shape, profile| {
+            self.name_is_bypassed_scope(host, family, shape, 6, Some(endpoint), profile, network)
+        })
     }
 
     fn name_is_bypassed_tls_any(&self, name: &str, family: u8) -> bool {
@@ -13646,6 +13675,49 @@ mod tests {
             0x01, 0x06, 0x00, 0x0c, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
         ]);
         Plan::parse_wire(&bytes).unwrap()
+    }
+
+    #[test]
+    fn scoped_stream_candidate_is_exact_after_replace_delete_and_clear() {
+        use r2o_core::{addr::Address, control::*};
+        let host = "stream-scope.example.com";
+        let endpoint: std::net::SocketAddr = "198.51.100.55:443".parse().unwrap();
+        let address = Address::new(endpoint.ip());
+        let mut plans = NamePlans::default();
+        let apply = |plans: &mut NamePlans, bytes: Vec<u8>| {
+            let frame = read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
+            assert!(plans.handle(&frame).ok);
+        };
+        let candidate = |plans: &NamePlans, port| {
+            plans.has_tls_candidate_target_endpoint(
+                Some(host.as_bytes()),
+                Some(address),
+                4,
+                50001,
+                port,
+            )
+        };
+        let set = |wire: &[u8]| {
+            encode_set_name_scoped(host, SHAPE_MODERN_TS, 4, endpoint, 2, 7, wire).unwrap()
+        };
+        apply(
+            &mut plans,
+            encode_set_network_scope(endpoint, SHAPE_MODERN_TS, 7).unwrap(),
+        );
+        apply(&mut plans, set(&tls_plan_records([1; 16])));
+        assert!(!candidate(&plans, 443));
+        apply(&mut plans, set(&stream_input_tls_records([2; 16])));
+        assert!(candidate(&plans, 443));
+        assert!(!candidate(&plans, 8443));
+        apply(
+            &mut plans,
+            encode_delete_name_scoped(host, 6, SHAPE_MODERN_TS, 4, endpoint, 2, 7).unwrap(),
+        );
+        assert!(!candidate(&plans, 443));
+        apply(&mut plans, set(&stream_input_tls_records([3; 16])));
+        assert!(candidate(&plans, 443));
+        apply(&mut plans, encode_frame(COMMAND_CLEAR, &[]).unwrap());
+        assert!(!candidate(&plans, 443));
     }
 
     #[test]
