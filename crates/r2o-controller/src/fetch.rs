@@ -1302,6 +1302,25 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
     phase_budget: Option<R2oFetchPhaseBudget>,
     encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
+    r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding_tracked(
+        options,
+        stream,
+        packet_budget,
+        phase_budget,
+        encoding,
+        false,
+    )
+}
+
+/// То же с явным включением отпечатков тела для необходимых Volume RX-проб.
+pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding_tracked(
+    options: &FetchOptions,
+    stream: TcpStream,
+    packet_budget: Option<u32>,
+    phase_budget: Option<R2oFetchPhaseBudget>,
+    encoding: R2oFetchEncoding,
+    track_body_fingerprint: bool,
+) -> Result<FetchResult, String> {
     options.validate()?;
     if phase_budget.is_some_and(|budget| budget.timeout.is_zero()) {
         return Err("срок шага должен быть больше нуля".into());
@@ -1320,7 +1339,7 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
     }
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_connected_stream_with_roots_and_encoding(
+    r2o_fetch_connected_stream_with_roots_and_encoding_tracked(
         options,
         stream,
         address,
@@ -1330,6 +1349,7 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
         None,
         packet_budget,
         phase_budget,
+        track_body_fingerprint,
     )
 }
 
@@ -1408,6 +1428,17 @@ pub fn fetch_tcp_order(
     sni_offset: usize,
     encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
+    fetch_tcp_order_tracked(options, stream, wire_len, sni_offset, encoding, false)
+}
+
+pub fn fetch_tcp_order_tracked(
+    options: &FetchOptions,
+    stream: TcpStream,
+    wire_len: usize,
+    sni_offset: usize,
+    encoding: R2oFetchEncoding,
+    track_body_fingerprint: bool,
+) -> Result<FetchResult, String> {
     options.validate()?;
     let address = resolve_target(options)?;
     if stream.peer_addr().map_err(|error| error.to_string())? != address {
@@ -1415,7 +1446,7 @@ pub fn fetch_tcp_order(
     }
     let connection =
         crate::r2o_tls::tcp_order_connection(&options.name, options.tls12, wire_len, sni_offset)?;
-    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
+    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter_tracked(
         options,
         stream,
         address,
@@ -1427,6 +1458,7 @@ pub fn fetch_tcp_order(
         None,
         Some(connection),
         |socket| r2o_tcp_counters(socket).data_packets,
+        track_body_fingerprint,
     )
 }
 
@@ -1470,6 +1502,24 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_budget(
     phase_budget: Option<R2oFetchPhaseBudget>,
     encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
+    r2o_fetch_ech_connected_stream_with_phase_budget_tracked(
+        options,
+        stream,
+        ech,
+        phase_budget,
+        encoding,
+        false,
+    )
+}
+
+pub fn r2o_fetch_ech_connected_stream_with_phase_budget_tracked(
+    options: &FetchOptions,
+    stream: TcpStream,
+    ech: &rustls::client::EchConfig,
+    phase_budget: Option<R2oFetchPhaseBudget>,
+    encoding: R2oFetchEncoding,
+    track_body_fingerprint: bool,
+) -> Result<FetchResult, String> {
     options.validate()?;
     if phase_budget.is_some_and(|budget| budget.timeout.is_zero()) {
         return Err("срок шага должен быть больше нуля".into());
@@ -1485,7 +1535,7 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_budget(
     }
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_connected_stream_with_roots_and_encoding(
+    r2o_fetch_connected_stream_with_roots_and_encoding_tracked(
         options,
         stream,
         address,
@@ -1495,6 +1545,7 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_budget(
         Some(ech),
         None,
         phase_budget,
+        track_body_fingerprint,
     )
 }
 
@@ -2180,6 +2231,24 @@ fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
     connect_timeout: Option<Duration>,
     phase_budget: Option<R2oFetchPhaseBudget>,
 ) -> Result<FetchResult, R2oFetchError> {
+    r2o_fetch_with_roots_and_encoding_detailed_with_timeouts_tracked(
+        options,
+        r2o_encoding,
+        roots,
+        connect_timeout,
+        phase_budget,
+        false,
+    )
+}
+
+fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts_tracked(
+    options: &FetchOptions,
+    r2o_encoding: R2oFetchEncoding,
+    roots: RootCertStore,
+    connect_timeout: Option<Duration>,
+    phase_budget: Option<R2oFetchPhaseBudget>,
+    track_body_fingerprint: bool,
+) -> Result<FetchResult, R2oFetchError> {
     options.validate()?;
     let address = resolve_target(options)?;
     let started = Instant::now();
@@ -2198,7 +2267,7 @@ fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
             local_refusal: error.local_refusal,
         }
     })?;
-    r2o_fetch_connected_stream_with_roots_and_encoding(
+    r2o_fetch_connected_stream_with_roots_and_encoding_tracked(
         options,
         socket,
         address,
@@ -2208,6 +2277,7 @@ fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         None,
         None,
         phase_budget,
+        track_body_fingerprint,
     )
     .map_err(Into::into)
 }
@@ -2223,7 +2293,34 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding(
     packet_budget: Option<u32>,
     phase_budget: Option<R2oFetchPhaseBudget>,
 ) -> Result<FetchResult, String> {
-    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
+    r2o_fetch_connected_stream_with_roots_and_encoding_tracked(
+        options,
+        socket,
+        address,
+        started,
+        r2o_encoding,
+        roots,
+        ech,
+        packet_budget,
+        phase_budget,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn r2o_fetch_connected_stream_with_roots_and_encoding_tracked(
+    options: &FetchOptions,
+    socket: TcpStream,
+    address: SocketAddr,
+    started: Instant,
+    r2o_encoding: R2oFetchEncoding,
+    roots: RootCertStore,
+    ech: Option<&rustls::client::EchConfig>,
+    packet_budget: Option<u32>,
+    phase_budget: Option<R2oFetchPhaseBudget>,
+    track_body_fingerprint: bool,
+) -> Result<FetchResult, String> {
+    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter_tracked(
         options,
         socket,
         address,
@@ -2235,6 +2332,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding(
         phase_budget,
         None,
         |socket| r2o_tcp_counters(socket).data_packets,
+        track_body_fingerprint,
     )
 }
 
@@ -2249,7 +2347,38 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
     packet_budget: Option<u32>,
     phase_budget: Option<R2oFetchPhaseBudget>,
     order_connection: Option<rustls::ClientConnection>,
+    packet_counter: impl FnMut(&TcpStream) -> Option<u32>,
+) -> Result<FetchResult, String> {
+    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter_tracked(
+        options,
+        socket,
+        address,
+        started,
+        r2o_encoding,
+        roots,
+        ech,
+        packet_budget,
+        phase_budget,
+        order_connection,
+        packet_counter,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter_tracked(
+    options: &FetchOptions,
+    socket: TcpStream,
+    address: SocketAddr,
+    started: Instant,
+    r2o_encoding: R2oFetchEncoding,
+    roots: RootCertStore,
+    ech: Option<&rustls::client::EchConfig>,
+    packet_budget: Option<u32>,
+    phase_budget: Option<R2oFetchPhaseBudget>,
+    order_connection: Option<rustls::ClientConnection>,
     mut packet_counter: impl FnMut(&TcpStream) -> Option<u32>,
+    track_body_fingerprint: bool,
 ) -> Result<FetchResult, String> {
     let deadline = match phase_budget {
         Some(budget) => budget.phase_end(Instant::now()),
@@ -2699,6 +2828,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         };
 
         let mut parser = HttpResponseParser::with_verify_header_capacity(false, 65_536);
+        let mut r2o_body_fingerprint =
+            track_body_fingerprint.then(r2o_core::http_response::HttpResponseBodyFingerprint::new);
         let _r2o_http_buffer = R2oHttpResponseBufferTracking::new();
         let mut buffer = [0_u8; 16 * 1024];
         let mut r2o_framing_valid = true;
@@ -2725,7 +2856,11 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     r2o_body_expected_at_eof = parser
                         .fixed_body_remaining()
                         .map(|remaining| parser.body_bytes().saturating_add(remaining));
-                    parser.feed(&[], true);
+                    if let Some(fingerprint) = r2o_body_fingerprint.as_mut() {
+                        parser.feed_with_body_fingerprint(&[], true, fingerprint);
+                    } else {
+                        parser.feed(&[], true);
+                    }
                     if !parser.is_complete() {
                         reason = Some(r2o_body_read_reason(true).into());
                     }
@@ -2751,7 +2886,11 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                             r2o_pending_overflow = true;
                         }
                     }
-                    parser.feed(&buffer[..length], false);
+                    if let Some(fingerprint) = r2o_body_fingerprint.as_mut() {
+                        parser.feed_with_body_fingerprint(&buffer[..length], false, fingerprint);
+                    } else {
+                        parser.feed(&buffer[..length], false);
+                    }
                     if parser.headers_complete() && r2o_resource_tap.is_none() {
                         let r2o_headers = parser.headers();
                         if !parser.is_invalid()
@@ -2822,7 +2961,11 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     r2o_body_expected_at_eof = parser
                         .fixed_body_remaining()
                         .map(|remaining| parser.body_bytes().saturating_add(remaining));
-                    parser.feed(&[], true);
+                    if let Some(fingerprint) = r2o_body_fingerprint.as_mut() {
+                        parser.feed_with_body_fingerprint(&[], true, fingerprint);
+                    } else {
+                        parser.feed(&[], true);
+                    }
                     reason = Some(r2o_body_read_reason(false).into());
                     break;
                 }
@@ -3132,8 +3275,14 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             packet_budget: r2o_packet_budget,
             content_range,
             validator_hash,
-            body_fingerprint: parser.body_fingerprint(),
-            body_digest: parser.body_digest(),
+            body_digest: r2o_body_fingerprint.as_ref().map_or(
+                0,
+                r2o_core::http_response::HttpResponseBodyFingerprint::digest,
+            ),
+            body_prefixes: r2o_body_fingerprint.as_ref().map_or(
+                [0; crate::r2o_volume::R2O_VOLUME_FINGERPRINT_SLOTS],
+                r2o_core::http_response::HttpResponseBodyFingerprint::prefixes,
+            ),
             ..Default::default()
         };
 
@@ -3443,12 +3592,20 @@ fn r2o_fetch_rx_probe(
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> Result<FetchResult, String> {
+    // Отпечатки нужны только identity-пробам: gzip-контроль не участвует в
+    // сравнении тела, а общий парсер и datapath тело не хешируют. При наличии
+    // валидаторов приёмник отключается внутри разбора заголовков.
+    let track_body_fingerprint = matches!(
+        encoding,
+        R2oFetchEncoding::Identity | R2oFetchEncoding::IdentityRange(_)
+    );
     let first = r2o_fetch_with_roots_and_encoding_with_timeouts(
         options,
         encoding,
         roots.clone(),
         connect_timeout,
         phase_timeout,
+        track_body_fingerprint,
     )?;
     if !r2o_fetch_rx_probe_needs_repeat(&first) {
         return Ok(first);
@@ -3462,6 +3619,7 @@ fn r2o_fetch_rx_probe(
         roots,
         connect_timeout,
         phase_timeout,
+        track_body_fingerprint,
     )
 }
 
@@ -3471,13 +3629,15 @@ fn r2o_fetch_with_roots_and_encoding_with_timeouts(
     roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
+    track_body_fingerprint: bool,
 ) -> Result<FetchResult, String> {
-    r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
+    r2o_fetch_with_roots_and_encoding_detailed_with_timeouts_tracked(
         options,
         encoding,
         roots,
         connect_timeout,
         phase_timeout.map(Into::into),
+        track_body_fingerprint,
     )
     .map_err(|error| error.message)
 }
@@ -6818,8 +6978,8 @@ mod tests {
                     body_bytes: fields[7],
                     // Фикстура описывает один и тот же ресурс без валидаторов:
                     // подтверждаем его общим компактным отпечатком.
-                    body_fingerprint: 0x51a7,
                     body_digest: 0x51a7,
+                    body_prefixes: [0x51a7; crate::r2o_volume::R2O_VOLUME_FINGERPRINT_SLOTS],
                     ..R2oVolumeObservation::default()
                 }
             })
@@ -8577,6 +8737,274 @@ mod tests {
             "разные тела не подтверждают один обрыв"
         );
         assert!(result.reason.contains("не согласовались"));
+    }
+
+    fn r2o_test_rx_https_case(
+        first_len: usize,
+        second_len: usize,
+        range_bytes: u64,
+        change_after: Option<usize>,
+        known_cut: Option<u64>,
+    ) -> (Vec<String>, R2oFetchVolumeRxResult) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::net::TcpListener;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("создать сертификат localhost");
+        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let server_config = Arc::new(
+            ServerConfig::builder_with_provider(std::sync::Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls: поддерживаемые версии TLS")
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (finished, stop) = mpsc::channel();
+        let range = range_bytes as usize;
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            let mut identity_requests = 0_usize;
+            let body = |length: usize, changed_after: Option<usize>| {
+                (0..length)
+                    .map(|index| {
+                        let byte = (index % 251) as u8;
+                        if changed_after.is_some_and(|offset| index >= offset) {
+                            byte ^ 0x5a
+                        } else {
+                            byte
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            while let Err(mpsc::TryRecvError::Empty) = stop.try_recv() {
+                let (socket, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("принять локальный HTTPS-запрос: {error}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let connection = ServerConnection::new(Arc::clone(&server_config)).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request_text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                requests.push(request_text.clone());
+                if request_text.contains("accept-encoding: gzip") {
+                    let gzip = [
+                        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 206, 207, 43, 41, 202, 207, 1, 0,
+                        75, 44, 219, 237, 7, 0, 0, 0,
+                    ];
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                        gzip.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&gzip).unwrap();
+                } else {
+                    identity_requests += 1;
+                    let (length, changed_after) = match identity_requests {
+                        1 => (first_len, None),
+                        2 => (second_len, change_after),
+                        _ => (range, None),
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                        range - 1,
+                        65536,
+                        range
+                    )
+                    .unwrap();
+                    stream.write_all(&body(length, changed_after)).unwrap();
+                }
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            }
+            requests
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            port: address.port(),
+            ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            path: "/resource".into(),
+            deadline: Duration::from_secs(5),
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        let result = r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
+            &options, None, roots, None, None, known_cut,
+        );
+        finished.send(()).unwrap();
+        let requests = server.join().unwrap();
+        (requests, result)
+    }
+
+    #[test]
+    fn rx_https_без_валидаторов_сверяет_общий_участок_и_границы_киби() {
+        let kib = |value: usize| value * 1024;
+        type RxCase<'a> = (&'a str, usize, usize, u64, Option<usize>, Option<u64>, bool);
+        let cases: &[RxCase] = &[
+            (
+                "7 КиБ разное после 1 КиБ",
+                kib(7),
+                kib(7) + 256,
+                24 * 1024,
+                Some(kib(6)),
+                None,
+                false,
+            ),
+            (
+                "7900/8250 одинаковое начало",
+                7900,
+                8250,
+                24 * 1024,
+                None,
+                None,
+                true,
+            ),
+            (
+                "7900/8250 разное в общем участке",
+                7900,
+                8250,
+                24 * 1024,
+                Some(kib(6)),
+                None,
+                false,
+            ),
+            (
+                "8 КиБ разное в общем участке",
+                kib(8),
+                kib(8) + 512,
+                24 * 1024,
+                Some(kib(7)),
+                None,
+                false,
+            ),
+            (
+                "9 КиБ разное после первых 8 КиБ",
+                kib(9),
+                kib(9) + 512,
+                24 * 1024,
+                Some(kib(8) + 512),
+                None,
+                false,
+            ),
+            (
+                "16 КиБ разное после первых 8 КиБ",
+                kib(16),
+                kib(16) + 512,
+                24 * 1024,
+                Some(kib(9)),
+                None,
+                false,
+            ),
+            (
+                "32 КиБ разное после первых 8 КиБ",
+                kib(32),
+                kib(32) + 512,
+                36 * 1024,
+                Some(kib(20)),
+                Some(kib(32) as u64),
+                false,
+            ),
+            (
+                "7 КиБ одинаковое начало подтверждается",
+                kib(7),
+                kib(7) + 256,
+                24 * 1024,
+                None,
+                None,
+                true,
+            ),
+            (
+                "8 КиБ одинаковое начало подтверждается",
+                kib(8),
+                kib(8) + 512,
+                24 * 1024,
+                None,
+                None,
+                true,
+            ),
+            (
+                "9 КиБ одинаковое начало подтверждается",
+                kib(9),
+                kib(9) + 512,
+                24 * 1024,
+                None,
+                None,
+                true,
+            ),
+            (
+                "16 КиБ одинаковое подтверждается",
+                kib(16),
+                kib(16) + 512,
+                24 * 1024,
+                None,
+                None,
+                true,
+            ),
+            (
+                "32 КиБ одинаковое начало подтверждается",
+                kib(32),
+                kib(32) + 512,
+                36 * 1024,
+                None,
+                Some(kib(32) as u64),
+                true,
+            ),
+        ];
+        for (name, first_len, second_len, range, change_after, known_cut, confirm) in cases {
+            let (requests, result) =
+                r2o_test_rx_https_case(*first_len, *second_len, *range, *change_after, *known_cut);
+            assert!(
+                !requests.is_empty(),
+                "{name}: запросы не отправлены: {}",
+                result.reason
+            );
+            assert!(
+                requests[0].contains(&format!("\r\nrange: bytes=0-{}", range - 1)),
+                "{name}: нет Range в первом запросе"
+            );
+            if *confirm {
+                assert!(
+                    result.evidence.is_some(),
+                    "{name}: одинаковое тело не подтверждено: {}",
+                    result.reason
+                );
+            } else {
+                assert_eq!(
+                    requests.len(),
+                    2,
+                    "{name}: несовпадение отпечатка должно остановить проверку до gzip: {}",
+                    result.reason
+                );
+                assert!(result.evidence.is_none(), "{name}: ложное подтверждение");
+            }
+        }
     }
 
     #[test]

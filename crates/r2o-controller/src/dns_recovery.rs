@@ -1162,6 +1162,50 @@ impl Recovery {
         }
     }
 
+    /// Смена маршрута/поколения во время QUIC-проверки DNS: освободить
+    /// временную попытку и маршрут без привязки плана, отрицательного
+    /// обучения и cooldown по устаревшему измерению.
+    pub(super) fn abort_quic_route_changed(
+        &mut self,
+        state: &mut R2oDnsServices,
+        outcome: &R2oQuicDiscoveryOutcome,
+        now: Instant,
+    ) {
+        let Some(dns) = outcome.dns.as_ref() else {
+            return;
+        };
+        super::r2o_quic_dns_live_clear(outcome.server);
+        if !self.attempt.as_ref().is_some_and(|attempt| {
+            matches!(attempt.phase, Phase::QuicSearch)
+                && attempt.request.generation == dns.generation
+                && attempt.request.owner == dns.owner
+                && attempt.request.endpoint == outcome.server
+                && attempt
+                    .request
+                    .target
+                    .host
+                    .eq_ignore_ascii_case(&outcome.host)
+        }) {
+            return;
+        }
+        let Some(attempt) = self.attempt.take() else {
+            return;
+        };
+        let request = attempt.request;
+        if let Some(index) = request.index(state) {
+            let live = &mut state.live[index];
+            live.recovery_phase = None;
+            live.verified_recovery = None;
+            live.recovery_retry_at = None;
+        }
+        state.publish_recovery_services();
+        if self.cleanup.len() < r2o_core::dns_config::DNS_SERVICE_MAX
+            && let Some(cleanup) = self.route(&request, false, now)
+        {
+            self.cleanup.push(cleanup);
+        }
+    }
+
     pub(super) fn finish_quic(
         &mut self,
         client: &mut ControlClient,
@@ -1170,6 +1214,13 @@ impl Recovery {
         outcomes: Option<&std::sync::Mutex<super::discovery_outcomes::Outcomes>>,
         now: Instant,
     ) {
+        if outcome.dns.is_none() {
+            return;
+        }
+        if outcome.signals.route_changed {
+            self.abort_quic_route_changed(state, &outcome, now);
+            return;
+        }
         let Some(dns) = outcome.dns else {
             return;
         };
@@ -1694,5 +1745,88 @@ mod tests {
         assert!(binding.expires >= old_expires);
         binding.remove(&mut client);
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn quic_route_changed_aborts_dns_attempt_without_cooldown_or_negative_reason() {
+        let now = Instant::now();
+        let endpoint: SocketAddr = "192.0.2.8:853".parse().unwrap();
+        let service = DnsService {
+            protocol: "doq".into(),
+            host: "resolver.example".into(),
+            sni: "resolver.example".into(),
+            port: 853,
+            ..DnsService::default()
+        };
+        let request = Request {
+            generation: 1,
+            endpoint,
+            owner: None,
+            target: DiscoveryTarget {
+                host: "resolver.example".into(),
+                endpoint: endpoint.to_string().into(),
+                family: 4,
+                shape: SHAPE_QUIC,
+                tcp_profile: 0,
+            },
+        };
+        let mut state = R2oDnsServices {
+            services: vec![service.clone()],
+            live: vec![DnsServiceLive {
+                state: DnsServiceState::Failed,
+                ip: "192.0.2.8".into(),
+                generation: 1,
+                consecutive_network_failures: 2,
+                router_seen_at: Some(1000),
+                recovery_phase: Some(DnsRecoveryPhase::Discovery),
+                recovery_retry_at: Some(now + RETRY),
+                ..Default::default()
+            }],
+            tasks: Vec::new(),
+            generation: 1,
+        };
+        let mut recovery = Recovery {
+            firewall: PathBuf::new(),
+            family: Some(4),
+            quic_marks: None,
+            gate: R2oMeasurementGate::new(1),
+            attempt: Some(Attempt {
+                request,
+                phase: Phase::QuicSearch,
+                expires: now + ROUTE_TTL,
+            }),
+            retained: Vec::new(),
+            cleanup: Vec::new(),
+            next_tick: now,
+            next_scan: now,
+        };
+        let outcome = R2oQuicDiscoveryOutcome {
+            server: endpoint,
+            snapshot: Vec::new(),
+            host: "resolver.example".into(),
+            probe_path: "/".into(),
+            deny_recheck: false,
+            signals: super::super::QuicTrialSignals {
+                route_changed: true,
+                ..Default::default()
+            },
+            dns: Some(QuicDnsDiscovery {
+                generation: 1,
+                service,
+                direct_mark: 1,
+                owner: None,
+            }),
+            result: Ok(None),
+        };
+        recovery.abort_quic_route_changed(&mut state, &outcome, now);
+        assert!(recovery.attempt.is_none());
+        let live = &state.live[0];
+        assert!(live.recovery_phase.is_none());
+        assert!(live.verified_recovery.is_none());
+        // Устаревшее измерение не создаёт cooldown и не пишет отказ.
+        assert!(live.recovery_retry_at.is_none());
+        assert!(live.reason.is_empty());
+        assert!(live.verified_recovery.is_none());
+        assert!(recovery.retained.is_empty());
     }
 }

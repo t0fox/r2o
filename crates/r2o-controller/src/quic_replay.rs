@@ -804,8 +804,15 @@ pub fn r2o_quic_short_control_data_verdict(
     )
 }
 
+/// Маршрут и поколение сети известны: нулевой путь и нулевое поколение —
+/// неопределённость, а не подтверждённый маршрут.
+pub fn r2o_quic_route_known(route: [u8; 16], generation: u64) -> bool {
+    route != [0; 16] && generation != 0
+}
+
 /// Проверить, что доказательство относится к тому же адресу, порту, маршруту
-/// и поколению сети. Смена WAN или порта делает доказательство неприменимым.
+/// и поколению сети. Смена WAN или порта делает доказательство неприменимым;
+/// неизвестный маршрут или поколение не подтверждают совпадение.
 pub fn r2o_quic_proof_scope_matches(
     probe_server: std::net::SocketAddr,
     expected_server: std::net::SocketAddr,
@@ -815,19 +822,58 @@ pub fn r2o_quic_proof_scope_matches(
     current_generation: u64,
 ) -> bool {
     probe_server == expected_server
+        && r2o_quic_route_known(probe_route, probe_generation)
+        && r2o_quic_route_known(current_route, current_generation)
         && probe_generation == current_generation
         && probe_route == current_route
 }
 
-/// Маршрут и поколение сети должны совпадать до и после измерения: смена
-/// WAN во время пробы делает её доказательство неприменимым.
+/// Трёхзначный итог сравнения маршрута и поколения сети до/после попытки:
+/// неизвестность не должна смешиваться ни с подтверждённой стабильностью,
+/// ни с установленной сменой маршрута.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum R2oQuicRouteVerdict {
+    Stable,
+    Changed,
+    Unknown,
+}
+
+/// Сравнить известные маршрут и поколение сети до и после измерения.
+/// Два неизвестных значения дают `Unknown`, а не `Stable`; при известных
+/// значениях расхождение даёт `Changed`.
+pub fn r2o_quic_route_verdict(
+    before_route: [u8; 16],
+    before_generation: u64,
+    after_route: [u8; 16],
+    after_generation: u64,
+) -> R2oQuicRouteVerdict {
+    if !r2o_quic_route_known(before_route, before_generation)
+        || !r2o_quic_route_known(after_route, after_generation)
+    {
+        return R2oQuicRouteVerdict::Unknown;
+    }
+    if before_route == after_route && before_generation == after_generation {
+        R2oQuicRouteVerdict::Stable
+    } else {
+        R2oQuicRouteVerdict::Changed
+    }
+}
+
+/// Маршрут и поколение сети должны быть известны и совпадать до и после
+/// измерения: смена WAN во время пробы или два неизвестных маршрута не
+/// подтверждают стабильность.
 pub fn r2o_quic_route_stable(
     before_route: [u8; 16],
     before_generation: u64,
     after_route: [u8; 16],
     after_generation: u64,
 ) -> bool {
-    before_route == after_route && before_generation == after_generation
+    r2o_quic_route_verdict(
+        before_route,
+        before_generation,
+        after_route,
+        after_generation,
+    ) == R2oQuicRouteVerdict::Stable
 }
 
 /// Состояние `quic_plan_text` (`core/udpplan.c:69-171`).
@@ -1956,14 +2002,14 @@ mod tests {
         assert!(second > first);
     }
     use super::{
-        QuicReplayProbe, R2oQuicCandidateKind, R2oQuicFilterDecision,
+        QuicReplayProbe, R2oQuicCandidateKind, R2oQuicFilterDecision, R2oQuicRouteVerdict,
         r2o_quic_adaptive_split_eligible, r2o_quic_ask_donor_parallel,
         r2o_quic_data_proof_confirmed, r2o_quic_direct_action, r2o_quic_discovery_candidates,
         r2o_quic_filter_round_decision, r2o_quic_fragment_control_succeeded,
         r2o_quic_neutral_control_snapshots, r2o_quic_original_fallback_candidates,
         r2o_quic_proof_scope_matches, r2o_quic_raw_ask_initial, r2o_quic_route_stable,
-        r2o_quic_short_control_data_verdict, r2o_quic_strategy_attempt_decision,
-        r2o_quic_trial_data_verdict,
+        r2o_quic_route_verdict, r2o_quic_short_control_data_verdict,
+        r2o_quic_strategy_attempt_decision, r2o_quic_trial_data_verdict,
     };
     use r2o_core::quic::R2oQuicDataVerdict;
     use std::net::{SocketAddr, UdpSocket};
@@ -3075,6 +3121,28 @@ mod tests {
         assert!(r2o_quic_route_stable([7; 16], 3, [7; 16], 3));
         assert!(!r2o_quic_route_stable([7; 16], 3, [8; 16], 3));
         assert!(!r2o_quic_route_stable([7; 16], 3, [7; 16], 4));
+        // Два неизвестных маршрута не подтверждают стабильность.
+        assert!(!r2o_quic_route_stable([0; 16], 0, [0; 16], 0));
+        assert!(!r2o_quic_route_stable([0; 16], 3, [0; 16], 3));
+        assert!(!r2o_quic_route_stable([7; 16], 0, [7; 16], 0));
+        assert_eq!(
+            r2o_quic_route_verdict([0; 16], 0, [0; 16], 0),
+            R2oQuicRouteVerdict::Unknown
+        );
+        assert_eq!(
+            r2o_quic_route_verdict([7; 16], 3, [7; 16], 3),
+            R2oQuicRouteVerdict::Stable
+        );
+        assert_eq!(
+            r2o_quic_route_verdict([7; 16], 3, [8; 16], 3),
+            R2oQuicRouteVerdict::Changed
+        );
+        assert!(!r2o_quic_proof_scope_matches(
+            ordinary, ordinary, [0; 16], 0, [0; 16], 0,
+        ));
+        assert!(!r2o_quic_proof_scope_matches(
+            ordinary, ordinary, [7; 16], 0, [7; 16], 0,
+        ));
     }
 
     #[test]

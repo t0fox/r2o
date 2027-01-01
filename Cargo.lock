@@ -2807,6 +2807,7 @@ dependencies = [
  "thin-vec",
  "tls-parser",
  "x25519-dalek 3.0.0",
+ "xxhash-rust",
 ]
 
 [[package]]

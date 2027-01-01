@@ -27,6 +27,12 @@ pub enum R2oVolumePacketBudget {
     Passed,
 }
 
+pub use r2o_core::http_response::{
+    HTTP_BODY_FINGERPRINT_LIMIT as R2O_VOLUME_FINGERPRINT_LIMIT,
+    HTTP_BODY_FINGERPRINT_SLOTS as R2O_VOLUME_FINGERPRINT_SLOTS,
+    HTTP_BODY_FINGERPRINT_STEP as R2O_VOLUME_FINGERPRINT_STEP,
+};
+
 /// C `budget_say`: исход бюджета и заметка с числами/причиной.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oPacketBudgetOutcome {
@@ -52,7 +58,7 @@ impl R2oVolumeContentRange {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct R2oVolumeObservation {
     pub stage: R2oVolumeProbeStage,
     pub name_valid: bool,
@@ -76,12 +82,46 @@ pub struct R2oVolumeObservation {
     pub content_range: Option<R2oVolumeContentRange>,
     /// Стабильный хеш доступных ETag/Last-Modified; 0 — валидаторы отсутствуют.
     pub validator_hash: u64,
-    /// Компактный отпечаток общей части тела; 0 — неизвестно. При отсутствии
-    /// валидаторов подтверждает одинаковое содержимое только при совпадении
-    /// ненулевых отпечатков.
+    /// Устаревший одиночный отпечаток; поле сохранено для совместимости, но
+    /// подтверждение идёт по `body_digest` (равная длина) и `body_prefixes`
+    /// (разная длина), потому что одиночный отпечаток не доказывает совпадение
+    /// максимально доступного общего участка.
     pub body_fingerprint: u64,
-    /// Отпечаток всего полученного тела до 36 КиБ для равной длины.
+    /// Отпечаток всего полученного тела до 36 КиБ.
     pub body_digest: u64,
+    /// Ограниченные промежуточные отпечатки тела на границах 1..=36 КиБ;
+    /// 0 — граница не достигнута или отпечаток не считался.
+    pub body_prefixes: [u64; R2O_VOLUME_FINGERPRINT_SLOTS],
+}
+
+impl Default for R2oVolumeObservation {
+    fn default() -> Self {
+        Self {
+            stage: R2oVolumeProbeStage::default(),
+            name_valid: false,
+            negotiated_tls: None,
+            replay_proof: false,
+            local_limit: false,
+            status: 0,
+            body_complete: false,
+            body_encoding: R2oVolumeRxEncoding::default(),
+            body_framing_valid: false,
+            resource_mismatch: false,
+            body_has_length: false,
+            body_chunked: false,
+            body_expected: 0,
+            body_bytes: 0,
+            rx_tls_wire_bytes: 0,
+            rx_tls_record_missing: 0,
+            data_packets: 0,
+            packet_budget: R2oVolumePacketBudget::default(),
+            content_range: None,
+            validator_hash: 0,
+            body_fingerprint: 0,
+            body_digest: 0,
+            body_prefixes: [0; R2O_VOLUME_FINGERPRINT_SLOTS],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,9 +191,11 @@ fn r2o_volume_content_range_ok(observation: &R2oVolumeObservation) -> bool {
         && !observation.body_chunked
 }
 
-/// Валидаторы представления или, если оба отсутствуют, компактный отпечаток
-/// полученной части тела. Пустой отпечаток при отсутствии валидаторов —
-/// неопределённость, а не подтверждение одинакового содержимого.
+/// Валидаторы представления или, если оба отсутствуют, отпечаток общего
+/// участка тела одинаковой длины. При равной длине проверяется весь доступный
+/// префикс до 36 КиБ; при разной — наибольший общий промежуточный отпечаток
+/// на границе целого КиБ, не превышающей общий участок. Пустой отпечаток или
+/// отсутствие общей границы — неопределённость, а не совпадение.
 fn r2o_volume_representation_identity_agrees(
     first: &R2oVolumeObservation,
     second: &R2oVolumeObservation,
@@ -169,14 +211,30 @@ fn r2o_volume_representation_identity_agrees(
     if first.body_bytes == 0 && second.body_bytes == 0 {
         return true;
     }
-    if first.body_bytes == second.body_bytes {
-        first.body_digest != 0
-            && first.body_digest == second.body_digest
-            && first.body_fingerprint != 0
-            && first.body_fingerprint == second.body_fingerprint
-    } else {
-        first.body_fingerprint != 0 && first.body_fingerprint == second.body_fingerprint
+    let common = first.body_bytes.min(second.body_bytes);
+    // За пределами ограниченного отпечатка совпадение общего участка не
+    // подтверждается: неопределённость остаётся нейтральной.
+    if common > R2O_VOLUME_FINGERPRINT_LIMIT as u64 {
+        return false;
     }
+    let prefixes_agree = |checkpoints: usize| {
+        (0..checkpoints).all(|index| {
+            let first_hash = first.body_prefixes[index];
+            first_hash != 0 && first_hash == second.body_prefixes[index]
+        })
+    };
+    if first.body_bytes == second.body_bytes {
+        if first.body_digest == 0 || first.body_digest != second.body_digest {
+            return false;
+        }
+        let checkpoints = (first.body_bytes / R2O_VOLUME_FINGERPRINT_STEP as u64) as usize;
+        return prefixes_agree(checkpoints.min(R2O_VOLUME_FINGERPRINT_SLOTS));
+    }
+    let checkpoints = (common / R2O_VOLUME_FINGERPRINT_STEP as u64) as usize;
+    if checkpoints == 0 || checkpoints > R2O_VOLUME_FINGERPRINT_SLOTS {
+        return false;
+    }
+    prefixes_agree(checkpoints)
 }
 
 /// Идентичность представления: кодирование, TLS, доступные валидаторы или
@@ -832,6 +890,7 @@ mod tests {
 
     #[test]
     fn отсутствие_валидаторов_требует_совпадающий_отпечаток_тела() {
+        let prefixes = |hash| [hash; R2O_VOLUME_FINGERPRINT_SLOTS];
         let first = R2oVolumeObservation {
             status: 206,
             negotiated_tls: Some(0x0304),
@@ -846,8 +905,8 @@ mod tests {
                 total: 128 * 1024,
             }),
             validator_hash: 0,
-            body_fingerprint: 0x1111,
             body_digest: 0x1111,
+            body_prefixes: prefixes(0x1111),
             ..Default::default()
         };
         let same = R2oVolumeObservation {
@@ -855,15 +914,13 @@ mod tests {
             ..first
         };
         assert!(r2o_volume_rx_pair_agrees(&first, &same));
-        let different = R2oVolumeObservation {
-            body_fingerprint: 0x2222,
-            ..same
-        };
+        let mut different = same;
+        different.body_prefixes[15] = 0x2222;
         assert!(!r2o_volume_rx_pair_agrees(&first, &different));
         // Неопределённость (отпечаток не вычислен) — нейтральный исход.
         let unknown = R2oVolumeObservation {
-            body_fingerprint: 0,
             body_digest: 0,
+            body_prefixes: prefixes(0),
             ..first
         };
         assert!(!r2o_volume_rx_pair_agrees(&unknown, &unknown));
@@ -882,7 +939,7 @@ mod tests {
             body_complete: true,
             body_bytes: 36 * 1024,
             body_digest: 0x9999,
-            body_fingerprint: 0x1111,
+            body_prefixes: prefixes(0x1111),
             ..first
         };
         assert!(r2o_volume_rx_small_pair_agrees(
@@ -908,10 +965,90 @@ mod tests {
             }
         ));
         let bad_range = R2oVolumeObservation {
-            body_fingerprint: 0x2222,
+            body_prefixes: prefixes(0x2222),
             ..passed
         };
         assert!(r2o_volume_rx_small_range_evidence(&same, &same, &bad_range).is_none());
+    }
+
+    #[test]
+    fn общий_участок_сравнивается_по_одинаковой_границе_киби() {
+        let prefixes = |hash| [hash; R2O_VOLUME_FINGERPRINT_SLOTS];
+        let observation = |body_bytes: u64, hash: u64| R2oVolumeObservation {
+            status: 206,
+            negotiated_tls: Some(0x0304),
+            body_encoding: R2oVolumeRxEncoding::Identity,
+            body_framing_valid: true,
+            body_has_length: true,
+            body_bytes,
+            body_expected: 40 * 1024,
+            content_range: Some(R2oVolumeContentRange {
+                start: 0,
+                end: 40 * 1024 - 1,
+                total: 128 * 1024,
+            }),
+            validator_hash: 0,
+            body_digest: hash,
+            body_prefixes: prefixes(hash),
+            ..Default::default()
+        };
+        for (first_len, second_len, common_kib) in [
+            (7 * 1024, 7 * 1024 + 256, 7_usize),
+            (7900, 8250, 7),
+            (8 * 1024, 8 * 1024 + 512, 8),
+            (9 * 1024, 10 * 1024, 9),
+            (16 * 1024, 18 * 1024, 16),
+            (32 * 1024, 36 * 1024, 32),
+        ] {
+            let first = observation(first_len as u64, 0x1111);
+            let same = observation(second_len as u64, 0x1111);
+            let agrees = |a: &R2oVolumeObservation, b: &R2oVolumeObservation| {
+                if first_len < R2O_VOLUME_MIN_BYTES as usize {
+                    r2o_volume_rx_small_partial(a)
+                        && r2o_volume_rx_small_partial(b)
+                        && r2o_volume_rx_small_pair_agrees(a, b)
+                } else {
+                    r2o_volume_rx_partial(a)
+                        && r2o_volume_rx_partial(b)
+                        && r2o_volume_rx_pair_agrees(a, b)
+                }
+            };
+            assert!(
+                agrees(&first, &same),
+                "first={first_len} second={second_len}"
+            );
+            let mut changed = same;
+            changed.body_prefixes[common_kib - 1] = 0x2222;
+            assert!(
+                !agrees(&first, &changed),
+                "first={first_len} second={second_len}"
+            );
+            // Изменение после границы первого КиБ обязано отличаться, даже
+            // если старый общий 1-КиБ отпечаток совпадал.
+            let mut changed_first_kib = same;
+            for slot in 0..R2O_VOLUME_FINGERPRINT_SLOTS {
+                changed_first_kib.body_prefixes[slot] = if slot + 1 == common_kib {
+                    0x2222
+                } else {
+                    0x1111
+                };
+            }
+            assert!(
+                !agrees(&first, &changed_first_kib),
+                "first={first_len} second={second_len}"
+            );
+            // Неопределённость на нужной границе не подтверждает совпадение.
+            let mut unknown = same;
+            unknown.body_prefixes[common_kib - 1] = 0;
+            assert!(!agrees(&first, &unknown));
+        }
+        // Разная длина короче одного КиБ не имеет общей границы отпечатка.
+        let tiny_first = observation(700, 0x1111);
+        let tiny_second = observation(800, 0x1111);
+        assert!(!r2o_volume_representation_identity_agrees(
+            &tiny_first,
+            &tiny_second
+        ));
     }
 
     #[test]
@@ -947,8 +1084,8 @@ mod tests {
                     total,
                 }),
                 validator_hash: 0,
-                body_fingerprint: 0x55aa,
                 body_digest: 0x55aa,
+                body_prefixes: [0x55aa; R2O_VOLUME_FINGERPRINT_SLOTS],
                 ..Default::default()
             };
             assert!(
@@ -1015,12 +1152,12 @@ mod layout_tests {
     fn компактная_раскладка_структур() {
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 112);
+            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 400);
             assert_eq!(std::mem::align_of::<super::R2oVolumeObservation>(), 8);
         }
         #[cfg(target_pointer_width = "32")]
         {
-            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 104);
+            assert_eq!(std::mem::size_of::<super::R2oVolumeObservation>(), 392);
             assert_eq!(std::mem::align_of::<super::R2oVolumeObservation>(), 4);
         }
     }

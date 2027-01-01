@@ -1,7 +1,7 @@
 use r2o_controller::r2o_volume::{
-    R2oVolumeObservation, R2oVolumeProbeStage, R2oVolumeRxDomain, R2oVolumeRxEncoding,
-    r2o_volume_rx_evidence, r2o_volume_rx_needs_repeat, r2o_volume_rx_pair_agrees,
-    r2o_volume_rx_partial,
+    R2O_VOLUME_FINGERPRINT_SLOTS, R2oVolumeObservation, R2oVolumeProbeStage, R2oVolumeRxDomain,
+    R2oVolumeRxEncoding, r2o_volume_rx_evidence, r2o_volume_rx_needs_repeat,
+    r2o_volume_rx_pair_agrees, r2o_volume_rx_partial,
 };
 
 fn r2o_identity_cut(body_bytes: u64, data_packets: u32) -> R2oVolumeObservation {
@@ -82,7 +82,7 @@ fn r2o_rx_вердикт_требует_двух_совпавших_обрыво
 fn r2o_rx_без_валидаторов_требует_совпадающий_отпечаток() {
     let first = R2oVolumeObservation {
         validator_hash: 0,
-        body_fingerprint: 0x1111,
+        body_prefixes: [0x1111; R2O_VOLUME_FINGERPRINT_SLOTS],
         body_digest: 0x1111,
         ..r2o_identity_cut(20 * 1024, 25)
     };
@@ -92,12 +92,12 @@ fn r2o_rx_без_валидаторов_требует_совпадающий_о
     };
     assert!(r2o_volume_rx_pair_agrees(&first, &second));
     let different = R2oVolumeObservation {
-        body_fingerprint: 0x2222,
+        body_prefixes: [0x2222; R2O_VOLUME_FINGERPRINT_SLOTS],
         ..second
     };
     assert!(!r2o_volume_rx_pair_agrees(&first, &different));
     let unknown = R2oVolumeObservation {
-        body_fingerprint: 0,
+        body_prefixes: [0; R2O_VOLUME_FINGERPRINT_SLOTS],
         body_digest: 0,
         ..first
     };

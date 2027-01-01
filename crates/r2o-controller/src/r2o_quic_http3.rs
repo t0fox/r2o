@@ -587,13 +587,32 @@ fn r2o_quic_http3_content_length(headers: &http::HeaderMap) -> Option<Option<u64
     text.parse::<u64>().ok().map(Some)
 }
 
+/// Минимальный снимок нужных заголовков последнего ответа для проверки 206:
+/// без клонирования всего `HeaderMap`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct R2oQuicHttp3PartialHeaders {
+    content_range: Option<R2oQuicHttp3ContentRange>,
+    /// `None` — заголовок некорректен или неоднозначен, `Some(None)` —
+    /// отсутствует, `Some(Some(n))` — единственное допустимое значение.
+    content_length: Option<Option<u64>>,
+}
+
+impl R2oQuicHttp3PartialHeaders {
+    fn from_headers(headers: &http::HeaderMap) -> Self {
+        Self {
+            content_range: r2o_quic_http3_partial_content_range(headers),
+            content_length: r2o_quic_http3_content_length(headers),
+        }
+    }
+}
+
 /// Проверка 206 привязана к фактически отправленному `Range: bytes=0-N-1`:
 /// границы должны быть подмножеством запрошенного диапазона (либо весь
 /// ресурс короче запроса), полный размер — определён и больше `end`,
 /// получено ровно заявленное число байт, ответ завершён.
 fn r2o_quic_http3_partial_content_matches(
     requested_range: Option<u64>,
-    headers: Option<&http::HeaderMap>,
+    headers: Option<R2oQuicHttp3PartialHeaders>,
     received_body_bytes: u64,
     complete: bool,
 ) -> bool {
@@ -606,13 +625,13 @@ fn r2o_quic_http3_partial_content_matches(
     if !complete {
         return false;
     }
-    let Some(range) = r2o_quic_http3_partial_content_range(headers) else {
+    let Some(range) = headers.content_range else {
         return false;
     };
     if range.start != 0 {
         return false;
     }
-    let Some(content_length) = r2o_quic_http3_content_length(headers) else {
+    let Some(content_length) = headers.content_length else {
         return false;
     };
     let expected = range.len();
@@ -1792,7 +1811,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     let mut last_response_complete = false;
     let mut last_complete_response_app_bytes = 0_u64;
     let mut failed_repeat_app_bytes = 0_u64;
-    let mut last_response_headers: Option<http::HeaderMap> = None;
+    let mut last_response_partial_headers: Option<R2oQuicHttp3PartialHeaders> = None;
     let mut last_response_body_bytes = 0_u64;
     let mut last_response_complete_for_range = false;
     let mut response_html = false;
@@ -1843,7 +1862,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         let request_result = tokio::time::timeout(request_timeout, async {
             status = 0;
             result.lock().unwrap().status = status;
-            last_response_headers = None;
+            last_response_partial_headers = None;
             last_response_body_bytes = 0;
             last_response_complete_for_range = false;
             let mut request_builder = http::Request::builder()
@@ -1918,7 +1937,8 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                 header_challenge = challenge;
                 response_html = html;
                 if !(100..200).contains(&response_status) {
-                    last_response_headers = Some(response_headers.clone());
+                    last_response_partial_headers =
+                        Some(R2oQuicHttp3PartialHeaders::from_headers(response_headers));
                 }
                 if status == 0 {
                     status = response_status;
@@ -2245,7 +2265,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             && !state.r2o_quic_stalled
             && r2o_quic_http3_partial_content_matches(
                 requested_range,
-                last_response_headers.as_ref(),
+                last_response_partial_headers,
                 last_response_body_bytes,
                 last_response_complete_for_range,
             );
@@ -3152,10 +3172,11 @@ mod tests {
         );
         assert!(super::r2o_quic_http3_content_type_html(&headers));
         assert!(!super::r2o_quic_http3_challenge_header(&headers));
+        let compact = super::R2oQuicHttp3PartialHeaders::from_headers(&headers);
         // Обычный GET без отправленного Range не может подтвердить 206.
         assert!(!super::r2o_quic_http3_partial_content_matches(
             None,
-            Some(&headers),
+            Some(compact),
             1000,
             true
         ));
@@ -3163,25 +3184,25 @@ mod tests {
         // число полученных байт и завершённость.
         assert!(super::r2o_quic_http3_partial_content_matches(
             Some(1000),
-            Some(&headers),
+            Some(compact),
             1000,
             true
         ));
         assert!(!super::r2o_quic_http3_partial_content_matches(
             Some(2000),
-            Some(&headers),
+            Some(compact),
             1000,
             true
         ));
         assert!(!super::r2o_quic_http3_partial_content_matches(
             Some(1000),
-            Some(&headers),
+            Some(compact),
             999,
             true
         ));
         assert!(!super::r2o_quic_http3_partial_content_matches(
             Some(1000),
-            Some(&headers),
+            Some(compact),
             1000,
             false
         ));
@@ -3190,36 +3211,39 @@ mod tests {
             http::header::CONTENT_RANGE,
             http::HeaderValue::from_static("bytes 0-0/1000000"),
         );
+        let compact_one_byte = super::R2oQuicHttp3PartialHeaders::from_headers(&one_byte);
         assert!(super::r2o_quic_http3_partial_content_matches(
             Some(1),
-            Some(&one_byte),
+            Some(compact_one_byte),
             1,
             true
         ));
         assert!(!super::r2o_quic_http3_partial_content_matches(
             Some(1000000),
-            Some(&one_byte),
+            Some(compact_one_byte),
             1,
             true
         ));
         assert!(!super::r2o_quic_http3_partial_content_matches(
             Some(1),
-            Some(&one_byte),
+            Some(compact_one_byte),
             0,
             true
         ));
         let mut with_length = one_byte.clone();
         with_length.insert(http::header::CONTENT_LENGTH, "1".parse().unwrap());
+        let compact_with_length = super::R2oQuicHttp3PartialHeaders::from_headers(&with_length);
         assert!(super::r2o_quic_http3_partial_content_matches(
             Some(1),
-            Some(&with_length),
+            Some(compact_with_length),
             1,
             true
         ));
         with_length.insert(http::header::CONTENT_LENGTH, "2".parse().unwrap());
+        let compact_with_length = super::R2oQuicHttp3PartialHeaders::from_headers(&with_length);
         assert!(!super::r2o_quic_http3_partial_content_matches(
             Some(1),
-            Some(&with_length),
+            Some(compact_with_length),
             1,
             true
         ));

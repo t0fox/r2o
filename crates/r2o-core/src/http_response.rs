@@ -1,6 +1,95 @@
 /// C `head[8192]`: максимум сохранённого заголовка — 8191 байт (плюс NUL).
 pub const MAX_HTTP_RESPONSE_HEADER_BYTES: usize = 8191;
 const LINE_CAPACITY: usize = 512; // C `char line[512]`.
+/// Шаг промежуточных отпечатков тела: ровно один КиБ.
+pub const HTTP_BODY_FINGERPRINT_STEP: usize = 1024;
+/// Предел хеширования тела: не более 36 КиБ.
+pub const HTTP_BODY_FINGERPRINT_LIMIT: usize = 36 * 1024;
+/// Число промежуточных отпечатков на границах 1..=36 КиБ.
+pub const HTTP_BODY_FINGERPRINT_SLOTS: usize =
+    HTTP_BODY_FINGERPRINT_LIMIT / HTTP_BODY_FINGERPRINT_STEP;
+
+fn non_zero_hash(hash: u64) -> u64 {
+    if hash == 0 { 1 } else { hash }
+}
+
+/// Добровольный приёмник отпечатков тела для потокового разбора. Общий
+/// `HttpResponseParser` и datapath его не используют и не хешируют тело.
+/// Используется существующая зависимость рабочего пространства XXH3-64:
+/// пакетное обновление срезами без накопления тела и без новой зависимости.
+#[derive(Clone)]
+pub struct HttpResponseBodyFingerprint {
+    hasher: xxhash_rust::xxh3::Xxh3,
+    prefixes: [u64; HTTP_BODY_FINGERPRINT_SLOTS],
+    hashed_bytes: usize,
+    enabled: bool,
+}
+
+impl Default for HttpResponseBodyFingerprint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpResponseBodyFingerprint {
+    pub fn new() -> Self {
+        Self {
+            hasher: xxhash_rust::xxh3::Xxh3::new(),
+            prefixes: [0; HTTP_BODY_FINGERPRINT_SLOTS],
+            hashed_bytes: 0,
+            enabled: true,
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        if !self.enabled || self.hashed_bytes >= HTTP_BODY_FINGERPRINT_LIMIT {
+            return;
+        }
+        let remaining = HTTP_BODY_FINGERPRINT_LIMIT - self.hashed_bytes;
+        let take = bytes.len().min(remaining);
+        let mut rest = &bytes[..take];
+        while !rest.is_empty() {
+            let next_boundary =
+                (self.hashed_bytes / HTTP_BODY_FINGERPRINT_STEP + 1) * HTTP_BODY_FINGERPRINT_STEP;
+            let chunk_len = rest.len().min(next_boundary - self.hashed_bytes);
+            self.hasher.update(&rest[..chunk_len]);
+            self.hashed_bytes += chunk_len;
+            if self.hashed_bytes.is_multiple_of(HTTP_BODY_FINGERPRINT_STEP) {
+                let slot = self.hashed_bytes / HTTP_BODY_FINGERPRINT_STEP - 1;
+                self.prefixes[slot] = non_zero_hash(self.hasher.digest());
+            }
+            rest = &rest[chunk_len..];
+        }
+    }
+
+    pub fn hashed_bytes(&self) -> usize {
+        self.hashed_bytes
+    }
+
+    /// Ненулевой отпечаток полученного тела до 36 КиБ; 0 — отпечаток не
+    /// считался или тело пустое.
+    pub fn digest(&self) -> u64 {
+        if !self.enabled || self.hashed_bytes == 0 {
+            0
+        } else {
+            non_zero_hash(self.hasher.digest())
+        }
+    }
+
+    /// Промежуточные отпечатки после 1, 2, … КиБ. Нулевой слот — граница ещё
+    /// не достигнута или отпечатки отключены.
+    pub fn prefixes(&self) -> [u64; HTTP_BODY_FINGERPRINT_SLOTS] {
+        if self.enabled {
+            self.prefixes
+        } else {
+            [0; HTTP_BODY_FINGERPRINT_SLOTS]
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -22,12 +111,6 @@ pub struct HttpResponseParser {
     line_len: usize,
     remaining: u64,
     body_bytes: u64,
-    /// FNV-1a полученного тела до 36 КиБ и снимки первых 1/8 КиБ; тело не хранится.
-    body_digest: u64,
-    body_digest_1k: Option<u64>,
-    body_digest_8k: Option<u64>,
-    /// Отпечаток нужен только при отсутствии ETag/Last-Modified.
-    hash_body: bool,
     status: u16,
     state: State,
     status_line_complete: bool,
@@ -71,10 +154,6 @@ impl HttpResponseParser {
             line_len: 0,
             remaining: 0,
             body_bytes: 0,
-            body_digest: 0xcbf2_9ce4_8422_2325,
-            body_digest_1k: None,
-            body_digest_8k: None,
-            hash_body: false,
             status: 0,
             state: State::Header,
             status_line_complete: false,
@@ -91,6 +170,26 @@ impl HttpResponseParser {
     }
 
     pub fn feed(&mut self, bytes: &[u8], fin: bool) {
+        self.feed_inner(bytes, fin, None);
+    }
+
+    /// Потоковый разбор с добровольным отпечатком тела. Общий `feed` тело не
+    /// хеширует; приёмник отключается, если в ответе есть ETag/Last-Modified.
+    pub fn feed_with_body_fingerprint(
+        &mut self,
+        bytes: &[u8],
+        fin: bool,
+        fingerprint: &mut HttpResponseBodyFingerprint,
+    ) {
+        self.feed_inner(bytes, fin, Some(fingerprint));
+    }
+
+    fn feed_inner(
+        &mut self,
+        bytes: &[u8],
+        fin: bool,
+        mut fingerprint: Option<&mut HttpResponseBodyFingerprint>,
+    ) {
         if self.invalid {
             return;
         }
@@ -101,7 +200,8 @@ impl HttpResponseParser {
             self.complete = false;
             return;
         }
-        for &byte in bytes {
+        let mut cursor = 0;
+        while cursor < bytes.len() {
             if self.halted {
                 break;
             }
@@ -112,21 +212,42 @@ impl HttpResponseParser {
             }
             match self.state {
                 State::Header => {
+                    let byte = bytes[cursor];
+                    cursor += 1;
                     if self.verify {
-                        self.feed_header_byte_verify(byte);
+                        self.feed_header_byte_verify(byte, fingerprint.as_deref_mut());
                     } else {
-                        self.feed_header_byte(byte);
+                        self.feed_header_byte(byte, fingerprint.as_deref_mut());
                     }
                 }
                 State::FixedBody | State::ChunkBody | State::CloseBody => {
-                    if self.body_bytes == u64::MAX {
+                    let available = bytes.len() - cursor;
+                    let take = if self.state == State::CloseBody {
+                        available
+                    } else {
+                        usize::try_from(self.remaining)
+                            .unwrap_or(usize::MAX)
+                            .min(available)
+                    };
+                    if take == 0 {
+                        if self.state == State::CloseBody {
+                            break;
+                        }
                         self.invalid = true;
                         break;
                     }
-                    self.hash_body_byte(byte);
-                    self.body_bytes += 1;
+                    let Some(next_body_bytes) = self.body_bytes.checked_add(take as u64) else {
+                        self.invalid = true;
+                        break;
+                    };
+                    let body = &bytes[cursor..cursor + take];
+                    if let Some(fingerprint) = fingerprint.as_deref_mut() {
+                        fingerprint.update(body);
+                    }
+                    self.body_bytes = next_body_bytes;
+                    cursor += take;
                     if self.state != State::CloseBody {
-                        self.remaining -= 1;
+                        self.remaining -= take as u64;
                         if self.remaining == 0 {
                             if self.state == State::FixedBody {
                                 self.complete = true;
@@ -137,6 +258,8 @@ impl HttpResponseParser {
                     }
                 }
                 State::ChunkCr => {
+                    let byte = bytes[cursor];
+                    cursor += 1;
                     if byte != b'\r' {
                         self.invalid = true;
                         break;
@@ -144,6 +267,8 @@ impl HttpResponseParser {
                     self.state = State::ChunkLf;
                 }
                 State::ChunkLf => {
+                    let byte = bytes[cursor];
+                    cursor += 1;
                     if byte != b'\n' {
                         self.invalid = true;
                         break;
@@ -151,18 +276,18 @@ impl HttpResponseParser {
                     self.state = State::ChunkSize;
                 }
                 State::ChunkSize | State::Trailers => {
+                    let byte = bytes[cursor];
+                    cursor += 1;
                     if self.verify {
                         self.feed_line_byte_verify(byte);
                     } else {
                         self.feed_line_byte(byte);
                     }
-                    if self.invalid || self.halted || byte != b'\n' {
-                        continue;
+                    if self.invalid || self.halted {
+                        break;
                     }
-                    if !self.finish_line() {
-                        if !self.halted {
-                            self.invalid = true;
-                        }
+                    if byte == b'\n' && !self.finish_line() && !self.halted {
+                        self.invalid = true;
                         break;
                     }
                 }
@@ -219,47 +344,15 @@ impl HttpResponseParser {
         self.body_bytes
     }
 
-    fn hash_body_byte(&mut self, byte: u8) {
-        const PRIME: u64 = 0x0000_0100_0000_01b3;
-        if self.hash_body && self.body_bytes < 36 * 1024 {
-            self.body_digest ^= u64::from(byte);
-            self.body_digest = self.body_digest.wrapping_mul(PRIME);
-            if self.body_bytes + 1 == 1024 {
-                self.body_digest_1k = Some(self.body_digest);
-            } else if self.body_bytes + 1 == 8192 {
-                self.body_digest_8k = Some(self.body_digest);
-            }
-        }
+    /// Совместимый доступ: общий парсер без явного приёмника отпечатков тело
+    /// не хеширует и возвращает 0.
+    pub const fn body_fingerprint(&self) -> u64 {
+        0
     }
 
-    fn non_zero_hash(hash: u64) -> u64 {
-        if hash == 0 { 1 } else { hash }
-    }
-
-    /// Компактный отпечаток общей части тела без сохранения тела: для
-    /// ответов от 8 КиБ — первые 8 КиБ, для меньших (от 1 КиБ) — первые
-    /// 1 КиБ, для совсем малых — всё тело. 0 зарезервирован как «неизвестно».
-    pub fn body_fingerprint(&self) -> u64 {
-        if !self.hash_body {
-            return 0;
-        }
-        let value = if self.body_bytes >= 8192 {
-            self.body_digest_8k.unwrap_or(self.body_digest)
-        } else if self.body_bytes >= 1024 {
-            self.body_digest_1k.unwrap_or(self.body_digest)
-        } else {
-            self.body_digest
-        };
-        Self::non_zero_hash(value)
-    }
-
-    /// Компактный отпечаток всего полученного тела (до 36 КиБ) для сравнения
-    /// ответов одинаковой длины.
-    pub fn body_digest(&self) -> u64 {
-        if !self.hash_body {
-            return 0;
-        }
-        Self::non_zero_hash(self.body_digest)
+    /// Совместимый доступ: см. [`Self::body_fingerprint`].
+    pub const fn body_digest(&self) -> u64 {
+        0
     }
 
     pub const fn saw_interim_response(&self) -> bool {
@@ -278,7 +371,11 @@ impl HttpResponseParser {
         }
     }
 
-    fn feed_header_byte(&mut self, byte: u8) {
+    fn feed_header_byte(
+        &mut self,
+        byte: u8,
+        fingerprint: Option<&mut HttpResponseBodyFingerprint>,
+    ) {
         // NUL/control, одиночные CR/LF и
         // переполнение отвергаются в любом месте заголовка, не только в
         // строке статуса.
@@ -300,12 +397,11 @@ impl HttpResponseParser {
         }
         if self.header_len >= 4 && self.header[self.header_len - 4..self.header_len] == *b"\r\n\r\n"
         {
-            self.finish_headers();
+            self.finish_headers(fingerprint);
         }
     }
 
-    fn finish_headers(&mut self) {
-        self.hash_body = !http_response_header_has_validator(&self.header[..self.header_len]);
+    fn finish_headers(&mut self, fingerprint: Option<&mut HttpResponseBodyFingerprint>) {
         self.status =
             parse_status_line(&self.header[..self.header_len]).map_or(0, |(_, status)| status);
         let Some((status, content_length, chunked)) =
@@ -326,6 +422,9 @@ impl HttpResponseParser {
             self.status_line_complete = false;
             return;
         }
+        if let Some(fingerprint) = fingerprint {
+            fingerprint.set_enabled(self.body_fingerprint_allowed());
+        }
 
         self.headers_complete = true;
         if self.head_only || matches!(status, 204 | 304) {
@@ -341,7 +440,15 @@ impl HttpResponseParser {
         }
     }
 
-    fn feed_header_byte_verify(&mut self, byte: u8) {
+    fn body_fingerprint_allowed(&self) -> bool {
+        !http_response_header_has_validator(&self.header[..self.header_len])
+    }
+
+    fn feed_header_byte_verify(
+        &mut self,
+        byte: u8,
+        fingerprint: Option<&mut HttpResponseBodyFingerprint>,
+    ) {
         if byte == 0 || self.header_len + 1 >= self.header.len() {
             self.halted = true;
             return;
@@ -350,12 +457,11 @@ impl HttpResponseParser {
         self.header_len += 1;
         if self.header_len >= 4 && self.header[self.header_len - 4..self.header_len] == *b"\r\n\r\n"
         {
-            self.finish_headers_verify();
+            self.finish_headers_verify(fingerprint);
         }
     }
 
-    fn finish_headers_verify(&mut self) {
-        self.hash_body = !http_response_header_has_validator(&self.header[..self.header_len]);
+    fn finish_headers_verify(&mut self, fingerprint: Option<&mut HttpResponseBodyFingerprint>) {
         let Some((status_end, status)) = parse_status_line(&self.header[..self.header_len]) else {
             self.halted = true;
             return;
@@ -414,6 +520,9 @@ impl HttpResponseParser {
             self.header[0] = 0;
             self.status_line_complete = false;
             return;
+        }
+        if let Some(fingerprint) = fingerprint {
+            fingerprint.set_enabled(self.body_fingerprint_allowed());
         }
         self.headers_complete = true;
         if framing_invalid || content_length.is_some() && transfer_encoding {
@@ -924,14 +1033,19 @@ mod header_tests {
     }
 
     #[test]
-    fn body_fingerprint_and_digest_are_compact_and_content_sensitive() {
-        let feed = |body: &[u8], chunked: bool| {
-            let mut parser = HttpResponseParser::new(false);
+    fn body_fingerprint_is_opt_in_batched_and_content_sensitive() {
+        use super::HttpResponseBodyFingerprint;
+
+        let response = |body: &[u8], chunked: bool, validator: bool| {
             let mut response = if chunked {
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()
             } else {
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes()
             };
+            if validator {
+                let insertion = b"ETag: \"abc\"\r\n";
+                response.splice(17..17, insertion.iter().copied());
+            }
             if chunked {
                 let chunk = format!("{:x}\r\n", body.len());
                 response.extend_from_slice(chunk.as_bytes());
@@ -940,50 +1054,62 @@ mod header_tests {
             } else {
                 response.extend_from_slice(body);
             }
-            parser.feed(&response, true);
-            assert!(parser.is_complete());
-            (parser.body_fingerprint(), parser.body_digest())
+            response
         };
-        let a16 = vec![b'a'; 16 * 1024];
-        let mut b16 = a16.clone();
-        b16[15 * 1024] = b'b';
-        let (a_fp, a_digest) = feed(&a16, false);
-        let (b_fp, b_digest) = feed(&b16, false);
-        assert_ne!(a_fp, 0);
-        assert_ne!(a_digest, b_digest, "равная длина различает хвост");
-        assert_eq!(a_fp, b_fp, "общая часть 8 КиБ совпадает");
-        let a8 = vec![b'a'; 8 * 1024];
-        let b8 = vec![b'b'; 8 * 1024];
-        let (prefixed, _) = feed(&a8, false);
-        let (other, _) = feed(&b8, false);
-        assert_ne!(prefixed, other);
-        // Chunked-обрамление не попадает в отпечаток тела.
-        assert_eq!(feed(&a16, true), (a_fp, a_digest));
-        // При наличии ETag/Last-Modified отпечаток не считается впустую.
-        let mut parser = HttpResponseParser::new(false);
-        let response = b"HTTP/1.1 200 OK\r\nETag: \"abc\"\r\nContent-Length: 4\r\n\r\nbody";
-        parser.feed(response, true);
-        assert!(parser.is_complete());
-        assert_eq!(parser.body_fingerprint(), 0);
-        assert_eq!(parser.body_digest(), 0);
-        // Verify-режим fetch тоже обязан считать тот же отпечаток без валидаторов.
-        let mut fingerprints = [0_u64; 2];
-        for (index, verify) in [false, true].into_iter().enumerate() {
+        let tracked = |body: &[u8], chunked: bool, verify: bool, validator: bool| {
+            let response = response(body, chunked, validator);
             let mut parser = if verify {
                 HttpResponseParser::with_verify_header_capacity(false, 65_536)
             } else {
                 HttpResponseParser::with_header_capacity(false, 65_536)
             };
-            let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\n\r\n".to_vec();
-            response.extend(std::iter::repeat_n(b'x', 8192));
-            parser.feed(&response, true);
+            let mut fingerprint = HttpResponseBodyFingerprint::new();
+            parser.feed_with_body_fingerprint(&response, true, &mut fingerprint);
             assert!(parser.is_complete());
-            let fingerprint = parser.body_fingerprint();
-            assert_ne!(fingerprint, 0, "verify={verify}");
-            assert_eq!(parser.body_digest(), fingerprint, "verify={verify}");
-            fingerprints[index] = fingerprint;
+            (fingerprint.digest(), fingerprint.prefixes())
+        };
+
+        let a16 = vec![b'a'; 16 * 1024];
+        let mut b16 = a16.clone();
+        b16[15 * 1024] = b'b';
+        let (a_digest, a_prefixes) = tracked(&a16, false, false, false);
+        let (b_digest, b_prefixes) = tracked(&b16, false, false, false);
+        assert_ne!(a_digest, 0);
+        assert_ne!(a_digest, b_digest, "равная длина различает хвост");
+        assert_eq!(a_prefixes[7], b_prefixes[7], "общая часть 8 КиБ совпадает");
+        assert_eq!(a_prefixes[14], b_prefixes[14], "15 КиБ ещё совпадает");
+        assert_ne!(a_prefixes[15], b_prefixes[15], "16 КиБ различается");
+        assert_ne!(a_prefixes[15], 0);
+        assert_eq!(a_prefixes[16], 0, "граница 17 КиБ не достигнута");
+        let a8 = vec![b'a'; 8 * 1024];
+        let b8 = vec![b'b'; 8 * 1024];
+        let (_, a8_prefixes) = tracked(&a8, false, false, false);
+        let (_, b8_prefixes) = tracked(&b8, false, false, false);
+        assert_ne!(a8_prefixes[7], b8_prefixes[7]);
+        assert_eq!(a8_prefixes[8], 0, "граница 9 КиБ не достигнута");
+        // Chunked-обрамление не попадает в отпечаток тела; verify-режим и
+        // побайтовая подача дают тот же результат.
+        assert_eq!(tracked(&a16, true, false, false), (a_digest, a_prefixes));
+        assert_eq!(tracked(&a16, false, true, false), (a_digest, a_prefixes));
+        let response = response(&a16, false, false);
+        let mut parser = HttpResponseParser::new(false);
+        let mut fingerprint = HttpResponseBodyFingerprint::new();
+        for chunk in response.chunks(37) {
+            parser.feed_with_body_fingerprint(chunk, false, &mut fingerprint);
         }
-        assert_eq!(fingerprints[0], fingerprints[1]);
+        parser.feed_with_body_fingerprint(&[], true, &mut fingerprint);
+        assert!(parser.is_complete());
+        assert_eq!(
+            (fingerprint.digest(), fingerprint.prefixes()),
+            (a_digest, a_prefixes)
+        );
+        // При наличии ETag/Last-Modified отпечаток не считается впустую.
+        let (validator_digest, validator_prefixes) = tracked(&a16, false, true, true);
+        assert_eq!(validator_digest, 0);
+        assert_eq!(validator_prefixes, [0; super::HTTP_BODY_FINGERPRINT_SLOTS]);
+        // Общий разбор без явного приёмника отпечатков не выделяет и не
+        // хранит хеш: структура парсера осталась компактной.
+        assert!(std::mem::size_of::<HttpResponseParser>() <= 640);
     }
 
     #[test]

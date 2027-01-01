@@ -20,6 +20,7 @@ memchr = { version = "2", default-features = false, features = ["std"] }
 sha2 = "0.10.9"
 smallvec = { version = "1.15.2", default-features = false }
 thin-vec = { version = "0.2.21", default-features = false, features = ["std"] }
+xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

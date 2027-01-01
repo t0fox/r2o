@@ -60,8 +60,27 @@ fn route_cache() -> &'static Mutex<RouteCacheState> {
     ROUTE_SCOPE_CACHE.get_or_init(|| Mutex::new(RouteCacheState::default()))
 }
 
+#[cfg(any(test, debug_assertions))]
+thread_local! {
+    static R2O_ROUTE_SCOPE_TEST_GENERATION: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Тестовый override поколения сети для бинарных unit-тестов, которым нужна
+/// известная область маршрута без изменения глобального поколения процесса.
+/// В release-сборке отсутствует.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn r2o_route_scope_set_test_generation(value: Option<u64>) {
+    R2O_ROUTE_SCOPE_TEST_GENERATION.with(|cell| cell.set(value));
+}
+
 /// Текущее поколение сети контроллера (0 — ещё неизвестно).
 pub fn r2o_route_scope_generation() -> u64 {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(value) = R2O_ROUTE_SCOPE_TEST_GENERATION.with(std::cell::Cell::get) {
+        return value;
+    }
     ROUTE_SCOPE_GENERATION.load(Ordering::Acquire)
 }
 
