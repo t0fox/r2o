@@ -2801,19 +2801,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         observed_fingerprint,
     )?;
 
-    if learn_group
-        && !address_target
-        && target.shape != SHAPE_HTTP
-        // Голос BLOCKED для доменной группы — доказательство блокировки имени,
-        // а не факт сохранения слабого кандидата (например, от SYN-пробы).
-        // Голосует только допущенная привязка этой точной области.
-        && catalog.boxes.iter().flat_map(|record| &record.bindings).any(|binding| {
-            binding.is_admitted()
-                && binding.target == target.host
-                && binding.plan_id.as_str() == plan_id
-                && binding.endpoint == target.endpoint
-        })
-    {
+    if learn_group && !address_target && target.shape != SHAPE_HTTP {
         let state = catalog
             .domain_state
             .get_or_insert_with(DomainState::default);
