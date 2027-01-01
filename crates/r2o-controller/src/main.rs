@@ -26395,9 +26395,8 @@ fn r2o_save_syn_probe_binding<C: R2oCatalogTarget + ?Sized>(
     // Успех базовой SYN-пробы сам по себе не доказывает блокировку: проба
     // ставится на первый SYN до ClientHello и обычно мягкая, поэтому реальный
     // обмен с ней проходит и у сайтов, которые работают напрямую. Сохранять
-    // привязку и голос BLOCKED можно только при подтверждённом DirectGuard
-    // сбое именно этой точной области, иначе рабочие сайты попадают в коробки
-    // и создают групповые планы для чужих доменов.
+    // кандидата можно только при подтверждённом DirectGuard сбое именно этой
+    // точной области, иначе рабочие сайты попадают в коробки.
     if !r2o_direct_target_blocked(&target) {
         return;
     }
@@ -26418,12 +26417,19 @@ fn r2o_save_syn_probe_binding<C: R2oCatalogTarget + ?Sized>(
     let Some(plan_text) = plan_text else {
         return;
     };
-    if r2o_controller::discovery::add_measured_binding_with_input(
+    // Кандидат SYN-пробы сохраняется без неявного группового голоса: успех
+    // мягкой пробы не доказывает блокировку имени, а групповую запись отдельно
+    // делает подтверждённый исход Discovery с допущенной привязкой.
+    let verified_by = if target.address_key().is_some() { 5 } else { 1 };
+    if r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group_verified(
         catalog.r2o_catalog_mut(),
         &target,
         &plan_text,
         now,
         2,
+        None,
+        None,
+        verified_by,
     )
     .is_err()
     {
