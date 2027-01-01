@@ -610,8 +610,14 @@ fn serve_discover_remembers_hello_without_starting_a_search() {
     assert!(hello.contains("форма=TLS 1.3"));
     assert!(!hello.contains("в очередь классификации"));
     assert!(!hello.contains("поставлена семейная проверка"));
+    // Тайм-аут после ClientHello даёт повод проверить прямой путь.
+    // Семейная проба до подтверждения сбоя этой цели преждевременна.
     assert!(
-        silence.contains("молчание TCP: для example.com поставлена семейная проверка"),
+        silence.contains("example.com в очередь классификации"),
+        "{stdout}"
+    );
+    assert!(
+        !silence.contains("поставлена семейная проверка"),
         "{stdout}"
     );
     let _ = fs::remove_dir_all(&work);
