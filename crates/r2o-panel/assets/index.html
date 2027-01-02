@@ -233,7 +233,27 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"/><path d="M7 4v16l13-8z"/></svg>
             </button>
           </div>
-          <div class="overview-metrics" id="overview-metrics" role="group" aria-label="Показатели Discovery"></div>
+          <div class="overview-metrics" id="overview-metrics" role="group" aria-label="Показатели Discovery">
+            <section class="metric-group" aria-labelledby="current-heading">
+              <h3 id="current-heading">Сейчас</h3>
+              <div id="current-metrics" class="metric-row"></div>
+            </section>
+            <section class="metric-group" id="binding-group" aria-labelledby="binding-heading" hidden>
+              <h3 id="binding-heading">Привязки в каталоге</h3>
+              <div id="binding-metrics" class="metric-row"></div>
+              <div class="binding-bar" id="binding-bar" aria-hidden="true" hidden></div>
+              <div id="binding-caption" class="metric-caption"></div>
+            </section>
+          </div>
+          <details class="session-metrics" id="session-metrics">
+            <summary>С момента запуска контроллера<svg aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg></summary>
+            <dl>
+              <div><dt>Подтверждения</dt><dd id="session-confirms">—</dd></div>
+              <div><dt>Выполнено проб</dt><dd id="session-probes">—</dd></div>
+              <div><dt>План не подошёл клиенту</dt><dd id="session-unfit">—</dd></div>
+            </dl>
+            <p>Одна привязка может получить несколько подтверждений. После перезапуска счётчики обнуляются, сохранённые привязки остаются в каталоге.</p>
+          </details>
         </section>
 
         <div class="resource-grid">
@@ -437,6 +457,7 @@
           </dl>
         </section>
         <div class="context-bar" id="context-bar">
+          <div class="binding-filters" id="binding-filters" role="group" aria-label="Статус привязки" hidden></div>
           <div class="catalog-search" role="search" aria-label="Поиск по каталогу обходов">
             <label class="filter" for="filter">
               <svg class="filter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>

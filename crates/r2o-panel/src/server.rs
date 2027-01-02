@@ -2093,6 +2093,7 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
                 &fallback
             }
         };
+        let mut queued = 0_u64;
         let active = dynamic["searches"]
             .as_array()
             .into_iter()
@@ -2101,10 +2102,16 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
                 row["completed_at"].is_null()
                     && row["phase"] != "подтверждено, смотрим живой трафик"
             })
+            .inspect(|row| {
+                if row["phase"] == "ожидает безопасного слота замера" {
+                    queued += 1;
+                }
+            })
             .count();
         let mut counters = numeric_fields(dynamic, &["confirms", "probes_used", "client_unfit"]);
         counters["linked"] = Value::Bool(linked);
         counters["active_searches"] = active.into();
+        counters["queued_searches"] = queued.into();
         counters["measurements"] = numeric_fields(
             &dynamic["measurements"],
             &[
@@ -3091,6 +3098,13 @@ fn snapshot(config: &Config, linked: bool, have_catalog: bool, monitor: bool) ->
     snapshot["started_at"] = started.into();
     snapshot["uptime_seconds"] = uptime.into();
     snapshot["control_state"] = action.into();
+    // Время сохранения каталога на диске. catalog_at в live-снимке содержит путь.
+    if have_catalog {
+        let modified = fs::metadata(config.state_dir.join("catalog.json"))
+            .and_then(|meta| meta.modified())
+            .ok();
+        snapshot["catalog_saved_at"] = live_mtime(modified).into();
+    }
     snapshot["state_dir_note"] = state_dir_note(&config.state_dir).into();
     snapshot["queue_num"] = config.queue_num.into();
     snapshot["meta_protection"] = meta;
@@ -4857,6 +4871,8 @@ mod http_tests {
                     assert_eq!(data["snapshot"]["controls_enabled"], false);
                     assert_eq!(data["knowledge"]["confirms"], 12);
                     assert_eq!(data["knowledge"]["active_searches"], 1);
+                    assert_eq!(data["knowledge"]["queued_searches"], 0);
+                    assert!(data["snapshot"].get("catalog_saved_at").is_none());
                     assert_eq!(data["knowledge"]["measurements"]["active"], 2);
                     assert!(data.get("catalog_revision").is_none());
                     assert!(data["snapshot"].get("memory").is_some());
@@ -5850,9 +5866,11 @@ mod http_tests {
             json!([{"target": "active.example"}]),
         );
 
+        fs::write(config.state_dir.join("catalog.json"), "{}").unwrap();
         let full = super::api_status(&config, "", false);
         assert_eq!(full.status, 200);
         let data: Value = serde_json::from_slice(&full.body).unwrap();
+        assert!(data["snapshot"]["catalog_saved_at"].is_u64());
         assert_eq!(data["catalog_revision"], "rev1");
         assert_eq!(data["catalog_unchanged"], false);
         assert_eq!(

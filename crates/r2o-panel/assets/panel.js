@@ -319,23 +319,67 @@
 
   var DISCOVERY_QUEUED = "ожидает безопасного слота замера";
 
+  // Как Binding::is_admitted(): число успехов само по себе не даёт допуск.
+  var BINDING_STATES = {
+    confirmed: ["Подтверждена", "Подтверждены", "ok"],
+    candidate: ["Кандидат", "Кандидаты", "warn"],
+    recheck: ["Перепроверка", "Перепроверка", "live"],
+    disabled: ["Выключена", "Выключены", "mute"]
+  };
+
+  function bindingState(bd) {
+    if (bd.enabled === false) return "disabled";
+    if (bd.recheck) return "recheck";
+    return bd.enabled === true && num(bd.level) >= 3 ? "confirmed" : "candidate";
+  }
+
+  // При catalog_unchanged браузер повторно использует массивы предыдущей ревизии.
+  var catalogStatsCache = new WeakMap();
+  function catalogStats(boxes, groups) {
+    var cached = catalogStatsCache.get(boxes);
+    if (cached && cached.groups === groups) return cached;
+    var stats = { groups: groups, boxes: boxes.length, families: new Set(groups.map(function (g) { return str(g.suffix) || "без суффикса"; })).size,
+      total: 0, plans: 0, confirmed: 0, candidate: 0, recheck: 0, disabled: 0, lastConfirmed: 0 };
+    boxes.forEach(function (box) {
+      stats.plans += list(box.plans).length;
+      list(box.bindings).forEach(function (bd) {
+        var state = bindingState(bd);
+        stats.total++;
+        stats[state]++;
+        if (state === "confirmed") stats.lastConfirmed = Math.max(stats.lastConfirmed, parseTime(bd.confirmed) || 0);
+      });
+    });
+    catalogStatsCache.set(boxes, stats);
+    return stats;
+  }
+
   function model(status, received, now) {
     var snap = (status && status.snapshot) || {};
     var k = (status && status.knowledge) || {};
     var linked = !!k.linked;
     var engine = !!snap.engine_running;
     var searches = linked ? list(k.searches) : [];
-    var active = searches.filter(function (s) { return !s.completed_at && s.phase !== "подтверждено, смотрим живой трафик"; });
+    var queued = searches.filter(function (s) { return liveGroup(s) === "queue"; });
+    var running = searches.filter(function (s) { return liveGroup(s) !== "queue"; });
+    var active = running.filter(function (s) { return liveGroup(s) === "active"; }).length;
+    var waiting = num((k.measurements || {}).discovery_queued) ?? (snap.monitor_only ? num(k.queued_searches) : queued.length);
+    if (snap.monitor_only) {
+      active = num(k.active_searches) === null || waiting === null ? null
+        : Math.max(0, k.active_searches - (num(k.queued_searches) ?? waiting));
+    }
     var m = {
       snap: snap, k: k, linked: linked, engine: engine,
       fresh: snap.live_fresh !== false,
-      searches: searches, hunting: snap.monitor_only ? num(k.active_searches) : active.length,
-      running: searches.filter(function (s) { return s.phase !== DISCOVERY_QUEUED; }),
-      queued: searches.filter(function (s) { return s.phase === DISCOVERY_QUEUED; }),
+      searches: searches, active: active, waiting: waiting, hunting: (active || 0) + (waiting || 0),
+      running: running,
+      queued: queued,
       groups: list(k.groups), boxes: list(k.boxes),
       mode: str(snap.mode) || "observe"
     };
 
+    m.catalog = !snap.monitor_only && Array.isArray(k.boxes) && (snap.catalog_available !== false || m.boxes.length)
+      ? catalogStats(m.boxes, m.groups) : null;
+    m.savedAt = num(snap.catalog_saved_at) > 0 ? snap.catalog_saved_at * 1000 : null;
     if (!engine) {
       m.tone = "bad"; m.lamp = "bad";
       m.headline = ["Подбор ", "приостановлен"];
@@ -350,16 +394,29 @@
       m.state = "Нет связи с датапатом";
       m.lede = (k.link_note ? "Причина: " + k.link_note + ". " : "") +
         "Идут ли поиски и применяются ли обходы, отсюда не видно. Это не «ноль поисков», а отсутствие измерения.";
+    } else if (active === null) {
+      m.tone = "idle"; m.lamp = "warn";
+      m.headline = ["Состояние подбора ", "неизвестно"];
+      m.state = "Движок работает";
+      m.lede = "Нет данных о числе задач в работе.";
     } else if (m.hunting > 0) {
       m.tone = "live"; m.lamp = "ok";
-      m.headline = ["Идёт ", "подбор"];
+      m.headline = active ? ["Идёт ", "подбор"] : ["Ожидание ", "замера"];
       m.state = "Движок работает";
-      m.lede = "Измеряем сетевые сбои и проверяем стратегии.";
+      m.lede = active ? "В работе " + count(active, "задача", "задачи", "задач") : "";
+      if (waiting) {
+        m.lede += (active ? ". В" : "В") + " очереди " + count(waiting, "задача", "задачи", "задач");
+        var meas = k.measurements || {};
+        var reason = str(meas.limited_by);
+        if (reason) m.lede += ". Ограничение — " + reason;
+        else if (meas.limit > 0 && meas.active >= meas.limit) m.lede += ". Все слоты заняты";
+      }
+      m.lede += ".";
     } else {
       m.tone = "ok"; m.lamp = "ok";
       m.headline = ["Наблюдаем ", "за трафиком"];
       m.state = "Движок работает";
-      m.lede = "При устойчивом сетевом сбое запустится проверка.";
+      m.lede = "Сейчас нет задач подбора. Ждём трафик с признаками сбоя.";
     }
     if (engine && !m.fresh) {
       m.lamp = "warn";
@@ -524,6 +581,7 @@
     this.engineCommand = null;
     this.armed = null;
     this.filter = "";
+    this.bindingFilter = "";
     this.flash = null;
     this.workerDialog = null;
     this.workerDomains = null;
@@ -888,7 +946,13 @@
         return;
       }
       self.showScreen(id);
-      if (link.hasAttribute("data-experience")) self.selectCatalog("experience");
+      if (link.hasAttribute("data-binding-state")) {
+        self.filter = self.$("filter").value = "";
+        self.bindingFilter = link.dataset.bindingState;
+        self.selectCatalog("boxes", true);
+        var selected = self.$("binding-filters").querySelector('[aria-pressed="true"]');
+        if (selected) selected.focus({ preventScroll: true });
+      } else if (link.hasAttribute("data-experience")) self.selectCatalog("experience");
       else if (link.classList.contains("catalog-link")) self.selectCatalog("all", true);
       if (link.hasAttribute("data-memory-process")) {
         self.$("diagnostics-title").focus({ preventScroll: true });
@@ -1247,6 +1311,12 @@
       if (!link) return;
       event.preventDefault();
       self.selectCatalog(link.dataset.catalogJump);
+    });
+    this.$("binding-filters").addEventListener("click", function (event) {
+      var button = event.target.closest("button[data-state]");
+      if (!button) return;
+      self.bindingFilter = button.dataset.state;
+      self.selectCatalog("boxes", true);
     });
     this.initExclusions();
     this.initExperienceTabs();
@@ -1981,8 +2051,6 @@
     var broken = stages.filter(function (stage) { return !stage.built; }).length;
     var update = this.updateStatus || {};
     var newer = update.latest && update.latest.release_id && update.latest.release_id !== str(update.current);
-    var bindings = 0;
-    m.boxes.forEach(function (box) { bindings += list(box.bindings).length; });
     var services = this.$("overview-services");
     if (services) {
       var updateState = newer ? "доступна " + (str(update.latest.version) || update.latest.release_id) :
@@ -2027,22 +2095,17 @@
 
     var catalog = this.$("overview-catalog");
     if (catalog) {
-      var catalogKey = JSON.stringify([m.groups.length, m.boxes.length, bindings, m.k.catalog_at]);
+      var stats = m.catalog;
+      var catalogKey = JSON.stringify([stats && stats.families, m.boxes.length, stats && stats.total, m.savedAt]);
       if (catalog.__r2oKey !== catalogKey) {
         catalog.__r2oKey = catalogKey;
         catalog.replaceChildren();
         var grid = el(doc, "dl", "catalog-grid");
-        var catalogAt = parseTime(m.k.catalog_at);
-        var catalogAge = catalogAt ? this.serverNow() - catalogAt : null;
-        var catalogAgeText = catalogAge === null ? "—"
-          : catalogAge < 45000 ? "сейчас"
-            : catalogAge < 3600000 ? Math.max(1, Math.round(catalogAge / 60000)) + " мин"
-              : Math.round(catalogAge / 3600000) + " ч";
         [
-          ["Семейства", String(m.groups.length)],
-          ["Коробки", String(m.boxes.length)],
-          ["Цели", String(bindings)],
-          ["Обновлён", catalogAgeText]
+          ["Семейства", stats ? String(stats.families) : "—"],
+          ["Коробки", stats ? String(m.boxes.length) : "—"],
+          ["Привязки", stats ? String(stats.total) : "—"],
+          ["Сохранён на диске", m.savedAt ? localTime(m.savedAt) : "—"]
         ].forEach(function (item) {
           var cell = el(doc, "div", "catalog-cell");
           add(cell, el(doc, "dt", "", item[0]), el(doc, "dd", "", item[1]));
@@ -2051,9 +2114,9 @@
         var actions = el(doc, "div", "catalog-actions");
         var link = el(doc, "a", "catalog-link");
         link.href = "#boxes";
-        link.title = "Семейства / коробки";
+        link.title = "Открыть каталог";
         add(link, el(doc, "span", "", "Обходы"),
-          el(doc, "span", "", m.groups.length + " / " + m.boxes.length));
+          catalogGlyph(doc, "experience-arrow", "i-arrow"));
         var experience = el(doc, "a", "catalog-link");
         experience.href = "#boxes";
         experience.setAttribute("data-experience", "");
@@ -2065,13 +2128,14 @@
 
     var workload = this.$("workload-meta");
     if (workload) {
-      var text = m.hunting ? (m.hunting - m.queued.length) + " в работе" + (m.queued.length ? " · " + m.queued.length + " ждут" : "") : "очередь пуста";
+      var text = m.hunting ? m.active + " в работе" + (m.waiting ? " · в очереди " + m.waiting : "") : "очередь пуста";
       var now = this.serverNow();
       var recent = m.running.some(function (s) {
         var at = searchResultTime(s);
         return at && now - at < SEARCH_RESULT_MS;
       });
       if (!m.hunting && recent) text = "Последние результаты";
+      if (!m.engine || !m.linked || !m.fresh) text = "Нет свежих данных";
       if (workload.textContent !== text) workload.textContent = text;
     }
     var tm = this.$("telegram-meta");
@@ -3309,7 +3373,7 @@
     if (this.$("now-lede").textContent !== lede) this.$("now-lede").textContent = lede;
     this.$("status-panel").dataset.tone = tone;
     var current = unavailable || !m.engine || !m.linked ? null : m;
-    this.renderDiscoveryMetrics(current);
+    this.renderDiscoveryMetrics(current, this.failed ? null : m.catalog);
 
     if (!this.monitorOnly) this.renderSearches(m);
   };
@@ -3472,7 +3536,7 @@
     reading.firstElementChild.textContent = next === null ? "—" : String(next);
     if (next >= 10000) reading.title = String(next);
     else reading.removeAttribute("title");
-    if (reading.children[1]) reading.children[1].textContent = limit === null ? "" : " / " + limit;
+    if (reading.children[1]) reading.children[1].textContent = limit === null ? "" : " из " + limit;
     if (animate) {
       var animation = reading.animate([
         { opacity: .25, transform: "translateY(" + direction * 85 + "%)" },
@@ -3649,7 +3713,7 @@
     plot.refresh();
   };
 
-  App.prototype.renderDiscoveryMetrics = function (m) {
+  App.prototype.renderDiscoveryMetrics = function (m, stats) {
     var doc = this.doc, root = this.$("overview-metrics"), monitor = this.monitorOnly;
     var meas = m && m.k.measurements || {};
     var limit = num(meas.limit), active = num(meas.active);
@@ -3661,16 +3725,19 @@
     var cpu = this.$("overview-cpu");
     if (!cpu || cpu.open) this.renderCpuHistory(used);
     var reserve = percent(meas.scheduler_cpu_reserve_pct ?? meas.free_pct);
-    var queued = num(meas.discovery_queued) ?? (m ? m.queued.length : null);
     var finishing = num(meas.worker_threads_finishing);
     var reason = str(meas.limited_by);
-    var values = m ? [m.hunting, active, queued, num(m.k.confirms), num(m.k.probes_used), num(m.k.client_unfit)] : [];
+    var values = [m && m.active, active, m && m.waiting, stats && stats.confirmed,
+      stats && stats.candidate, stats && stats.recheck];
     var key = JSON.stringify([values, limit, used, busiest, reserve, finishing, reason]);
-    if (!root.children.length) {
-      [["Поиски"], ["Замеры"], ["В очереди"], ["Подтверждения", "boxes"], ["Зонды", "diagnostics"], ["План не подошёл", "diagnostics"]]
+    var current = this.$("current-metrics"), bindings = this.$("binding-metrics");
+    if (!current.children.length) {
+      this.$("binding-group").hidden = monitor;
+      [["В подборе"], ["Занято слотов"], ["В очереди"], ["Подтверждены", "confirmed"], ["Кандидаты", "candidate"], ["Перепроверка", "recheck"]]
         .forEach(function (item, index) {
+          if (monitor && item[1]) return;
           var jump = !monitor && (index === 0 || index === 2);
-          var card = el(doc, jump ? "button" : !monitor && item[1] ? "a" : "div", "metric-card");
+          var card = el(doc, jump ? "button" : !monitor ? "a" : "div", "metric-card");
           if (jump) {
             card.type = "button";
             card.title = index === 2 ? "Перейти к очереди" : "Перейти к живым поискам";
@@ -3682,7 +3749,7 @@
               if (list.__live) {
                 doc.getElementById("live-query").value = "";
                 list.__live.query = "";
-                var filter = doc.querySelector(index === 2 ? "[data-live=queue]" : "[data-live=all]");
+                var filter = doc.querySelector(index === 2 ? "[data-live=queue]" : "[data-live=active]");
                 filter.click();
                 filter.focus({ preventScroll: true });
               } else {
@@ -3702,16 +3769,29 @@
             go.appendChild(arrow);
             card.appendChild(go);
           }
-          if (!monitor && item[1]) card.href = "#" + item[1];
-          if (index === 3) card.title = "Подтверждённые привязки за время работы контроллера";
-          if (index === 4) card.title = "Зонды за время работы контроллера";
+          if (item[1]) {
+            card.href = "#boxes";
+            card.dataset.bindingState = item[1];
+            card.title = ["Допущены по уровню подтверждения, включены и не ждут перепроверки",
+              "Пока недостаточно подтверждений для применения", "Требуется повторная проверка"][index - 3];
+          } else if (index === 1) {
+            card.title = "Сколько замеров выполняется одновременно при текущем лимите";
+            if (!monitor) {
+              card.href = "#discovery-slots";
+              card.addEventListener("click", function (event) {
+                event.preventDefault();
+                doc.getElementById("overview-cpu").open = true;
+                doc.getElementById("discovery-slots").scrollIntoView({ block: "center" });
+              });
+            }
+          }
           var value = el(doc, "span", "metric-value");
           var reading = el(doc, "span", "metric-reading");
           reading.appendChild(el(doc, "span", "metric-number", "—"));
           if (index === 1) reading.appendChild(el(doc, "span", "metric-limit"));
           value.appendChild(reading);
           var glyph = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, "meter-icon");
-          var symbol = ["search", "timer", "queue", "verified", "probes", "reject"][index];
+          var symbol = ["search", "timer", "queue", "verified", "probes", "timer"][index];
           glyph.appendChild(svgEl(doc, "use", { href: "#i-" + symbol }));
           add(card, glyph, value, el(doc, "span", "metric-label", item[0]));
           if (index === 3) {
@@ -3719,18 +3799,49 @@
             flash.setAttribute("aria-hidden", "true");
             card.appendChild(flash);
           }
-          root.appendChild(card);
+          (item[1] ? bindings : current).appendChild(card);
         });
+    }
+    var self = this;
+    ["confirms", "probes_used", "client_unfit"].forEach(function (field, index) {
+      var cell = self.$(["session-confirms", "session-probes", "session-unfit"][index]);
+      var text = String((m && num(m.k[field])) ?? "—");
+      if (cell.textContent !== text) cell.textContent = text;
+    });
+    if (!monitor && bindings.__stats !== stats) {
+      bindings.__stats = stats;
+      var bar = this.$("binding-bar"), caption = this.$("binding-caption");
+      bar.replaceChildren();
+      bar.hidden = !stats || !stats.total;
+      caption.replaceChildren();
+      if (!stats) caption.textContent = "Каталог недоступен";
+      else {
+        Object.keys(BINDING_STATES).forEach(function (state) {
+          if (!stats[state]) return;
+          var part = el(doc, "span");
+          part.dataset.state = state;
+          part.style.flexGrow = stats[state];
+          bar.appendChild(part);
+        });
+        caption.textContent = count(stats.total, "привязка", "привязки", "привязок") + " · " +
+          count(stats.plans, "план", "плана", "планов") + " · " + count(stats.boxes, "коробка", "коробки", "коробок");
+        if (stats.disabled) {
+          var off = el(doc, "a", "", "Выключены " + stats.disabled);
+          off.href = "#boxes";
+          off.dataset.bindingState = "disabled";
+          add(caption, " · ", off);
+        }
+        if (stats.lastConfirmed) add(caption, " · Последнее подтверждение " + localTime(stats.lastConfirmed));
+      }
     }
     if (root.__r2oKey === key) return;
     root.__r2oKey = key;
-
     var moving = discoveryMotion(root);
-    Array.from(root.children).forEach(function (card, index) {
+    Array.from(root.querySelectorAll(".metric-card")).forEach(function (card, index) {
       var value = card.querySelector(".metric-value");
       var next = values[index] == null || index === 1 && !limit ? null : values[index];
       var previous = value.__number;
-      value.dataset.tone = next > 0 ? ["live", "", "warn", "ok", "", "warn"][index] : "";
+      value.dataset.tone = next > 0 ? ["live", "", "warn", "ok", "warn", "live"][index] : "";
       renderDiscoveryReading(value, next, index === 1 && next !== null ? limit : null, moving);
       if (moving && index === 3 && Number.isFinite(previous) && next > previous) {
         var flash = card.querySelector(".discovery-confirmation");
@@ -3786,7 +3897,7 @@
   // При массовом подборе только раскрытая строка получает полную анимированную карточку.
   var LIVE_PAGE = 6;
   function liveGroup(s) {
-    return searchResultTime(s) || s.phase === TRACK[6].phases[0] ? "done" : s.phase === DISCOVERY_QUEUED ? "queue" : "active";
+    return s.completed_at || s.phase === TRACK[6].phases[0] ? "done" : s.phase === DISCOVERY_QUEUED ? "queue" : "active";
   }
 
   function livePage(items, state) {
@@ -4292,7 +4403,7 @@
         own.forEach(function (bd) {
           if (isEchBinding(bd)) ech++;
           var confirmed = parseTime(bd.confirmed);
-          if (confirmed && confirmed > lastConfirmedAt) lastConfirmedAt = confirmed;
+          if (bindingState(bd) === "confirmed" && confirmed && confirmed > lastConfirmedAt) lastConfirmedAt = confirmed;
           var context = [familyLabel(bd.family), bd.transport === 17 ? "UDP" : "TCP", shapeLabel(bd.shape, bd.transport)];
           if (bd.port) context.push("порт " + bd.port);
           if (bd.tcp_profile === 1 || bd.tcp_profile === 2) {
@@ -5330,6 +5441,7 @@
   App.prototype.selectCatalog = function (view, quiet) {
     var bar = this.$("context-bar"), experience = this.$("discovery-recipes");
     this.catalogView = view;
+    if (view !== "boxes") this.bindingFilter = "";
     bar.querySelectorAll("[data-catalog-jump]").forEach(function (item) {
       if (item.dataset.catalogJump === view) item.setAttribute("aria-current", "location");
       else item.removeAttribute("aria-current");
@@ -5351,39 +5463,59 @@
   App.prototype.renderCatalog = function (force) {
     var m = this.m;
     if (!m) return;
-    var key = JSON.stringify([this.catalogView, this.filter, m.linked, m.k.catalog_at, m.groups, m.boxes, this.status.snapshot.catalog_available]);
+    var catalogStatus = this.$("catalog-status");
+    if (catalogStatus.__savedAt !== m.savedAt || catalogStatus.__available !== !!m.catalog) {
+      catalogStatus.__savedAt = m.savedAt;
+      catalogStatus.__available = !!m.catalog;
+      catalogStatus.textContent = !m.catalog ? "Каталог недоступен" : m.savedAt
+        ? "Сохранён на диске " + localTime(m.savedAt) : "Время сохранения неизвестно";
+    }
+    var key = JSON.stringify([this.catalogView, this.filter, this.bindingFilter, m.linked,
+      this.catalogRevision || [m.groups, m.boxes], !!m.catalog]);
     if (!force && key === this.catalogKey) return;
     this.catalogKey = key;
     var self = this;
-    var available = this.status.snapshot.catalog_available !== false || m.boxes.length > 0;
+    var available = !!m.catalog;
+    var filters = this.$("binding-filters");
+    filters.hidden = !available || this.catalogView === "experience" || this.catalogView === "families";
+    if (!filters.children.length) {
+      [""].concat(Object.keys(BINDING_STATES)).forEach(function (state) {
+        var button = el(filters.ownerDocument, "button");
+        button.type = "button";
+        button.dataset.state = state;
+        filters.appendChild(button);
+      });
+    }
+    Array.from(filters.children).forEach(function (button) {
+      var state = button.dataset.state;
+      button.setAttribute("aria-pressed", String(self.bindingFilter === state));
+      button.textContent = (state ? BINDING_STATES[state][1] : "Все привязки") +
+        (available ? " · " + m.catalog[state || "total"] : "");
+    });
     this.renderFamilies(m, available);
     this.renderBoxes(m, available);
 
-    var suffixes = new Set();
     var familyMatches = new Set();
     var active = 0;
     m.groups.forEach(function (group) {
       var suffix = str(group.suffix) || "без суффикса";
-      suffixes.add(suffix);
       if (self.familyMatches(group)) familyMatches.add(suffix);
       if (m.linked && group.active) active++;
     });
-    var boxes = 0, bindings = 0, bindingMatches = 0;
-    m.boxes.forEach(function (box, index) {
+    var boxes = 0, bindingMatches = 0;
+    if (this.filter || this.bindingFilter) m.boxes.forEach(function (box, index) {
       var all = list(box.bindings);
       var match = self.boxMatches(box, index);
-      var hits = match ? all.length
-        : all.filter(function (binding) { return self.bindingMatches(binding); }).length;
-      if (hits || match) boxes++;
-      bindings += all.length;
+      var hits = !self.bindingFilter && match ? all.length : all.filter(function (binding) {
+        return (!self.bindingFilter || bindingState(binding) === self.bindingFilter) && (match || self.bindingMatches(binding));
+      }).length;
+      if (hits || (match && !self.bindingFilter)) boxes++;
       bindingMatches += hits;
     });
-    var catalogAt = parseTime(m.k.catalog_at);
     var labels = {
-      "catalog-family-count": available ? suffixes.size : "—",
+      "catalog-family-count": available ? m.catalog.families : "—",
       "catalog-box-count": available ? m.boxes.length : "—",
-      "catalog-binding-count": available ? bindings : "—",
-      "catalog-status": !available ? "Каталог недоступен" : catalogAt ? "Обновлён " + localTime(catalogAt) : "",
+      "catalog-binding-count": available ? m.catalog.total : "—",
       "families-meta": active ? (active === 1 ? "Применяется " : "Применяются ") +
         count(active, "вариант", "варианта", "вариантов") : ""
     };
@@ -5393,7 +5525,8 @@
       if (node && node.textContent !== value) node.textContent = value;
     });
     var c = this.$("filter-count");
-    c.textContent = this.filter && this.catalogView !== "experience"
+    c.textContent = this.bindingFilter ? "Найдено " + count(bindingMatches, "привязка", "привязки", "привязок")
+      : this.filter && this.catalogView !== "experience"
       ? "Найдено: " + count(familyMatches.size, "семейство", "семейства", "семейств") +
         " · " + count(boxes, "коробка", "коробки", "коробок") + " · " + count(bindingMatches, "привязка", "привязки", "привязок")
       : "";
@@ -5409,7 +5542,7 @@
   App.prototype.renderFamilies = function (m, available) {
     var doc = this.doc, self = this;
     var body = this.$("families-body");
-    section(body, JSON.stringify([this.filter, m.linked, available, m.groups, m.boxes]), function () {
+    section(body, JSON.stringify([this.filter, m.linked, available, this.catalogRevision || [m.groups, m.boxes]]), function () {
       var groups = m.groups.filter(function (g) { return self.familyMatches(g); });
       if (!m.groups.length) {
         var e = el(doc, "p", "empty");
@@ -5575,6 +5708,7 @@
     if (this.screen !== "boxes") {
       this.showScreen("boxes", { instant: true });
     }
+    this.bindingFilter = "";
     if (this.catalogView && this.catalogView !== "all") this.selectCatalog("boxes", true);
     var find = function () {
       var cards = doc.querySelectorAll("#boxes-body .box-card");
@@ -5621,7 +5755,7 @@
   App.prototype.renderBoxes = function (m, available) {
     var doc = this.doc, self = this;
     var body = this.$("boxes-body");
-    section(body, JSON.stringify([this.filter, m.linked, available, m.boxes, m.groups]), function () {
+    section(body, JSON.stringify([this.filter, this.bindingFilter, m.linked, available, this.catalogRevision || [m.boxes, m.groups]]), function () {
       if (!available) {
         var na = el(doc, "p", "empty");
         add(na, el(doc, "b", "", "Каталог недоступен. "), "Сохранённые коробки и планы появятся после чтения каталога.");
@@ -5630,7 +5764,7 @@
       if (!m.boxes.length) {
         var e = el(doc, "p", "empty");
         add(e, el(doc, "b", "", "Каталог пуст. "),
-          "Коробка появится, когда R2O подтвердит блокировку, измерит её поведение и найдёт обход. Подбор начинается по живому трафику.");
+          "Здесь появятся кандидаты и подтверждённые привязки по мере проверки соединений.");
         return [e];
       }
       var out = [];
@@ -5639,11 +5773,12 @@
         var visible = [], covered = [];
         var match = self.boxMatches(b, bi);
         binds.forEach(function (bd) {
+          if (self.bindingFilter && bindingState(bd) !== self.bindingFilter) return;
           if (!match && !self.bindingMatches(bd)) return;
-          var g = m.linked ? coveredBy(bd, m.groups) : null;
+          var g = m.linked && !self.bindingFilter ? coveredBy(bd, m.groups) : null;
           (g ? covered : visible).push({ bd: bd, g: g });
         });
-        if (!match && !visible.length && !covered.length) return;
+        if ((!match || self.bindingFilter) && !visible.length && !covered.length) return;
         out.push(self.boxNode(b, bi, visible, covered, binds.length));
       });
       if (!out.length) return [el(doc, "p", "empty", "Коробки и цели по запросу не найдены.")];
@@ -5975,7 +6110,7 @@
     var card = el(doc, "details", "box-card");
     card.setAttribute("data-key", "box:" + str(b.id));
     card.setAttribute("data-flip-id", "box:" + str(b.id));
-    if (this.filter) card.open = true;
+    if (this.filter || this.bindingFilter) card.open = true;
     var sigs = list(b.signals);
     var first = sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
     var facts = boxFacts(list(b.bindings));
@@ -6033,7 +6168,13 @@
     var plansWrap = el(doc, "div");
     plansWrap.appendChild(el(doc, "h4", "", "Планы"));
     var plans = el(doc, "div", "plans");
+    var admitted = new Map(), matchingPlans = new Set();
+    list(b.bindings).forEach(function (bd) {
+      if (bindingState(bd) === "confirmed") admitted.set(bd.plan_id, (admitted.get(bd.plan_id) || 0) + 1);
+    });
+    if (this.bindingFilter) visible.forEach(function (row) { matchingPlans.add(row.bd.plan_id); });
     list(b.plans).forEach(function (p, pi) {
+      if (self.bindingFilter && !matchingPlans.has(p.id)) return;
       var d = el(doc, "details", "plan panel-disclosure");
       d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
       d.setAttribute("data-enabled", String(p.enabled !== false));
@@ -6045,20 +6186,19 @@
       add(sum,
         tag(doc, str(p.proto).toUpperCase() || "—"),
         el(doc, "span", "plan-gist", gist),
-        el(doc, "span", "plan-wins", count(num(p.successes) || 0, "успех", "успеха", "успехов")));
+        el(doc, "span", "plan-wins", p.enabled === false ? "Выключен" : p.successes > 0
+          ? count(p.successes, "успех", "успеха", "успехов") : admitted.has(p.id) ? "Подтверждён" : "Нет подтверждений"));
       var planText = str(p.text);
       var pre = el(doc, "pre", "", (p.id ? "# " + p.id + (p.enabled === false ? " (выключен)" : "") + "\n" : "") + planText);
       pre.tabIndex = 0;
       pre.setAttribute("aria-label", "Текст плана " + (str(p.id) || String(pi + 1)));
       var explanation = planExplanation(doc, p.text);
-      var confirmed = list(b.bindings).filter(function (bd) { return p.id && bd.plan_id === p.id && parseTime(bd.confirmed); });
-      if (explanation && confirmed.length) {
-        explanation.appendChild(el(doc, "p", "plan-proof", "Цели с подтверждением: " + confirmed.length));
-      }
-      add(d, sum, explanation, pre);
+      var proof = el(doc, "p", "plan-proof", "Успешных проверок плана " + (num(p.successes) ?? "—") +
+        " · Допущенных привязок " + (admitted.get(p.id) || 0));
+      add(d, sum, proof, explanation, pre);
       plans.appendChild(d);
     });
-    if (!list(b.plans).length) plans.appendChild(el(doc, "p", "box-dates", "Планов нет"));
+    if (!plans.children.length) plans.appendChild(el(doc, "p", "box-dates", "Планов нет"));
     plansWrap.appendChild(plans);
     aside.appendChild(plansWrap);
 
@@ -6070,16 +6210,15 @@
       var table = el(doc, "table", "bindings");
       table.setAttribute("role", "table");
       var cg = el(doc, "colgroup");
-      ["c-target", "c-proto", "c-level", "c-wins", "c-when"].forEach(function (c) { cg.appendChild(el(doc, "col", c)); });
+      ["c-target", "c-proto", "c-level", "c-when"].forEach(function (c) { cg.appendChild(el(doc, "col", c)); });
       table.appendChild(cg);
       var thead = el(doc, "thead"), hr = el(doc, "tr");
       thead.setAttribute("role", "rowgroup");
       hr.setAttribute("role", "row");
-      ["Цель", "Протокол", "Доказательство", "Успехи", "Подтверждено"].forEach(function (h) { hr.appendChild(el(doc, "th", "", h)); });
+      ["Цель", "Протокол", "Статус привязки", "Проверка"].forEach(function (h) { hr.appendChild(el(doc, "th", "", h)); });
       thead.appendChild(hr);
       var tb = el(doc, "tbody");
       tb.setAttribute("role", "rowgroup");
-      var now = self.serverNow();
       visible.sort(function (a, c) { return (parseTime(c.bd.confirmed) || 0) - (parseTime(a.bd.confirmed) || 0); });
       visible.forEach(function (v) {
         var bd = v.bd;
@@ -6091,17 +6230,25 @@
         self.exclusionButton(t, bd);
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
-        add(lv, tag(doc, str(bd.level_name) || "не измерено", (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
-        if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));
-        if (bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
-        var nw = num(bd.successes) || 0;
-        var wins = el(doc, "td", "n c-wins", String(nw));
+        var state = bindingState(bd), label = BINDING_STATES[state];
+        var info = el(doc, "details", "binding-proof");
+        info.dataset.key = JSON.stringify([b.id, bd.target, bd.endpoint, bd.port, bd.plan_id, bd.network_id,
+          bd.transport, bd.family, bd.shape, bd.tcp_profile]);
+        var summary = el(doc, "summary");
+        var evidence = str(bd.level_name) || "Нет измерений";
+        if (state === "candidate" && bd.successes === 1) evidence = "Первый успешный замер";
+        if (state === "recheck") evidence = "Нужна новая проверка";
+        if (state === "disabled") evidence = "Не применяется";
+        add(summary, tag(doc, label[0], label[2]), el(doc, "small", "", evidence));
+        add(info, summary, el(doc, "p", "", "Успешных проверок " + (num(bd.successes) ?? "—") +
+          " · Уровень " + (num(bd.level) ?? "—") + " · " + (PROOF_ORIGINS[bd.verified_by] || "Источник не записан")));
+        if (bd.plan_id) info.appendChild(el(doc, "code", "", bd.plan_id));
+        lv.appendChild(info);
         var c = parseTime(bd.confirmed);
-        var when = el(doc, "td", "n c-when", c ? ago(now - c) : "—");
-        if (c) when.title = localTime(c);
-        proto.setAttribute("data-tail", count(nw, "успех", "успеха", "успехов") + " · " + (c ? ago(now - c) : "время неизвестно"));
-        [t, proto, lv, wins, when].forEach(function (cell) { cell.setAttribute("role", "cell"); });
-        add(tr, t, proto, lv, wins, when);
+        var when = el(doc, "td", "n c-when", c ? localTime(c) : "—");
+        if (c) when.title = new Date(c).toLocaleString("ru-RU");
+        [t, proto, lv, when].forEach(function (cell) { cell.setAttribute("role", "cell"); });
+        add(tr, t, proto, lv, when);
         tb.appendChild(tr);
       });
       add(table, thead, tb);
@@ -6118,7 +6265,9 @@
         (visible.length ? "Ещё " : "") + count(covered.length, "цель покрыта", "цели покрыты", "целей покрыты") + " семействами"));
       var ul = el(doc, "ul");
       covered.forEach(function (v) {
-        var row = el(doc, "li", "", targetLabel(v.bd.target) + " → *." + v.g.suffix);
+        var row = el(doc, "li", "", targetLabel(v.bd.target) + " → *." + v.g.suffix + " ");
+        var label = BINDING_STATES[bindingState(v.bd)];
+        row.appendChild(tag(doc, label[0], label[2]));
         self.exclusionButton(row, v.bd);
         ul.appendChild(row);
       });
@@ -7307,9 +7456,7 @@
     };
     var running = m.engine && m.linked && m.hunting;
     set("nav-now", running ? String(m.hunting) : "", running ? "live" : null);
-    var suffixes = {};
-    m.groups.forEach(function (group) { suffixes[str(group.suffix)] = true; });
-    var learned = Object.keys(suffixes).length + m.boxes.length;
+    var learned = m.catalog && m.catalog.families + m.boxes.length;
     set("nav-boxes", learned ? String(learned) : "");
     var tg = this.telegramState(m);
     set("nav-telegram", tg === "connected" ? "вкл" : tg === "local" ? "лок." : tg === "connecting" ? "…" : "выкл",
@@ -7331,7 +7478,7 @@
   var api = {
     model: model, livePage: livePage, coveredBy: coveredBy, trackFor: trackFor, shapeLabel: shapeLabel,
     planGist: planGist, plural: plural, duration: duration,
-    adoptCatalogResponse: adoptCatalogResponse,
+    adoptCatalogResponse: adoptCatalogResponse, bindingState: bindingState,
     App: App
   };
   if (typeof module === "object" && module.exports) module.exports = api;

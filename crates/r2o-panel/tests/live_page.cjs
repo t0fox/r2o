@@ -93,3 +93,47 @@ test("при изменении количества задач открытая
   assert.equal(last.open, null);
   assert.equal(last.page, 1);
 });
+
+test("события сессии отделены от допуска, повторная ревизия переиспользует сводку", () => {
+  const { model, bindingState } = require("../assets/panel.js");
+  const strong = { enabled: true, level: 3, confirmed: "2027-01-02T06:00:00Z", successes: 1 };
+  const bindings = [
+    strong, { ...strong, level: 2, successes: 0, confirmed: "2027-01-02T06:05:00Z" },
+    { ...strong, level: 2, successes: 3 }, { ...strong, recheck: true },
+    { ...strong, enabled: false, recheck: true },
+  ];
+  assert.deepEqual(bindings.map(bindingState), ["confirmed", "candidate", "candidate", "recheck", "disabled"]);
+  const snapshot = { engine_running: true, catalog_available: true, catalog_saved_at: 1700000000 };
+  const first = { snapshot, catalog_revision: "one", knowledge: {
+    linked: true, boxes: [{ bindings, plans: [{ id: "p" }] }], groups: [], confirms: 140,
+    catalog_at: "/opt/r2o/state/catalog.json",
+  }};
+  const m = model(first);
+  assert.equal(m.savedAt, 1700000000000);
+  assert.equal(m.catalog.lastConfirmed, Date.parse(strong.confirmed));
+  assert.equal(m.catalog.confirmed, 1);
+  assert.equal(m.catalog.candidate, 2);
+  assert.equal(m.catalog.total, 5);
+  const next = { snapshot, catalog_revision: "one", catalog_unchanged: true, knowledge: { linked: true, confirms: 0 } };
+  adoptCatalogResponse(first, next);
+  assert.strictEqual(model(next).catalog, m.catalog);
+  const changed = model({ snapshot, knowledge: { ...first.knowledge, boxes: [{ bindings: [] }] } });
+  assert.equal(changed.catalog.total, 0);
+  assert.equal(model({ snapshot: { catalog_available: false }, knowledge: { boxes: [] } }).catalog, null);
+  assert.equal(model({ snapshot: {}, knowledge: first.knowledge }).savedAt, null);
+});
+
+test("задачи в очереди и завершённые проверки не увеличивают число задач в работе", () => {
+  const { model } = require("../assets/panel.js");
+  const snapshot = { engine_running: true };
+  const queued = { phase: "ожидает безопасного слота замера" };
+  const knowledge = { linked: true, searches: [queued, jobs[0], jobs[29], { phase: "подтверждено, смотрим живой трафик" }] };
+  const m = model({ snapshot, knowledge });
+  assert.deepEqual([m.active, m.waiting, m.hunting], [1, 1, 2]);
+  const waiting = model({ snapshot, knowledge: { ...knowledge, searches: [queued], measurements: { limited_by: "CPU" } } });
+  assert.equal(waiting.active, 0);
+  assert.match(waiting.lede, /CPU/);
+  const monitor = model({ snapshot: { ...snapshot, monitor_only: true },
+    knowledge: { linked: true, active_searches: 3, queued_searches: 2 } });
+  assert.deepEqual([monitor.active, monitor.waiting, monitor.catalog], [1, 2, null]);
+});

@@ -1053,7 +1053,17 @@ esac
       document.querySelector('#discovery-cpu-label').textContent,
       document.querySelector('#discovery-cpu-value').textContent,
       document.querySelector('#discovery-cpu .discovery-gauge').getBoundingClientRect().width > 100];
-  })()`), [1, "1 / 2", 2, "Общая нагрузка CPU", "48%", true]);
+  })()`), [1, "1 из 2", 2, "Общая нагрузка CPU", "48%", true]);
+  assert.deepEqual(await evaluate(`(() => {
+    document.querySelector('#binding-metrics [data-binding-state=confirmed]').click();
+    const rows = [...document.querySelectorAll('#boxes-body .binding-proof summary .tag')];
+    const states = rows.map(row => row.textContent);
+    document.querySelector('#binding-filters [data-state=candidate]').click();
+    const empty = document.querySelectorAll('#boxes-body .bindings tbody tr').length;
+    document.querySelector('[data-catalog-jump=all]').click();
+    document.querySelector('[data-nav=now]').click();
+    return [states, empty];
+  })()`), [["Подтверждена", "Подтверждена"], 0], "сводка открывает нужные привязки и фильтр исключает остальные");
   const measurements = liveState.measurements;
   const nextSlot = "document.querySelectorAll('.discovery-slot-fill')[1]";
   const slotAnimating = `${nextSlot}.getAnimations().some(animation => animation.playState === 'running')`;
@@ -1103,17 +1113,17 @@ esac
   await evaluate(`window.initialDiscoverySlot = ${nextSlot}`);
   await updateActiveSlots(2);
   await waitFor(() => evaluate(`${slotAnimating} && ${nextSlot}.style.getPropertyValue('--slot-fill') === '1'`), "новый слот плавно заполняется");
-  await waitFor(() => evaluate(`${readingAnimating} && ${metricReading}.textContent === '2 / 2'`), "оба числа замеров обновляются одной прокруткой");
+  await waitFor(() => evaluate(`${readingAnimating} && ${metricReading}.textContent === '2 из 2'`), "оба числа замеров обновляются одной прокруткой");
   await waitFor(() => evaluate(`!${slotAnimating} && !${readingAnimating}`), "при неизменной загрузке шкала и цифры статичны");
   await updateActiveSlots(1);
   await waitFor(() => evaluate(`${slotAnimating} && ${nextSlot}.style.getPropertyValue('--slot-fill') === '0'`), "освободившийся слот плавно гаснет");
-  await waitFor(() => evaluate(`${readingAnimating} && ${metricReading}.textContent === '1 / 2'`), "пара чисел прокручивается при освобождении слота");
+  await waitFor(() => evaluate(`${readingAnimating} && ${metricReading}.textContent === '1 из 2'`), "пара чисел прокручивается при освобождении слота");
   assert.equal(await evaluate(`window.initialDiscoverySlot === ${nextSlot}`), true, "слоты сохраняют DOM между замерами");
   assert.equal(await evaluate("document.querySelector('#discovery-capacity-status').textContent"), "Свободно 1");
   await updateActiveSlots(2, 1, { limited_by: "память", discovery_queued: 4, worker_threads_finishing: 1 });
   await waitFor(() => evaluate(`document.querySelector('#discovery-capacity-status').textContent === 'Активны 2 при лимите 1'
     && document.querySelector('#discovery-limit-note').textContent === 'Ограничение допуска · память. Потоки завершаются · 1'
-    && document.querySelector('#overview-metrics').children[2].querySelector('.metric-number').textContent === '4'`),
+    && document.querySelector('#current-metrics').children[2].querySelector('.metric-number').textContent === '4'`),
   "снижение лимита отделено от очереди и выхода потоков");
   await updateActiveSlots(2, 1, { limited_by: "NFQUEUE", discovery_queued: 4, worker_threads_finishing: 0 });
   await waitFor(() => evaluate("document.querySelector('#discovery-limit-note').textContent === 'Ограничение допуска · NFQUEUE'"),
@@ -1129,10 +1139,10 @@ esac
       && slots.getAnimations({subtree: true}).some(animation => animation.effect.target?.classList.contains('discovery-slot'));
   })()`), "при шести занятых слотах шкала плавно расширяется еще на шесть ячеек");
   await waitFor(() => evaluate("!document.querySelector('#discovery-slots').getAnimations({subtree: true}).length"), "при полной загрузке анимация завершается");
-  assert.equal(await evaluate("Number(document.querySelector('#overview-metrics').children[2].querySelector('.metric-number').textContent) > 0"), true, "очередь видна отдельно от полной шкалы");
-  assert.equal(await evaluate(`${metricReading}.textContent`), "6 / 6", "пунктирные ячейки не меняют лимит");
+  assert.equal(await evaluate("Number(document.querySelector('#current-metrics').children[2].querySelector('.metric-number').textContent) > 0"), true, "очередь видна отдельно от полной шкалы");
+  assert.equal(await evaluate(`${metricReading}.textContent`), "6 из 6", "пунктирные ячейки не меняют лимит");
   await updateActiveSlots(6, 12);
-  await waitFor(() => evaluate(`${metricReading}.textContent === '6 / 12' && !document.querySelector('#discovery-slots [data-preview]')`),
+  await waitFor(() => evaluate(`${metricReading}.textContent === '6 из 12' && !document.querySelector('#discovery-slots [data-preview]')`),
     "дополнительные слоты становятся реальными после изменения лимита");
   await updateActiveSlots(12, 12);
   await waitFor(() => evaluate("document.querySelectorAll('#discovery-slots [data-preview]').length === 6"
@@ -1142,7 +1152,8 @@ esac
   fs.writeFileSync(livePath, JSON.stringify(liveState));
   await waitFor(() => evaluate(`(() => {
     const metrics = document.querySelector('#overview-metrics');
-    return metrics.children[3].querySelector('.metric-number').textContent === '1'
+    return document.querySelector('#session-confirms').textContent === '1'
+      && document.querySelector('#binding-metrics [data-binding-state=confirmed] .metric-number').textContent === '2'
       && !metrics.querySelector('.metric-reading-outgoing') && !metrics.getAnimations({subtree: true}).length;
   })()`), "после обновления счётчика сводка статична");
   if (captureDir) {
@@ -1828,7 +1839,7 @@ esac
   assert.equal(await evaluate("document.fonts.check('400 16px \\\"IBM Plex Mono\\\"')"), true, "локальный IBM Plex Mono загружен");
   assert.equal(await evaluate("document.querySelectorAll('script:not([src])').length"), 0, "встроенные скрипты макета не исполняются");
   await waitFor(() => evaluate("document.querySelector('#now-title').textContent !== 'Получаем состояние…'"), "состояние из /api/status");
-  assert.equal(await evaluate("document.querySelector('#now-lede').textContent"), "Измеряем сетевые сбои и проверяем стратегии.");
+  assert.match(await evaluate("document.querySelector('#now-lede').textContent"), /^В работе 4 задачи[.] В очереди 1 задача/);
   assert.deepEqual(await evaluate(`[
     document.querySelector("#discovery-cpu-label").textContent,
     document.querySelector("#discovery-cpu-value").textContent,
@@ -1844,7 +1855,7 @@ esac
   assert.equal(await evaluate("document.querySelectorAll('#searches .search-visual').length"), 4, "у каждой карточки поиска есть сцена текущего этапа");
   assert.equal(await evaluate("[...document.querySelectorAll('#searches .search')].every((row) => row.dataset.stage !== undefined && row.dataset.stage !== 'idle')"), true, "сцена поиска получает этап подбора для анимации");
   assert.equal(await evaluate("document.querySelectorAll('#searches .queue-list .queue-target').length"), 1, "ожидающие замера собраны в список R2O");
-  assert.equal(await evaluate("document.querySelector('#workload-meta').textContent"), "4 в работе · 1 ждут", "ожидающая задача не входит в число работающих");
+  assert.equal(await evaluate("document.querySelector('#workload-meta').textContent"), "4 в работе · в очереди 1", "ожидающая задача не входит в число работающих");
   assert.equal(await evaluate("(() => { const row = [...document.querySelectorAll('#searches .search')].find((item) => item.querySelector('.search-target')?.textContent === 'starting.example'); return row?.querySelector('.search-phase')?.textContent === 'Заводим поиск' && row.querySelector('.search-clock').textContent.includes('идёт') && !row.querySelector('.search-clock').textContent.includes('в очереди'); })()"), true, "фаза запуска совпадает с R2O и не дублирует отдельную очередь");
   assert.equal(await evaluate(`(() => {
     const row = [...document.querySelectorAll('.search')].find(item => item.querySelector('.search-target')?.textContent === 'failed.example');
