@@ -306,9 +306,25 @@ jobs:
       - name: Проверить правила nftables без применения
         run: sudo sh scripts/test-router-firewall.sh
 
+  release-qemu:
+    name: Подготовить QEMU для сборок ABI
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # версия v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # версия v6.1.0
+        with:
+          path: ${{ runner.temp }}/qemu/*.pkg.tar.zst
+          key: r2o-qemu-Linux-x64-${{ hashFiles('scripts/ci-install-release-qemu.sh') }}
+      - name: Проверить или скачать закреплённый пакет QEMU
+        run: sh scripts/ci-install-release-qemu.sh "$RUNNER_TEMP/qemu" --download-only
+
   release-build:
     name: Выпуск ABI — ${{ matrix.abi }}
-    needs: lint
+    needs: release-qemu
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -465,6 +481,10 @@ jobs:
         with:
           version: ${{ (matrix.abi == 'mipsel' || matrix.abi == 'mips-openwrt-musl') && '0.15.2' || matrix.abi == 'mips64el-musl' && '0.14.1' || '0.16.0' }}
           sha256: ${{ (matrix.abi == 'mipsel' || matrix.abi == 'mips-openwrt-musl') && '02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239' || matrix.abi == 'mips64el-musl' && '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c' || '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00' }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # версия v6.1.0
+        with:
+          path: ${{ runner.temp }}/qemu/*.pkg.tar.zst
+          key: r2o-qemu-Linux-x64-${{ hashFiles('scripts/ci-install-release-qemu.sh') }}
       - name: Установить QEMU
         run: |
           sh scripts/ci-install-release-qemu.sh "$RUNNER_TEMP/qemu"
@@ -563,12 +583,13 @@ jobs:
       - rust-workspace
       - cross-check
       - nfqueue-integration
+      - release-qemu
       - release-build
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Завершиться ошибкой при пропуске или сбое проверки
-        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || needs.lint.result == 'skipped' || needs.panel-browser.result == 'skipped' || needs.shell.result == 'skipped' || needs.rust-workspace.result == 'skipped' || needs.cross-check.result == 'skipped' || needs.nfqueue-integration.result == 'skipped' || needs.release-build.result == 'skipped' || (github.event_name != 'pull_request' && needs.sanitizers.result == 'skipped') }}
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || needs.lint.result == 'skipped' || needs.panel-browser.result == 'skipped' || needs.shell.result == 'skipped' || needs.rust-workspace.result == 'skipped' || needs.cross-check.result == 'skipped' || needs.nfqueue-integration.result == 'skipped' || needs.release-qemu.result == 'skipped' || needs.release-build.result == 'skipped' || (github.event_name != 'pull_request' && needs.sanitizers.result == 'skipped') }}
         run: exit 1
       - name: Все проверки завершились успешно
         run: echo "Все проверки R2O пройдены"

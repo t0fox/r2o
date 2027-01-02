@@ -69420,6 +69420,10 @@ mod tests {
 
         // Полный путь: объёмный блок ставит частичный план и подтверждает
         // его привязкой с бюджетом CUT; второго плана в исходе нет.
+        // Привязка и запись бюджета должны видеть одну сеть независимо
+        // от момента, когда фоновый поток прогреет кеш маршрутов CI.
+        const NETWORK_ID: u64 = 101;
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(Some(NETWORK_ID));
         let work = std::env::temp_dir().join(format!(
             "r2o-budget-volume-{}-{}",
             std::process::id(),
@@ -69507,6 +69511,7 @@ mod tests {
             .flat_map(|box_record| &box_record.bindings)
             .find(|binding| binding.target == target.host)
             .unwrap();
+        assert_eq!(binding.network_id, NETWORK_ID);
         assert_eq!(binding.budget, R2O_CAT_BUDGET_CUT);
         let saved_plan = catalog
             .boxes
@@ -69547,6 +69552,7 @@ mod tests {
             )
             .unwrap();
         assert!(r2o_budget_partial_take(&target).is_none());
+        r2o_controller::network_scope::r2o_network_scope_set_test_override(None);
         let _ = std::fs::remove_dir_all(&work);
     }
 
